@@ -3293,6 +3293,85 @@ fn exercise_schedule_creation_review(width: f32, height: f32) {
         assert!(v.data.messages(id).is_empty());
         assert!(v.credentials.is_empty());
         assert!(v.busy.is_empty());
+        // Timing is a separate reviewed enable operation. Pause first;
+        // no editing action may silently activate or move the old slot.
+        let sid = v.data.schedules[0].id;
+        let timing_button = SharedString::from(format!("timing-local-schedule-{sid}"));
+        assert_eq!(w.find(timing_button.clone()).disabled(), Some(true));
+        w.click(SharedString::from(format!("toggle-schedule-{sid}")), cx);
+        w.render_frame(cx);
+        let original = view.read(cx).data.schedules[0].clone();
+        assert!(original.next_at_ms.is_none());
+        let paused_bytes = std::fs::read(&path).unwrap();
+        assert_ne!(w.find(timing_button.clone()).disabled(), Some(true));
+        w.click(timing_button.clone(), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("review-schedule-create").is_none());
+        assert!(w.try_find("confirm-schedule-timing").is_none());
+        view.update(cx, |v, cx| {
+            v.schedule_delay
+                .update(cx, |i, cx| i.set_value("1440", w, cx));
+            v.schedule_repeat
+                .update(cx, |i, cx| i.set_value("90", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("review-schedule-timing", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("schedule-timing-review").is_some());
+        assert_ne!(w.find("confirm-schedule-timing").disabled(), Some(true));
+        assert_eq!(view.read(cx).data.schedules[0], original);
+        assert_eq!(std::fs::read(&path).unwrap(), paused_bytes);
+        view.update(cx, |v, cx| {
+            v.schedule_repeat
+                .update(cx, |i, cx| i.set_value("91", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("confirm-schedule-timing").disabled(), Some(true));
+        w.click("confirm-schedule-timing", cx);
+        assert_eq!(std::fs::read(&path).unwrap(), paused_bytes);
+        w.click("cancel-schedule-timing", cx);
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).data.schedules[0], original);
+        assert_eq!(std::fs::read(&path).unwrap(), paused_bytes);
+        w.click(timing_button, cx);
+        view.update(cx, |v, cx| {
+            v.schedule_delay
+                .update(cx, |i, cx| i.set_value("1440", w, cx));
+            v.schedule_repeat
+                .update(cx, |i, cx| i.set_value("90", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("review-schedule-timing", cx);
+        w.render_frame(cx);
+        let replacement = view
+            .read(cx)
+            .schedule_timing_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .clone();
+        assert_eq!(replacement.id, sid);
+        assert_eq!(replacement.target, original.target);
+        assert_eq!(replacement.prompt, original.prompt);
+        assert_eq!(replacement.repeat_minutes, Some(90));
+        assert!(
+            gpui_kit::base::test_support::texts(w)
+                .iter()
+                .any(|t| t.text().contains("New: Every 90 min"))
+        );
+        w.click("confirm-schedule-timing", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).schedule_timing_edit.is_none());
+        assert_eq!(view.read(cx).data.schedules[0], replacement);
+        assert_eq!(
+            view.read(cx).store.load().unwrap().schedules[0],
+            replacement
+        );
+        assert!(view.read(cx).data.messages(id).is_empty());
+        assert!(view.read(cx).busy.is_empty());
         // Source-backed weekdays preset uses the same explicit review. Set
         // its UTC minute at least two hours ahead modulo the day so it
         // cannot become due during this synthetic native fixture.

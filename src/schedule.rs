@@ -38,7 +38,7 @@ pub enum Outcome {
     MissingCredential,
     TargetChanged,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Run {
     pub id: Id,
@@ -231,7 +231,7 @@ impl CalendarRule {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
     pub id: Id,
@@ -674,8 +674,8 @@ enum ScheduleMode {
     Cron(CronRule),
 }
 impl ScheduleMode {
-    fn parse(form: &ScheduleForm<'_>) -> Result<Self> {
-        let repeat = form.repeat.trim();
+    fn parse(delay: &str, repeat: &str) -> Result<Self> {
+        let repeat = repeat.trim();
         if repeat.starts_with("once@") {
             Ok(Self::Absolute(AbsoluteOnce::parse(repeat)?))
         } else if repeat.starts_with("cron@") {
@@ -685,8 +685,7 @@ impl ScheduleMode {
         } else if repeat.contains('@') {
             Ok(Self::Calendar(CalendarRule::parse_utc(repeat)?))
         } else {
-            let minutes = form
-                .delay
+            let minutes = delay
                 .trim()
                 .parse()
                 .map_err(|_| Error::Invalid("delay minutes"))?;
@@ -702,6 +701,41 @@ impl ScheduleMode {
             Ok(Self::Delay { minutes, repeat })
         }
     }
+    fn candidate(&self, account: Account, name: &str, prompt: &str, now: u64) -> Result<Schedule> {
+        match self {
+            ScheduleMode::Delay { minutes, repeat } => {
+                Schedule::new(account, name, prompt, now, *minutes, *repeat)
+            }
+            ScheduleMode::Calendar(rule) => {
+                Schedule::new_calendar(account, name, prompt, now, *rule)
+            }
+            ScheduleMode::Zoned(rule) => {
+                Schedule::new_zoned_calendar(account, name, prompt, now, rule.clone())
+            }
+            ScheduleMode::Absolute(instant) => {
+                Schedule::new_absolute_once(account, name, prompt, now, *instant)
+            }
+            ScheduleMode::Cron(rule) => {
+                Schedule::new_cron(account, name, prompt, now, rule.clone())
+            }
+        }
+    }
+}
+fn slot_label(ms: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map(|t| {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} UTC",
+                t.year(),
+                t.month() as u8,
+                t.day(),
+                t.hour(),
+                t.minute(),
+                t.second(),
+                t.millisecond()
+            )
+        })
+        .unwrap_or_else(|_| format!("{ms} ms since Unix epoch (UTC)"))
 }
 /// Session-only preview of the exact local automation. Captures current
 /// account ownership and opaque credential generation, never the secret.
@@ -723,24 +757,8 @@ impl ScheduleCreateReview {
             .active_account(form.target, RouteUse::Direct)?
             .account()
             .clone();
-        let mode = ScheduleMode::parse(form)?;
-        let candidate = match &mode {
-            ScheduleMode::Delay { minutes, repeat } => {
-                Schedule::new(account, form.name, form.prompt, now, *minutes, *repeat)?
-            }
-            ScheduleMode::Calendar(rule) => {
-                Schedule::new_calendar(account, form.name, form.prompt, now, *rule)?
-            }
-            ScheduleMode::Zoned(rule) => {
-                Schedule::new_zoned_calendar(account, form.name, form.prompt, now, rule.clone())?
-            }
-            ScheduleMode::Absolute(instant) => {
-                Schedule::new_absolute_once(account, form.name, form.prompt, now, *instant)?
-            }
-            ScheduleMode::Cron(rule) => {
-                Schedule::new_cron(account, form.name, form.prompt, now, rule.clone())?
-            }
-        };
+        let mode = ScheduleMode::parse(form.delay, form.repeat)?;
+        let candidate = mode.candidate(account, form.name, form.prompt, now)?;
         if state.schedules.len() >= MAX_SCHEDULES {
             return Err(Error::Limit);
         }
@@ -763,20 +781,7 @@ impl ScheduleCreateReview {
             .candidate
             .next_at_ms
             .expect("review has an initial slot");
-        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
-            .map(|t| {
-                format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} UTC",
-                    t.year(),
-                    t.month() as u8,
-                    t.day(),
-                    t.hour(),
-                    t.minute(),
-                    t.second(),
-                    t.millisecond()
-                )
-            })
-            .unwrap_or_else(|_| format!("{ms} ms since Unix epoch (UTC)"))
+        slot_label(ms)
     }
     /// The UI calls this after route/ownership/credential mutations and
     /// permanently drops a stale review, even if the route later returns.
@@ -795,7 +800,7 @@ impl ScheduleCreateReview {
         form.target == self.candidate.target.id
             && form.name.trim() == self.candidate.name
             && form.prompt.trim() == self.candidate.prompt
-            && ScheduleMode::parse(form).is_ok_and(|mode| mode == self.mode)
+            && ScheduleMode::parse(form.delay, form.repeat).is_ok_and(|mode| mode == self.mode)
             && self.candidate.next_at_ms.is_some_and(|slot| slot > now)
             && self.scope_current(state, credentials)
             && state.schedules.len() < MAX_SCHEDULES
@@ -823,6 +828,129 @@ impl Store {
         self.save(&candidate)?;
         *state = candidate;
         Ok(id)
+    }
+}
+
+/// Timing-only edit input. Target, prompt and name cannot be changed here.
+pub struct ScheduleTimingForm<'a> {
+    pub id: Id,
+    pub delay: &'a str,
+    pub repeat: &'a str,
+}
+/// Re-time only an explicitly paused, never-run schedule. The previous
+/// rule, target and prompt are pinned, and no history is rewritten. Preview
+/// is session-only; only explicit confirmation enables the exact new slot.
+pub struct ScheduleTimingEditReview {
+    original: Schedule,
+    candidate: Schedule,
+    mode: ScheduleMode,
+    credential_generation: Option<Id>,
+}
+impl ScheduleTimingEditReview {
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &Credentials,
+        form: &ScheduleTimingForm<'_>,
+        now: u64,
+    ) -> Result<Self> {
+        let original = state
+            .schedules
+            .iter()
+            .find(|s| s.id == form.id)
+            .ok_or(Error::NotFound)?;
+        original.validate()?;
+        state.active_account_for(&original.target, RouteUse::Direct)?;
+        if original.next_at_ms.is_some()
+            || !original.history.is_empty()
+            || !original.calendar_available()
+        {
+            return Err(Error::Conflict);
+        }
+        let mode = ScheduleMode::parse(form.delay, form.repeat)?;
+        let mut candidate = mode.candidate(
+            original.target.clone(),
+            &original.name,
+            &original.prompt,
+            now,
+        )?;
+        candidate.id = original.id;
+        // Constructors trim new user inputs; timing edits preserve old text
+        // byte-for-byte, including valid legacy local rows.
+        candidate.name = original.name.clone();
+        candidate.prompt = original.prompt.clone();
+        candidate.validate()?;
+        Ok(Self {
+            original: original.clone(),
+            candidate,
+            mode,
+            credential_generation: credentials.generation(original.target.id),
+        })
+    }
+    pub fn original(&self) -> &Schedule {
+        &self.original
+    }
+    pub fn candidate(&self) -> &Schedule {
+        &self.candidate
+    }
+    pub fn first_slot_label(&self) -> String {
+        slot_label(
+            self.candidate
+                .next_at_ms
+                .expect("review has an initial slot"),
+        )
+    }
+    pub fn credential_available(&self) -> bool {
+        self.credential_generation.is_some()
+    }
+    /// Reconcile on local route, credential and schedule changes. Drop a
+    /// stale review, even if the same route later returns.
+    pub fn scope_current(&self, state: &Snapshot, credentials: &Credentials) -> bool {
+        state.schedules.iter().find(|s| s.id == self.original.id) == Some(&self.original)
+            && state
+                .active_account_for(&self.original.target, RouteUse::Direct)
+                .is_ok()
+            && credentials.generation(self.original.target.id) == self.credential_generation
+            && self.candidate.calendar_available()
+    }
+    pub fn current(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        form: &ScheduleTimingForm<'_>,
+        now: u64,
+    ) -> bool {
+        form.id == self.original.id
+            && self.scope_current(state, credentials)
+            && ScheduleMode::parse(form.delay, form.repeat).is_ok_and(|mode| mode == self.mode)
+            && self.candidate.next_at_ms.is_some_and(|slot| slot > now)
+    }
+}
+impl Store {
+    /// Replace same paused/unused schedule with the exact reviewed future
+    /// slot and enable in one durable transaction. Cancel/no confirmation
+    /// leaves the original paused. No network or auto-retry.
+    pub fn confirm_schedule_timing_edit(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        review: ScheduleTimingEditReview,
+        form: &ScheduleTimingForm<'_>,
+        now: u64,
+        explicit_confirm: bool,
+    ) -> Result<()> {
+        if !explicit_confirm || !review.current(state, credentials, form, now) {
+            return Err(Error::Conflict);
+        }
+        let mut candidate = state.clone();
+        let schedule = candidate
+            .schedules
+            .iter_mut()
+            .find(|s| s.id == form.id)
+            .ok_or(Error::NotFound)?;
+        *schedule = review.candidate;
+        self.save(&candidate)?;
+        *state = candidate;
+        Ok(())
     }
 }
 

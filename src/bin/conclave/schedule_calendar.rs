@@ -64,6 +64,7 @@ fn calendar_rule(
 pub(super) struct CalendarHelper {
     id: Id,
     target: Option<(Account, Option<Id>)>,
+    timing_schedule: Option<Id>,
     original_repeat: String,
     frequency: Entity<SelectState<Vec<&'static str>>>,
     weekday: Entity<SelectState<Vec<&'static str>>>,
@@ -73,18 +74,9 @@ pub(super) struct CalendarHelper {
 impl CalendarHelper {
     fn new(view: &View, w: &mut Window, cx: &mut Context<View>) -> conclave::Result<Self> {
         let target = view
-            .schedule_target
-            .map(|id| {
-                let account = view
-                    .data
-                    .active_account(id, conclave::active_route::RouteUse::Direct)?
-                    .account();
-                if !conclave::schedule::can_schedule(account) {
-                    return Err(Error::Conflict);
-                }
-                Ok((account.clone(), view.credentials.generation(id)))
-            })
-            .transpose()?;
+            .schedule_helper_target()?
+            .map(|account| (account.clone(), view.credentials.generation(account.id)));
+        let timing_schedule = view.schedule_timing_edit;
         let repeat = view.schedule_repeat.read(cx).value();
         if repeat.len() > 1024 {
             return Err(Error::Limit);
@@ -104,6 +96,7 @@ impl CalendarHelper {
         Ok(Self {
             id: Id::new_v4(),
             target,
+            timing_schedule,
             original_repeat: repeat.to_string(),
             frequency,
             weekday,
@@ -112,19 +105,15 @@ impl CalendarHelper {
         })
     }
     pub(super) fn route_matches(&self, view: &View) -> bool {
-        if !view.schedule_helper_route_ok() {
+        if !view.schedule_helper_route_ok() || view.schedule_timing_edit != self.timing_schedule {
             return false;
         }
-        match &self.target {
-            None => view.schedule_target.is_none(),
-            Some((account, generation)) => {
-                view.schedule_target == Some(account.id)
-                    && view
-                        .data
-                        .active_account_for(account, conclave::active_route::RouteUse::Direct)
-                        .is_ok()
-                    && view.credentials.generation(account.id) == *generation
+        match (&self.target, view.schedule_helper_target()) {
+            (None, Ok(None)) => true,
+            (Some((account, generation)), Ok(Some(current))) => {
+                current == account && view.credentials.generation(account.id) == *generation
             }
+            _ => false,
         }
     }
     fn original_matches(&self, view: &View, cx: &App) -> bool {
@@ -147,6 +136,37 @@ impl CalendarHelper {
 }
 
 impl View {
+    fn schedule_helper_target(&self) -> conclave::Result<Option<&Account>> {
+        let route = conclave::active_route::RouteUse::Direct;
+        if let Some(id) = self.schedule_timing_edit {
+            let original = self
+                .data
+                .schedules
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or(Error::Conflict)?;
+            if original.next_at_ms.is_some()
+                || !original.history.is_empty()
+                || !original.calendar_available()
+            {
+                return Err(Error::Conflict);
+            }
+            return Ok(Some(
+                self.data
+                    .active_account_for(&original.target, route)?
+                    .account(),
+            ));
+        }
+        self.schedule_target
+            .map(|id| {
+                let account = self.data.active_account(id, route)?.account();
+                if !conclave::schedule::can_schedule(account) {
+                    return Err(Error::Conflict);
+                }
+                Ok(account)
+            })
+            .transpose()
+    }
     fn schedule_helper_route_ok(&self) -> bool {
         self.selection == Selection::Schedules
             && !self.app_settings_open
@@ -176,6 +196,7 @@ impl View {
                 // Editing the recurrence is an explicit new authoring step.
                 // Review must be recreated after any helper session.
                 self.schedule_create_review = None;
+                self.schedule_timing_review = None;
                 self.schedule_calendar = Some(helper);
                 self.status = "Build a calendar rule locally. Nothing is enabled.".into();
             }
@@ -210,6 +231,7 @@ impl View {
             Ok(rule) => {
                 self.schedule_calendar = None;
                 self.schedule_create_review = None;
+                self.schedule_timing_review = None;
                 self.schedule_repeat
                     .update(cx, |input, cx| input.set_value(rule, w, cx));
                 "Calendar rule copied into recurrence text. Review exact target, prompt and next UTC slot separately.".into()
