@@ -88,12 +88,19 @@ impl Provider {
                 | Self::Doubao
                 | Self::Cue
                 | Self::Orca
+                | Self::Antigravity
         )
     }
     pub fn asynchronous(self) -> bool {
         matches!(
             self,
-            Self::Dot | Self::Hark | Self::GrokBot | Self::DsBot | Self::Cue | Self::Orca
+            Self::Dot
+                | Self::Hark
+                | Self::GrokBot
+                | Self::DsBot
+                | Self::Cue
+                | Self::Orca
+                | Self::Antigravity
         )
     }
     pub fn default_url(self) -> &'static str {
@@ -109,6 +116,7 @@ impl Provider {
             Self::Qwen => crate::regional::QWEN_CN,
             Self::Doubao => crate::regional::DOUBAO,
             Self::Cue => "https://api.manus.ai/v2",
+            Self::Antigravity => crate::antigravity::API_ORIGIN,
             _ => "",
         }
     }
@@ -153,6 +161,8 @@ pub struct Account {
     pub orca_bot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orca_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_conversation: Option<String>,
     /// Explicit, credential-free network route; None means direct, never environment proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
@@ -175,6 +185,7 @@ impl Account {
             cue_task: None,
             orca_bot: None,
             orca_session: None,
+            antigravity_conversation: None,
             proxy: None,
         };
         account.validate()?;
@@ -212,6 +223,7 @@ impl Account {
                     | Provider::DsBot
                     | Provider::Cue
                     | Provider::Orca
+                    | Provider::Antigravity
             )
             && (self.model.is_empty()
                 || self.model.len() > 160
@@ -226,6 +238,7 @@ impl Account {
         }
         crate::cue::validate_selection(self)?;
         crate::orca::validate(self)?;
+        crate::antigravity::verify_selected(self)?;
         if let Some(target) = &self.ds_target {
             if self.provider != Provider::DsBot {
                 return Err(Error::Invalid("DS Bot target assigned to another provider"));

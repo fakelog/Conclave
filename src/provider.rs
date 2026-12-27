@@ -45,6 +45,9 @@ pub fn validate_endpoint(p: Provider, raw: &str) -> Result<Url> {
         Provider::Doubao if u.as_str().trim_end_matches('/') != crate::regional::DOUBAO => {
             return Err(Error::Invalid("Doubao origin fixed to official Ark"));
         }
+        Provider::Antigravity if u.as_str().trim_end_matches('/') != p.default_url() => {
+            return Err(Error::Invalid("Antigravity fixed API origin"));
+        }
         Provider::Cue if u.as_str().trim_end_matches('/') != p.default_url() => {
             return Err(Error::Invalid("Cue origin fixed to Manus REST v2"));
         }
@@ -418,6 +421,9 @@ impl Adapter {
             .ok_or(Error::Invalid("empty prompt"))?;
         if latest.text.len() > MAX_TEXT {
             return Err(Error::Limit);
+        }
+        if a.provider == Provider::Antigravity {
+            return self.agy_send(a, secret, &latest.text, request_id);
         }
         if a.provider == Provider::Orca {
             return self.orca_send(a, &latest.text, cancel);

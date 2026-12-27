@@ -14,7 +14,8 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Gemini API | Text and SSE streaming plus explicit paginated text-generation model discovery/selection implemented; multimodal and usage planned |
 | Grok API | API-compatible text and SSE plus native Grok Bot ConnectRPC explicit-token agent roster, selected agent send and transcript subset implemented; no live native compatibility, machine fingerprint emulation, advanced approvals, realtime watcher or multitab agent expansion verified |
 | Hark | Explicit session cookie, project list/create/select, async idempotent text send and bounded history snapshot/patch implemented; live provider, project deletion, live browser previews and tools pending |
-| Antigravity, Gemini Web, Meta Muse | Planned; never pretend a backend exists |
+| Antigravity | Experimental unary JSPB fixed API origin; caller explicit own Cookie, API key and auth-user, existing conversation roster/selection, scoped visible history and async text. No bundled upstream key, login automation, live API acceptance or stream/start cascade yet |
+| Gemini Web, Meta Muse | Planned; never pretend a backend exists |
 | DS Bot | Native Channel HTTP explicit Cookie, typed bot/room discovery and selection, asynchronous text acceptance, bounded scoped history, GUI and CLI. Real loopback discovery/send/history fixture verified; Relay encryption, MCP, feed, native approvals, memory and media planned |
 | Qwen | Official DashScope China/international fixed endpoints; explicit bearer key, text and SSE, offline model presets; regional body/route tests, live account and model activation pending |
 | Doubao | Official Ark fixed endpoint, bearer key, text and SSE, offline model presets; nonstream thinking disabled; body/route tests, live account pending |
