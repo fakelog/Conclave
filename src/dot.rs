@@ -361,9 +361,63 @@ impl RemoteAttachment {
         Ok(())
     }
 }
+/// Separate file identities from attachment-only part identities, even if
+/// their literal strings happen to match. A sparse attachment-only update
+/// never inherits a prior file capability or metadata from another file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum AttachmentIdentity {
+    File(String),
+    Part(String),
+}
+impl RemoteAttachment {
+    fn identity(&self) -> Option<AttachmentIdentity> {
+        self.file_id
+            .as_ref()
+            .map(|id| AttachmentIdentity::File(id.clone()))
+            .or_else(|| {
+                self.attachment_id
+                    .as_ref()
+                    .map(|id| AttachmentIdentity::Part(id.clone()))
+            })
+    }
+    /// Current explicit metadata always wins. Only fill missing display
+    /// details for the same exact identity; never infer a file ID or URL.
+    fn retain_missing_details(&mut self, evidence: &Self) {
+        if self.file_id.is_none() || self.file_id != evidence.file_id {
+            return;
+        }
+        if self.name.is_none() {
+            self.name = evidence.name.clone();
+        }
+        if self.mime_type.is_none() {
+            self.mime_type = evidence.mime_type.clone();
+        }
+    }
+}
+fn retain_attachment_details(
+    current: &[RemoteAttachment],
+    previous: &[RemoteAttachment],
+) -> Vec<RemoteAttachment> {
+    // Only the current nonempty membership is retained. Missing identities
+    // are not revived as current download capabilities.
+    let mut current = current.to_vec();
+    for item in &mut current {
+        if let Some(file) = item.file_id.as_deref() {
+            let mut known = previous
+                .iter()
+                .filter(|p| p.file_id.as_deref() == Some(file));
+            if let Some(prior) = known.next()
+                && known.next().is_none()
+            {
+                item.retain_missing_details(prior);
+            }
+        }
+    }
+    current
+}
 fn attachments(v: &Value) -> Result<(Vec<RemoteAttachment>, Option<u8>)> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut seen: BTreeMap<AttachmentIdentity, usize> = BTreeMap::new();
+    let mut out: Vec<RemoteAttachment> = Vec::new();
     let mut widget_entries: Option<u8> = None;
     for key in ["attachments", "images", "videos", "media", "files"] {
         let loc = format!("/content/{key}");
@@ -397,21 +451,32 @@ fn attachments(v: &Value) -> Result<(Vec<RemoteAttachment>, Option<u8>)> {
                 .filter(|s| attachment_name(s))
                 .map(str::to_owned);
             let mime_type = string(row, &["/file/mime_type", "/mime_type", "/content_type"])
-                .filter(|s| mime_name(s))
-                .map(str::to_owned);
-            let Some(key) = file_id.as_ref().or(attachment_id.as_ref()).cloned() else {
-                continue;
-            };
-            if !seen.insert(key) {
-                continue;
-            }
+                .and_then(normalized_media_mime);
             let item = RemoteAttachment {
                 attachment_id,
                 file_id,
                 name,
                 mime_type,
             };
+            let Some(key) = item.identity() else {
+                continue;
+            };
             item.validate()?;
+            if let Some(&index) = seen.get(&key) {
+                let existing = &mut out[index];
+                // Within the same current observation, a second reference
+                // may supply its missing part ID. Never carry old part IDs
+                // across separate message observations.
+                if existing.file_id.is_some()
+                    && existing.file_id == item.file_id
+                    && existing.attachment_id.is_none()
+                {
+                    existing.attachment_id = item.attachment_id.clone();
+                }
+                existing.retain_missing_details(&item);
+                continue;
+            }
+            seen.insert(key, out.len());
             out.push(item);
             if out.len() > MAX_ATTACHMENTS {
                 return Err(Error::Limit);
@@ -2980,9 +3045,13 @@ impl Snapshot {
                     return Err(Error::Conflict);
                 }
                 let mut changed = false;
-                if !row.dot_attachments.is_empty() && prev.dot_attachments != row.dot_attachments {
-                    prev.dot_attachments = row.dot_attachments.clone();
-                    changed = true;
+                if !row.dot_attachments.is_empty() {
+                    let attachments =
+                        retain_attachment_details(&row.dot_attachments, &prev.dot_attachments);
+                    if prev.dot_attachments != attachments {
+                        prev.dot_attachments = attachments;
+                        changed = true;
+                    }
                 }
                 if let Some(observed) = &row.dot_observation
                     && prev.delivery == Delivery::Accepted
@@ -4667,6 +4736,117 @@ mod tests {
         assert_eq!(s.merge_dot_page(id, next).unwrap().updated, 1);
         assert_eq!(s.messages(id)[0].dot_attachments.len(), 3);
         assert!(normalize_message(&json!({"id":"bad","role":"assistant","content":{"attachments":[{"url":"https://only.invalid"}]}}),"room-a").is_none());
+    }
+    #[test]
+    fn sparse_attachment_metadata_enriches_only_exact_current_file_ids() {
+        let (mut state, id) = fixture();
+        let a = state.account(id).unwrap().clone();
+        let raw = json!({"items":[{"id":"sparse-file","role":"assistant","content":{
+            "text":"caption unchanged",
+            "attachments":[
+                {"type":"file","file_id":"CalpicoFile_a"},
+                {"attachment_id":"CalpicoFile_a","name":"part only"},
+                {"type":"file","file_id":"CalpicoFile_b","name":"Different private file.txt","mime_type":"text/plain"}
+            ],
+            "images":[{"type":"file","file_id":"CalpicoFile_a","attachment_id":"part-a","file":{"id":"CalpicoFile_a","name":"observed.png","mime_type":" IMAGE/PNG; metadata=discard ","download_url":"https://signed.invalid/?sig=never-store"}}],
+            "files":[{"file_id":"CalpicoFile_a","name":"conflict.txt","mime_type":"text/plain","attachment_id":"other-part"}]
+        }}]});
+        let page = parse_page(&a, None, 32, &raw).unwrap();
+        let attachments = &page.messages()[0].dot_attachments;
+        assert_eq!(attachments.len(), 3);
+        let first = &attachments[0];
+        assert_eq!(first.file_id.as_deref(), Some("CalpicoFile_a"));
+        assert_eq!(first.attachment_id.as_deref(), Some("part-a"));
+        assert_eq!(first.name.as_deref(), Some("observed.png"));
+        assert_eq!(first.mime_type.as_deref(), Some("image/png"));
+        assert!(attachments[1].file_id.is_none());
+        assert_eq!(attachments[1].name.as_deref(), Some("part only"));
+        state.merge_dot_page(id, page).unwrap();
+        assert!(
+            state
+                .dot_download_target(id, "sparse-file", "CalpicoFile_b")
+                .is_ok()
+        );
+        // Native sparse file references do not erase known metadata for
+        // the exact same file, but absent identities are not revived.
+        let sparse=parse_page(&a,None,32,&json!({"items":[{"id":"sparse-file","role":"assistant",
+            "content":{"text":"caption unchanged","attachments":[{"type":"file","file_id":"CalpicoFile_a"}]}}]})).unwrap();
+        assert_eq!(state.merge_dot_page(id, sparse).unwrap().updated, 1);
+        let files = &state.messages(id)[0].dot_attachments;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name.as_deref(), Some("observed.png"));
+        assert_eq!(files[0].mime_type.as_deref(), Some("image/png"));
+        assert!(files[0].attachment_id.is_none());
+        assert!(
+            state
+                .dot_download_target(id, "sparse-file", "CalpicoFile_a")
+                .is_ok()
+        );
+        assert!(
+            state
+                .dot_download_target(id, "sparse-file", "CalpicoFile_b")
+                .is_err()
+        );
+        // New explicit values supersede prior hints, same file only.
+        let changed=parse_page(&a,None,32,&json!({"items":[{"id":"sparse-file","role":"assistant",
+            "content":{"text":"caption unchanged","files":[{"file_id":"CalpicoFile_a","name":"new.jpeg","mime_type":"image/jpeg","attachment_id":"part-a"}]}}]})).unwrap();
+        state.merge_dot_page(id, changed).unwrap();
+        let file = &state.messages(id)[0].dot_attachments[0];
+        assert_eq!(file.name.as_deref(), Some("new.jpeg"));
+        assert_eq!(file.mime_type.as_deref(), Some("image/jpeg"));
+        // A different file ID sharing the same attachment ID is not the
+        // same file. Never transfer old metadata, file IDs, or capability.
+        let replacement=parse_page(&a,None,32,&json!({"items":[{"id":"sparse-file","role":"assistant",
+            "content":{"text":"caption unchanged","attachments":[{"file_id":"CalpicoFile_new","attachment_id":"part-a"}]}}]})).unwrap();
+        state.merge_dot_page(id, replacement).unwrap();
+        let file = &state.messages(id)[0].dot_attachments[0];
+        assert_eq!(file.file_id.as_deref(), Some("CalpicoFile_new"));
+        assert!(file.name.is_none() && file.mime_type.is_none());
+        assert!(
+            state
+                .dot_download_target(id, "sparse-file", "CalpicoFile_a")
+                .is_err()
+        );
+        assert!(
+            state
+                .dot_download_target(id, "sparse-file", "CalpicoFile_new")
+                .is_ok()
+        );
+        // Attachment-only part with same literal ID does not inherit file
+        // identity or become a download target after a sparse update.
+        let part = parse_page(
+            &a,
+            None,
+            32,
+            &json!({"items":[{"id":"sparse-file","role":"assistant","content":{
+            "text":"caption unchanged","attachments":[{"attachment_id":"CalpicoFile_new"}]}}]}),
+        )
+        .unwrap();
+        state.merge_dot_page(id, part).unwrap();
+        assert!(state.messages(id)[0].dot_attachments[0].file_id.is_none());
+        assert!(
+            state
+                .dot_download_target(id, "sparse-file", "CalpicoFile_new")
+                .is_err()
+        );
+        let historical = state.messages(id).to_vec();
+        let dead=parse_page(&a,None,32,&json!({"items":[{"id":"sparse-file","room_id":"room-a","deleted_at":"2026-01-01T00:00:00Z"}]})).unwrap();
+        state.merge_dot_page(id, dead).unwrap();
+        state
+            .merge_dot_page(id, parse_page(&a, None, 32, &raw).unwrap())
+            .unwrap();
+        assert_eq!(state.messages(id), historical);
+        assert!(
+            state
+                .dot_download_target(id, "sparse-file", "CalpicoFile_a")
+                .is_err()
+        );
+        let encoded = serde_json::to_string(&state).unwrap();
+        assert!(
+            !encoded.contains("signed.invalid")
+                && !encoded.contains("never-store")
+                && !encoded.contains("metadata=discard")
+        );
     }
     #[test]
     fn null_optional_attachment_arrays_preserve_text_and_known_attachment_history() {
