@@ -516,11 +516,18 @@ impl Adapter {
         secret: Option<&str>,
         text: &str,
         request: Id,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<SendOutcome> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         let (_, cursor) = self.gemweb_history_cursor(a, secret)?;
         let prior = cursor.ok_or(Error::Invalid(
             "Gemini Web requires a prior visible turn cursor",
         ))?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         let payload = generation(text, &prior, request)?;
         let received = self.gemweb_post(a, secret, None, payload, request)?;
         let cur = accepted_cursor(&received, &prior)?;

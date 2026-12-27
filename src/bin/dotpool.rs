@@ -60,6 +60,10 @@ struct View {
     model: Entity<InputState>,
     new_proxy: Entity<InputState>,
     edit_proxy: Entity<InputState>,
+    api_settings_target: Option<Id>,
+    api_model: Entity<InputState>,
+    api_temperature: Entity<InputState>,
+    api_system: Entity<TextareaState>,
     search_query: Entity<InputState>,
     search_results: dotpool::search::Results,
     search_open: Option<(dotpool::search::Source, Id)>,
@@ -122,6 +126,11 @@ impl View {
         });
         let model = cx.new(|cx| InputState::new(window, cx).placeholder("Model"));
         let new_proxy = cx.new(|cx| InputState::new(window, cx).placeholder("Optional proxy URL"));
+        let api_model = cx.new(|cx| InputState::new(window, cx).placeholder("API model ID"));
+        let api_temperature =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Temperature 0–2 (blank default)"));
+        let api_system =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("Optional system instruction"));
         let edit_proxy =
             cx.new(|cx| InputState::new(window, cx).placeholder("New proxy URL (blank = direct)"));
         let schedule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Schedule name"));
@@ -188,6 +197,10 @@ impl View {
             model,
             new_proxy,
             edit_proxy,
+            api_settings_target: None,
+            api_model,
+            api_temperature,
+            api_system,
             search_query,
             search_results: Default::default(),
             search_open: None,
@@ -286,6 +299,53 @@ impl View {
                 r.members.contains(&id)
                     && (self.busy.contains_key(&r.id) || r.active.is_some() || !r.queue.is_empty())
             })
+    }
+    fn edit_generation(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.proxy_locked(id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        self.api_settings_target = Some(id);
+        self.api_model
+            .update(cx, |i, cx| i.set_value(a.model, w, cx));
+        let temp = a
+            .temperature_milli
+            .map_or(String::new(), |m| format!("{:.3}", f64::from(m) / 1000.0));
+        self.api_temperature
+            .update(cx, |i, cx| i.set_value(temp, w, cx));
+        self.api_system.update(cx, |i, cx| {
+            i.set_value(a.system_instruction.unwrap_or_default(), w, cx)
+        });
+        cx.notify();
+    }
+    fn save_generation(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.api_settings_target != Some(id)
+            || self.proxy_locked(id)
+        {
+            return;
+        }
+        let model = self.api_model.read(cx).value().to_string();
+        let temp = self.api_temperature.read(cx).value().to_string();
+        let system = self.api_system.read(cx).value().to_string();
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            next.account_mut(id)?
+                .set_generation(&model, &temp, &system)?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => {
+                self.api_settings_target = None;
+                "API generation settings saved".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
     }
     fn save_proxy(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) {
@@ -2908,6 +2968,21 @@ impl View {
                                         cx.listener(move |this, _, w, cx| this.unlock(id, w, cx)),
                                     ),
                             );
+                    if dotpool::generation::supported(a.provider) {
+                        panel = panel.child(
+                            Button::new("api-settings")
+                                .label("Edit text API settings")
+                                .disabled(self.proxy_locked(id))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.edit_generation(id, w, cx)
+                                })),
+                        );
+                        if self.api_settings_target == Some(id) {
+                            panel=panel.child(Input::new(&self.api_model)).child(Input::new(&self.api_temperature)).child(Textarea::new(&self.api_system).max_h(px(100.)))
+                                .child(div().text_xs().child("Applies to compatible text API, not native Hermes sessions. Settings also pin scheduled requests."))
+                                .child(Button::new("save-api-settings").label("Save generation settings").disabled(self.proxy_locked(id)).on_click(cx.listener(move |this,_,_,cx|this.save_generation(id,cx))));
+                        }
+                    }
                     if dotpool::models::supports_discovery(a.provider) {
                         panel = panel
                             .child(div().text_xs().child(format!("Model: {}", a.model)))

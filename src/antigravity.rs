@@ -271,10 +271,10 @@ impl Adapter {
                 .body(serde_json::to_vec(&body).map_err(|_| Error::Protocol)?)
                 .send(),
         )?;
-        if let Some(status) = response.headers().get("grpc-status") {
-            if status.to_str().ok() != Some("0") {
-                return Err(Error::Protocol);
-            }
+        if let Some(status) = response.headers().get("grpc-status")
+            && status.to_str().ok() != Some("0")
+        {
+            return Err(Error::Protocol);
         }
         let value = Self::json(response)?;
         check_error(&value)?;

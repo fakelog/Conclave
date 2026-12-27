@@ -331,13 +331,12 @@ impl Adapter {
         let mut base = validate_endpoint(a.provider, &a.base_url)?;
         let bounded = bounded_history(history)?;
         let (mut u, body) = if a.provider == Provider::GeminiApi {
-            let msgs:Vec<_>=bounded.iter().filter(|m|m.role!=Role::System).map(|m|json!({"role":if m.role==Role::User{"user"}else{"model"},"parts":[{"text":m.text}]})).collect();
             (
                 path(
                     &base,
                     &["models", &format!("{}:streamGenerateContent", a.model)],
                 )?,
-                json!({"contents":msgs}),
+                crate::generation::gemini_body(a, &bounded)?,
             )
         } else if matches!(a.provider, Provider::Qwen | Provider::Doubao) {
             (
@@ -349,10 +348,9 @@ impl Adapter {
             {
                 base = path(&base, &["v1"])?;
             }
-            let msgs:Vec<_>=bounded.iter().map(|m|json!({"role":match m.role{Role::User=>"user",Role::Assistant=>"assistant",Role::System=>"system"},"content":m.text})).collect();
             (
                 path(&base, &["chat", "completions"])?,
-                json!({"model":a.model,"messages":msgs,"stream":true}),
+                crate::generation::openai_body(a, &bounded, true)?,
             )
         };
         if a.provider == Provider::GeminiApi {
@@ -426,7 +424,7 @@ impl Adapter {
             return Err(Error::Limit);
         }
         if a.provider == Provider::GeminiWeb {
-            return self.gemweb_send(a, secret, &latest.text, request_id);
+            return self.gemweb_send(a, secret, &latest.text, request_id, cancel);
         }
         if a.provider == Provider::Antigravity {
             return self.agy_send(a, secret, &latest.text, request_id);
@@ -467,8 +465,10 @@ impl Adapter {
         let (u, body) = match a.provider {
             Provider::GeminiApi => {
                 let route = format!("{}:generateContent", a.model);
-                let msgs:Vec<_>=bounded.iter().filter(|m|m.role!=Role::System).map(|m|json!({"role":if m.role==Role::User{"user"}else{"model"},"parts":[{"text":m.text}]})).collect();
-                (path(&base, &["models", &route])?, json!({"contents":msgs}))
+                (
+                    path(&base, &["models", &route])?,
+                    crate::generation::gemini_body(a, &bounded)?,
+                )
             }
             Provider::Qwen | Provider::Doubao => (
                 path(&base, &["chat", "completions"])?,
@@ -481,10 +481,9 @@ impl Adapter {
                 {
                     root = path(&root, &["v1"])?;
                 }
-                let msgs:Vec<_>=bounded.iter().map(|m|json!({"role":match m.role{Role::User=>"user",Role::Assistant=>"assistant",Role::System=>"system"},"content":m.text})).collect();
                 (
                     path(&root, &["chat", "completions"])?,
-                    json!({"model":a.model,"messages":msgs,"stream":false}),
+                    crate::generation::openai_body(a, &bounded, false)?,
                 )
             }
             _ => return Err(Error::Unsupported),

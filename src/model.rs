@@ -143,6 +143,10 @@ pub struct Account {
     pub provider: Provider,
     pub base_url: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_milli: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_instruction: Option<String>,
     /// Dot's exact messaging room. No implicit default profile when pinned.
     #[serde(default)]
     pub remote_room: Option<String>,
@@ -180,6 +184,8 @@ impl Account {
             provider,
             base_url: base_url.trim().into(),
             model: model.trim().into(),
+            temperature_milli: None,
+            system_instruction: None,
             remote_room: None,
             remote_profile: None,
             hermes_session: None,
@@ -243,6 +249,7 @@ impl Account {
         {
             return Err(Error::Invalid("regional provider model"));
         }
+        crate::generation::validate(self)?;
         crate::cue::validate_selection(self)?;
         crate::orca::validate(self)?;
         crate::antigravity::verify_selected(self)?;

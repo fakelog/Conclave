@@ -6,6 +6,7 @@ pub mod cue;
 pub mod dsbot;
 pub mod export;
 pub mod gemini_web;
+pub mod generation;
 pub mod grok;
 pub mod hark;
 pub mod hermes;

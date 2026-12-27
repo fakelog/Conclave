@@ -1,7 +1,7 @@
 //! Native provider presets for Alibaba DashScope Qwen and Volcano Ark Doubao.
 //! Adapted from BotArk shared/qwen.ts, shared/doubao.ts and clients (MIT).
 //! Presets are offline labels, not evidence of activation or account access.
-use crate::{Account, Error, Message, Provider, Result, Role};
+use crate::{Account, Error, Message, Provider, Result};
 use serde_json::{Value, json};
 pub const QWEN_CN: &str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
 pub const QWEN_INTL: &str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
@@ -35,8 +35,7 @@ pub(crate) fn chat_body(a: &Account, history: &[&Message], stream: bool) -> Resu
     if !valid_model(&a.model) {
         return Err(Error::Invalid("regional provider model"));
     }
-    let messages:Vec<_>=history.iter().map(|m|json!({"role":match m.role{Role::User=>"user",Role::Assistant=>"assistant",Role::System=>"system"},"content":m.text})).collect();
-    let mut body = json!({"model":a.model,"messages":messages,"stream":stream});
+    let mut body = crate::generation::openai_body(a, history, stream)?;
     // Ark may otherwise use extended thinking for synchronous isolated runs.
     // Do not enable search/function/tool options implicitly.
     if a.provider == Provider::Doubao && !stream {
@@ -47,7 +46,7 @@ pub(crate) fn chat_body(a: &Account, history: &[&Message], stream: bool) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Delivery, provider::validate_endpoint};
+    use crate::{Delivery, Role, provider::validate_endpoint};
     #[test]
     fn exact_regional_origins_and_model_boundary() {
         for allowed in [QWEN_CN, QWEN_INTL] {
