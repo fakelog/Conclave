@@ -15,7 +15,7 @@ use dotpool::{
     mcp::{Server as McpServer, Session as McpSession, Tool as McpTool},
 };
 use gpui_kit::{
-    base::{Disableable as _, TestSupportExt as _},
+    base::{Disableable as _, TestSupportExt as _, TestTextExt as _},
     component::{
         Sizable, Theme, ThemeMode,
         button::{Button, ButtonVariants},
@@ -7324,23 +7324,30 @@ impl View {
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
                             .child(div().text_xs().text_color(rgb(MUTED)).child("Set approved absolute folder and 1–8 rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Type exact prompt in chat composer first."))
                             .child(Input::new(&self.workspace_root))
-                            .child(Textarea::new(&self.dot_files_input).max_h(px(115.)))
-                            .child(h_flex().gap_1()
-                                .child(Button::new("dot-files-review").label("Read selected files for review").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()).on_click(cx.listener(move|this,_,_,cx|this.prepare_dot_files(id,cx))))
+                            .child(Textarea::new(&self.dot_files_input).h(px(105.)))
+                            .child(v_flex().gap_1()
+                                .child(Button::new("dot-files-review").label("Review selected files").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()).on_click(cx.listener(move|this,_,_,cx|this.prepare_dot_files(id,cx))))
                                 .child(Button::new("dot-files-discard").label("Discard file selection").disabled(self.proxy_locked(id)||!self.generic_files_pending(cx)).on_click(cx.listener(|this,_,w,cx|this.discard_dot_files(w,cx)))))
                             .when_some(self.dot_files.as_ref().filter(|d|d.prepared.target()==a), |panel,d| {
                                 let current=d.matches(a,&self.workspace_root.read(cx).value(),&self.dot_files_input.read(cx).value(),&self.composer.read(cx).value());
                                 panel.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("Review {} files • target {}",d.journal.files.len(),a.name)))
                                     .child(div().text_xs().child(format!("Profile: {} • Room: {} • Workspace: {}",d.journal.profile,d.journal.room,d.journal.workspace.as_deref().unwrap_or("default"))))
                                     .child(div().text_xs().child(format!("Endpoint: {} • Proxy: {}",a.base_url,a.proxy.as_deref().unwrap_or("direct"))))
-                                    .child(div().id("dot-file-review-receipts").max_h(px(150.)).overflow_y_scroll().child(v_flex().gap_1().children(d.journal.files.iter().map(|f| v_flex().gap_1()
-                                        .child(div().text_xs().child(format!("{} • {} • {} bytes",f.name,f.mime_type,f.bytes)))
-                                        .child(div().text_xs().child(format!("SHA-256: {}",f.sha256)))))))
-                                    .child(div().text_xs().child(format!("Approval SHA-256: {}",d.journal.approval_sha256)))
+                                    .child(div().id("dot-file-review-receipts").h(px(if d.journal.files.len()==1 {94.} else {184.})).flex_shrink_0().overflow_y_scroll().child(v_flex().gap_1().children(d.journal.files.iter().map(|f| {
+                                        let metadata=format!("{} • {} • {} bytes",f.name,f.mime_type,f.bytes);
+                                        let checksum=format!("SHA-256: {}",f.sha256);
+                                        v_flex().gap_1()
+                                            .child(div().text_xs().child(metadata.clone().test_text(metadata)))
+                                            .child(div().text_xs().child(checksum.clone().test_text(checksum)))
+                                    }))))
+                                    .child(div().text_xs().child({
+                                        let checksum=format!("Approval SHA-256: {}",d.journal.approval_sha256);
+                                        checksum.clone().test_text(checksum)
+                                    }))
                                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Exact prompt to send"))
-                                    .child(div().id("dot-file-review-prompt").max_h(px(100.)).overflow_y_scroll().border_1().border_color(rgb(LINE)).p_1().text_xs().child(d.prompt.clone()))
-                                    .when(!current,|p|p.child(div().text_xs().child("Inputs changed; review again before sending.")))
-                                    .child(Button::new("dot-files-send").label("Send exactly reviewed raw files + prompt").primary().disabled(!current||self.proxy_locked(id)||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx))))
+                                    .child(div().id("dot-file-review-prompt").h(px(76.)).flex_shrink_0().overflow_y_scroll().border_1().border_color(rgb(LINE)).p_1().text_xs().child(d.prompt.clone().test_text(d.prompt.clone())))
+                                    .when(!current,|p|p.child(div().text_xs().child("Inputs changed; review again before sending.".test_text("Inputs changed; review again before sending."))))
+                                    .child(Button::new("dot-files-send").label("Send files + prompt").primary().disabled(!current||self.proxy_locked(id)||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx))))
                             })
                             .child(div().text_sm().child("Attach a local image (PNG/JPEG), using the approved folder above"))
                             .child(Input::new(&self.workspace_file))
@@ -8387,3 +8394,7 @@ mod desktop_smoke {
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/dotpool_navigation_smoke.rs"]
 mod desktop_navigation_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/dotpool_file_review_smoke.rs"]
+mod desktop_file_review_smoke;
