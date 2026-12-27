@@ -355,6 +355,17 @@ mod tests {
         let id = a.id;
         let mut data = Snapshot::default();
         data.add_account(a).unwrap();
+        let mut other = Account::new(
+            "Second Fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        other.remote_profile = Some("other-profile".into());
+        other.remote_room = Some("other-room".into());
+        let other_id = other.id;
+        data.add_account(other).unwrap();
         store.save(&data).unwrap();
         let cell = Rc::new(RefCell::new(None::<Entity<View>>));
         let capture = cell.clone();
@@ -370,7 +381,7 @@ mod tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Default::default(),
-                        size: size(px(1440.), px(1000.)),
+                        size: size(px(1024.), px(900.)),
                     })),
                     focus: false,
                     show: false,
@@ -391,7 +402,11 @@ mod tests {
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             w.click(SharedString::from(format!("account-{id}")), cx);
-            for draft in ["first exact queue text", "second exact queue text"] {
+            for draft in [
+                "first exact queue text",
+                "second exact queue text",
+                "third exact queue text",
+            ] {
                 v.update(cx, |v, cx| {
                     v.composer
                         .update(cx, |input, cx| input.set_value(draft, w, cx));
@@ -413,14 +428,49 @@ mod tests {
                 .iter()
                 .map(|i| i.id())
                 .collect::<Vec<_>>();
-            assert_eq!(ids.len(), 2);
+            assert_eq!(ids.len(), 3);
             let persisted: Snapshot =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(persisted.dot_unsent.items().len(), 2);
+            assert_eq!(persisted.dot_unsent.items().len(), 3);
             // No credential is needed to queue, but review cannot be sent.
             assert_eq!(w.find("unsent-review-next").disabled(), Some(true));
-            w.click(SharedString::from(format!("unsent-up-{}", ids[1])), cx);
-            assert_eq!(v.read(cx).data.dot_unsent.items()[0].id(), ids[1]);
+            let third_up = SharedString::from(format!("unsent-up-{}", ids[2]));
+            let before_y = w.find(third_up.clone()).bounds().origin.y;
+            w.scroll(
+                "unsent-records",
+                ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                cx,
+            );
+            assert!(
+                w.find(third_up.clone()).bounds().origin.y < before_y,
+                "queue must own wheel scroll"
+            );
+            for _ in 0..4 {
+                if w.find(third_up.clone()).visible() {
+                    break;
+                }
+                w.scroll(
+                    "unsent-records",
+                    ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                    cx,
+                );
+            }
+            assert!(
+                w.find(third_up.clone()).visible(),
+                "lower queue controls must be reachable"
+            );
+            assert_ne!(w.find(third_up.clone()).disabled(), Some(true));
+            w.click(third_up, cx);
+            assert_eq!(v.read(cx).data.dot_unsent.items()[1].id(), ids[2]);
+            w.scroll(
+                "unsent-records",
+                ScrollDelta::Pixels(point(px(0.), px(500.))),
+                cx,
+            );
+            let down = SharedString::from(format!("unsent-down-{}", ids[0]));
+            assert!(w.find(down.clone()).visible());
+            w.click(down, cx);
+            assert_eq!(v.read(cx).data.dot_unsent.items()[0].id(), ids[2]);
             // Synthetic only. Do not open a provider connection; the only send
             // callback below has stale review and must return before claim.
             v.update(cx, |v, cx| {
@@ -428,9 +478,16 @@ mod tests {
                 cx.notify();
             });
             w.render_frame(cx);
-            w.click("unsent-review-next", cx);
+            for _ in 0..100 {
+                if w.find("unsent-review-next").focused() == Some(true) {
+                    break;
+                }
+                w.press("tab", cx);
+            }
+            assert_eq!(w.find("unsent-review-next").focused(), Some(true));
+            w.press("enter", cx);
             let review = v.read(cx).unsent_ui.review.as_ref().unwrap();
-            assert_eq!(review.item().text(), "second exact queue text");
+            assert_eq!(review.item().text(), "third exact queue text");
             assert!(review.requires_credential_reauthorization());
             assert!(w.try_find("unsent-exact-text").is_some());
             v.update(cx, |v, cx| {
@@ -442,19 +499,42 @@ mod tests {
             v.update(cx, |v, cx| v.send_reviewed_unsent(id, cx));
             assert!(v.read(cx).busy.is_empty());
             assert!(v.read(cx).data.messages(id).is_empty());
-            assert_eq!(v.read(cx).data.dot_unsent.items().len(), 2);
+            assert_eq!(v.read(cx).data.dot_unsent.items().len(), 3);
             assert!(v.read(cx).status.contains("claim blocked"));
             let remove = SharedString::from(format!("unsent-cancel-{}", ids[1]));
             w.render_frame(cx);
+            for _ in 0..4 {
+                if w.find(remove.clone()).visible() {
+                    break;
+                }
+                w.scroll(
+                    "unsent-records",
+                    ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                    cx,
+                );
+            }
+            assert!(w.find(remove.clone()).visible());
             w.click(remove.clone(), cx);
-            assert_eq!(v.read(cx).data.dot_unsent.items().len(), 2);
+            assert_eq!(v.read(cx).data.dot_unsent.items().len(), 3);
             w.click(remove, cx);
-            assert_eq!(v.read(cx).data.dot_unsent.items()[0].id(), ids[0]);
-            assert_eq!(v.read(cx).data.dot_unsent.items().len(), 1);
+            assert_eq!(v.read(cx).data.dot_unsent.items()[0].id(), ids[2]);
+            assert_eq!(v.read(cx).data.dot_unsent.items().len(), 2);
             let persisted: Snapshot =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(persisted.dot_unsent.items()[0].id(), ids[0]);
+            assert_eq!(persisted.dot_unsent.items()[0].id(), ids[2]);
             assert!(persisted.messages(id).is_empty());
+            w.render_frame(cx);
+            w.click("unsent-review-next", cx);
+            assert!(v.read(cx).unsent_ui.review.is_some());
+            w.click(SharedString::from(format!("account-{other_id}")), cx);
+            assert!(v.read(cx).selection == Selection::Account(other_id));
+            assert!(v.read(cx).unsent_ui.review.is_none());
+            assert!(w.try_find("unsent-confirm-send").is_none());
+            assert!(w.try_find("unsent-toggle").is_none());
+            w.click(SharedString::from(format!("account-{id}")), cx);
+            assert!(v.read(cx).unsent_ui.review.is_none());
+            assert!(w.try_find("unsent-confirm-send").is_none());
+            assert_eq!(v.read(cx).data.dot_unsent.items().len(), 2);
             v.update(cx, |v, cx| {
                 v.credentials.remove(id);
                 cx.notify();

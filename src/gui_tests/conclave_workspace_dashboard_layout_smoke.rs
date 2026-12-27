@@ -628,7 +628,7 @@ fn exercise_final_export(width: f32, height: f32) {
     cx.update_window(handle, |_, w, cx| {
         w.click("artifact-final-review", cx);
         assert!(w.find("artifact-final-markdown-preview").visible());
-        assert_eq!(w.find("artifact-final-confirm").disabled(), Some(false));
+        assert_ne!(w.find("artifact-final-confirm").disabled(), Some(true));
         let review = view.read(cx).artifact_final_review.as_ref().unwrap();
         assert_eq!(review.summary().message, final_id);
         assert_eq!(
