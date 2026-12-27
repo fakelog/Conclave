@@ -568,3 +568,144 @@ mod tests {
         assert!(state.inbox.is_empty());
     }
 }
+
+/// One explicitly initiated, session-only socket worker. The UI receives a
+/// decision channel for each delivery; the worker will not ACK if it cannot
+/// confirm durable storage before the deadline. No reconnect or retry.
+pub struct Worker {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    events: std::sync::mpsc::Receiver<WorkerEvent>,
+    commands: std::sync::mpsc::SyncSender<WorkerCommand>,
+}
+pub enum WorkerEvent {
+    Connected {
+        identity: Identity,
+        decision: std::sync::mpsc::SyncSender<bool>,
+    },
+    Delivery {
+        identity: Identity,
+        event: Event,
+        decision: std::sync::mpsc::SyncSender<bool>,
+    },
+    Posted(Result<()>),
+    Finished(Result<()>),
+}
+enum WorkerCommand {
+    Post {
+        state: Box<State>,
+        inbox_id: String,
+        text: String,
+    },
+}
+impl Worker {
+    pub fn start(tokens: Tokens) -> Self {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let (tx, events) = mpsc::sync_channel(8);
+        let (commands, rx) = mpsc::sync_channel(4);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let mut session = Session::connect(tokens)?;
+                if flag.load(Ordering::Acquire) {
+                    session.close();
+                    return Ok(());
+                }
+                let (decision, answer) = mpsc::sync_channel(1);
+                tx.try_send(WorkerEvent::Connected {
+                    identity: session.identity.clone(),
+                    decision,
+                })
+                .map_err(|_| Error::Conflict)?;
+                if answer.recv_timeout(Duration::from_secs(4)).ok() != Some(true) {
+                    session.close();
+                    return Err(Error::Conflict);
+                }
+                while !flag.load(Ordering::Acquire) {
+                    while let Ok(command) = rx.try_recv() {
+                        if flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match command {
+                            WorkerCommand::Post {
+                                state,
+                                inbox_id,
+                                text,
+                            } => {
+                                let result = session.post_reviewed(&state, &inbox_id, &text);
+                                tx.try_send(WorkerEvent::Posted(result))
+                                    .map_err(|_| Error::Conflict)?;
+                            }
+                        }
+                    }
+                    if flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match session.receive()? {
+                        None | Some(Envelope::Hello) => {}
+                        Some(Envelope::Disconnect) => break,
+                        Some(Envelope::Ignored { ack }) => session.ack(&ack)?,
+                        Some(Envelope::Delivery { ack, event }) => {
+                            let (decision, answer) = mpsc::sync_channel(1);
+                            tx.try_send(WorkerEvent::Delivery {
+                                identity: session.identity.clone(),
+                                event,
+                                decision,
+                            })
+                            .map_err(|_| Error::Conflict)?;
+                            if answer.recv_timeout(Duration::from_secs(2)).ok() != Some(true) {
+                                session.close();
+                                return Err(Error::Conflict);
+                            }
+                            // Deliberate ignore, duplicate or durable commit.
+                            session.ack(&ack)?;
+                        }
+                    }
+                }
+                session.close();
+                Ok(())
+            })();
+            let _ = tx.try_send(WorkerEvent::Finished(result));
+        });
+        Self {
+            stop,
+            events,
+            commands,
+        }
+    }
+    pub fn poll(&self) -> Result<Option<WorkerEvent>> {
+        match self.events.try_recv() {
+            Ok(e) => Ok(Some(e)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(Error::Transport),
+        }
+    }
+    pub fn post(&self, state: State, id: &str, text: String) -> Result<()> {
+        if self.stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        state.current(id)?;
+        if text.trim().is_empty() || text.chars().count() > 12000 {
+            return Err(Error::Invalid("Slack reply"));
+        }
+        self.commands
+            .try_send(WorkerCommand::Post {
+                state: Box::new(state),
+                inbox_id: id.into(),
+                text,
+            })
+            .map_err(|_| Error::Conflict)
+    }
+    pub fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

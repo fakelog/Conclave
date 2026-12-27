@@ -47,6 +47,7 @@ enum Selection {
     Search,
     Palette,
     Schedules,
+    Slack,
 }
 struct View {
     store: Store,
@@ -74,6 +75,16 @@ struct View {
     schedule_repeat: Entity<InputState>,
     schedule_prompt: Entity<TextareaState>,
     schedule_target: Option<Id>,
+    slack_app: Entity<InputState>,
+    slack_bot: Entity<InputState>,
+    slack_channel: Entity<InputState>,
+    slack_thread: Entity<InputState>,
+    slack_reply: Entity<TextareaState>,
+    slack_room: Option<Id>,
+    slack_inbox: Option<String>,
+    slack_worker: Option<dotpool::slack::Worker>,
+    slack_online: bool,
+    slack_posting: bool,
     secret: Entity<InputState>,
     vault_pass: Entity<InputState>,
     vault_busy: bool,
@@ -133,6 +144,41 @@ impl View {
             cx.new(|cx| TextareaState::new(window, cx).placeholder("Optional system instruction"));
         let edit_proxy =
             cx.new(|cx| InputState::new(window, cx).placeholder("New proxy URL (blank = direct)"));
+        let slack_app = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Slack App token (xapp-)")
+                .masked(true)
+        });
+        let slack_bot = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Slack Bot token (xoxb-)")
+                .masked(true)
+        });
+        let slack_channel = cx.new(|cx| InputState::new(window, cx).placeholder("Channel ID"));
+        let slack_thread =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Thread timestamp (optional)"));
+        let slack_reply = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("Review and type exact Slack reply")
+        });
+        let poll_timer = cx.background_executor().clone();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                poll_timer
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                if weak
+                    .update(cx, |this, cx| {
+                        if this.slack_worker.is_some() {
+                            this.slack_poll(cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let schedule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Schedule name"));
         let schedule_delay = cx.new(|cx| {
             InputState::new(window, cx)
@@ -211,6 +257,16 @@ impl View {
             schedule_repeat,
             schedule_prompt,
             schedule_target: None,
+            slack_app,
+            slack_bot,
+            slack_channel,
+            slack_thread,
+            slack_reply,
+            slack_room: None,
+            slack_inbox: None,
+            slack_worker: None,
+            slack_online: false,
+            slack_posting: false,
             secret,
             vault_pass,
             vault_busy: false,
@@ -1910,6 +1966,270 @@ impl View {
         }
         cx.notify();
     }
+    fn slack_connect(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.slack_worker.is_some() {
+            return;
+        }
+        let app = self.slack_app.read(cx).value().to_string();
+        let bot = self.slack_bot.read(cx).value().to_string();
+        match dotpool::slack::Tokens::new(app, bot) {
+            Ok(tokens) => {
+                self.slack_app.update(cx, |i, cx| i.set_value("", w, cx));
+                self.slack_bot.update(cx, |i, cx| i.set_value("", w, cx));
+                self.slack_worker = Some(dotpool::slack::Worker::start(tokens));
+                self.status = "Connecting Slack Socket Mode…".into();
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+        cx.notify();
+    }
+    fn slack_poll(&mut self, cx: &mut Context<Self>) {
+        use dotpool::slack::{Route, WorkerEvent};
+        for _ in 0..8 {
+            let result = match self.slack_worker.as_ref() {
+                Some(w) => w.poll(),
+                None => return,
+            };
+            let event = match result {
+                Ok(Some(e)) => e,
+                Ok(None) => return,
+                Err(e) => {
+                    self.slack_worker = None;
+                    self.slack_online = false;
+                    self.slack_posting = false;
+                    self.status = format!("Slack disconnected: {e}");
+                    cx.notify();
+                    return;
+                }
+            };
+            match event {
+                WorkerEvent::Connected { identity, decision } => {
+                    let result = (|| -> dotpool::Result<()> {
+                        let mut next = self.data.clone();
+                        next.slack.attach_identity(identity)?;
+                        self.store.save(&next)?;
+                        self.data = next;
+                        Ok(())
+                    })();
+                    let accepted = result.is_ok() && self.slack_worker.is_some();
+                    let _ = decision.try_send(accepted);
+                    self.slack_online = accepted;
+                    self.status = match result {
+                        Ok(()) => "Slack connected • incoming review only".into(),
+                        Err(e) => format!("Slack identity not saved: {e}"),
+                    };
+                }
+                WorkerEvent::Delivery {
+                    identity,
+                    event,
+                    decision,
+                } => {
+                    if !self.slack_online {
+                        let _ = decision.try_send(false);
+                        continue;
+                    }
+                    match self.store.ingest_slack(
+                        &mut self.data,
+                        &identity,
+                        &event,
+                        dotpool::now_ms(),
+                    ) {
+                        Ok(route) => {
+                            let _ = decision.try_send(true);
+                            if route == Route::Stored {
+                                self.status = "Slack message saved for review".into();
+                            }
+                        }
+                        Err(e) => {
+                            let _ = decision.try_send(false);
+                            self.status = format!("Slack delivery not acknowledged: {e}");
+                        }
+                    }
+                }
+                WorkerEvent::Posted(result) => {
+                    self.slack_posting = false;
+                    self.status = match result {
+                        Ok(()) => "Slack accepted reviewed reply".into(),
+                        Err(e) => format!("Slack reply failed or ambiguous: {e}"),
+                    };
+                }
+                WorkerEvent::Finished(result) => {
+                    self.slack_worker = None;
+                    self.slack_online = false;
+                    self.slack_posting = false;
+                    self.status = match result {
+                        Ok(()) => "Slack disconnected".into(),
+                        Err(e) => format!("Slack disconnected: {e}"),
+                    };
+                    cx.notify();
+                    return;
+                }
+            }
+            cx.notify();
+        }
+    }
+    fn slack_bind(&mut self, cx: &mut Context<Self>) {
+        if !self.slack_online || self.slack_posting {
+            return;
+        }
+        let result = (|| -> dotpool::Result<()> {
+            let room = self
+                .slack_room
+                .ok_or(Error::Invalid("select a local room"))?;
+            let channel = self.slack_channel.read(cx).value().to_string();
+            let raw = self.slack_thread.read(cx).value().to_string();
+            let thread = (!raw.trim().is_empty()).then_some(raw.trim());
+            let mut next = self.data.clone();
+            next.slack_bind(room, channel.trim(), thread)?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => "Slack room binding saved".into(),
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn slack_unbind(&mut self, room: Id, cx: &mut Context<Self>) {
+        if self.slack_posting {
+            return;
+        }
+        let mut next = self.data.clone();
+        next.slack.unbind(room);
+        self.status = match self.store.save(&next) {
+            Ok(()) => {
+                self.data = next;
+                "Slack binding removed".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn slack_load(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.slack_inbox.as_deref() else {
+            return;
+        };
+        if !self.composer.read(cx).value().trim().is_empty() {
+            self.status =
+                "Clear or send the current composer draft before loading Slack text.".into();
+            cx.notify();
+            return;
+        }
+        match self.data.slack.current(id).cloned() {
+            Ok(item) => {
+                self.navigate(Selection::Room(item.room), w, cx);
+                self.composer
+                    .update(cx, |i, cx| i.set_value(item.text, w, cx));
+                self.status = "Slack message loaded as draft. Review before Send.".into();
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+        cx.notify();
+    }
+    fn slack_dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.slack_posting {
+            return;
+        }
+        let Some(id) = self.slack_inbox.clone() else {
+            return;
+        };
+        let mut next = self.data.clone();
+        self.status = match next.slack.dismiss(&id).and_then(|_| self.store.save(&next)) {
+            Ok(()) => {
+                self.data = next;
+                self.slack_inbox = None;
+                "Slack inbox item dismissed; dedup receipt retained".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn slack_post(&mut self, cx: &mut Context<Self>) {
+        if !self.slack_online || self.slack_posting {
+            return;
+        }
+        let Some(id) = self.slack_inbox.as_deref() else {
+            return;
+        };
+        let Some(worker) = &self.slack_worker else {
+            return;
+        };
+        let text = self.slack_reply.read(cx).value().to_string();
+        self.status = match worker.post(self.data.slack.clone(), id, text) {
+            Ok(()) => {
+                self.slack_posting = true;
+                "Posting reviewed Slack reply…".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn slack_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut view=v_flex().p_4().gap_3().size_full().min_h_0()
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Slack Socket Mode"))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicit App/Bot tokens, session only. Bound messages are saved before ACK. Incoming Slack text cannot automatically run agents."))
+            .child(Input::new(&self.slack_app)).child(Input::new(&self.slack_bot))
+            .child(h_flex().gap_2().child(Button::new("slack-connect").label("Connect").disabled(self.slack_worker.is_some()).on_click(cx.listener(|this,_,w,cx|this.slack_connect(w,cx))))
+                .child(Button::new("slack-disconnect").label("Disconnect").disabled(self.slack_worker.is_none()).on_click(cx.listener(|this,_,_,cx|{if let Some(w)=&this.slack_worker{w.stop();}this.slack_online=false;this.status="Disconnect requested".into();cx.notify();}))))
+            .child(div().text_sm().child(format!("{} • {} inbox items",if self.slack_online{"Online"}else{"Offline"},self.data.slack.inbox.len())))
+            .child(div().text_xs().child("Bind a local room to an exact Slack channel/thread"))
+            .child(div().id("slack-room-list").max_h(px(90.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.rooms.iter().map(|r|{
+                let id=r.id;Button::new(SharedString::from(format!("slack-room-{id}"))).label(r.name.clone()).when(self.slack_room==Some(id),|b|b.primary()).disabled(self.slack_posting).on_click(cx.listener(move |this,_,_,cx|{this.slack_room=Some(id);cx.notify();}))
+            }))))
+            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.slack_channel))).child(div().flex_1().child(Input::new(&self.slack_thread))))
+            .child(Button::new("slack-bind").label("Bind selected room").disabled(!self.slack_online||self.slack_room.is_none()||self.slack_posting).on_click(cx.listener(|this,_,_,cx|this.slack_bind(cx))))
+            .child(div().id("slack-bindings").max_h(px(75.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.slack.bindings.iter().map(|b|{
+                let room=b.room;let label=format!("{} • {}",b.channel,b.thread.as_deref().unwrap_or("channel"));
+                h_flex().justify_between().child(div().text_xs().child(label)).child(Button::new(SharedString::from(format!("unbind-{room}"))).label("Unbind").disabled(self.slack_posting).on_click(cx.listener(move |this,_,_,cx|this.slack_unbind(room,cx))))
+            }))))
+            .child(div().id("slack-inbox-list").flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_1().children(self.data.slack.inbox.iter().rev().map(|item|{
+                let id=item.id.clone();let label=format!("{} • {}",item.user,item.text.chars().take(100).collect::<String>());
+                Button::new(SharedString::from(id.clone())).label(label).when(self.slack_inbox.as_deref()==Some(id.as_str()),|b|b.primary()).disabled(self.slack_posting).on_click(cx.listener(move |this,_,w,cx|{this.slack_inbox=Some(id.clone());this.slack_reply.update(cx,|i,cx|i.set_value("",w,cx));cx.notify();}))
+            }))));
+        if let Some(item) = self
+            .slack_inbox
+            .as_deref()
+            .and_then(|id| self.data.slack.inbox.iter().find(|m| m.id == id))
+        {
+            view = view
+                .child(
+                    div()
+                        .id("slack-message")
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .child(div().text_sm().child(item.text.clone())),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("slack-load")
+                                .label("Load local room draft")
+                                .disabled(self.data.slack.current(&item.id).is_err())
+                                .on_click(cx.listener(|this, _, w, cx| this.slack_load(w, cx))),
+                        )
+                        .child(
+                            Button::new("slack-dismiss")
+                                .label("Dismiss")
+                                .disabled(self.slack_posting)
+                                .on_click(cx.listener(|this, _, _, cx| this.slack_dismiss(cx))),
+                        ),
+                )
+                .child(Textarea::new(&self.slack_reply).max_h(px(85.)))
+                .child(
+                    Button::new("slack-post")
+                        .label("Post reviewed reply to exact Slack thread")
+                        .disabled(
+                            !self.slack_online
+                                || self.slack_posting
+                                || self.data.slack.current(&item.id).is_err(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.slack_post(cx))),
+                );
+        }
+        view
+    }
     fn schedule_tick(&mut self, cx: &mut Context<Self>) {
         let now = dotpool::now_ms();
         let due: Vec<_> = self
@@ -2127,6 +2447,7 @@ impl View {
             ("Search local transcripts".to_owned(), Selection::Search),
             ("MCP workspace".to_owned(), Selection::Mcp),
             ("Prompt schedules".to_owned(), Selection::Schedules),
+            ("Slack Socket Mode".to_owned(), Selection::Slack),
         ];
         items.extend(self.data.accounts.iter().map(|a| {
             (
@@ -2408,6 +2729,11 @@ impl View {
                     .on_click(
                         cx.listener(|this, _, w, cx| this.navigate(Selection::Schedules, w, cx)),
                     ),
+            )
+            .child(
+                Button::new("slack-workspace")
+                    .label("Slack Socket Mode")
+                    .on_click(cx.listener(|this, _, w, cx| this.navigate(Selection::Slack, w, cx))),
             )
             .child(
                 Button::new("mcp-workspace")
@@ -3479,7 +3805,8 @@ impl View {
             | Selection::Mcp
             | Selection::Search
             | Selection::Palette
-            | Selection::Schedules => {
+            | Selection::Schedules
+            | Selection::Slack => {
                 panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
             }
         }
@@ -3590,6 +3917,7 @@ impl Render for View {
                 Selection::Search => self.search_view(cx).into_any_element(),
                 Selection::Palette => self.palette_view(cx).into_any_element(),
                 Selection::Schedules => self.schedules_view(cx).into_any_element(),
+                Selection::Slack => self.slack_view(cx).into_any_element(),
                 Selection::Account(id) => match self.data.account(id) {
                     Ok(a) => self
                         .chat(a.name.clone(), id, self.data.messages(id), false, cx)

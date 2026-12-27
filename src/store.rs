@@ -145,6 +145,22 @@ impl Store {
         *state = next;
         Ok(dispatch)
     }
+    /// Slack must not acknowledge a routed delivery until this succeeds.
+    pub fn ingest_slack(
+        &self,
+        state: &mut Snapshot,
+        identity: &crate::slack::Identity,
+        event: &crate::slack::Event,
+        now: u64,
+    ) -> Result<crate::slack::Route> {
+        let mut next = state.clone();
+        let route = next.slack.accept(identity, event, now)?;
+        if route == crate::slack::Route::Stored {
+            self.save(&next)?;
+            *state = next;
+        }
+        Ok(route)
+    }
     pub fn save(&self, s: &Snapshot) -> Result<()> {
         self.require_lock()?;
         s.validate()?;
