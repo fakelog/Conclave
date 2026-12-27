@@ -615,6 +615,7 @@ struct View {
     native: conclave_native::NativeViewState,
     advanced_navigation: bool,
     sidebar_collapsed: bool,
+    sidebar_toggle_focus: FocusHandle,
     adding: bool,
     add_dialog: Option<gpui_kit::component::dialog::DialogId>,
     add_origin: Option<(Selection, bool, bool)>,
@@ -991,6 +992,7 @@ impl View {
             native: conclave_native::NativeViewState::new(window, cx),
             advanced_navigation: false,
             sidebar_collapsed: false,
+            sidebar_toggle_focus: cx.focus_handle(),
             adding: false,
             add_dialog: None,
             add_origin: None,
@@ -6489,6 +6491,8 @@ impl View {
                             .with_size(px(44.))
                             .icon(IconName::LayoutDashboard)
                             .accessibility_label("Workspace")
+                            .accessibility_id("conclave.sidebar.workspace")
+                            .aria_selected(self.selection == Selection::Workspace)
                             .tooltip("Workspace")
                             .when(self.selection == Selection::Workspace, |b| b.primary())
                             .on_click(cx.listener(|this, _, w, cx| {
@@ -6511,7 +6515,13 @@ impl View {
                                     .size(px(44.))
                                     .p_0()
                                     .rounded(px(11.))
-                                    .accessibility_label(a.name.clone())
+                                    .accessibility_label(if self.data.is_account_pinned(id) {
+                                        format!("{} · pinned", a.name)
+                                    } else {
+                                        a.name.clone()
+                                    })
+                                    .accessibility_id(format!("conclave.sidebar.account.{id}"))
+                                    .aria_selected(self.selection == Selection::Account(id))
                                     .tooltip(a.name.clone())
                                     .when(self.selection == Selection::Account(id), |b| b.primary())
                                     .child(Avatar::new().name(a.name.clone()).with_size(px(34.)))
@@ -6572,6 +6582,8 @@ impl View {
                                             r.name,
                                             r.members.len()
                                         ))
+                                        .accessibility_id(format!("conclave.sidebar.room.{id}"))
+                                        .aria_selected(self.selection == Selection::Room(id))
                                         .tooltip(r.name.clone())
                                         .when(self.selection == Selection::Room(id), |b| {
                                             b.primary()
@@ -6597,6 +6609,9 @@ impl View {
                             .rounded(px(17.))
                             .icon(IconName::PanelLeftOpen)
                             .accessibility_label("Expand sidebar")
+                            .accessibility_id("conclave.sidebar.toggle")
+                            .aria_expanded(false)
+                            .track_focus(&self.sidebar_toggle_focus)
                             .tooltip("Expand sidebar")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar_collapsed = false;
@@ -6610,6 +6625,7 @@ impl View {
                             .rounded(px(17.))
                             .icon(IconName::Plus)
                             .accessibility_label("Add account")
+                            .accessibility_id("conclave.sidebar.add")
                             .tooltip("Add account")
                             .on_click(cx.listener(|this, _, w, cx| this.open_add_dialog(w, cx))),
                     )
@@ -6620,6 +6636,8 @@ impl View {
                             .rounded(px(17.))
                             .icon(IconName::Search)
                             .accessibility_label("Search")
+                            .accessibility_id("conclave.sidebar.palette")
+                            .aria_expanded(self.command_palette.is_some())
                             .tooltip("Search commands and chats")
                             .when(self.command_palette.is_some(), |b| b.primary())
                             .on_click(
@@ -6633,6 +6651,7 @@ impl View {
                             .rounded(px(17.))
                             .icon(IconName::BookOpen)
                             .accessibility_label("Prompt library")
+                            .accessibility_id("conclave.sidebar.prompts")
                             .tooltip("Prompt library")
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.open_workbench_tool(WorkbenchPage::Prompts, w, cx)
@@ -6645,6 +6664,8 @@ impl View {
                             .rounded(px(17.))
                             .icon(IconName::Settings)
                             .accessibility_label("Settings & accounts")
+                            .accessibility_id("conclave.sidebar.settings")
+                            .aria_selected(self.app_settings_open)
                             .tooltip("Settings & accounts")
                             .when(self.app_settings_open, |b| b.primary())
                             .on_click(cx.listener(|this, _, _, cx| this.open_app_settings(cx))),
@@ -6723,19 +6744,23 @@ impl View {
             .child(h_flex().h(px(54.)).px_3().flex_shrink_0().items_center().justify_end()
                 .child(h_flex().items_center().gap_1()
                     .child(Button::new("sidebar-collapse").with_size(px(34.)).rounded(px(17.)).icon(IconName::PanelLeftClose)
-                        .accessibility_label("Collapse sidebar").tooltip("Collapse sidebar")
+                        .accessibility_label("Collapse sidebar").accessibility_id("conclave.sidebar.toggle")
+                        .aria_expanded(true).track_focus(&self.sidebar_toggle_focus).tooltip("Collapse sidebar")
                         .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))
                     .child(Button::new("command-palette").with_size(px(34.)).rounded(px(17.)).icon(IconName::Search)
-                        .accessibility_label("Search").tooltip("Search commands and chats")
+                        .accessibility_label("Search").accessibility_id("conclave.sidebar.palette")
+                        .aria_expanded(self.command_palette.is_some()).tooltip("Search commands and chats")
                         .when(self.command_palette.is_some(),|b|b.primary())
                         .on_click(cx.listener(|this,_,w,cx|this.open_command_palette(w,cx))))
                     .child(Button::new("add").with_size(px(34.)).rounded(px(17.)).icon(IconName::Plus)
-                        .accessibility_label("Add account").tooltip("Add account")
+                        .accessibility_label("Add account").accessibility_id("conclave.sidebar.add").tooltip("Add account")
                         .on_click(cx.listener(|this,_,w,cx|{
                             this.open_add_dialog(w,cx);
                         })))))
             .child(v_flex().px_2().pb_2().gap_1().flex_1().min_h_0()
                 .child(Button::new("workspace").ghost().w_full().small().px_2()
+                    .accessibility_label("Workspace").accessibility_id("conclave.sidebar.workspace")
+                    .aria_selected(self.selection==Selection::Workspace)
                     .child(h_flex().w_full().items_center().gap_2().child(IconName::LayoutDashboard).child("Workspace"))
                     .when(self.selection==Selection::Workspace,|b|b.primary())
                     .on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Workspace,w,cx))))
@@ -6748,7 +6773,9 @@ impl View {
                                     .children(row.iter().map(|a|{
                                         let id=a.id;
                                         Button::new(SharedString::from(format!("account-{id}"))).flex_1().min_w_0().h(px(98.)).rounded(px(16.))
-                                            .accessibility_label(format!("{} · pinned",a.name)).tooltip(a.name.clone())
+                                            .accessibility_label(format!("{} · pinned",a.name))
+                                            .accessibility_id(format!("conclave.sidebar.account.{id}"))
+                                            .aria_selected(self.selection==Selection::Account(id)).tooltip(a.name.clone())
                                             .when(self.selection==Selection::Account(id),|b|b.primary())
                                             .child(v_flex().w_full().min_w_0().items_center().gap_1()
                                                 .child(Avatar::new().name(a.name.clone()).with_size(px(48.)))
@@ -6765,7 +6792,8 @@ impl View {
                             let secondary=last.map(|m|preview(&m.text)).filter(|s|!s.is_empty()).unwrap_or_else(||"No local messages".into());
                             let muted=if selected{0xe0d9ce}else{MUTED};
                             Button::new(SharedString::from(format!("account-{id}"))).ghost().w_full().min_w_0().h(px(54.)).px_2().rounded(px(11.))
-                                .accessibility_label(a.name.clone()).tooltip(a.name.clone())
+                                .accessibility_label(a.name.clone()).accessibility_id(format!("conclave.sidebar.account.{id}"))
+                                .aria_selected(selected).tooltip(a.name.clone())
                                 .when(selected,|b|b.primary())
                                 .child(h_flex().w_full().min_w_0().items_center().gap(px(10.))
                                     .child(Avatar::new().name(a.name.clone()).with_size(px(38.)).flex_shrink_0())
@@ -6781,7 +6809,7 @@ impl View {
                     .child(h_flex().h(px(28.)).px_2().border_t_1().border_color(rgb(if self.dark{0x3d403a}else{LINE})).flex_shrink_0().items_center().justify_between()
                         .child(div().text_xs().text_color(rgb(MUTED)).font_weight(FontWeight::MEDIUM).child("Group chats"))
                         .child(Button::new("new-room").ghost().small().icon(IconName::Plus)
-                            .accessibility_label("New group").tooltip("New group")
+                            .accessibility_label("New group").accessibility_id("conclave.sidebar.new-group").tooltip("New group")
                             .on_click(cx.listener(|this,_,w,cx|{
                                 if !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx) {
                                     this.status="Finish or copy the current draft before creating a group.".into();cx.notify();return;
@@ -6800,7 +6828,9 @@ impl View {
                             let secondary=last.map(|m|preview(&m.text)).filter(|s|!s.is_empty()).unwrap_or_else(||format!("{} member{}",r.members.len(),if r.members.len()==1{""}else{"s"}));
                             let avatars:Vec<_>=r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|Avatar::new().name(a.name.clone())).collect();
                             Button::new(SharedString::from(format!("room-{id}"))).ghost().w_full().min_w_0().h(px(54.)).px_2().rounded(px(11.))
-                                .accessibility_label(format!("{} · {} members",r.name,r.members.len())).tooltip(r.name.clone())
+                                .accessibility_label(format!("{} · {} members",r.name,r.members.len()))
+                                .accessibility_id(format!("conclave.sidebar.room.{id}"))
+                                .aria_selected(selected).tooltip(r.name.clone())
                                 .when(selected,|b|b.primary())
                                 .child(h_flex().w_full().min_w_0().items_center().gap(px(10.))
                                     .child(div().w(px(38.)).flex_shrink_0().child(if avatars.is_empty(){
@@ -6819,15 +6849,20 @@ impl View {
                 .when(self.advanced_navigation,|footer|footer
                     .child(h_flex().gap_1()
                         .child(Button::new("local-search").small().flex_1().min_w_0().label("Search transcripts")
+                            .accessibility_id("conclave.sidebar.search-transcripts").aria_selected(self.selection==Selection::Search)
                             .when(self.selection==Selection::Search,|b|b.primary())
                             .on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Search,w,cx)))))
                     .child(h_flex().gap_1()
-                        .child(Button::new("prompt-schedules").small().flex_1().min_w_0().label("Schedules").when(self.selection==Selection::Schedules,|b|b.primary()).on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Schedules,w,cx))))
-                        .child(Button::new("slack-workspace").small().label("Slack").on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Slack,w,cx))))
-                        .child(Button::new("mcp-workspace").small().label("MCP").on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Mcp,w,cx))))))
+                        .child(Button::new("prompt-schedules").small().flex_1().min_w_0().label("Schedules")
+                            .accessibility_id("conclave.sidebar.schedules").aria_selected(self.selection==Selection::Schedules).when(self.selection==Selection::Schedules,|b|b.primary()).on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Schedules,w,cx))))
+                        .child(Button::new("slack-workspace").small().label("Slack")
+                            .accessibility_id("conclave.sidebar.slack").aria_selected(self.selection==Selection::Slack).on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Slack,w,cx))))
+                        .child(Button::new("mcp-workspace").small().label("MCP")
+                            .accessibility_id("conclave.sidebar.mcp").aria_selected(self.selection==Selection::Mcp).on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Mcp,w,cx))))))
                 .child(h_flex().gap_1().items_center()
                     .child(Button::new("app-settings-open").ghost().h(px(36.)).flex_1().min_w_0().rounded(px(18.))
-                        .accessibility_label("Settings & accounts")
+                        .accessibility_label("Settings & accounts").accessibility_id("conclave.sidebar.settings")
+                        .aria_selected(self.app_settings_open)
                         .child(h_flex().w_full().items_center().gap_2()
                             .child(Avatar::new().name("Conclave").with_size(px(24.)).flex_shrink_0())
                             .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child("Settings & accounts"))
@@ -6835,9 +6870,10 @@ impl View {
                         .when(self.app_settings_open,|b|b.primary())
                         .on_click(cx.listener(|this,_,_,cx|this.open_app_settings(cx))))
                     .child(Button::new("sidebar-prompts-open").ghost().with_size(px(34.)).rounded(px(17.)).icon(IconName::BookOpen)
-                        .accessibility_label("Prompt library").tooltip("Prompt library")
+                        .accessibility_label("Prompt library").accessibility_id("conclave.sidebar.prompts").tooltip("Prompt library")
                         .on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
-                    .child(Button::new("advanced-navigation").ghost().with_size(px(34.)).rounded(px(17.)).label(if self.advanced_navigation{"▴"}else{"▾"}).accessibility_label("Additional navigation").tooltip("Workspace, commands, schedules and tools").on_click(cx.listener(|this,_,_,cx|{this.advanced_navigation = !this.advanced_navigation;cx.notify();})))))
+                    .child(Button::new("advanced-navigation").ghost().with_size(px(34.)).rounded(px(17.)).label(if self.advanced_navigation{"▴"}else{"▾"}).accessibility_label("Additional navigation").accessibility_id("conclave.sidebar.additional")
+                        .aria_expanded(self.advanced_navigation).tooltip("Workspace, commands, schedules and tools").on_click(cx.listener(|this,_,_,cx|{this.advanced_navigation = !this.advanced_navigation;cx.notify();})))))
             .into_any_element()
     }
     fn add_form(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {

@@ -1717,6 +1717,30 @@ fn exercise_sidebar_layout(
             px(60.)
         );
         assert!(window.try_find("sidebar-collapse").is_none());
+        // Both physical disclosure buttons share one real focus handle and
+        // one logical AX identifier. Keyboard activation must not lose the
+        // focus when the old button is replaced by the other one.
+        let disclosure = view.read(cx).sidebar_toggle_focus.clone();
+        disclosure.focus(window, cx);
+        window.render_frame(cx);
+        assert!(disclosure.is_focused(window));
+        window.press("enter", cx);
+        assert!(!view.read(cx).sidebar_collapsed);
+        assert!(window.find("sidebar-collapse").visible());
+        assert!(
+            disclosure.is_focused(window),
+            "focus lost on keyboard expansion"
+        );
+        window.press("space", cx);
+        assert!(view.read(cx).sidebar_collapsed);
+        assert!(window.find("sidebar-expand").visible());
+        assert!(
+            disclosure.is_focused(window),
+            "focus lost on keyboard collapse"
+        );
+        // The disclosure is only a normal tab stop, not a focus trap.
+        window.press("tab", cx);
+        assert!(!disclosure.is_focused(window));
         assert!(
             window.try_find(button("account", owned)).is_none(),
             "group-owned DM leaked into compact rail"
