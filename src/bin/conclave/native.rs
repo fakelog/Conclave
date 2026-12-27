@@ -2382,7 +2382,7 @@ mod tests {
                 w.click("workbench-category-Overview", cx);
             }
             crate::reveal_inspector_section(w, "dot-pane-Native", cx);
-            w.click("dot-pane-Native", cx);
+            crate::open_inspector_section(w, "dot-pane-Native", cx);
             w.render_frame(cx);
             assert!(w.try_find("native-thread-index-0").is_some());
             assert!(
@@ -2596,7 +2596,7 @@ mod tests {
                 w.click("workbench-category-Overview", cx);
             }
             crate::reveal_inspector_section(w, "dot-pane-Native", cx);
-            w.click("dot-pane-Native", cx);
+            crate::open_inspector_section(w, "dot-pane-Native", cx);
             w.render_frame(cx);
             assert!(
                 w.try_find("native-export-review").is_none(),
@@ -2737,7 +2737,7 @@ mod tests {
                 w.click("workbench-category-Overview", cx);
             }
             crate::reveal_inspector_section(w, "dot-pane-Native", cx);
-            w.click("dot-pane-Native", cx);
+            crate::open_inspector_section(w, "dot-pane-Native", cx);
             w.render_frame(cx);
             w.click("native-index-select-0", cx);
             w.render_frame(cx);
@@ -3079,6 +3079,13 @@ mod tests {
             );
             assert!(w.find("native-layout-composer").visible());
             assert!(w.try_find("dot-memory-count").is_none());
+            // The actual controlled disclosure cannot bypass the same draft guard.
+            crate::reveal_inspector_section(w, "dot-pane-Settings", cx);
+            w.click("dot-pane-Settings", cx);
+            assert_eq!(w.find("dot-pane-Settings").expanded(), Some(false));
+            assert_eq!(w.find("dot-pane-Native").expanded(), Some(true));
+            assert!(w.find("native-layout-composer").visible());
+            assert!(w.try_find("unlock").is_none());
         })
         .unwrap();
     }
@@ -3156,7 +3163,7 @@ mod tests {
                 w.click("workbench-category-Overview", cx);
             }
             crate::reveal_inspector_section(w, "dot-pane-Native", cx);
-            w.click("dot-pane-Native", cx);
+            crate::open_inspector_section(w, "dot-pane-Native", cx);
             w.render_frame(cx);
             assert!(view.read(cx).dot_pane == DotPane::Native);
             assert!(w.try_find("native-select-thread").is_some());

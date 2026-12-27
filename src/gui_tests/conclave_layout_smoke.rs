@@ -177,7 +177,7 @@ fn exercise(width: f32, height: f32) {
         w.click("workbench-category-Pages", cx);
         assert!(w.find("dot-library-read").visible());
         crate::reveal_inspector_section(w, "dot-pane-Media", cx);
-        w.click("dot-pane-Media", cx);
+        crate::open_inspector_section(w, "dot-pane-Media", cx);
         assert!(
             w.try_find("dot-prepare-image").is_some(),
             "Media section exists"

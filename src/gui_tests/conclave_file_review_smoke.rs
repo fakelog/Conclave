@@ -116,7 +116,7 @@ fn exercise_multifile() {
             window.click("workbench-category-Pages", cx);
         }
         crate::reveal_inspector_section(window, "dot-pane-Media", cx);
-        window.click("dot-pane-Media", cx);
+        crate::open_inspector_section(window, "dot-pane-Media", cx);
         assert!(view.read(cx).dot_pane == DotPane::Media);
         view.update(cx, |v, cx| {
             v.workspace_root
@@ -235,7 +235,7 @@ fn exercise_multifile() {
             window.click("workbench-category-Pages", cx);
         }
         crate::reveal_inspector_section(window, "dot-pane-Media", cx);
-        window.click("dot-pane-Media", cx);
+        crate::open_inspector_section(window, "dot-pane-Media", cx);
         window.render_frame(cx);
         let v = view.read(cx);
         assert!(v.dot_files.is_none());

@@ -130,7 +130,7 @@ fn exercise_outbox() {
         if window.try_find("dot-pane-Chat").is_none() {
             window.click("workbench-category-Overview", cx);
         }
-        window.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(window, "dot-pane-Chat", cx);
         assert!(view.read(cx).selection == Selection::Account(aid));
         assert!(view.read(cx).dot_pane == DotPane::Chat);
         window.click("dot-outbox-toggle", cx);
@@ -247,7 +247,7 @@ fn exercise_outbox() {
         if window.try_find("dot-pane-Chat").is_none() {
             window.click("workbench-category-Overview", cx);
         }
-        window.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(window, "dot-pane-Chat", cx);
         window.click("dot-outbox-toggle", cx);
         assert!(window.find(state_id(other_id, "Unknown")).visible());
         assert!(window.try_find(state_id(ids.1, "Unknown")).is_none());
@@ -255,7 +255,7 @@ fn exercise_outbox() {
         if window.try_find("dot-pane-Chat").is_none() {
             window.click("workbench-category-Overview", cx);
         }
-        window.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(window, "dot-pane-Chat", cx);
         window.click("dot-outbox-toggle", cx);
         assert!(window.find(button("review-outbox", ids.1)).visible());
         assert!(window.try_find(button("confirm-outbox", ids.1)).is_none());

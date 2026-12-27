@@ -192,7 +192,7 @@ fn exercise(w: u32, h: u32) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click(button("account", aid), cx);
-        window.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(window, "dot-pane-Chat", cx);
         assert!(view.read(cx).selection == Selection::Account(aid));
         assert!(view.read(cx).dot_pane == DotPane::Chat);
         let header = window.find("conversation-header").bounds();

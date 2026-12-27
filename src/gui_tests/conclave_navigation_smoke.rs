@@ -158,7 +158,11 @@ fn exercise_navigation() {
                 SharedString::from(format!("dot-pane-{tab}")),
                 cx,
             );
-            window.click(SharedString::from(format!("dot-pane-{tab}")), cx);
+            crate::open_inspector_section(
+                window,
+                SharedString::from(format!("dot-pane-{tab}")),
+                cx,
+            );
             assert!(view.read(cx).dot_pane == pane, "tab {tab}");
             assert!(
                 window.try_find(control).is_some(),
@@ -173,7 +177,7 @@ fn exercise_navigation() {
                 window.click("workbench-category-Overview", cx);
             }
             crate::reveal_inspector_section(window, "dot-pane-Usage", cx);
-            window.click("dot-pane-Usage", cx);
+            crate::open_inspector_section(window, "dot-pane-Usage", cx);
             assert!(view.read(cx).dot_pane.label() == "Usage");
             assert!(window.try_find("unlock").is_none());
         }
@@ -181,7 +185,7 @@ fn exercise_navigation() {
             window.click("workbench-category-Overview", cx);
         }
         crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
-        window.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(window, "dot-pane-Chat", cx);
         assert!(view.read(cx).dot_pane == DotPane::Chat);
         assert!(window.try_find("dot-chat-connect").is_some());
         assert!(view.read(cx).busy.is_empty());
@@ -950,7 +954,7 @@ fn exercise_prompt_variable_fill() {
             window.click("workbench-category-Overview", cx);
         }
         crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
-        window.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(window, "dot-pane-Chat", cx);
         window.click("workbench-prompts", cx);
         assert!(window.find(template_button.clone()).visible());
         window.click(template_button.clone(), cx);
@@ -1094,7 +1098,7 @@ fn exercise_prompt_variable_fill() {
             window.click("workbench-category-Overview", cx);
         }
         crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
-        window.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(window, "dot-pane-Chat", cx);
         window.click("workbench-prompts", cx);
         window.click(template_button.clone(), cx);
         assert!(view.read(cx).prompt_fill.is_some());
@@ -1310,7 +1314,7 @@ fn exercise_local_auth_hints() {
             window.click("workbench-category-Overview", cx);
         }
         crate::reveal_inspector_section(window, "dot-pane-Settings", cx);
-        window.click("dot-pane-Settings", cx);
+        crate::open_inspector_section(window, "dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         assert!(!visible(window, "Synthetic Claimed Name"));
         window.click("local-auth-hints", cx);
@@ -1352,7 +1356,7 @@ fn exercise_local_auth_hints() {
             window.click("workbench-category-Overview", cx);
         }
         crate::reveal_inspector_section(window, "dot-pane-Settings", cx);
-        window.click("dot-pane-Settings", cx);
+        crate::open_inspector_section(window, "dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         assert!(!visible(window, "Synthetic Claimed Name"));
         window.click("local-auth-hints", cx);
@@ -1371,7 +1375,7 @@ fn exercise_local_auth_hints() {
             window.click("workbench-category-Overview", cx);
         }
         crate::reveal_inspector_section(window, "dot-pane-Settings", cx);
-        window.click("dot-pane-Settings", cx);
+        crate::open_inspector_section(window, "dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         window.click("local-auth-hints", cx);
         window.render_frame(cx);
@@ -1391,7 +1395,7 @@ fn exercise_local_auth_hints() {
             window.click("workbench-category-Overview", cx);
         }
         crate::reveal_inspector_section(window, "dot-pane-Settings", cx);
-        window.click("dot-pane-Settings", cx);
+        crate::open_inspector_section(window, "dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         window.click("local-auth-hints", cx);
         window.render_frame(cx);
@@ -1416,7 +1420,7 @@ fn exercise_local_auth_hints() {
             window.click("workbench-category-Overview", cx);
         }
         crate::reveal_inspector_section(window, "dot-pane-Settings", cx);
-        window.click("dot-pane-Settings", cx);
+        crate::open_inspector_section(window, "dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         assert!(!visible(window, "Synthetic Claimed Name"));
         let v = view.read(cx);
@@ -1693,7 +1697,7 @@ fn exercise_sidebar_layout(
         window.click(button("account", directs[0]), cx);
         assert!(view.read(cx).selection == Selection::Account(directs[0]));
         crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
-        window.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(window, "dot-pane-Chat", cx);
         let owned = view
             .read(cx)
             .data
@@ -1798,7 +1802,7 @@ fn exercise_sidebar_layout(
         assert!(window.find("sidebar-collapse").visible());
         assert!(view.read(cx).selection == Selection::Account(directs[0]));
         crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
-        window.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(window, "dot-pane-Chat", cx);
     })
     .unwrap();
     cx.run_until_parked();

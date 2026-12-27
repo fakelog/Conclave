@@ -187,10 +187,27 @@ fn exercise(width: f32, height: f32) {
         let body = w.find("dot-watch").bounds();
         let next = w.find("dot-pane-Settings").bounds();
         assert!(head.origin.y < body.origin.y && body.origin.y < next.origin.y);
-        w.click("collapse-workbench-section", cx);
+        assert_eq!(w.find("dot-pane-Chat").role(), Some(gpui_kit::Role::Button));
+        assert_eq!(w.find("dot-pane-Chat").expanded(), Some(true));
+        w.click("dot-pane-Chat", cx);
+        assert_eq!(w.find("dot-pane-Chat").expanded(), Some(false));
         assert!(w.try_find("dot-watch").is_none());
-        w.click("collapse-workbench-section", cx);
+        for _ in 0..64 {
+            if w.find("dot-pane-Chat").focused() == Some(true) {
+                break;
+            }
+            w.press("tab", cx);
+        }
+        assert_eq!(w.find("dot-pane-Chat").focused(), Some(true));
+        w.press("enter", cx);
+        assert_eq!(w.find("dot-pane-Chat").expanded(), Some(true));
         assert!(w.find("dot-watch").visible());
+        assert_eq!(w.find("dot-pane-Chat").focused(), Some(true));
+        // The compatibility caret alias routes to the very same button.
+        w.click("collapse-workbench-section", cx);
+        assert_eq!(w.find("dot-pane-Chat").expanded(), Some(false));
+        w.click("collapse-workbench-section", cx);
+        assert_eq!(w.find("dot-pane-Chat").expanded(), Some(true));
     })
     .unwrap();
     capture_frame(&mut cx, "overview");
@@ -205,13 +222,13 @@ fn exercise(width: f32, height: f32) {
         w.click("workbench-category-Pages", cx);
         assert!(w.find("dot-library-read").visible());
         crate::reveal_inspector_section(w, "dot-pane-Media", cx);
-        w.click("dot-pane-Media", cx);
+        crate::open_inspector_section(w, "dot-pane-Media", cx);
         crate::reveal_inspector_section(w, "dot-prepare-image", cx);
         assert!(w.find("dot-prepare-image").visible());
         assert!(w.find("workbench-category-Overview").visible());
         w.click("workbench-category-Pages", cx);
         crate::reveal_inspector_section(w, "dot-pane-Library", cx);
-        w.click("dot-pane-Library", cx);
+        crate::open_inspector_section(w, "dot-pane-Library", cx);
     })
     .unwrap();
     capture_frame(&mut cx, "pages");
@@ -255,9 +272,25 @@ fn exercise(width: f32, height: f32) {
         let body = w.find("observe-group").bounds();
         let members = w.find("workbench-chat").bounds();
         assert!(dispatch.origin.y < body.origin.y && body.origin.y < members.origin.y);
+        assert_eq!(w.find("room-dispatch-section").expanded(), Some(true));
+        assert_eq!(w.find("workbench-chat").expanded(), Some(true));
         w.click("room-dispatch-section", cx);
+        assert_eq!(w.find("room-dispatch-section").expanded(), Some(false));
+        assert_eq!(
+            w.find("workbench-chat").expanded(),
+            Some(true),
+            "independent member fold"
+        );
         assert!(w.try_find("observe-group").is_none());
-        w.click("room-dispatch-section", cx);
+        for _ in 0..64 {
+            if w.find("room-dispatch-section").focused() == Some(true) {
+                break;
+            }
+            w.press("tab", cx);
+        }
+        assert_eq!(w.find("room-dispatch-section").focused(), Some(true));
+        w.press("space", cx);
+        assert_eq!(w.find("room-dispatch-section").expanded(), Some(true));
         assert!(w.find("observe-group").visible());
         assert!(view.read(cx).busy.is_empty());
         assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), before);

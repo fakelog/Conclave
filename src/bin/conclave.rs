@@ -9497,6 +9497,56 @@ impl View {
             .border_1()
             .border_color(rgb(if self.dark { 0x3d403a } else { LINE }))
     }
+    /// Quiet semantic trigger for the kit's controlled Collapsible. A pane
+    /// retains one accessible button and one focus stop; the historical
+    /// collapse ID is only an observed child of the active trigger.
+    fn inspector_section_trigger(
+        id: impl Into<ElementId>,
+        label: String,
+        expanded: bool,
+        active_alias: bool,
+    ) -> Button {
+        use gpui_kit::component::{Icon, IconName};
+        let chevron = div().flex_shrink_0().child(
+            Icon::new(if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .xsmall(),
+        );
+        let chevron = if active_alias {
+            chevron
+                .id("collapse-workbench-section")
+                .test_support()
+                .into_any_element()
+        } else {
+            chevron.into_any_element()
+        };
+        Button::new(id)
+            .ghost()
+            .small()
+            .w_full()
+            .accessibility_label(label.clone())
+            .aria_expanded(expanded)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(chevron)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_left()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(label),
+                    ),
+            )
+    }
     fn inspector_panel(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::avatar::{Avatar, AvatarGroup};
         let mut panel = v_flex()
@@ -9736,56 +9786,51 @@ impl View {
             .overflow_y_scroll()
             .gap_2();
         let closed = self.workbench_section_closed == Some((self.selection, self.dot_pane, page));
-        // A title is an ordinary quiet GPUI button; the active title has its
-        // own inline chevron, not a separate generic collapse-control row.
+        use gpui_kit::component::collapsible::Collapsible;
+        let exact_selection = self.selection;
+        let exact_management = self.group_management;
+        let exact_pane = self.dot_pane;
+        let exact_page = self.workbench_page;
+        // The owner decides what may open. Collapsible mounts only the
+        // controlled visible body (no motion_id/retained hidden actions).
         if category == InspectorCategory::Workspace && room.is_some() {
-            let heading = Button::new("workbench-context")
-                .ghost()
-                .small()
-                .flex_1()
-                .justify_start()
-                .accessibility_label("Workspace context")
-                .child(
-                    div()
-                        .w_full()
-                        .text_left()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Workspace context"),
-                )
-                .aria_expanded(!closed)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.workbench_section_closed = None;
-                    cx.notify();
-                }));
+            let expanded = !closed;
+            let trigger = Self::inspector_section_trigger(
+                "workbench-context",
+                "Workspace context".into(),
+                expanded,
+                true,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.selection != exact_selection
+                    || this.group_management != exact_management
+                    || this.dot_pane != exact_pane
+                    || this.workbench_page != exact_page
+                    || this.app_settings_open
+                    || this.adding
+                    || this.room_creating
+                    || this.workbench_tool.is_some()
+                {
+                    return;
+                }
+                this.workbench_section_closed = if expanded {
+                    Some((this.selection, this.dot_pane, page))
+                } else {
+                    None
+                };
+                cx.notify();
+            }));
             scroll = scroll.child(
-                h_flex()
-                    .items_center()
-                    .child(
-                        Button::new("collapse-workbench-section")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .label(if closed { "▸" } else { "▾" })
-                            .accessibility_label("Expand or collapse workspace context")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.workbench_section_closed = if closed {
-                                    None
-                                } else {
-                                    Some((this.selection, this.dot_pane, page))
-                                };
-                                cx.notify();
-                            })),
-                    )
-                    .child(heading),
+                Collapsible::new()
+                    .w_full()
+                    .open(expanded)
+                    .child(trigger)
+                    .content(self.workbench_aux_panel(
+                        WorkbenchPage::Context,
+                        self.inspector_card("workbench-section"),
+                        cx,
+                    )),
             );
-            if !closed {
-                scroll = scroll.child(self.workbench_aux_panel(
-                    WorkbenchPage::Context,
-                    self.inspector_card("workbench-section"),
-                    cx,
-                ));
-            }
         } else if let Some(a) = dot_account {
             let id = a.id;
             for pane in [
@@ -9807,127 +9852,123 @@ impl View {
                 }
                 let selected = self.dot_pane == pane;
                 let expanded = selected && !closed;
-                let heading = Button::new(SharedString::from(format!("dot-pane-{}", pane.label())))
-                    .ghost()
-                    .small()
-                    .flex_1()
-                    .justify_start()
-                    .accessibility_label(Self::inspector_section_name(pane))
-                    .child(
-                        div()
-                            .w_full()
-                            .text_left()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(Self::inspector_section_name(pane)),
-                    )
-                    .aria_expanded(expanded)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                let trigger = Self::inspector_section_trigger(
+                    SharedString::from(format!("dot-pane-{}", pane.label())),
+                    Self::inspector_section_name(pane).into(),
+                    expanded,
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.selection != exact_selection
+                        || this.group_management != exact_management
+                        || this.dot_pane != exact_pane
+                        || this.workbench_page != exact_page
+                        || this.app_settings_open
+                        || this.adding
+                        || this.room_creating
+                        || this.workbench_tool.is_some()
+                    {
+                        return;
+                    }
+                    if expanded {
+                        // Closing the current pane does not leave its
+                        // protocol mode or cancel its draft/observers.
+                        this.workbench_section_closed = Some((this.selection, this.dot_pane, page));
+                        cx.notify();
+                    } else {
+                        // All opening and cross-pane changes use the exact
+                        // existing owner/Native unsent-draft fence.
                         this.open_inspector_pane(id, pane, cx);
-                    }));
-                scroll = scroll.child(
-                    h_flex()
-                        .items_center()
-                        .child(if selected {
-                            Button::new("collapse-workbench-section")
-                                .ghost()
-                                .small()
-                                .compact()
-                                .label(if expanded { "▾" } else { "▸" })
-                                .accessibility_label("Expand or collapse section")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.workbench_section_closed = if expanded {
-                                        Some((this.selection, this.dot_pane, page))
-                                    } else {
-                                        None
-                                    };
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        } else {
-                            div()
-                                .w(px(24.))
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child("▸")
-                                .into_any_element()
-                        })
-                        .child(heading),
-                );
-                if expanded {
-                    scroll =
-                        scroll.child(self.inspector_contextual_panel(
+                    }
+                }));
+                let section = Collapsible::new().w_full().open(expanded).child(trigger);
+                // Inactive panes do not even construct a protocol body.
+                // The selected body is pure presentation and Collapsible
+                // does not mount it when closed.
+                let section =
+                    if selected {
+                        section.content(self.inspector_contextual_panel(
                             self.inspector_card("workbench-section"),
                             cx,
-                        ));
-                }
+                        ))
+                    } else {
+                        section
+                    };
+                scroll = scroll.child(section);
             }
         } else if let Some(room) = room {
             let id = room.id;
             let dispatch_open = self.room_dispatch_closed != Some(id);
             let members_open = self.room_members_closed != Some(id);
-            scroll = scroll.child(
-                Button::new("room-dispatch-section")
-                    .ghost()
-                    .small()
-                    .justify_start()
-                    .accessibility_label("Coordination")
-                    .child(
-                        div()
-                            .w_full()
-                            .text_left()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if dispatch_open {
-                                "▾ Coordination"
-                            } else {
-                                "▸ Coordination"
-                            }),
-                    )
-                    .aria_expanded(dispatch_open)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.room_dispatch_closed = if dispatch_open { Some(id) } else { None };
-                        cx.notify();
-                    })),
-            );
-            if dispatch_open {
-                scroll = scroll.child(self.room_dispatch_panel(
-                    room,
-                    self.inspector_card("room-dispatch-card"),
-                    cx,
-                ));
-            }
-            scroll = scroll.child(
-                Button::new("workbench-chat")
-                    .ghost()
-                    .small()
-                    .justify_start()
-                    .accessibility_label("Members")
-                    .child(
-                        div()
-                            .w_full()
-                            .text_left()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!(
-                                "{} Members ({})",
-                                if members_open { "▾" } else { "▸" },
-                                room.members.len()
+            scroll = scroll
+                .child(
+                    Collapsible::new()
+                        .w_full()
+                        .open(dispatch_open)
+                        .child(
+                            Self::inspector_section_trigger(
+                                "room-dispatch-section",
+                                "Coordination".into(),
+                                dispatch_open,
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if this.selection != Selection::Room(id)
+                                        || this.workbench_page != exact_page
+                                        || this.app_settings_open
+                                        || this.adding
+                                        || this.room_creating
+                                        || this.workbench_tool.is_some()
+                                    {
+                                        return;
+                                    }
+                                    this.room_dispatch_closed =
+                                        if dispatch_open { Some(id) } else { None };
+                                    cx.notify();
+                                },
                             )),
-                    )
-                    .aria_expanded(members_open)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.room_members_closed = if members_open { Some(id) } else { None };
-                        cx.notify();
-                    })),
-            );
-            if members_open {
-                scroll = scroll.child(self.room_members_panel(
-                    room,
-                    self.inspector_card("room-members-card"),
-                    cx,
-                ));
-            }
+                        )
+                        .content(self.room_dispatch_panel(
+                            room,
+                            self.inspector_card("room-dispatch-card"),
+                            cx,
+                        )),
+                )
+                .child(
+                    Collapsible::new()
+                        .w_full()
+                        .open(members_open)
+                        .child(
+                            Self::inspector_section_trigger(
+                                "workbench-chat",
+                                format!("Members ({})", room.members.len()),
+                                members_open,
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if this.selection != Selection::Room(id)
+                                        || this.workbench_page != exact_page
+                                        || this.app_settings_open
+                                        || this.adding
+                                        || this.room_creating
+                                        || this.workbench_tool.is_some()
+                                    {
+                                        return;
+                                    }
+                                    this.room_members_closed =
+                                        if members_open { Some(id) } else { None };
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .content(self.room_members_panel(
+                            room,
+                            self.inspector_card("room-members-card"),
+                            cx,
+                        )),
+                );
         } else {
             scroll = scroll.child(
                 self.inspector_contextual_panel(self.inspector_card("workbench-section"), cx),
@@ -11413,6 +11454,15 @@ fn reveal_inspector_section(window: &mut Window, id: impl Into<ElementId>, cx: &
         window.find(id.clone()).visible(),
         "inspector section must be reachable: {id:?}"
     );
+}
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+fn open_inspector_section(window: &mut Window, id: impl Into<ElementId>, cx: &mut App) {
+    use gpui_kit::test::TestWindowExt;
+    let id = id.into();
+    reveal_inspector_section(window, id.clone(), cx);
+    if window.find(id.clone()).expanded() != Some(true) {
+        window.click(id, cx);
+    }
 }
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_inspector_hierarchy_smoke.rs"]

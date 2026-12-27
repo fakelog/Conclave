@@ -170,7 +170,7 @@ fn exercise_html_export() {
         if w.try_find("dot-pane-Chat").is_none() {
             w.click("workbench-category-Overview", cx);
         }
-        w.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(w, "dot-pane-Chat", cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Account(direct));
         assert!(view.read(cx).dot_pane == DotPane::Chat);

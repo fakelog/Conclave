@@ -140,7 +140,7 @@ fn exercise(width: f32, height: f32) {
         w.render_frame(cx);
         w.click(SharedString::from(format!("account-{direct}")), cx);
         crate::reveal_inspector_section(w, "dot-pane-Chat", cx);
-        w.click("dot-pane-Chat", cx);
+        crate::open_inspector_section(w, "dot-pane-Chat", cx);
         assert!(view.read(cx).selection == Selection::Account(direct));
         assert!(view.read(cx).inspector);
         header_contains_toggle(w, "conversation-header");
