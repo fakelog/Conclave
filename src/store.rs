@@ -151,6 +151,21 @@ impl Store {
         s.native_journal.recover_after_restart(crate::now_ms());
         Ok(s)
     }
+    /// Persist a local bot tile pin with the locked workspace. In-memory state
+    /// is committed only after the store succeeds; no network or credential
+    /// access is involved.
+    pub fn save_account_pin(
+        &self,
+        state: &mut Snapshot,
+        id: crate::Id,
+        pinned: bool,
+    ) -> Result<()> {
+        let mut next = state.clone();
+        next.set_account_pinned(id, pinned)?;
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
     /// Commit the claim and the Sending transcript in one durable snapshot.
     /// Nothing is returned to a dispatcher if persistence fails.
     pub fn claim_due(

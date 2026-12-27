@@ -517,6 +517,9 @@ pub struct Conversation {
 pub struct Snapshot {
     pub schema: u32,
     pub accounts: Vec<Account>,
+    /// Local display preference, independent of Account's exact route identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned_accounts: Vec<Id>,
     pub conversations: BTreeMap<Id, Conversation>,
     #[serde(default)]
     pub saved_sessions: BTreeMap<String, Conversation>,
@@ -555,6 +558,7 @@ impl Default for Snapshot {
         Self {
             schema: SCHEMA,
             accounts: vec![],
+            pinned_accounts: vec![],
             conversations: BTreeMap::new(),
             saved_sessions: BTreeMap::new(),
             local_sessions: vec![],
@@ -583,6 +587,15 @@ impl Snapshot {
         for a in &self.accounts {
             a.validate()?;
             if !ids.insert(a.id) {
+                return Err(Error::Conflict);
+            }
+        }
+        if self.pinned_accounts.len() > 512 {
+            return Err(Error::Limit);
+        }
+        let mut pins = BTreeSet::new();
+        for &id in &self.pinned_accounts {
+            if !ids.contains(&id) || !pins.insert(id) {
                 return Err(Error::Conflict);
             }
         }
@@ -747,6 +760,36 @@ impl Snapshot {
             .iter()
             .find(|a| a.id == id)
             .ok_or(Error::NotFound)
+    }
+    /// Whether the exact local account belongs in the pinned direct-bot
+    /// grid. Group ownership and ambiguous aliases always hide the tile;
+    /// neither changes nor transfers its stored local preference.
+    pub fn is_account_pinned(&self, id: Id) -> bool {
+        self.pinned_accounts.contains(&id) && self.require_direct_owner(id).is_ok()
+    }
+    /// Record a user-selected local display preference. It is not a remote
+    /// profile pin, a route change, or permission to contact the provider.
+    /// The account identity used throughout dispatch/lease guards is untouched.
+    pub fn set_account_pinned(&mut self, id: Id, pinned: bool) -> Result<()> {
+        self.account(id)?;
+        if !pinned {
+            self.forget_account_pin(id);
+            return Ok(());
+        }
+        self.require_direct_owner(id)?;
+        if self.pinned_accounts.contains(&id) {
+            return Ok(());
+        }
+        if self.pinned_accounts.len() >= 512 {
+            return Err(Error::Limit);
+        }
+        self.pinned_accounts.push(id);
+        Ok(())
+    }
+    /// Exact local ID cleanup to include in a future account-removal
+    /// transaction. Does not delete accounts, histories, or credentials.
+    pub fn forget_account_pin(&mut self, id: Id) {
+        self.pinned_accounts.retain(|&pinned| pinned != id);
     }
     pub fn account_mut(&mut self, id: Id) -> Result<&mut Account> {
         self.accounts
@@ -959,5 +1002,161 @@ impl crate::Store {
         self.save(&next)?;
         *state = next;
         result
+    }
+}
+
+#[cfg(test)]
+mod account_pin_tests {
+    use super::*;
+    use crate::{RoomMode, Store};
+    use serde_json::json;
+
+    fn account(state: &mut Snapshot, name: &str) -> Id {
+        let account = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let id = account.id;
+        state.add_account(account).unwrap();
+        id
+    }
+
+    #[test]
+    fn legacy_snapshot_defaults_to_unpinned_and_does_not_infer_remote_pins() {
+        let mut state = Snapshot::default();
+        let id = account(&mut state, "Bot");
+        state.account_mut(id).unwrap().remote_profile = Some("remote-profile".into());
+        state.account_mut(id).unwrap().remote_room = Some("remote-room".into());
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json.get("pinned_accounts").is_none());
+        let mut restored: Snapshot = serde_json::from_value(json).unwrap();
+        restored.validate().unwrap();
+        assert!(!restored.is_account_pinned(id));
+        let original = restored.account(id).unwrap().clone();
+        restored.set_account_pinned(id, true).unwrap();
+        restored.set_account_pinned(id, true).unwrap();
+        assert_eq!(restored.account(id).unwrap(), &original);
+        assert_eq!(restored.pinned_accounts, vec![id]);
+        assert!(restored.is_account_pinned(id));
+        restored.set_account_pinned(id, false).unwrap();
+        assert!(
+            serde_json::to_value(&restored)
+                .unwrap()
+                .get("pinned_accounts")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pins_follow_exact_local_identity_across_rename_and_same_named_accounts() {
+        let mut state = Snapshot::default();
+        let id = account(&mut state, "Bot");
+        let same_name = account(&mut state, "Bot");
+        state.set_account_pinned(id, true).unwrap();
+        state.account_mut(id).unwrap().name = "Renamed".into();
+        assert!(state.is_account_pinned(id));
+        assert!(!state.is_account_pinned(same_name));
+        let absent = Id::new_v4();
+        assert!(!state.is_account_pinned(absent));
+        assert!(matches!(
+            state.set_account_pinned(absent, true),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            state.set_account_pinned(absent, false),
+            Err(Error::NotFound)
+        ));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn group_ownership_hides_local_pin_without_transferring_it() {
+        let mut state = Snapshot::default();
+        let direct = account(&mut state, "Pinned");
+        let other = account(&mut state, "Not pinned");
+        state.set_account_pinned(direct, true).unwrap();
+        let group = state
+            .create_owned_room("Group", vec![direct, other], RoomMode::Manual)
+            .unwrap();
+        assert!(!state.is_account_pinned(direct));
+        assert!(!state.is_account_pinned(other));
+        assert!(!state.is_account_pinned(group));
+        assert!(matches!(
+            state.set_account_pinned(other, true),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(state.pinned_accounts, vec![direct]);
+        state.validate().unwrap();
+        let serialized = serde_json::to_string(&state).unwrap();
+        let mut reopened: Snapshot = serde_json::from_str(&serialized).unwrap();
+        assert!(!reopened.is_account_pinned(direct));
+        reopened.remove_owned_member(group, direct).unwrap();
+        assert!(reopened.is_account_pinned(direct));
+        assert!(!reopened.is_account_pinned(other));
+        reopened.validate().unwrap();
+    }
+
+    #[test]
+    fn dangling_duplicate_and_oversize_pins_fail_snapshot_validation() {
+        let mut state = Snapshot::default();
+        let id = account(&mut state, "Pinned");
+        let raw = serde_json::to_value(&state).unwrap();
+        for invalid in [json!([Id::new_v4()]), json!([id, id])] {
+            let mut candidate = raw.clone();
+            candidate["pinned_accounts"] = invalid;
+            let decoded: Snapshot = serde_json::from_value(candidate).unwrap();
+            assert!(matches!(decoded.validate(), Err(Error::Conflict)));
+        }
+        let mut candidate = raw;
+        candidate["pinned_accounts"] = json!(vec![id; 513]);
+        let decoded: Snapshot = serde_json::from_value(candidate).unwrap();
+        assert!(matches!(decoded.validate(), Err(Error::Limit)));
+    }
+
+    #[test]
+    fn exact_delete_cleanup_removes_pin_without_inheriting_on_recreation() {
+        let mut state = Snapshot::default();
+        let id = account(&mut state, "Pinned");
+        let other = account(&mut state, "Other");
+        state.set_account_pinned(id, true).unwrap();
+        state.set_account_pinned(other, true).unwrap();
+        // No account-removal workflow exists yet. Simulate a local metadata
+        // deletion transaction: dangling pins must never silently persist.
+        state.accounts.retain(|a| a.id != id);
+        assert!(matches!(state.validate(), Err(Error::Conflict)));
+        state.forget_account_pin(id);
+        state.validate().unwrap();
+        let recreated = account(&mut state, "Pinned");
+        assert_ne!(recreated, id);
+        assert!(!state.is_account_pinned(recreated));
+        assert!(state.is_account_pinned(other));
+    }
+
+    #[test]
+    fn durable_pin_save_is_atomic_and_reopens_exact_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut state = store.load().unwrap();
+        let id = account(&mut state, "Pinned");
+        store.save(&state).unwrap();
+        let baseline = serde_json::to_value(&state).unwrap();
+        store.save_account_pin(&mut state, id, true).unwrap();
+        assert!(state.is_account_pinned(id));
+        let mut value = serde_json::to_value(store.load().unwrap()).unwrap();
+        assert_eq!(
+            value.as_object_mut().unwrap().remove("pinned_accounts"),
+            Some(json!([id]))
+        );
+        assert_eq!(value, baseline);
+        drop(store);
+        let unlocked = Store::new(path.clone());
+        assert!(matches!(
+            unlocked.save_account_pin(&mut state, id, false),
+            Err(Error::WorkspaceLocked)
+        ));
+        assert!(state.is_account_pinned(id));
+        let store = Store::new(path).lock().unwrap();
+        let mut reopened = store.load().unwrap();
+        assert!(reopened.is_account_pinned(id));
+        store.save_account_pin(&mut reopened, id, false).unwrap();
+        assert!(!store.load().unwrap().is_account_pinned(id));
     }
 }

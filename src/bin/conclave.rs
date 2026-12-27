@@ -612,6 +612,7 @@ struct View {
     dot_pane: DotPane,
     native: conclave_native::NativeViewState,
     advanced_navigation: bool,
+    sidebar_collapsed: bool,
     adding: bool,
     add_dialog: Option<gpui_kit::component::dialog::DialogId>,
     add_origin: Option<(Selection, bool, bool)>,
@@ -949,6 +950,7 @@ impl View {
             dot_pane: DotPane::Chat,
             native: conclave_native::NativeViewState::new(window, cx),
             advanced_navigation: false,
+            sidebar_collapsed: false,
             adding: false,
             add_dialog: None,
             add_origin: None,
@@ -6290,7 +6292,219 @@ impl View {
                 ),
         )
     }
+    // Local display-only state; the rail never changes a chat or its draft.
+    // BotArk Sidebar.tsx keeps the avatar navigation while moving expand and
+    // quick actions to the rail's bottom. Expanded controls are restored intact.
+    fn collapsed_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::{
+            IconName,
+            avatar::{Avatar, AvatarGroup},
+        };
+        let rooms = &self.data.rooms;
+        v_flex()
+            .id("sidebar-collapsed-rail")
+            .test_support()
+            .w(px(60.))
+            .h_full()
+            .min_h_0()
+            .flex_shrink_0()
+            .bg(rgb(if self.dark { 0x252725 } else { SAND }))
+            .border_r_1()
+            .border_color(rgb(if self.dark { 0x3d403a } else { LINE }))
+            .items_center()
+            .child(div().h(px(42.)).flex_shrink_0())
+            .child(
+                v_flex()
+                    .w_full()
+                    .px_1()
+                    .min_h_0()
+                    .flex_1()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("workspace")
+                            .ghost()
+                            .with_size(px(44.))
+                            .icon(IconName::LayoutDashboard)
+                            .accessibility_label("Workspace")
+                            .tooltip("Workspace")
+                            .when(self.selection == Selection::Workspace, |b| b.primary())
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.navigate(Selection::Workspace, w, cx)
+                            })),
+                    )
+                    .child(
+                        v_flex()
+                            .id("sidebar-direct-list")
+                            .test_support()
+                            .w_full()
+                            .min_h_0()
+                            .flex_1()
+                            .items_center()
+                            .overflow_y_scroll()
+                            .children(
+                                self.data
+                                    .accounts
+                                    .iter()
+                                    .filter(|a| self.data.require_direct_owner(a.id).is_ok())
+                                    .map(|a| {
+                                        let id = a.id;
+                                        Button::new(SharedString::from(format!("account-{id}")))
+                                            .ghost()
+                                            .size(px(44.))
+                                            .p_0()
+                                            .rounded(px(11.))
+                                            .accessibility_label(a.name.clone())
+                                            .tooltip(a.name.clone())
+                                            .when(self.selection == Selection::Account(id), |b| {
+                                                b.primary()
+                                            })
+                                            .child(
+                                                Avatar::new()
+                                                    .name(a.name.clone())
+                                                    .with_size(px(34.)),
+                                            )
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                this.navigate(Selection::Account(id), w, cx)
+                                            }))
+                                    }),
+                            ),
+                    )
+                    .when(!rooms.is_empty(), |rail| {
+                        rail.child(
+                            v_flex()
+                                .id("sidebar-group-list")
+                                .test_support()
+                                .w_full()
+                                .min_h_0()
+                                .flex_shrink_0()
+                                .h(px(4. + 44. * rooms.len() as f32))
+                                .max_h(relative(0.4))
+                                .items_center()
+                                .overflow_y_scroll()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(rgb(if self.dark { 0x3d403a } else { LINE }))
+                                .children(rooms.iter().map(|r| {
+                                    let id = r.id;
+                                    let avatars: Vec<_> = r
+                                        .members
+                                        .iter()
+                                        .filter_map(|id| self.data.account(*id).ok())
+                                        .map(|a| Avatar::new().name(a.name.clone()))
+                                        .collect();
+                                    let avatar = if avatars.len() == 1 {
+                                        avatars
+                                            .into_iter()
+                                            .next()
+                                            .unwrap()
+                                            .with_size(px(34.))
+                                            .into_any_element()
+                                    } else if avatars.is_empty() {
+                                        Avatar::new()
+                                            .name("Group")
+                                            .with_size(px(34.))
+                                            .into_any_element()
+                                    } else {
+                                        AvatarGroup::new()
+                                            .children(avatars)
+                                            .with_size(px(19.))
+                                            .limit(2)
+                                            .into_any_element()
+                                    };
+                                    Button::new(SharedString::from(format!("room-{id}")))
+                                        .ghost()
+                                        .size(px(44.))
+                                        .p_0()
+                                        .rounded(px(11.))
+                                        .accessibility_label(format!(
+                                            "{} · {} members",
+                                            r.name,
+                                            r.members.len()
+                                        ))
+                                        .tooltip(r.name.clone())
+                                        .when(self.selection == Selection::Room(id), |b| {
+                                            b.primary()
+                                        })
+                                        .child(avatar)
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.navigate(Selection::Room(id), w, cx)
+                                        }))
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .py_2()
+                    .child(
+                        Button::new("sidebar-expand")
+                            .ghost()
+                            .with_size(px(34.))
+                            .rounded(px(17.))
+                            .icon(IconName::PanelLeftOpen)
+                            .accessibility_label("Expand sidebar")
+                            .tooltip("Expand sidebar")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_collapsed = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("add")
+                            .ghost()
+                            .with_size(px(34.))
+                            .rounded(px(17.))
+                            .icon(IconName::Plus)
+                            .accessibility_label("Add account")
+                            .tooltip("Add account")
+                            .on_click(cx.listener(|this, _, w, cx| this.open_add_dialog(w, cx))),
+                    )
+                    .child(
+                        Button::new("command-palette")
+                            .ghost()
+                            .with_size(px(34.))
+                            .rounded(px(17.))
+                            .icon(IconName::Search)
+                            .accessibility_label("Search")
+                            .tooltip("Search commands and chats")
+                            .when(self.selection == Selection::Palette, |b| b.primary())
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.navigate(Selection::Palette, w, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("sidebar-prompts-open")
+                            .ghost()
+                            .with_size(px(34.))
+                            .rounded(px(17.))
+                            .icon(IconName::BookOpen)
+                            .accessibility_label("Prompt library")
+                            .tooltip("Prompt library")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.open_workbench_tool(WorkbenchPage::Prompts, w, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("app-settings-open")
+                            .ghost()
+                            .with_size(px(34.))
+                            .rounded(px(17.))
+                            .icon(IconName::Settings)
+                            .accessibility_label("Settings & accounts")
+                            .tooltip("Settings & accounts")
+                            .when(self.app_settings_open, |b| b.primary())
+                            .on_click(cx.listener(|this, _, _, cx| this.open_app_settings(cx))),
+                    ),
+            )
+    }
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.sidebar_collapsed {
+            return self.collapsed_sidebar(cx).into_any_element();
+        }
         use gpui_kit::component::{
             IconName,
             avatar::{Avatar, AvatarGroup},
@@ -6352,6 +6566,9 @@ impl View {
             .gap_0()
             .child(h_flex().h(px(54.)).px_3().flex_shrink_0().items_center().justify_end()
                 .child(h_flex().items_center().gap_1()
+                    .child(Button::new("sidebar-collapse").with_size(px(34.)).rounded(px(17.)).icon(IconName::PanelLeftClose)
+                        .accessibility_label("Collapse sidebar").tooltip("Collapse sidebar")
+                        .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))
                     .child(Button::new("command-palette").with_size(px(34.)).rounded(px(17.)).icon(IconName::Search)
                         .accessibility_label("Search").tooltip("Search commands and chats")
                         .when(self.selection==Selection::Palette,|b|b.primary())
@@ -6450,6 +6667,7 @@ impl View {
                         .accessibility_label("Prompt library").tooltip("Prompt library")
                         .on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
                     .child(Button::new("advanced-navigation").ghost().with_size(px(34.)).rounded(px(17.)).label(if self.advanced_navigation{"▴"}else{"▾"}).accessibility_label("Additional navigation").tooltip("Workspace, commands, schedules and tools").on_click(cx.listener(|this,_,_,cx|{this.advanced_navigation=!this.advanced_navigation;cx.notify();})))))
+            .into_any_element()
     }
     fn add_form(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()

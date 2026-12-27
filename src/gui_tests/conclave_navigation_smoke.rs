@@ -1609,6 +1609,87 @@ fn exercise_sidebar_layout(
         assert!(view.read(cx).selection == Selection::Account(directs[0]));
         crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
         window.click("dot-pane-Chat", cx);
+        let owned = view
+            .read(cx)
+            .data
+            .rooms
+            .iter()
+            .find(|r| r.id == groups[0])
+            .unwrap()
+            .members[0];
+        let snapshot = serde_json::to_value(&view.read(cx).data).unwrap();
+        view.update(cx, |this, cx| {
+            this.composer.update(cx, |input, cx| {
+                input.set_value("Draft stays with the exact DM", window, cx)
+            });
+        });
+        window.render_frame(cx);
+        window.click("sidebar-collapse", cx);
+        assert!(view.read(cx).sidebar_collapsed);
+        assert!(window.find("sidebar-collapsed-rail").visible());
+        assert_eq!(
+            window.find("sidebar-collapsed-rail").bounds().size.width,
+            px(60.)
+        );
+        assert!(window.try_find("sidebar-collapse").is_none());
+        assert!(
+            window.try_find(button("account", owned)).is_none(),
+            "group-owned DM leaked into compact rail"
+        );
+        assert!(view.read(cx).selection == Selection::Account(directs[0]));
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "Draft stays with the exact DM"
+        );
+        window.click(button("room", groups[0]), cx);
+        assert!(
+            view.read(cx).selection == Selection::Account(directs[0]),
+            "compact rail bypassed draft guard"
+        );
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "Draft stays with the exact DM"
+        );
+        assert_eq!(
+            serde_json::to_value(&view.read(cx).data).unwrap(),
+            snapshot,
+            "collapse and blocked navigation must not alter durable state"
+        );
+        view.update(cx, |this, cx| {
+            this.composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        window.render_frame(cx);
+        window.click(button("room", groups[0]), cx);
+        assert!(view.read(cx).selection == Selection::Room(groups[0]));
+        window.click(button("account", directs[0]), cx);
+        assert!(view.read(cx).selection == Selection::Account(directs[0]));
+        window.click("sidebar-prompts-open", cx);
+        assert!(view.read(cx).workbench_tool.is_some());
+        window.click("workbench-tool-close", cx);
+        assert!(view.read(cx).workbench_tool.is_none());
+        window.click("app-settings-open", cx);
+        assert!(view.read(cx).app_settings_open);
+        window.click(button("account", directs[0]), cx);
+        assert!(!view.read(cx).app_settings_open);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let collapsed_image = cx
+        .capture_screenshot(handle)
+        .expect("native collapsed sidebar frame");
+    if let Some(path) = std::env::var_os(format!("{env}_COLLAPSED")) {
+        collapsed_image.save(path).unwrap();
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-expand", cx);
+        assert!(!view.read(cx).sidebar_collapsed);
+        assert!(window.try_find("sidebar-collapsed-rail").is_none());
+        assert!(window.find("sidebar-collapse").visible());
+        assert!(view.read(cx).selection == Selection::Account(directs[0]));
+        crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
+        window.click("dot-pane-Chat", cx);
     })
     .unwrap();
     cx.run_until_parked();
