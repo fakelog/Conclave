@@ -1,4 +1,7 @@
 extern crate gpui_kit as gpui;
+
+#[path = "dotpool/markdown.rs"]
+mod dotpool_markdown;
 use dotpool::{
     Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role, Room,
     RoomMode, SendOutcome, Snapshot, Store,
@@ -4864,6 +4867,7 @@ impl View {
         room: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let rich_start = dotpool_markdown::rich_start(messages);
         let busy = self.busy.contains_key(&id);
         let is_dot = !room
             && self
@@ -4925,72 +4929,80 @@ impl View {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_5()
-                    .child(v_flex().gap_4().children(messages.iter().map(|m| {
-                        let author = match m.role {
-                            Role::User => "You".into(),
-                            Role::System => "System".into(),
-                            Role::Assistant => m
-                                .member
-                                .and_then(|id| {
-                                    self.data
-                                        .accounts
-                                        .iter()
-                                        .find(|a| a.id == id)
-                                        .map(|a| a.name.clone())
+                    .child(v_flex().gap_4().children(messages.iter().enumerate().map(
+                        |(index, m)| {
+                            let author = match m.role {
+                                Role::User => "You".into(),
+                                Role::System => "System".into(),
+                                Role::Assistant => m
+                                    .member
+                                    .and_then(|id| {
+                                        self.data
+                                            .accounts
+                                            .iter()
+                                            .find(|a| a.id == id)
+                                            .map(|a| a.name.clone())
+                                    })
+                                    .unwrap_or_else(|| "Agent".into()),
+                            };
+                            v_flex()
+                                .p_4()
+                                .max_w(px(800.))
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(rgb(if m.final_deliverable { ACCENT } else { LINE }))
+                                .bg(rgb(if self.dark {
+                                    0x30332e
+                                } else if m.role == Role::User {
+                                    0xece7dd
+                                } else {
+                                    WHITE
+                                }))
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(author),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .child(format!("{:?}", m.delivery)),
+                                        ),
+                                )
+                                .child(
+                                    if !room && m.role == Role::Assistant && index >= rich_start {
+                                        dotpool_markdown::render(&m.text, self.dark)
+                                    } else {
+                                        div().text_sm().child(m.text.clone())
+                                    },
+                                )
+                                .children(m.dot_attachments.iter().map(|att| {
+                                    div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                        "Remote attachment: {} • {} • {}",
+                                        att.name.as_deref().unwrap_or("unnamed"),
+                                        att.mime_type.as_deref().unwrap_or("unknown type"),
+                                        att.file_id
+                                            .as_deref()
+                                            .or(att.attachment_id.as_deref())
+                                            .unwrap_or("unidentified")
+                                    ))
+                                }))
+                                .when_some(m.image.as_ref(), |element, image| {
+                                    element.child(div().text_xs().text_color(rgb(MUTED)).child(
+                                        format!(
+                                            "Image: {}×{} • {} bytes • stored only as metadata",
+                                            image.width, image.height, image.bytes
+                                        ),
+                                    ))
                                 })
-                                .unwrap_or_else(|| "Agent".into()),
-                        };
-                        v_flex()
-                            .p_4()
-                            .max_w(px(800.))
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(if m.final_deliverable { ACCENT } else { LINE }))
-                            .bg(rgb(if self.dark {
-                                0x30332e
-                            } else if m.role == Role::User {
-                                0xece7dd
-                            } else {
-                                WHITE
-                            }))
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(author),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(MUTED))
-                                            .child(format!("{:?}", m.delivery)),
-                                    ),
-                            )
-                            .child(div().text_sm().child(m.text.clone()))
-                            .children(m.dot_attachments.iter().map(|att| {
-                                div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                    "Remote attachment: {} • {} • {}",
-                                    att.name.as_deref().unwrap_or("unnamed"),
-                                    att.mime_type.as_deref().unwrap_or("unknown type"),
-                                    att.file_id
-                                        .as_deref()
-                                        .or(att.attachment_id.as_deref())
-                                        .unwrap_or("unidentified")
-                                ))
-                            }))
-                            .when_some(m.image.as_ref(), |element, image| {
-                                element.child(div().text_xs().text_color(rgb(MUTED)).child(
-                                    format!(
-                                        "Image: {}×{} • {} bytes • stored only as metadata",
-                                        image.width, image.height, image.bytes
-                                    ),
-                                ))
-                            })
-                    }))),
+                        },
+                    ))),
             )
             .when_some(self.streaming.get(&id).cloned(), |p, text| {
                 p.child(
@@ -6356,7 +6368,7 @@ mod desktop_smoke {
         data.append(id, user).unwrap();
         let mut reply = Message::new(
             Role::Assistant,
-            "This is synthetic local Dot history. No live account is connected.".into(),
+            "# Synthetic local history\n\n**No live account is connected.** This is an _offline_ Markdown fixture.\n\n- [x] Native layout\n- [ ] Remote login\n\n| Item | Status |\n|---|---|\n| Runtime | fixture |\n\n```rust\nlet mode = \"offline\";\n```\n\n[Example](https://example.invalid) ![inert image](https://example.invalid/img.png)".into(),
             None,
             Delivery::Accepted,
         )

@@ -76,13 +76,14 @@ fn event(a: &Account, v: &Value) -> Result<Option<CelsiusObservation>> {
     // Unlike BotArk, never assume an unscoped event belongs to the selected
     // room: the general messaging topic includes potentially other rooms.
     let mut scoped = false;
-    for candidate in [ev.get("room_id"), data.get("room_id")] {
-        if let Some(candidate) = candidate {
-            if candidate.as_str() != Some(room) {
-                return Ok(None);
-            }
-            scoped = true;
+    for candidate in [ev.get("room_id"), data.get("room_id")]
+        .into_iter()
+        .flatten()
+    {
+        if candidate.as_str() != Some(room) {
+            return Ok(None);
         }
+        scoped = true;
     }
     let kind = ev
         .get("type")
