@@ -1118,3 +1118,245 @@ fn exercise_prompt_variable_fill() {
         "Conclave native prompt variables: typed repeated/reserved fields, exact one-pass review, cursor and empty draft insertion, stale values/account/route/template/draft blocked; no clipboard/network/send."
     );
 }
+
+// Native local-auth settings regression. The only credentials are unsigned,
+// synthetic JWT-shaped bytes and an opaque fixture in the in-memory
+// Credentials map. No account has a remote profile/room, and no discover,
+// refresh, login, or provider operation is invoked.
+#[test]
+fn native_local_auth_hints_offscreen_window() {
+    std::thread::Builder::new()
+        .name("conclave-local-auth-hints-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_local_auth_hints)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_local_auth_hints() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use gpui_kit::base::test_support::texts;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for suffix in [
+        "jwt-shaped fixture",
+        "missing fixture",
+        "opaque fixture",
+        "expired fixture",
+    ] {
+        let mut a = Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.set_dot_account_id("fixture-workspace").unwrap();
+        // No remote target exists, so there is no room/poller to start.
+        let id = a.id;
+        data.add_account(a).unwrap();
+        ids.push(id);
+    }
+    store.save(&data).unwrap();
+    let store_path = store.path().to_owned();
+    let baseline = std::fs::read(&store_path).unwrap();
+    let current_secs = conclave::now_ms() / 1000;
+    let build_token = |name: &str, plan: &str, workspace: &str, expiry: u64| {
+        format!(
+            "{}.{}.",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#),
+            URL_SAFE_NO_PAD.encode(
+                json!({
+                    "https://api.openai.com/auth":{
+                        "chatgpt_account_id":workspace,
+                        "chatgpt_plan_type":plan
+                    },
+                    "https://api.openai.com/profile":{
+                        "name":name,
+                        "email":"local-only@example.invalid"
+                    },
+                    "exp":expiry,
+                    "access_token":"SYNTHETIC_IGNORED_PAYLOAD_SENTINEL"
+                })
+                .to_string()
+            )
+        )
+    };
+    let valid = build_token(
+        "Synthetic Claimed Name",
+        "fixture-plan",
+        "other-workspace",
+        current_secs + 86400,
+    );
+    let expired = build_token("Expired Claimed Name", "old-plan", "fixture-workspace", 1);
+    let opaque = "synthetic-opaque-auth-hint-fixture".to_string();
+    let [first, missing, opaque_id, expired_id] = [ids[0], ids[1], ids[2], ids[3]];
+    let valid_copy = valid.clone();
+    let expired_copy = expired.clone();
+    let opaque_copy = opaque.clone();
+    let view_cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let view_capture = view_cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1400.), px(1200.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| {
+                    let mut v = View::new(store, data, window, cx);
+                    v.credentials.set(first, valid_copy).unwrap();
+                    v.credentials.set(opaque_id, opaque_copy).unwrap();
+                    v.credentials.set(expired_id, expired_copy).unwrap();
+                    v
+                });
+                *view_capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = view_cell.borrow_mut().take().unwrap();
+    let button = |id| SharedString::from(format!("account-{id}"));
+    // Text registrations represent actual drawn native UI, not a second view
+    // model. Include clipped/invisible text in the secret-leak assertion.
+    let assert_no_secret = |window: &gpui_kit::Window| {
+        let painted = texts(window);
+        for item in &painted {
+            assert!(!item.text().contains(valid.as_str()));
+            assert!(!item.text().contains(expired.as_str()));
+            assert!(!item.text().contains(opaque.as_str()));
+            assert!(!item.text().contains("SYNTHETIC_IGNORED_PAYLOAD_SENTINEL"));
+        }
+    };
+    let visible = |window: &gpui_kit::Window, needle: &str| {
+        texts(window)
+            .iter()
+            .any(|t| t.visible() && t.text().contains(needle))
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(button(first), cx);
+        window.click("dot-pane-Settings", cx);
+        assert!(!view.read(cx).dot_auth_hints_open);
+        assert!(!visible(window, "Synthetic Claimed Name"));
+        window.click("local-auth-hints", cx);
+        assert!(view.read(cx).dot_auth_hints_open);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle,|_,window,cx|{
+        window.render_frame(cx);
+        for expected in [
+            "Credential present: true · token format: UnverifiedJwt",
+            "Expiry hint: NotExpiredByClaim · workspace hint: DiffersFromConfiguredHint",
+            "Unverified local payload hints only; signature, remote identity and authorization were not checked.",
+            "Claimed name: Synthetic Claimed Name",
+            "Claimed email: local-only@example.invalid",
+            "Claimed plan: fixture-plan"
+        ] {assert!(visible(window,expected),"missing visible local hint: {expected}");}
+        assert_no_secret(window);
+        let v=view.read(cx);
+        assert_eq!(v.data.account(first).unwrap().dot_account_id.as_deref(),Some("fixture-workspace"));
+        assert!(v.data.account(first).unwrap().remote_profile.is_none());
+        assert!(v.busy.is_empty()&&v.dot_watch.is_none()&&v.dot_live.is_none());
+        assert!(!v.status.contains(valid.as_str()));
+        assert!(v.secret.read(cx).value().is_empty());
+    }).unwrap();
+    cx.run_until_parked();
+    let image = cx
+        .capture_screenshot(handle)
+        .expect("native unverified hints frame");
+    assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+    if let Some(path) = std::env::var_os("CONCLAVE_LOCAL_AUTH_HINTS_SMOKE_SCREENSHOT") {
+        image.save(path).unwrap();
+    }
+    cx.update_window(handle, |_, window, cx| {
+        // Every account switch closes the previous claims before a new
+        // explicit inspect. Missing and opaque are never interpreted as a plan.
+        window.click(button(missing), cx);
+        window.click("dot-pane-Settings", cx);
+        assert!(!view.read(cx).dot_auth_hints_open);
+        assert!(!visible(window, "Synthetic Claimed Name"));
+        window.click("local-auth-hints", cx);
+        window.render_frame(cx);
+        assert!(visible(
+            window,
+            "Credential present: false · token format: Missing"
+        ));
+        assert!(visible(
+            window,
+            "Expiry hint: Unknown · workspace hint: Unknown"
+        ));
+        assert!(!visible(window, "Claimed name:") && !visible(window, "Claimed plan:"));
+        window.click(button(opaque_id), cx);
+        window.click("dot-pane-Settings", cx);
+        assert!(!view.read(cx).dot_auth_hints_open);
+        window.click("local-auth-hints", cx);
+        window.render_frame(cx);
+        assert!(visible(
+            window,
+            "Credential present: true · token format: Opaque"
+        ));
+        assert!(visible(
+            window,
+            "Expiry hint: Unknown · workspace hint: Unknown"
+        ));
+        assert!(!visible(window, "Claimed name:"));
+        assert_no_secret(window);
+
+        window.click(button(expired_id), cx);
+        window.click("dot-pane-Settings", cx);
+        assert!(!view.read(cx).dot_auth_hints_open);
+        window.click("local-auth-hints", cx);
+        window.render_frame(cx);
+        assert!(visible(
+            window,
+            "Credential present: true · token format: UnverifiedJwt"
+        ));
+        assert!(visible(
+            window,
+            "Expiry hint: ExpiredByClaim · workspace hint: MatchesConfiguredHint"
+        ));
+        assert!(visible(window, "Claimed name: Expired Claimed Name"));
+        assert!(visible(window, "Claimed plan: old-plan"));
+        assert!(!visible(window, "Synthetic Claimed Name"));
+        assert_no_secret(window);
+        window.click("local-auth-hints", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).dot_auth_hints_open);
+        assert!(!visible(window, "Expired Claimed Name"));
+        window.click(button(first), cx);
+        window.click("dot-pane-Settings", cx);
+        assert!(!view.read(cx).dot_auth_hints_open);
+        assert!(!visible(window, "Synthetic Claimed Name"));
+        let v = view.read(cx);
+        assert!(v.busy.is_empty() && v.dot_watch.is_none() && v.dot_live.is_none());
+        for id in &ids {
+            assert!(v.data.messages(*id).is_empty());
+        }
+        assert!(!v.dot_auth_hints_open);
+    })
+    .unwrap();
+    assert!(
+        std::fs::read(store_path).unwrap() == baseline,
+        "inspection never changes durable data"
+    );
+    println!(
+        "Conclave native local auth hints: explicitly inspected synthetic claims labeled unverified, missing/opaque/expired states, account switch clears, no credential painted or persisted, no network."
+    );
+}

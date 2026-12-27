@@ -374,13 +374,21 @@ pub(crate) fn ensure_absent(parent: &OutputParent, path: &Path) -> Result<()> {
         Err(_) => Err(Error::Local),
     }
 }
-#[cfg(target_os = "linux")]
 pub(crate) fn write_exclusive(parent: &OutputParent, path: &Path, html: &str) -> Result<()> {
+    write_exclusive_bytes(parent, path, html.as_bytes(), MAX_HTML_BYTES)
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn write_exclusive_bytes(
+    parent: &OutputParent,
+    path: &Path,
+    bytes: &[u8],
+    max: usize,
+) -> Result<()> {
     use rustix::{
         fs::{Mode, OFlags, fchmod, openat},
         io::Errno,
     };
-    if html.len() > MAX_HTML_BYTES {
+    if bytes.len() > max {
         return Err(Error::Limit);
     }
     let mode = Mode::RUSR | Mode::WUSR;
@@ -399,7 +407,7 @@ pub(crate) fn write_exclusive(parent: &OutputParent, path: &Path, html: &str) ->
     })?;
     fchmod(&fd, mode).map_err(|_| Error::Local)?;
     let mut file = std::fs::File::from(fd);
-    file.write_all(html.as_bytes())
+    file.write_all(bytes)
         .and_then(|_| file.sync_all())
         .map_err(|_| Error::Local)
 }
@@ -420,7 +428,7 @@ pub(crate) fn ensure_absent(_: &OutputParent, _: &Path) -> Result<()> {
     Err(Error::Unsupported)
 }
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn write_exclusive(_: &OutputParent, _: &Path, _: &str) -> Result<()> {
+pub(crate) fn write_exclusive_bytes(_: &OutputParent, _: &Path, _: &[u8], _: usize) -> Result<()> {
     Err(Error::Unsupported)
 }
 

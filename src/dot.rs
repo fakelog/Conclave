@@ -447,6 +447,14 @@ pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
         .unwrap_or(0);
     Some(msg)
 }
+/// Pure parser bridge for native desktop-smoke fixtures. Not available in
+/// production/default builds; cannot perform transport or provider actions.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn normalize_message_for_desktop_fixture(v: &Value, room: &str) -> Option<Message> {
+    normalize_message(v, room)
+}
+
 /// Session-only read watcher, fixed to one exact account and room. The UI
 /// stops on the first error or selection/identity change; no background POST.
 #[derive(Debug, Clone)]
@@ -726,18 +734,21 @@ impl Downloaded {
     /// Explicit caller-chosen new local file. Never use a provider filename
     /// as a path, auto-open, overwrite, or run downloaded content.
     pub fn save_new(&self, path: &std::path::Path) -> Result<()> {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path).map_err(|_| Error::Local)?;
-        file.write_all(&self.bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| Error::Local)
+        self.save_pinned(&crate::export::PinnedOutput::prepare(path)?)
+    }
+    pub fn save_pinned(&self, output: &crate::export::PinnedOutput) -> Result<()> {
+        output.write(&self.bytes, MAX_DOWNLOAD as usize)
+    }
+    pub fn save_pinned_with_preview(
+        &self,
+        output: &crate::export::PinnedOutput,
+    ) -> Result<Option<crate::download_preview::SavedPreview>> {
+        self.save_pinned(output)?;
+        Ok(crate::download_preview::SavedPreview::after_save(
+            output.path(),
+            &self.receipt,
+            &self.bytes,
+        ))
     }
 }
 fn fetch_file(
@@ -3310,6 +3321,60 @@ mod tests {
         let path = dir.path().join("saved-unsupported");
         assert!(item.save_new_with_preview(&path).unwrap().is_none());
         assert_eq!(std::fs::read(&path).unwrap(), item.bytes);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_download_preserves_exact_bytes_and_rejects_replacement() {
+        use crate::download_preview::SavedPreview;
+        let bytes = b"synthetic private text".to_vec();
+        let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let item = Downloaded {
+            receipt: DownloadReceipt {
+                message_id: Some("fixture".into()),
+                library_node_id: None,
+                file_id: "file".into(),
+                bytes: bytes.len(),
+                sha256,
+                mime_type: Some("text/plain".into()),
+            },
+            bytes,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("approved");
+        let moved = root.path().join("moved");
+        std::fs::create_dir(&dest).unwrap();
+        let path = dest.join("payload.txt");
+        let pinned = crate::export::PinnedOutput::prepare(&path).unwrap();
+        std::fs::rename(&dest, &moved).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        assert!(item.save_pinned_with_preview(&pinned).is_err());
+        assert!(!path.exists() && !moved.join("payload.txt").exists());
+        std::fs::remove_dir(&dest).unwrap();
+        std::os::unix::fs::symlink(&moved, &dest).unwrap();
+        assert!(item.save_pinned(&pinned).is_err());
+        assert!(!moved.join("payload.txt").exists());
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::rename(&moved, &dest).unwrap();
+        let other = root.path().join("outside.txt");
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(item.save_pinned(&pinned).is_err());
+        assert!(!other.exists());
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            item.save_pinned_with_preview(&pinned).unwrap(),
+            Some(SavedPreview::Text(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), item.bytes);
+        assert!(item.save_pinned(&pinned).is_err());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
     #[test]
     fn download_exact_observed_scope_and_no_arbitrary_hosts() {

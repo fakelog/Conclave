@@ -3,7 +3,7 @@
 use super::*;
 use conclave::{
     dot_native::{NativeThreadObservation, NativeThreadTarget, NativeTurnDraft, NativeTurnEvent},
-    dot_native_journal::{NativeMode, NativeRecord, NativeState},
+    dot_native_journal::{InterruptProgress, NativeMode, NativeRecord, NativeState},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,6 +95,66 @@ fn state_label(state: NativeState) -> &'static str {
         NativeState::RemoteCompletedWithoutResult => "Remote completed · final result unavailable",
         NativeState::RemoteFailed => "Remote failure confirmed",
         NativeState::Unknown => "Unknown outcome · never automatically resend",
+    }
+}
+/// Local request intent is session-only; remote interrupt evidence is the
+/// exact journal transition. Never conflate an acknowledgement with stopping.
+fn stop_status_label(
+    state: NativeState,
+    progress: InterruptProgress,
+    local_requested: bool,
+    signal: bool,
+) -> Option<&'static str> {
+    match state {
+        NativeState::Interrupted => {
+            Some("Remote interruption confirmed by exact terminal evidence.")
+        }
+        NativeState::RemoteCompletedWithoutResult => {
+            Some("Remote completed during stop; final result unavailable, not an interruption.")
+        }
+        NativeState::RemoteFailed => {
+            Some("Remote failure confirmed during stop; not an interruption.")
+        }
+        NativeState::Unknown => Some(match progress {
+            InterruptProgress::Acknowledged => {
+                "Remote interrupt acknowledged; terminal outcome Unknown, stop not confirmed."
+            }
+            InterruptProgress::RequestSent => {
+                "Remote interrupt request observed; acknowledgement and terminal outcome Unknown."
+            }
+            _ => "Outcome Unknown; no remote interruption evidence. Do not infer non-delivery.",
+        }),
+        NativeState::Completed => None,
+        NativeState::Claimed | NativeState::Accepted => match progress {
+            InterruptProgress::RequestSent => Some(
+                "Remote interrupt request observed; acknowledgement and terminal result not confirmed.",
+            ),
+            InterruptProgress::Acknowledged => {
+                Some("Remote interrupt acknowledged; terminal result not confirmed.")
+            }
+            InterruptProgress::None if local_requested => {
+                Some("Local stop requested; no remote interrupt request observed yet.")
+            }
+            InterruptProgress::None if signal => Some(
+                "Worker cancellation signaled locally; no explicit stop request or remote interruption observed.",
+            ),
+            _ => None,
+        },
+    }
+}
+struct NativeTurnLease {
+    account: Account,
+    record: Id,
+    target: NativeThreadTarget,
+    flag: Arc<AtomicBool>,
+    local_requested: bool,
+}
+impl NativeTurnLease {
+    fn matches_record(&self, row: &NativeRecord) -> bool {
+        row.id() == self.record
+            && row.account() == self.account.id
+            && row.account() == self.target.account()
+            && row.thread() == self.target.thread()
     }
 }
 fn state_color(state: NativeState) -> u32 {
@@ -254,6 +314,7 @@ pub(super) struct NativeViewState {
     view_generation: Id,
     // Only exact native worker leases may project journal results.
     jobs: BTreeMap<Id, Arc<AtomicBool>>,
+    turn_leases: BTreeMap<Id, NativeTurnLease>,
 }
 impl NativeViewState {
     pub(super) fn new(w: &mut Window, cx: &mut Context<View>) -> Self {
@@ -293,10 +354,14 @@ impl NativeViewState {
             export_review: None,
             view_generation: Id::new_v4(),
             jobs: BTreeMap::new(),
+            turn_leases: BTreeMap::new(),
         }
     }
     pub(super) fn has_jobs(&self) -> bool {
         !self.jobs.is_empty()
+    }
+    pub(super) fn has_job_for(&self, id: Id) -> bool {
+        self.jobs.contains_key(&id)
     }
     pub(super) fn has_draft(&self, cx: &Context<View>) -> bool {
         !self.prompt.read(cx).value().trim().is_empty()
@@ -635,6 +700,25 @@ impl View {
         self.native.jobs.insert(id, flag.clone());
         flag
     }
+    fn native_begin_turn_lease(
+        &mut self,
+        account: &Account,
+        record: Id,
+        target: NativeThreadTarget,
+    ) -> Arc<AtomicBool> {
+        let flag = self.native_begin_lease(account.id);
+        self.native.turn_leases.insert(
+            account.id,
+            NativeTurnLease {
+                account: account.clone(),
+                record,
+                target,
+                flag: flag.clone(),
+                local_requested: false,
+            },
+        );
+        flag
+    }
     fn native_lease_matches(&self, id: Id, flag: &Arc<AtomicBool>) -> bool {
         self.busy.get(&id).is_some_and(|f| Arc::ptr_eq(f, flag))
             && self
@@ -647,6 +731,14 @@ impl View {
         if self.native_lease_matches(id, flag) {
             self.busy.remove(&id);
             self.native.jobs.remove(&id);
+            if self
+                .native
+                .turn_leases
+                .get(&id)
+                .is_some_and(|lease| Arc::ptr_eq(&lease.flag, flag))
+            {
+                self.native.turn_leases.remove(&id);
+            }
         }
     }
     fn native_thread_operation(
@@ -758,7 +850,7 @@ impl View {
             .update(cx, |i, cx| i.set_value("", w, cx));
         let expected = review.account.clone();
         let a = review.account;
-        let flag = self.native_begin_lease(id);
+        let flag = self.native_begin_turn_lease(&a, local_id, target.clone());
         let cancel = flag.clone();
         self.status = format!("Durable native claim {local_id}; no retry.");
         cx.notify();
@@ -829,12 +921,76 @@ impl View {
             });
         }).detach();
     }
-    fn native_stop(&mut self, id: Id, cx: &mut Context<Self>) {
-        if let Some(flag) = self.native.jobs.get(&id)
+    fn native_stop_target(
+        &self,
+        id: Id,
+        record: Id,
+        cx: &Context<Self>,
+    ) -> Option<&NativeTurnLease> {
+        if self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Native
+            || self.group_management
+            || self.data.require_direct_owner(id).is_err()
+        {
+            return None;
+        }
+        let account = self.data.account(id).ok()?;
+        let target = reviewed_target(
+            account,
+            &self.native.thread.read(cx).value(),
+            self.native.selected.as_ref(),
+        )
+        .ok()?;
+        let lease = self.native.turn_leases.get(&id)?;
+        let row = self.data.native_journal.get(record).ok()?;
+        if &lease.account != account
+            || lease.target != target
+            || !lease.matches_record(row)
+            || !row.state().active()
+            || !self.native_lease_matches(id, &lease.flag)
+        {
+            return None;
+        }
+        Some(lease)
+    }
+    fn native_stop_turn(&mut self, id: Id, record: Id, cx: &mut Context<Self>) {
+        let Some(lease) = self.native_stop_target(id, record, cx) else {
+            self.status = "Stop not requested: select the exact active Native turn.".into();
+            cx.notify();
+            return;
+        };
+        if lease.local_requested
+            || lease.flag.load(Ordering::Acquire)
+            || self
+                .data
+                .native_journal
+                .get(record)
+                .is_ok_and(|r| r.interrupt() != InterruptProgress::None)
+        {
+            return;
+        }
+        let Some(lease) = self.native.turn_leases.get_mut(&id) else {
+            return;
+        };
+        lease.local_requested = true;
+        lease.flag.store(true, Ordering::Release);
+        self.status = format!(
+            "Local stop requested for Native record {record}; remote interruption not confirmed."
+        );
+        cx.notify();
+    }
+    fn native_cancel_thread_operation(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection == Selection::Account(id)
+            && self.dot_pane == DotPane::Native
+            && !self.group_management
+            && self.data.require_direct_owner(id).is_ok()
+            && !self.native.turn_leases.contains_key(&id)
+            && let Some(flag) = self.native.jobs.get(&id)
             && self.native_lease_matches(id, flag)
         {
             flag.store(true, Ordering::Release);
-            self.status="Native cancellation requested. Only exact remote interrupt terminal evidence confirms stopping.".into();
+            self.status =
+                "Local thread-operation cancellation requested; remote effect unconfirmed.".into();
             cx.notify();
         }
     }
@@ -1108,6 +1264,18 @@ impl View {
             let final_items = r.state() == NativeState::Completed;
             let messages = r.messages();
             let tools = r.tools();
+            let lease = self
+                .native
+                .turn_leases
+                .get(&id)
+                .filter(|l| l.matches_record(r) && self.native_lease_matches(id, &l.flag));
+            let local_requested = lease.is_some_and(|l| l.local_requested);
+            let signal = lease.is_some_and(|l| l.flag.load(Ordering::Acquire));
+            let stop_target = self.native_stop_target(id, rid, cx);
+            let can_stop = stop_target.is_some()
+                && !signal
+                && !local_requested
+                && r.interrupt() == InterruptProgress::None;
             v_flex()
                 .id(SharedString::from(format!("native-journal-record-{rid}")))
                 .gap_2()
@@ -1135,6 +1303,38 @@ impl View {
                     r.remote_turn_id().unwrap_or("not observed"),
                     r.interrupt()
                 )))
+                .when_some(
+                    stop_status_label(r.state(), r.interrupt(), local_requested, signal),
+                    |card, label| {
+                        card.child(
+                            div()
+                                .id(SharedString::from(format!("native-interrupt-status-{rid}")))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(label)
+                                .test_support(),
+                        )
+                    },
+                )
+                .when(stop_target.is_some(), |card| {
+                    card.child(
+                        Button::new(SharedString::from(format!("native-stop-turn-{rid}")))
+                            .small()
+                            .label(if local_requested {
+                                "Stop requested locally"
+                            } else if signal {
+                                "Cancellation already signaled"
+                            } else if r.interrupt() != InterruptProgress::None {
+                                "Interrupt already observed"
+                            } else {
+                                "Request stop for this turn"
+                            })
+                            .disabled(!can_stop)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.native_stop_turn(id, rid, cx)
+                            })),
+                    )
+                })
                 .child(
                     v_flex()
                         .gap_1()
@@ -1332,6 +1532,11 @@ impl View {
             })
             .map(|(_, t)| t.thread());
         let is_native_job = self.native.jobs.contains_key(&id);
+        let worker = self
+            .native
+            .turn_leases
+            .get(&id)
+            .filter(|l| self.native_lease_matches(id, &l.flag));
         v_flex().size_full().min_h_0().gap_2().p_4()
             .child(h_flex().justify_between().child(div().text_xl().font_weight(FontWeight::BOLD).child("Native App-Server")).child(Button::new("native-back-chat").label("Back to Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}}))))
             .child(div().text_xs().text_color(rgb(MUTED)).child("Separate native thread and journal, direct owner only. Default App-Server route; no workspace/proxy fallback. No Calpico transcript, implicit creation, or retry."))
@@ -1350,7 +1555,12 @@ impl View {
             .child(h_flex().gap_2()
                 .child(Button::new("native-review-start").label("Review new thread").disabled(blocked).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Start,cx))))
                 .child(Button::new("native-review-resume").label("Review resume selected").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Resume,cx))))
-                .when(is_native_job,|bar|bar.child(Button::new("native-stop").label("Request stop").on_click(cx.listener(move|this,_,_,cx|this.native_stop(id,cx))))))
+                 .when(is_native_job&&worker.is_none(),|bar|bar.child(Button::new("native-cancel-thread-operation").label("Cancel thread operation locally").disabled(self.native.jobs.get(&id).is_some_and(|f|f.load(Ordering::Acquire))).on_click(cx.listener(move|this,_,_,cx|this.native_cancel_thread_operation(id,cx)))))) 
+            .when_some(worker,|v,lease|{
+                let thread=lease.target.thread().to_owned();
+                v.child(h_flex().gap_2().child(div().text_xs().text_color(rgb(MUTED)).child(format!("Native worker pinned to thread {} · record {}. Stop is available only on its exact active journal row.",thread,lease.record)))
+                    .child(Button::new("native-open-worker-journal").small().label("View worker journal").on_click(cx.listener(move|this,_,w,cx|this.native_select_journal_thread(id,thread.clone(),w,cx)))))
+            })
             .child(div().id("native-journal").flex_1().min_h_0().overflow_y_scroll().child(self.native_journal_panel(id,supported,blocked,target,cx)))
             .when(supported&&target.is_some(),|v|v.child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.native.export_path)))
                 .child(Button::new("native-export-review").small().label("Review private export").on_click(cx.listener(move|this,_,_,cx|this.native_prepare_export(id,cx))))))
@@ -1583,6 +1793,386 @@ mod tests {
         assert!(
             removal_candidate(&state, &review, &a, &target, generation).is_err(),
             "busy native account is not locally removed"
+        );
+    }
+    #[test]
+    fn native_stop_status_evidence_is_not_inferred_from_local_intent() {
+        use super::stop_status_label;
+        use conclave::dot_native_journal::InterruptProgress as P;
+        assert_eq!(
+            stop_status_label(NativeState::Claimed, P::None, false, false),
+            None
+        );
+        assert!(
+            stop_status_label(NativeState::Claimed, P::None, true, true)
+                .unwrap()
+                .contains("Local stop requested")
+        );
+        assert!(
+            stop_status_label(NativeState::Accepted, P::None, false, true)
+                .unwrap()
+                .contains("no explicit stop request")
+        );
+        assert!(
+            stop_status_label(NativeState::Accepted, P::RequestSent, true, true)
+                .unwrap()
+                .contains("acknowledgement and terminal result not confirmed")
+        );
+        assert!(
+            stop_status_label(NativeState::Accepted, P::Acknowledged, true, true)
+                .unwrap()
+                .contains("terminal result not confirmed")
+        );
+        assert!(
+            stop_status_label(NativeState::Unknown, P::Acknowledged, false, false)
+                .unwrap()
+                .contains("stop not confirmed")
+        );
+        assert!(
+            stop_status_label(NativeState::Unknown, P::None, false, false)
+                .unwrap()
+                .contains("no remote interruption evidence")
+        );
+        assert!(
+            stop_status_label(
+                NativeState::Interrupted,
+                P::ConfirmedInterrupted,
+                false,
+                false
+            )
+            .unwrap()
+            .contains("interruption confirmed")
+        );
+        assert!(
+            stop_status_label(
+                NativeState::RemoteCompletedWithoutResult,
+                P::RemoteCompleted,
+                false,
+                false
+            )
+            .unwrap()
+            .contains("not an interruption")
+        );
+        assert!(
+            stop_status_label(NativeState::RemoteFailed, P::RemoteFailed, false, false)
+                .unwrap()
+                .contains("not an interruption")
+        );
+        assert_eq!(
+            stop_status_label(NativeState::Completed, P::None, false, false),
+            None
+        );
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[test]
+    fn native_exact_stop_offscreen_fixture() {
+        std::thread::Builder::new()
+            .name("native-exact-stop-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_native_exact_stop)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_native_exact_stop() {
+        use super::stop_status_label;
+        use conclave::{
+            dot_native::NativeInterruptStatus as S, dot_native_commit::NativeClaimSpec,
+            dot_native_journal::InterruptProgress as P,
+        };
+        use gpui_kit::test::TestWindowExt;
+        use std::{cell::RefCell, rc::Rc, sync::atomic::Ordering};
+        let (mut data, one, _) = fixture();
+        let a = data.account(one).unwrap().clone();
+        let other = record(&mut data, &a, "native-other", NativeState::Completed, 5);
+        let worker = record(&mut data, &a, "native-worker", NativeState::Accepted, 10);
+        let target = NativeThreadTarget::new(&a, "native-worker").unwrap();
+        let remote = data
+            .native_journal
+            .get(worker)
+            .unwrap()
+            .remote_turn_id()
+            .unwrap()
+            .to_owned();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1400.), px(1000.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, window, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let button = |id: Id| SharedString::from(format!("native-stop-turn-{id}"));
+        let status = |id: Id| SharedString::from(format!("native-interrupt-status-{id}"));
+        let mut unknown_id = None;
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{one}")), cx);
+            let flag = view.update(cx, |v, _cx| {
+                v.native_begin_turn_lease(&a, worker, target.clone())
+            });
+            w.render_frame(cx);
+            // Calpico generic Stop cannot cross into the Native turn.
+            assert!(w.try_find("stop").is_none());
+            assert!(w.try_find("native-open-from-chat").is_some());
+            view.update(cx, |v, cx| v.stop(one, cx));
+            assert!(!flag.load(Ordering::Acquire));
+            w.click("native-open-from-chat", cx);
+            w.render_frame(cx);
+            let index = super::journal_threads(&view.read(cx).data, one)
+                .iter()
+                .position(|t| t.thread == "native-other")
+                .unwrap();
+            w.click(
+                SharedString::from(format!("native-index-select-{index}")),
+                cx,
+            );
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).native.selected.as_ref().unwrap().1.thread(),
+                "native-other"
+            );
+            assert!(w.try_find(button(worker)).is_none());
+            view.update(cx, |v, cx| v.native_stop_turn(one, worker, cx));
+            assert!(!flag.load(Ordering::Acquire));
+            assert!(view.read(cx).native_lease_matches(one, &flag));
+            // Explicitly navigate to the pinned worker journal, then stop its
+            // exact row. No Adapter was created; this only flips the lease.
+            w.click("native-open-worker-journal", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).native.selected.as_ref().unwrap().1.thread(),
+                "native-worker"
+            );
+            assert!(w.try_find(button(worker)).is_some());
+            w.click(button(worker), cx);
+            w.render_frame(cx);
+            assert!(flag.load(Ordering::Acquire));
+            {
+                let v = view.read(cx);
+                let l = v.native.turn_leases.get(&one).unwrap();
+                assert!(l.local_requested);
+                assert_eq!(l.record, worker);
+                assert_eq!(l.target, target);
+                let row = v.data.native_journal.get(worker).unwrap();
+                assert_eq!(row.state(), NativeState::Accepted);
+                assert_eq!(row.interrupt(), P::None);
+                assert!(
+                    stop_status_label(row.state(), row.interrupt(), l.local_requested, true)
+                        .unwrap()
+                        .contains("Local stop requested")
+                );
+            }
+            assert!(w.try_find(status(worker)).is_some());
+            // Each remote step is a synthetic exact event through the actual
+            // durable API, not inferred from clicking the local stop control.
+            for (step, progress) in [
+                (S::RequestSent, P::RequestSent),
+                (S::Acknowledged, P::Acknowledged),
+            ] {
+                view.update(cx, |v, _cx| {
+                    v.store
+                        .commit_native_event(
+                            &mut v.data,
+                            &a,
+                            worker,
+                            &target,
+                            NativeTurnEvent::InterruptStatus {
+                                turn_id: remote.clone(),
+                                status: step,
+                            },
+                            20,
+                        )
+                        .unwrap();
+                });
+                w.render_frame(cx);
+                let v = view.read(cx);
+                let row = v.data.native_journal.get(worker).unwrap();
+                assert_eq!(row.state(), NativeState::Accepted);
+                assert_eq!(row.interrupt(), progress);
+                assert!(
+                    stop_status_label(row.state(), row.interrupt(), true, true)
+                        .unwrap()
+                        .contains("not confirmed")
+                );
+                assert!(w.try_find(status(worker)).is_some());
+            }
+            view.update(cx, |v, _cx| {
+                v.store
+                    .commit_native_event(
+                        &mut v.data,
+                        &a,
+                        worker,
+                        &target,
+                        NativeTurnEvent::InterruptStatus {
+                            turn_id: remote.clone(),
+                            status: S::ConfirmedInterrupted,
+                        },
+                        21,
+                    )
+                    .unwrap();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .data
+                    .native_journal
+                    .get(worker)
+                    .unwrap()
+                    .state(),
+                NativeState::Interrupted
+            );
+            assert!(w.try_find(status(worker)).is_some());
+            assert!(
+                w.try_find(button(worker)).is_none(),
+                "terminal row cannot stop"
+            );
+            view.update(cx, |v, _cx| {
+                v.store
+                    .commit_native_finish(
+                        &mut v.data,
+                        &a,
+                        worker,
+                        &target,
+                        Err(conclave::Error::Cancelled),
+                        22,
+                    )
+                    .unwrap();
+                v.native_end_lease(one, &flag);
+            });
+            // A second explicit local stop, remote acknowledgement only,
+            // then lost terminal outcome remains Unknown in the journal.
+            let (second, second_target, second_flag) = view.update(cx, |v, _cx| {
+                let claim = v
+                    .store
+                    .claim_native_turn(
+                        &mut v.data,
+                        NativeClaimSpec {
+                            account: &a,
+                            thread: "native-worker",
+                            mode: NativeMode::ExistingThread,
+                            model: "m",
+                            effort: "medium",
+                            prompt: "second fixture",
+                        },
+                        30,
+                    )
+                    .unwrap();
+                let id = claim.id();
+                let target = claim.draft().target().clone();
+                v.store
+                    .commit_native_event(
+                        &mut v.data,
+                        &a,
+                        id,
+                        &target,
+                        NativeTurnEvent::Accepted {
+                            turn_id: "second-remote".into(),
+                        },
+                        31,
+                    )
+                    .unwrap();
+                let flag = v.native_begin_turn_lease(&a, id, target.clone());
+                (id, target, flag)
+            });
+            unknown_id = Some(second);
+            w.render_frame(cx);
+            w.click(button(second), cx);
+            assert!(second_flag.load(Ordering::Acquire));
+            view.update(cx, |v, _cx| {
+                for step in [S::RequestSent, S::Acknowledged] {
+                    v.store
+                        .commit_native_event(
+                            &mut v.data,
+                            &a,
+                            second,
+                            &second_target,
+                            NativeTurnEvent::InterruptStatus {
+                                turn_id: "second-remote".into(),
+                                status: step,
+                            },
+                            32,
+                        )
+                        .unwrap();
+                }
+                v.store
+                    .mark_native_unknown(&mut v.data, second, &second_target, 33)
+                    .unwrap();
+                v.native_end_lease(one, &second_flag);
+            });
+            w.render_frame(cx);
+            let v = view.read(cx);
+            let row = v.data.native_journal.get(second).unwrap();
+            assert_eq!(row.state(), NativeState::Unknown);
+            assert_eq!(row.interrupt(), P::Acknowledged);
+            assert!(
+                stop_status_label(row.state(), row.interrupt(), false, false)
+                    .unwrap()
+                    .contains("stop not confirmed")
+            );
+            assert!(w.try_find(status(second)).is_some());
+            assert!(w.try_find(button(second)).is_none());
+            assert!(v.data.native_journal.get(other).is_ok());
+            assert_eq!(
+                v.data.native_journal.get(worker).unwrap().state(),
+                NativeState::Interrupted
+            );
+            assert!(v.native.jobs.is_empty());
+            assert!(v.native.turn_leases.is_empty());
+            assert!(v.credentials.get(one).is_none());
+            assert!(v.data.schedules.is_empty());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let state: Snapshot = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            state.native_journal.get(worker).unwrap().state(),
+            NativeState::Interrupted
+        );
+        assert_eq!(
+            state
+                .native_journal
+                .get(unknown_id.unwrap())
+                .unwrap()
+                .state(),
+            NativeState::Unknown
+        );
+        assert_eq!(
+            state
+                .native_journal
+                .get(unknown_id.unwrap())
+                .unwrap()
+                .interrupt(),
+            P::Acknowledged
         );
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
@@ -2060,7 +2650,7 @@ mod tests {
                     )
                     .unwrap();
                 let target = claim.draft().target().clone();
-                let flag = v.native_begin_lease(one);
+                let flag = v.native_begin_turn_lease(&a, claim.id(), target.clone());
                 v.native.observed = Some((
                     a.clone(),
                     NativeThreadObservation {

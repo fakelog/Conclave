@@ -235,17 +235,7 @@ fn literal(out: &mut String, text: &str) -> Result<()> {
 
 /// Reject invalid/existing destinations before any private remote read.
 pub fn validate_destination(path: &Path) -> Result<()> {
-    if !path.is_absolute()
-        || path.extension().and_then(|s| s.to_str()) != Some("md")
-        || !path.parent().is_some_and(Path::is_dir)
-    {
-        return Err(Error::Invalid("new absolute Markdown output path"));
-    }
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Err(Error::Conflict),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(Error::Local),
-    }
+    crate::export::PinnedOutput::markdown(path).map(|_| ())
 }
 
 /// Explicit export deliverable, never Debug/Serialize or Snapshot storage.
@@ -266,8 +256,13 @@ impl FastMemoryDocument {
         self.goal_observed
     }
     pub fn save_new(&self, path: &Path) -> Result<()> {
-        validate_destination(path)?;
-        crate::export::write_new(path, &self.markdown)
+        self.save_pinned(&crate::export::PinnedOutput::markdown(path)?)
+    }
+    pub fn save_pinned(&self, output: &crate::export::PinnedOutput) -> Result<()> {
+        if output.path().extension().and_then(|s| s.to_str()) != Some("md") {
+            return Err(Error::Invalid("Markdown output"));
+        }
+        output.write(self.markdown.as_bytes(), MAX_SNAPSHOT_BYTES)
     }
 }
 
@@ -380,6 +375,37 @@ mod tests {
         state.account_mut(id).unwrap().remote_room = Some("other-room".into());
         assert!(!plan.matches(&state, id));
         assert!(!plan.matches(&state, other_id));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_private_memory_rejects_parent_replacement_and_symlink() {
+        let (state, id) = state(true);
+        let doc = FastMemoryPlan::new(&state, id)
+            .unwrap()
+            .render(["synthetic private memory"].into_iter(), 100, None, None)
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("approved");
+        let moved = root.path().join("moved");
+        std::fs::create_dir(&dest).unwrap();
+        let path = dest.join("memory.md");
+        let pinned = crate::export::PinnedOutput::markdown(&path).unwrap();
+        std::fs::rename(&dest, &moved).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        assert!(doc.save_pinned(&pinned).is_err());
+        assert!(!path.exists() && !moved.join("memory.md").exists());
+        std::fs::remove_dir(&dest).unwrap();
+        std::os::unix::fs::symlink(&moved, &dest).unwrap();
+        assert!(doc.save_pinned(&pinned).is_err());
+        assert!(crate::export::PinnedOutput::markdown(&path).is_err());
+        assert!(!moved.join("memory.md").exists());
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::rename(&moved, &dest).unwrap();
+        doc.save_pinned(&pinned).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            doc.markdown.as_str()
+        );
     }
     #[test]
     fn unsupported_goal_routes_and_mismatch_fail_closed_without_network() {

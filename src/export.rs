@@ -1,6 +1,61 @@
 //! Safe text-only Markdown export. No remote fetch or evaluation.
 use crate::{Error, Message, Result, Role};
 use std::{collections::BTreeMap, fs::OpenOptions, io::Write, path::Path};
+/// Caller-approved new local output, pinned before private observation.
+pub struct PinnedOutput {
+    path: std::path::PathBuf,
+    parent: crate::export_html::OutputParent,
+}
+impl PinnedOutput {
+    /// Relative user paths remain supported for downloads; capture the
+    /// current working directory now, never after the remote operation.
+    pub fn prepare(path: &Path) -> Result<Self> {
+        use std::path::Component;
+        if path.as_os_str().is_empty() || path.file_name().is_none() {
+            return Err(Error::Invalid("new output filename"));
+        }
+        let path = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            std::env::current_dir()
+                .map_err(|_| Error::Local)?
+                .join(path)
+        };
+        let raw = path.to_str().ok_or(Error::Invalid("UTF-8 output path"))?;
+        if raw.len() > 4096
+            || raw.chars().any(char::is_control)
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::CurDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(Error::Invalid("output path"));
+        }
+        let parent = crate::export_html::output_parent(&path)?;
+        crate::export_html::ensure_absent(&parent, &path)?;
+        Ok(Self { path, parent })
+    }
+    pub fn markdown(path: &Path) -> Result<Self> {
+        if !path.is_absolute() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+            return Err(Error::Invalid("new absolute Markdown output path"));
+        }
+        Self::prepare(path)
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Reject directory replacement/symlinks before any write. Use the
+    /// original pinned descriptor, not the fresh pathname lookup.
+    pub(crate) fn write(&self, bytes: &[u8], max: usize) -> Result<()> {
+        let current = crate::export_html::output_parent(&self.path)?;
+        if current.identity() != self.parent.identity() {
+            return Err(Error::Conflict);
+        }
+        crate::export_html::write_exclusive_bytes(&self.parent, &self.path, bytes, max)
+    }
+}
 pub fn markdown(
     title: &str,
     messages: &[Message],

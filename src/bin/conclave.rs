@@ -1868,11 +1868,14 @@ impl View {
             return;
         }
         let path = std::path::PathBuf::from(self.dot_memory_path.read(cx).value().to_string());
-        if let Err(e) = conclave::dot_memory_snapshot::validate_destination(&path) {
-            self.status = e.to_string();
-            cx.notify();
-            return;
-        }
+        let destination = match conclave::export::PinnedOutput::markdown(&path) {
+            Ok(destination) => destination,
+            Err(e) => {
+                self.status = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
         let plan = match conclave::dot_memory_snapshot::FastMemoryPlan::new(&self.data, id) {
             Ok(plan) => plan,
             Err(e) => {
@@ -1903,7 +1906,7 @@ impl View {
                 this.busy.remove(&id);
                 if !flag.load(Ordering::Acquire) && this.selection == Selection::Account(id) && plan.matches(&this.data,id) && !this.vault_busy && this.credentials.get(id).is_some_and(|key| ring::digest::digest(&ring::digest::SHA256,key.as_bytes()).as_ref()==credential_pin.as_ref()) {
                     this.status=match result.and_then(|doc| {
-                        doc.save_new(&path)?;
+                        doc.save_pinned(&destination)?;
                         Ok((doc.memory_count(),doc.local_history_count(),doc.goal_observed()))
                     }) {
                         Ok((memory,history,goal)) => format!("Private Markdown saved: {memory} global rows, {history} local records; root goal observed: {goal}. Completeness unknown."),
@@ -3527,7 +3530,11 @@ impl View {
         file: String,
         cx: &mut Context<Self>,
     ) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || self.vault_busy
+            || self.busy.contains_key(&id)
+        {
             return;
         }
         let Ok(a) = self.data.account(id).cloned() else {
@@ -3556,11 +3563,14 @@ impl View {
             return;
         }
         let path = std::path::PathBuf::from(raw.trim());
-        if !matches!(path.try_exists(), Ok(false)) {
-            self.status = "Output exists or cannot be checked; choose a new path".into();
-            cx.notify();
-            return;
-        }
+        let destination = match conclave::export::PinnedOutput::prepare(&path) {
+            Ok(destination) => destination,
+            Err(e) => {
+                self.status = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
         let preview_allowed = self.data.require_direct_owner(id).is_ok();
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
@@ -3581,9 +3591,9 @@ impl View {
                 return Err(Error::Cancelled);
             }
             let preview = if preview_allowed {
-                downloaded.save_new_with_preview(&path)?
+                downloaded.save_pinned_with_preview(&destination)?
             } else {
-                downloaded.save_new(&path)?;
+                downloaded.save_pinned(&destination)?;
                 None
             };
             Ok::<_, Error>((
@@ -3618,7 +3628,11 @@ impl View {
         .detach();
     }
     fn download_dot_file(&mut self, id: Id, message: String, file: String, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || self.vault_busy
+            || self.busy.contains_key(&id)
+        {
             return;
         }
         let Ok(a) = self.data.account(id).cloned() else {
@@ -3644,11 +3658,14 @@ impl View {
             return;
         }
         let path = std::path::PathBuf::from(raw.trim());
-        if !matches!(path.try_exists(), Ok(false)) {
-            self.status = "Output exists or cannot be checked; choose a new path".into();
-            cx.notify();
-            return;
-        }
+        let destination = match conclave::export::PinnedOutput::prepare(&path) {
+            Ok(destination) => destination,
+            Err(e) => {
+                self.status = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         self.dot_saved_preview = None;
@@ -3667,7 +3684,7 @@ impl View {
             if flag.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            let preview = result.save_new_with_preview(&path)?;
+            let preview = result.save_pinned_with_preview(&destination)?;
             Ok::<_, Error>((
                 result.receipt().bytes,
                 result.receipt().sha256.clone(),
@@ -4780,6 +4797,11 @@ impl View {
         .detach();
     }
     fn stop(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.native.has_job_for(id) {
+            self.status="Native worker is separate from Calpico. Open its exact Native turn to request stop.".into();
+            cx.notify();
+            return;
+        }
         if let Some(flag) = self.busy.get(&id) {
             flag.store(true, Ordering::Release);
         }
@@ -6839,7 +6861,13 @@ impl View {
                                 })),
                         )
                     })
-                    .child(if busy {
+                    .child(if busy && !room && self.native.has_job_for(id) {
+                        Button::new("native-open-from-chat")
+                            .label("Open Native controls")
+                            .on_click(cx.listener(move|this,_,_,cx|{
+                                if this.allow_dot_pane(id,DotPane::Native,cx){this.dot_pane=DotPane::Native;this.inspector=true;cx.notify();}
+                            }))
+                    } else if busy {
                         Button::new("stop")
                             .label("Stop locally")
                             .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
@@ -6959,11 +6987,11 @@ impl View {
                                     if !room && m.role == Role::Assistant && index >= rich_start {
                                         conclave_markdown::render(&m.text, self.dark)
                                     } else {
-                                        div().text_sm().child(m.text.clone())
+                                        div().text_sm().child(m.text.clone().test_text(m.text.clone()))
                                     },
                                 )
                                 .when_some(m.dot_observation.as_ref().filter(|_|!room),|p,metadata|
-                                    p.children(metadata.display_lines().into_iter().map(|line|div().text_xs().text_color(rgb(MUTED)).child(line))))
+                                    p.children(metadata.display_lines().into_iter().enumerate().map(|(line_id,line)|div().id(SharedString::from(format!("dot-observation-label-{}-{line_id}",m.id))).text_xs().text_color(rgb(MUTED)).child(line.clone().test_text(line)).test_support())))
                                 .children(m.dot_attachments.iter().map(|att| {
                                     div().text_xs().text_color(rgb(MUTED)).child(format!(
                                         "Remote attachment: {} • {} • {}",
@@ -7806,12 +7834,15 @@ impl View {
                                     conclave::now_ms(),
                                 ) {
                                     Ok(status) => {
-                                        panel=panel.child(div().text_xs().child(format!("Credential present: {} · token format: {:?}",status.credential_present,status.token_format)))
-                                            .child(div().text_xs().child(format!("Expiry hint: {:?} · workspace hint: {:?}",status.expiry_hint,status.workspace_hint)))
-                                            .child(div().text_xs().text_color(rgb(MUTED)).child("Unverified local payload hints only; signature, remote identity and authorization were not checked."))
-                                            .when_some(status.unverified_claims.display_name.as_ref(),|p,v|p.child(div().text_xs().child(format!("Claimed name: {v}"))))
-                                            .when_some(status.unverified_claims.email.as_ref(),|p,v|p.child(div().text_xs().child(format!("Claimed email: {v}"))))
-                                            .when_some(status.unverified_claims.plan_type.as_ref(),|p,v|p.child(div().text_xs().child(format!("Claimed plan: {v}"))));
+                                        // Register the exact text actually rendered; test_support
+                                        // is a no-op in production and supplies no alternative state.
+                                        let observed = |text: String| text.clone().test_text(text);
+                                        panel=panel.child(div().text_xs().child(observed(format!("Credential present: {} · token format: {:?}",status.credential_present,status.token_format))))
+                                            .child(div().text_xs().child(observed(format!("Expiry hint: {:?} · workspace hint: {:?}",status.expiry_hint,status.workspace_hint))))
+                                            .child(div().text_xs().text_color(rgb(MUTED)).child("Unverified local payload hints only; signature, remote identity and authorization were not checked.".test_text("Unverified local payload hints only; signature, remote identity and authorization were not checked.")))
+                                            .when_some(status.unverified_claims.display_name.as_ref(),|p,v|p.child(div().text_xs().child(observed(format!("Claimed name: {v}")))))
+                                            .when_some(status.unverified_claims.email.as_ref(),|p,v|p.child(div().text_xs().child(observed(format!("Claimed email: {v}")))))
+                                            .when_some(status.unverified_claims.plan_type.as_ref(),|p,v|p.child(div().text_xs().child(observed(format!("Claimed plan: {v}")))));
                                     }
                                     Err(_) => {
                                         panel = panel.child(
@@ -9037,3 +9068,11 @@ mod appearance_mapping_tests {
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_appearance_smoke.rs"]
 mod desktop_appearance_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_dot_observation_smoke.rs"]
+mod desktop_dot_observation_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_workspace_dashboard_smoke.rs"]
+mod desktop_workspace_dashboard_smoke;

@@ -172,13 +172,8 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
             let target = data.dot_download_target(id, message, file)?;
-            let destination = std::path::Path::new(output);
-            if destination
-                .try_exists()
-                .map_err(|_| conclave::Error::Local)?
-            {
-                return Err(conclave::Error::Conflict);
-            }
+            let destination =
+                conclave::export::PinnedOutput::prepare(std::path::Path::new(output))?;
             let secret = conclave::api_key_from_env();
             let downloaded = Adapter::for_account(a)?.dot_download(
                 a,
@@ -186,7 +181,7 @@ fn run() -> conclave::Result<()> {
                 &target,
                 &AtomicBool::new(false),
             )?;
-            downloaded.save_new(destination)?;
+            downloaded.save_pinned(&destination)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(downloaded.receipt())
@@ -349,20 +344,15 @@ fn run() -> conclave::Result<()> {
         ["dot-library-download", id, node, file, output] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let destination = std::path::Path::new(output);
-            if destination
-                .try_exists()
-                .map_err(|_| conclave::Error::Local)?
-            {
-                return Err(conclave::Error::Conflict);
-            }
+            let destination =
+                conclave::export::PinnedOutput::prepare(std::path::Path::new(output))?;
             let secret = conclave::api_key_from_env();
             let secret = secret.as_ref().map(|s| s.as_str());
             let adapter = Adapter::for_account(a)?;
             let roster = adapter.dot_library(a, secret, 25)?;
             let target = roster.download_target(a, node, file)?;
             let item = adapter.dot_download(a, secret, &target, &AtomicBool::new(false))?;
-            item.save_new(destination)?;
+            item.save_pinned(&destination)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(item.receipt()).map_err(|_| conclave::Error::Local)?
@@ -371,11 +361,11 @@ fn run() -> conclave::Result<()> {
         ["dot-memory-snapshot", id, output, "confirm-private-export"] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let path = std::path::Path::new(output);
-            conclave::dot_memory_snapshot::validate_destination(path)?;
+            let destination = conclave::export::PinnedOutput::markdown(path)?;
             let plan = conclave::dot_memory_snapshot::FastMemoryPlan::new(&data, id)?;
             let secret = conclave::api_key_from_env();
             let doc = plan.collect(secret.as_ref().map(|s| s.as_str()), &AtomicBool::new(false))?;
-            doc.save_new(path)?;
+            doc.save_pinned(&destination)?;
             println!(
                 "Private Markdown saved: {} global memory rows, {} local room records, root goal observed: {}. Completeness unknown.",
                 doc.memory_count(),
