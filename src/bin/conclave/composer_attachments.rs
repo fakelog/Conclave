@@ -211,14 +211,14 @@ impl View {
         self.status = "Chosen image removed. Nothing uploaded.".into();
         cx.notify();
     }
-    fn open_composer_attachment_review(&mut self, id: Id, cx: &mut Context<Self>) {
+    fn open_composer_attachment_review(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if self.composer_attachment_route(id).is_none()
             || self.proxy_locked(id)
             || self.dot_picker_request.is_some()
         {
             return;
         }
-        if !self.open_inspector_pane(id, DotPane::Media, cx) {
+        if !self.open_inspector_pane(id, DotPane::Media, w, cx) {
             return;
         }
         self.inspector = true;
@@ -328,8 +328,8 @@ impl View {
                                 "Review files"
                             })
                             .disabled(!idle || path_picker_pending)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_composer_attachment_review(id, cx)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.open_composer_attachment_review(id, w, cx)
                             })),
                     ),
             )

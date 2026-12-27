@@ -499,7 +499,7 @@ impl View {
             roster.select_native(row, effort)
         })();
         match result {
-            Ok(pair) if self.allow_dot_pane(id, DotPane::Native, cx) => {
+            Ok(pair) if self.allow_dot_pane(id, DotPane::Native, w, cx) => {
                 self.native
                     .model
                     .update(cx, |i, cx| i.set_value(&pair.model, w, cx));
@@ -515,7 +515,13 @@ impl View {
         }
         cx.notify();
     }
-    pub(super) fn allow_dot_pane(&mut self, id: Id, pane: DotPane, cx: &mut Context<Self>) -> bool {
+    pub(super) fn allow_dot_pane(
+        &mut self,
+        id: Id,
+        pane: DotPane,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if pane == DotPane::Native {
             if self.group_management
                 || self.selection != Selection::Account(id)
@@ -548,6 +554,9 @@ impl View {
             return false;
         }
         if self.dot_pane != pane {
+            if self.dot_pane == DotPane::Settings {
+                self.discard_dot_credential_draft(w, cx);
+            }
             self.native.review = None;
             self.native.removal_review = None;
             self.native.export_review = None;
@@ -1675,7 +1684,7 @@ impl View {
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child(if self.native.details_open {"⌃"} else {"›"}))))
                 .child(h_flex().flex_1().min_w(native_action_min).justify_end().gap_1().items_center()
                     .when(show_export,|bar|bar.child(Button::new("native-export-toggle").small().flex_shrink_0().min_w(rems(4.75)).label("Export…").on_click(cx.listener(|this,_,_,cx|{this.native.export_open=true;cx.notify();}))))
-                    .child(Button::new("native-back-chat").small().flex_shrink_0().min_w(rems(4.5)).label("Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}})))
+                    .child(Button::new("native-back-chat").small().flex_shrink_0().min_w(rems(4.5)).label("Calpico").on_click(cx.listener(move|this,_,w,cx|{if this.allow_dot_pane(id,DotPane::Chat,w,cx){this.dot_pane=DotPane::Chat;cx.notify();}})))
                     .child(self.inspector_toggle_button(cx)))
                 .test_support())
             .child(div().id("native-journal").flex_1().min_w_0().min_h_0().overflow_y_scroll().px_6().py_2()

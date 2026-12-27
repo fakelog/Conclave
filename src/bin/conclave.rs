@@ -2331,6 +2331,7 @@ impl View {
             return;
         }
         self.dot_delete_draft = None;
+        let previous = self.data.account(id).ok().map(|a| a.proxy.clone());
         let raw = self.edit_proxy.read(cx).value().to_string();
         let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
@@ -2343,6 +2344,9 @@ impl View {
         })();
         self.status = match result {
             Ok(()) => {
+                if self.data.account(id).ok().map(|a| a.proxy.clone()) != previous {
+                    self.discard_dot_credential_draft(w, cx);
+                }
                 self.dot_saved_preview = None;
                 self.invalidate_picker_grant(Some(id));
                 self.native.invalidate_accounts(&BTreeSet::from([id]));
@@ -5478,6 +5482,7 @@ impl View {
             return;
         }
         self.dot_delete_draft = None;
+        let previous = self.data.account(id).ok().map(|a| a.dot_account_id.clone());
         let input = self.dot_workspace_id.read(cx).value().to_string();
         let r = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
@@ -5497,6 +5502,9 @@ impl View {
         })();
         self.status = match r {
             Ok(()) => {
+                if self.data.account(id).ok().map(|a| a.dot_account_id.clone()) != previous {
+                    self.discard_dot_credential_draft(w, cx);
+                }
                 self.dot_workspace_id
                     .update(cx, |i, cx| i.set_value("", w, cx));
                 "Exact ChatGPT workspace route saved".into()
@@ -5792,7 +5800,7 @@ impl View {
         }
         // Use the established pane transition: stop direct observers,
         // clear Primary observation, and respect Native draft guards.
-        if !self.open_inspector_pane(id, DotPane::Media, cx) {
+        if !self.open_inspector_pane(id, DotPane::Media, w, cx) {
             return;
         }
         self.inspector = true;
@@ -9758,7 +9766,7 @@ impl View {
                                     this.status="Finish or copy the current draft, cancel any reply, or explicitly discard selected attachments before creating a group.".into();cx.notify();return;
                                 }
                                 this.close_add_dialog(w,cx);
-                                this.stop_dot_watch();this.leave_app_settings(w,cx);this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
+                                this.stop_dot_watch();this.discard_dot_credential_draft(w,cx);this.leave_app_settings(w,cx);this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
                             }))))
                     .when(group_count==0,|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No group chats")))
                     .when(group_count>0,|s|s.child(v_flex().id("sidebar-group-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
@@ -10992,7 +11000,7 @@ impl View {
                 Some(virtual_direct::DirectTimeline::new(account, projection, cx));
         }
     }
-    fn toggle_conversation_details(&mut self, cx: &mut Context<Self>) {
+    fn toggle_conversation_details(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         // Same owner command for capsule and icon. A modal/settings route
         // cannot dispatch a stale header action through a preserved chat.
         if self.app_settings_open
@@ -11004,6 +11012,9 @@ impl View {
             || !matches!(self.selection, Selection::Account(_) | Selection::Room(_))
         {
             return;
+        }
+        if self.inspector {
+            self.discard_dot_credential_draft(w, cx);
         }
         self.inspector = !self.inspector;
         cx.notify();
@@ -11029,7 +11040,7 @@ impl View {
             .tooltip(title)
             .accessibility_label(title)
             .aria_expanded(self.inspector)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_conversation_details(cx)))
+            .on_click(cx.listener(|this, _, w, cx| this.toggle_conversation_details(w, cx)))
     }
     fn chat(
         &self,
@@ -11150,7 +11161,7 @@ impl View {
                                 .when(room,|pill|pill.child(gpui_kit::component::avatar::AvatarGroup::new().small().limit(3).ellipsis()
                                     .children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|member|self.data.account(*member).ok()).map(|account|gpui_kit::component::avatar::Avatar::new().name(account.name.clone())))))
                                 .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(title.clone())))
-                            .on_click(cx.listener(|this,_,_,cx|this.toggle_conversation_details(cx)))
+                            .on_click(cx.listener(|this,_,w,cx|this.toggle_conversation_details(w,cx)))
                     )
                     .child(h_flex().flex_1().min_w(action_min_width).justify_end().gap_1()
                     .when(is_dot,|bar|bar.child(Button::new("refresh-room").icon(IconName::RefreshCw).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Refresh room history").accessibility_label("Refresh room history").disabled(busy||dot_unready).on_click(cx.listener(move|this,_,_,cx|this.refresh_history(id,cx)))))
@@ -11170,8 +11181,8 @@ impl View {
                     .when(busy || dot_unready,|bar|bar.child(if busy && !room && self.native.has_job_for(id) {
                         Button::new("native-open-from-chat")
                             .icon(IconName::Settings).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Native").accessibility_label("Native")
-                            .on_click(cx.listener(move|this,_,_,cx|{
-                                if this.allow_dot_pane(id,DotPane::Native,cx){this.dot_pane=DotPane::Native;this.workbench_page=WorkbenchPage::Chat;this.inspector=true;cx.notify();}
+                            .on_click(cx.listener(move|this,_,w,cx|{
+                                if this.allow_dot_pane(id,DotPane::Native,w,cx){this.dot_pane=DotPane::Native;this.workbench_page=WorkbenchPage::Chat;this.inspector=true;cx.notify();}
                             }))
                     } else if busy {
                         Button::new("stop")
@@ -11180,7 +11191,8 @@ impl View {
                     } else {
                         Button::new("dot-chat-connect")
                             .icon(IconName::Settings).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Connect").accessibility_label("Connect")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if this.dot_pane != DotPane::Settings { this.discard_dot_credential_draft(w,cx); }
                                 this.dot_pane = DotPane::Settings;
                                 this.workbench_page = WorkbenchPage::Chat;
                                 this.inspector = true;
@@ -11439,7 +11451,7 @@ impl View {
                                         .icon(IconName::Plus).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Attach files or drop them onto the composer").accessibility_label("Attach files")
                                         .disabled(dot_unready || busy || self.reply_intent_pending())
                                         .on_click(cx.listener(move|this, _, w, cx| {
-                                            if this.open_inspector_pane(id,DotPane::Media,cx) {
+                                            if this.open_inspector_pane(id,DotPane::Media,w,cx) {
                                                 this.inspector=true;
                                                 this.choose_dot_files(id,w,cx);
                                                 cx.notify();
@@ -12950,14 +12962,21 @@ impl View {
                     } else {
                         DotPane::Chat
                     },
+                    w,
                     cx,
                 );
             }
         }
         cx.notify();
     }
-    fn open_inspector_pane(&mut self, id: Id, pane: DotPane, cx: &mut Context<Self>) -> bool {
-        if !self.allow_dot_pane(id, pane, cx) {
+    fn open_inspector_pane(
+        &mut self,
+        id: Id,
+        pane: DotPane,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.allow_dot_pane(id, pane, w, cx) {
             return false;
         }
         if pane != DotPane::Chat {
@@ -13073,7 +13092,8 @@ impl View {
                         .label("×")
                         .accessibility_label("Close details")
                         .disabled(self.group_management)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.discard_dot_credential_draft(w, cx);
                             this.inspector = false;
                             cx.notify();
                         })),
@@ -13227,7 +13247,7 @@ impl View {
                         .test_support(),
                 )
             }))
-            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+            .on_click(cx.listener(move |this, index: &usize, w, cx| {
                 if this.selection != selected_target
                     || this.group_management != selected_management
                     || this.adding
@@ -13280,7 +13300,7 @@ impl View {
                         InspectorCategory::Pages => DotPane::Library,
                         InspectorCategory::Workspace => return,
                     };
-                    this.open_inspector_pane(id, pane, cx);
+                    this.open_inspector_pane(id, pane, w, cx);
                 } else if cat == InspectorCategory::Overview {
                     this.workbench_page = WorkbenchPage::Chat;
                     this.workbench_section_closed = None;
@@ -13367,7 +13387,7 @@ impl View {
                     expanded,
                     selected,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, w, cx| {
                     if this.selection != exact_selection
                         || this.group_management != exact_management
                         || this.dot_pane != exact_pane
@@ -13380,14 +13400,17 @@ impl View {
                         return;
                     }
                     if expanded {
-                        // Closing the current pane does not leave its
-                        // protocol mode or cancel its draft/observers.
+                        // Preserve protocol mode and other drafts/observers,
+                        // but a hidden credential input must not be reusable.
+                        if pane == DotPane::Settings {
+                            this.discard_dot_credential_draft(w, cx);
+                        }
                         this.workbench_section_closed = Some((this.selection, this.dot_pane, page));
                         cx.notify();
                     } else {
                         // All opening and cross-pane changes use the exact
                         // existing owner/Native unsent-draft fence.
-                        this.open_inspector_pane(id, pane, cx);
+                        this.open_inspector_pane(id, pane, w, cx);
                     }
                 }));
                 let section = Collapsible::new().w_full().open(expanded).child(trigger);

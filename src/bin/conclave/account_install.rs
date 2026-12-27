@@ -16,10 +16,25 @@ pub(super) struct InstallAccountDialog {
     management: bool,
 }
 impl View {
+    /// Abandon only the unsubmitted masked input for the selected Dot.
+    /// set_value also clears its undo/redo history; no credential is read,
+    /// installed, saved or revoked. An unconfirmed review cannot outlive
+    /// the route which displayed it.
+    pub(super) fn discard_dot_credential_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.selection, Selection::Account(id) if self.data.account(id).is_ok_and(|a| a.provider == Provider::Dot))
+        {
+            self.secret
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            self.close_install_review(w, cx);
+        }
+    }
     pub(super) fn install_account_route_idle(&self, id: Id, cx: &Context<Self>) -> bool {
         self.selection == Selection::Account(id)
             && self.dot_pane == DotPane::Settings
             && self.inspector
+            && self.workbench_page == WorkbenchPage::Chat
+            && self.workbench_section_closed
+                != Some((self.selection, self.dot_pane, WorkbenchPage::Chat))
             && !self.app_settings_open
             && !self.proxy_locked(id)
             && !self.native.has_job_for(id)

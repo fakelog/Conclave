@@ -350,6 +350,7 @@ impl View {
         self.stop_dot_watch();
         self.artifact_open = None;
         if !self.app_settings_open {
+            self.discard_dot_credential_draft(w, cx);
             self.discard_vault_passphrase(w, cx);
             self.clear_quarantine_settings();
             self.app_settings_scope_generation = Id::new_v4();
