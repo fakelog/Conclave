@@ -539,6 +539,10 @@ struct View {
     dot_live_mode: DotLiveMode,
     dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, dotpool::dot_goal::GoalObservation)>,
+    dot_outbox_open: bool,
+    dot_outbox_offset: usize,
+    dot_outbox_review: Option<(Account, Id)>,
+    dot_outbox_archived: bool,
     dot_usage_limits: Option<(Account, dotpool::dot_goal::DotRateLimits)>,
     dot_usage_models: Option<(Account, dotpool::dot_goal::DotModelRoster)>,
     dot_goal_draft: Entity<TextareaState>,
@@ -809,6 +813,10 @@ impl View {
             dot_live_mode: DotLiveMode::Sse,
             dot_threads_observed: None,
             dot_goal_observed: None,
+            dot_outbox_open: false,
+            dot_outbox_offset: 0,
+            dot_outbox_review: None,
+            dot_outbox_archived: false,
             dot_usage_limits: None,
             dot_usage_models: None,
             dot_goal_draft,
@@ -1126,6 +1134,7 @@ impl View {
         self.dot_goal_observed = None;
         self.dot_usage_limits = None;
         self.dot_usage_models = None;
+        self.dot_outbox_review = None;
         self.dot_goal_change = None;
         self.dot_library_observed = None;
         self.dot_page_draft = None;
@@ -5597,6 +5606,9 @@ impl View {
             self.room_history_limits.clear();
             self.group_overlap.clear();
             self.group_history_gaps.clear();
+            self.dot_outbox_open = false;
+            self.dot_outbox_offset = 0;
+            self.dot_outbox_review = None;
             self.group_forward = None;
             self.group_recipients = None;
             self.group_watch = match selection {
@@ -6683,6 +6695,110 @@ impl View {
                     ),
             )
     }
+    fn confirm_outbox_review(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.group_management
+            || self.data.require_direct_owner(id).is_err()
+        {
+            return;
+        }
+        let Some((target, message)) = self.dot_outbox_review.take() else {
+            return;
+        };
+        if self.data.account(id).ok() != Some(&target) {
+            self.status = "Local delivery review target changed.".into();
+            cx.notify();
+            return;
+        }
+        self.status = match self
+            .store
+            .archive_dot_unknown(&mut self.data, id, message, true)
+        {
+            Ok(_) => {
+                "Unknown marked locally reviewed. Remote delivery remains unknown; no request sent."
+                    .into()
+            }
+            Err(e) => format!("Local delivery review not saved: {e}"),
+        };
+        cx.notify();
+    }
+    fn dot_outbox_panel(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut panel = v_flex().gap_2().child(
+            Button::new("dot-outbox-toggle")
+                .label(if self.dot_outbox_open {
+                    "Hide local delivery journal"
+                } else {
+                    "Open local delivery journal"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dot_outbox_open = !this.dot_outbox_open;
+                    this.dot_outbox_review = None;
+                    cx.notify();
+                })),
+        );
+        if !self.dot_outbox_open {
+            return panel;
+        }
+        panel=panel.child(div().text_xs().child("Local records only. Accepted user message is not a reply. Unknown is never automatically retried."))
+            .child(Button::new("outbox-archived-toggle").label(if self.dot_outbox_archived{"Hide locally reviewed Unknown"}else{"Show locally reviewed Unknown"}).on_click(cx.listener(|this,_,_,cx|{this.dot_outbox_archived=!this.dot_outbox_archived;this.dot_outbox_offset=0;this.dot_outbox_review=None;cx.notify();})));
+        let Ok(view) =
+            self.data
+                .dot_outbox(id, self.dot_outbox_offset, 20, self.dot_outbox_archived)
+        else {
+            return panel.child(
+                div()
+                    .text_xs()
+                    .child("Select exact direct Dot profile and room first."),
+            );
+        };
+        panel = panel.child(div().text_xs().child(format!(
+            "{} user delivery records • offset {} • assistant rows excluded",
+            view.total_records, self.dot_outbox_offset
+        )));
+        let next = view.next_offset;
+        panel = panel.child(
+            h_flex()
+                .gap_1()
+                .child(
+                    Button::new("outbox-prev")
+                        .small()
+                        .label("Previous")
+                        .disabled(self.dot_outbox_offset == 0)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dot_outbox_offset = this.dot_outbox_offset.saturating_sub(20);
+                            this.dot_outbox_review = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("outbox-next")
+                        .small()
+                        .label("Next")
+                        .disabled(next.is_none())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(offset) = next {
+                                this.dot_outbox_offset = offset;
+                                this.dot_outbox_review = None;
+                                cx.notify();
+                            }
+                        })),
+                ),
+        );
+        panel.child(div().id("dot-outbox-records").max_h(px(260.)).overflow_y_scroll().child(v_flex().gap_2().children(view.records.into_iter().map(|row|{
+            let message=row.id;
+            let unknown=row.state==dotpool::dot_outbox::OutboxState::Unknown;
+            let reviewed=self.dot_outbox_review.as_ref().is_some_and(|(a,mid)|*mid==message&&self.data.account(id).ok()==Some(a));
+            let snippet:String=row.text.chars().take(180).collect();
+            v_flex().gap_1().border_1().border_color(rgb(LINE)).rounded_md().p_2()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{:?}",row.state)))
+                .child(div().text_xs().child(snippet))
+                .when_some(row.remote_id.as_ref(),|p,remote|p.child(div().text_xs().child(format!("Observed remote user ID: {remote}"))))
+                .when_some(row.image.as_ref(),|p,image|p.child(div().text_xs().child(format!("Image receipt: {} bytes • {}",image.bytes,image.sha256))))
+                .when_some(row.files.as_ref(),|p,files|p.children(files.files.iter().map(|f|div().text_xs().child(format!("{} · {} bytes · {}",f.name,f.bytes,f.sha256)))))
+                .when(unknown&&!reviewed,|p|p.child(Button::new(SharedString::from(format!("review-outbox-{message}"))).small().label("Review Unknown locally").on_click(cx.listener(move|this,_,_,cx|{if let Ok(a)=this.data.account(id).cloned(){this.dot_outbox_review=Some((a,message));cx.notify();}}))))
+                .when(unknown&&reviewed,|p|p.child(div().text_xs().child("Keep original Unknown; hide it only from the local unreviewed list.")).child(Button::new(SharedString::from(format!("confirm-outbox-{message}"))).small().label("Confirm local review only").on_click(cx.listener(move|this,_,_,cx|this.confirm_outbox_review(id,cx)))))
+        }))))
+    }
     fn prompt_reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.prompt_edit = None;
         self.prompt_title.update(cx, |i, cx| i.set_value("", w, cx));
@@ -7070,6 +7186,10 @@ impl View {
                                     .child(Button::new("dot-create-cancel").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.dot_create_draft=None;cx.notify();}))));
                         }
                         if self.dot_pane == DotPane::Chat {
+                            if !self.group_management && self.data.require_direct_owner(id).is_ok()
+                            {
+                                panel = panel.child(self.dot_outbox_panel(id, cx));
+                            }
                             panel = panel
                                 .child(
                                     Button::new("refresh-room")

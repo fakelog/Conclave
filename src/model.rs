@@ -478,6 +478,9 @@ pub struct Message {
     pub dot_attachments: Vec<crate::dot::RemoteAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dot_file_upload: Option<DotFileJournal>,
+    /// Local review only: never changes an Unknown provider delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox_reviewed_at_ms: Option<u64>,
 }
 impl Message {
     pub fn new(role: Role, text: String, member: Option<Id>, delivery: Delivery) -> Result<Self> {
@@ -496,6 +499,7 @@ impl Message {
             image: None,
             dot_attachments: Vec::new(),
             dot_file_upload: None,
+            outbox_reviewed_at_ms: None,
         })
     }
 }
@@ -579,6 +583,11 @@ impl Snapshot {
             }
             validate_messages(&c.messages, &ids)?;
             let a = self.account(c.account)?;
+            if a.provider != Provider::Dot
+                && c.messages.iter().any(|m| m.outbox_reviewed_at_ms.is_some())
+            {
+                return Err(Error::Conflict);
+            }
             if c.messages
                 .iter()
                 .filter_map(|m| m.dot_file_upload.as_ref())
@@ -603,6 +612,11 @@ impl Snapshot {
             }
             validate_messages(&c.messages, &ids)?;
             let a = self.account(c.account)?;
+            if a.provider != Provider::Dot
+                && c.messages.iter().any(|m| m.outbox_reviewed_at_ms.is_some())
+            {
+                return Err(Error::Conflict);
+            }
             if c.messages
                 .iter()
                 .filter_map(|m| m.dot_file_upload.as_ref())
@@ -640,7 +654,11 @@ impl Snapshot {
         let mut room_ids = BTreeSet::new();
         for room in &self.rooms {
             room.validate(&ids)?;
-            if room.messages.iter().any(|m| m.dot_file_upload.is_some()) {
+            if room
+                .messages
+                .iter()
+                .any(|m| m.dot_file_upload.is_some() || m.outbox_reviewed_at_ms.is_some())
+            {
                 return Err(Error::Conflict);
             }
             for (member, delivery) in &room.member_deliveries {
@@ -801,6 +819,13 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
                 && (m.remote_id.is_none()
                     || m.role == Role::System
                     || m.dot_attachments.iter().any(|a| a.validate().is_err())))
+            || m.outbox_reviewed_at_ms.is_some_and(|at| {
+                at == 0
+                    || at < m.created_at_ms
+                    || m.role != Role::User
+                    || m.member.is_some()
+                    || m.delivery != Delivery::Unknown
+            })
             || m.dot_file_upload.as_ref().is_some_and(|j| {
                 j.validate().is_err()
                     || !ids.contains(&j.account)
@@ -836,6 +861,9 @@ impl crate::Store {
         message: Message,
     ) -> Result<()> {
         state.require_direct_owner(id)?;
+        if state.native_journal.active_account(id) {
+            return Err(Error::Conflict);
+        }
         let account = state.account(id)?;
         let journal = message.dot_file_upload.as_ref().ok_or(Error::Conflict)?;
         if message.delivery != Delivery::Sending

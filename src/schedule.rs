@@ -524,6 +524,7 @@ impl Snapshot {
         self.require_direct_owner(original.target.id)?;
         let next = original.next_at_ms.ok_or(Error::Conflict)?;
         if busy
+            || self.native_journal.active_account(original.target.id)
             || original.pending()
             || original.history.last().is_some_and(|r| r.slot_ms >= now)
             || self.account(original.target.id)? != &original.target
@@ -692,7 +693,7 @@ impl Snapshot {
         }
         let decision = if self.account(target.id).ok() != Some(&target) {
             Outcome::TargetChanged
-        } else if busy {
+        } else if busy || self.native_journal.active_account(target.id) {
             Outcome::Busy
         } else if !credential_available {
             Outcome::MissingCredential
