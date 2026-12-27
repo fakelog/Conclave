@@ -315,7 +315,7 @@ impl ApprovedFiles {
             send,
             json!({"content":{"text": latest.text,"attachments":attachments},"request_id":rid,"idempotency_token":rid}),
         )?;
-        let remote = accepted_message(&result, room, &rid)?;
+        let remote = crate::dot::accepted_message(&result, room, latest.id)?;
         Ok(SendOutcome::Accepted {
             remote_id: Some(remote),
         })
@@ -438,35 +438,6 @@ fn signed_url(raw: &str, policy: &StoragePolicy) -> Result<(Url, bool)> {
         return Err(Error::Protocol);
     }
     Ok((u, true))
-}
-fn accepted_message(v: &Value, room: &str, rid: &str) -> Result<String> {
-    if v.get("room_id").is_some_and(|s| s.as_str() != Some(room))
-        || ["request_id", "idempotency_token"]
-            .iter()
-            .any(|k| v.get(k).is_some_and(|s| s.as_str() != Some(rid)))
-        || v.get("role").is_some_and(|s| s.as_str() != Some("user"))
-        || v.get("account_user_id")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.starts_with("calpico-member-"))
-        || v.get("author")
-            .and_then(Value::as_str)
-            .is_some_and(|s| matches!(s, "bot" | "assistant" | "aeon"))
-    {
-        return Err(Error::Protocol);
-    }
-    let value = v
-        .get("id")
-        .or_else(|| v.get("message_id"))
-        .ok_or(Error::Protocol)?;
-    let id = value
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| value.as_u64().map(|n| n.to_string()))
-        .ok_or(Error::Protocol)?;
-    if !crate::dot::valid_id(&id) {
-        return Err(Error::Protocol);
-    }
-    Ok(id)
 }
 #[cfg(test)]
 #[path = "dot_upload_tests.rs"]

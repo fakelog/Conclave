@@ -563,23 +563,35 @@ fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Resu
         skipped,
     })
 }
-fn accepted_message(v: &Value, room: &str, request: Id) -> Result<String> {
-    if v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
-        return Err(Error::Conflict);
-    }
+/// A POST receipt is evidence for this exact outbound request only when
+/// the provider returns its request_id verbatim. A remote message ID, an
+/// idempotency token alone, or a successful HTTP status cannot establish
+/// that association. Shared by text, image and reviewed generic-file sends.
+pub(crate) fn accepted_message(v: &Value, room: &str, request: Id) -> Result<String> {
     let rid = request.to_string();
-    for key in ["request_id", "idempotency_token"] {
-        if v.get(key).is_some_and(|r| r.as_str() != Some(rid.as_str())) {
-            return Err(Error::Conflict);
-        }
-    }
-    if string(v, &["/role"]).is_some_and(|s| s != "user")
+    if v.get("request_id").and_then(Value::as_str) != Some(rid.as_str())
+        || v.get("idempotency_token")
+            .is_some_and(|r| r.as_str() != Some(rid.as_str()))
+        || v.get("room_id").is_some_and(|r| r.as_str() != Some(room))
+        || v.get("role").is_some_and(|r| r.as_str() != Some("user"))
         || string(v, &["/account_user_id"]).is_some_and(|s| s.starts_with("calpico-member-"))
         || string(v, &["/author"]).is_some_and(|s| matches!(s, "bot" | "assistant" | "aeon"))
     {
-        return Err(Error::Conflict);
+        // The message POST may already have succeeded. All such invalid
+        // receipts are Protocol/Unknown, never a known-unsent failure.
+        return Err(Error::Protocol);
     }
-    message_id(v).ok_or(Error::Protocol)
+    let id = message_id(v).ok_or(Error::Protocol)?;
+    if let Some(alias) = v.get("message_id") {
+        let alias = alias
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| alias.as_u64().map(|n| n.to_string()));
+        if alias.as_deref() != Some(id.as_str()) {
+            return Err(Error::Protocol);
+        }
+    }
+    Ok(id)
 }
 fn send_body(text: &str, id: Id, attachments: Vec<Value>) -> Result<Value> {
     if text.trim().is_empty() || text.len() > MAX_TEXT || attachments.len() > 1 {
@@ -1579,7 +1591,7 @@ impl<'a> DotHttp<'a> {
             reqwest::Method::POST,
             Some(body),
         )?)?;
-        let remote_id = accepted_message(&v, room, latest.id).map_err(|_| Error::Protocol)?;
+        let remote_id = accepted_message(&v, room, latest.id)?;
         Ok(crate::SendOutcome::Accepted {
             remote_id: Some(remote_id),
         })
@@ -1613,7 +1625,7 @@ impl<'a> DotHttp<'a> {
         )?)?;
         // A successful HTTP response without an exact remote ID is ambiguous,
         // not a delivered message. No retry, even if the response is malformed.
-        let remote_id = accepted_message(&v, room, request).map_err(|_| Error::Protocol)?;
+        let remote_id = accepted_message(&v, room, request)?;
         Ok(crate::SendOutcome::Accepted {
             remote_id: Some(remote_id),
         })
@@ -2974,16 +2986,28 @@ mod tests {
         )
         .unwrap();
         picture.image = Some(image.receipt().clone());
+        let bad_text =
+            Message::new(Role::User, "ambiguous text".into(), None, Delivery::Sending).unwrap();
+        let mut bad_image = Message::new(
+            Role::User,
+            "ambiguous image".into(),
+            None,
+            Delivery::Sending,
+        )
+        .unwrap();
+        bad_image.image = Some(image.receipt().clone());
+        let bad_text_id = bad_text.id;
+        let bad_image_id = bad_image.id;
         let text_id = text.id;
         let image_id = picture.id;
         let worker = thread::spawn(move || {
             let profile = json!({"id":"dot-a","display_name":"Fixture","messaging_room_id":"room-a","active_root_thread_id":"thread-a"});
-            let sent_text = json!({"id":"sent-text","room_id":"room-a","role":"user","text":"one explicit text","created_at":"2026-01-01T00:00:01Z"});
-            let sent_image = json!({"id":"sent-image","room_id":"room-a","role":"user","text":"one explicit image","created_at":"2026-01-01T00:00:03Z"});
+            let sent_text = json!({"id":"sent-text","room_id":"room-a","role":"user","request_id":text_id.to_string(),"text":"one explicit text","created_at":"2026-01-01T00:00:01Z"});
+            let sent_image = json!({"id":"sent-image","room_id":"room-a","role":"user","request_id":image_id.to_string(),"text":"one explicit image","created_at":"2026-01-01T00:00:03Z"});
             let reply = json!({"id":"reply-text","room_id":"room-a","role":"assistant","text":"fixture reply","created_at":"2026-01-01T00:00:02Z"});
             let image_reply = json!({"id":"reply-image","room_id":"room-a","role":"assistant","text":"fixture image reply","created_at":"2026-01-01T00:00:04Z"});
             let all = json!({"items":[image_reply,sent_image,reply,sent_text],"has_more":false});
-            for step in 0..9 {
+            for step in 0..12 {
                 let start = Instant::now();
                 let mut socket = loop {
                     match listener.accept() {
@@ -3080,7 +3104,7 @@ mod tests {
                         );
                         json!({"items":[reply]})
                     }
-                    5 => {
+                    5 | 10 => {
                         assert_eq!(
                             request,
                             "POST /backend-api/messaging/rooms/room-a/files HTTP/1.1"
@@ -3101,6 +3125,32 @@ mod tests {
                         );
                         all.clone()
                     }
+                    9 | 11 => {
+                        assert_eq!(
+                            request,
+                            "POST /backend-api/messaging/rooms/room-a/messages HTTP/1.1"
+                        );
+                        let b: Value = serde_json::from_slice(&bytes).unwrap();
+                        let (id, content) = if step == 9 {
+                            (
+                                bad_text_id,
+                                json!({"text":"ambiguous text","attachments":[]}),
+                            )
+                        } else {
+                            (
+                                bad_image_id,
+                                json!({"text":"ambiguous image","attachments":[{"type":"file","file_id":"file-1"}]}),
+                            )
+                        };
+                        assert_eq!(b["request_id"], id.to_string());
+                        assert_eq!(b["idempotency_token"], id.to_string());
+                        assert_eq!(b["content"], content);
+                        let mut ack = json!({"id":"ambiguous-receipt","room_id":"room-a","role":"user","idempotency_token":id.to_string()});
+                        if step == 11 {
+                            ack["request_id"] = json!("unrelated-request");
+                        }
+                        ack
+                    }
                     _ => unreachable!(),
                 };
                 let out = res.to_string();
@@ -3112,7 +3162,11 @@ mod tests {
                 )
                 .unwrap();
             }
-            assert!(listener.accept().is_err());
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline {
+                assert!(listener.accept().is_err(), "ambiguous POST must not retry");
+                thread::sleep(Duration::from_millis(10));
+            }
         });
         let mut s = Snapshot::default();
         let mut a =
@@ -3206,6 +3260,15 @@ mod tests {
                 .unwrap()
                 .contains("fixture-token")
         );
+        assert!(matches!(
+            http.send_text(&bad_text, bad_text_id, &AtomicBool::new(false)),
+            Err(Error::Protocol)
+        ));
+        let approved = image.approve(&image.receipt().sha256).unwrap();
+        assert!(matches!(
+            http.send_image(&bad_image, approved, &AtomicBool::new(false)),
+            Err(Error::Protocol)
+        ));
         worker.join().unwrap();
     }
     #[test]
@@ -3704,21 +3767,39 @@ mod tests {
         assert_eq!(body["content"]["text"], "hello");
         assert_eq!(
             accepted_message(
-                &json!({"id":"sent","room_id":"room","role":"user"}),
+                &json!({"id":"sent","room_id":"room","role":"user","request_id":id.to_string()}),
                 "room",
                 id
             )
             .unwrap(),
             "sent"
         );
+        let rid = id.to_string();
+        assert_eq!(
+            accepted_message(&json!({"message_id":7,"request_id":rid}), "room", id).unwrap(),
+            "7"
+        );
         for v in [
             json!({}),
-            json!({"id":"x","room_id":"other"}),
-            json!({"id":"x","role":"assistant"}),
-            json!({"id":"x","request_id":"wrong"}),
-            json!({"id":"x","account_user_id":"calpico-member-other"}),
+            json!({"id":"x","room_id":"room","role":"user"}),
+            json!({"id":"x","idempotency_token":rid}),
+            json!({"id":"x","request_id":null}),
+            json!({"id":"x","request_id":7}),
+            json!({"id":"x","request_id":"wrong","idempotency_token":rid}),
+            json!({"id":"x","request_id":rid,"idempotency_token":"wrong"}),
+            json!({"id":"x","request_id":rid,"idempotency_token":null}),
+            json!({"id":"x","request_id":rid,"room_id":"other"}),
+            json!({"id":"x","request_id":rid,"role":"assistant"}),
+            json!({"id":"x","request_id":rid,"role":null}),
+            json!({"id":"x","request_id":rid,"account_user_id":"calpico-member-other"}),
+            json!({"id":"x","request_id":rid,"author":"bot"}),
+            json!({"id":"x","message_id":"different","request_id":rid}),
+            json!({"request_id":rid}),
         ] {
-            assert!(accepted_message(&v, "room", id).is_err());
+            assert!(matches!(
+                accepted_message(&v, "room", id),
+                Err(Error::Protocol)
+            ));
         }
     }
     #[test]

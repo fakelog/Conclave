@@ -222,7 +222,7 @@ fn run() -> conclave::Result<()> {
             let destination =
                 conclave::export::PinnedOutput::prepare(std::path::Path::new(output))?;
             let secret = data
-                .active_account_for(&a, RouteUse::Direct)?
+                .active_account_for(a, RouteUse::Direct)?
                 .cli_credential();
             let downloaded = data.adapter_for_active(a, RouteUse::Direct)?.dot_download(
                 a,
@@ -241,7 +241,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let rows = data
                 .adapter_for_active(a, RouteUse::Management)?
@@ -261,7 +261,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let cancel = AtomicBool::new(false);
@@ -308,7 +308,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let secret = secret.as_ref().map(|s| s.as_str());
             let adapter = data.adapter_for_active(a, RouteUse::Management)?;
@@ -339,7 +339,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let cancel = AtomicBool::new(false);
@@ -407,7 +407,7 @@ fn run() -> conclave::Result<()> {
             let destination =
                 conclave::export::PinnedOutput::prepare(std::path::Path::new(output))?;
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let secret = secret.as_ref().map(|s| s.as_str());
             let adapter = data.adapter_for_active(a, RouteUse::Management)?;
@@ -445,7 +445,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let observed = data
                 .adapter_for_active(a, RouteUse::Management)?
@@ -470,7 +470,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let status = data
                 .adapter_for_active(a, RouteUse::Management)?
@@ -494,7 +494,7 @@ fn run() -> conclave::Result<()> {
                 _ => return Err(conclave::Error::Invalid("runtime change")),
             };
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let secret = secret.as_ref().map(|s| s.as_str());
             let adapter = data.adapter_for_active(a, RouteUse::Management)?;
@@ -514,7 +514,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let roster = data
                 .adapter_for_active(a, RouteUse::Management)?
@@ -534,7 +534,7 @@ fn run() -> conclave::Result<()> {
             };
             let draft = conclave::dot::PageDraft::new(a, title, layout)?;
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let receipt = data
                 .adapter_for_active(a, RouteUse::Management)?
@@ -553,7 +553,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let rows = data
                 .adapter_for_active(a, RouteUse::Management)?
@@ -567,7 +567,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let goal = data.adapter_for_active(a, RouteUse::Management)?.dot_goal(
                 a,
@@ -586,7 +586,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let secret = secret.as_ref().map(|s| s.as_str());
             let adapter = data.adapter_for_active(a, RouteUse::Management)?;
@@ -954,7 +954,7 @@ fn run() -> conclave::Result<()> {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(aid, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let value = if *command == "gemweb-list" {
@@ -996,7 +996,7 @@ fn run() -> conclave::Result<()> {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(aid, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let value = if *command == "agy-list" {
@@ -1085,7 +1085,7 @@ fn run() -> conclave::Result<()> {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(aid, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             if *command == "cue-stop" {
@@ -1135,7 +1135,7 @@ fn run() -> conclave::Result<()> {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(aid, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let value = if *command == "ds-targets" {
@@ -1183,7 +1183,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.active_account(id, RouteUse::Management)?.account();
             let secret = data
-                .active_account_for(&a, RouteUse::Management)?
+                .active_account_for(a, RouteUse::Management)?
                 .cli_credential();
             let models = data
                 .adapter_for_active(a, RouteUse::Management)?

@@ -79,7 +79,10 @@ fn response(s: &mut TcpStream, status: &str, val: Option<Value>) {
     let bytes = val.map(|v| v.to_string()).unwrap_or_default();
     write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",bytes.len(),bytes).unwrap();
 }
-fn fixture(fail_finalize: bool) -> (Url, thread::JoinHandle<Vec<Request>>) {
+fn fixture(
+    fail_finalize: bool,
+    bad_ack: Option<&'static str>,
+) -> (Url, thread::JoinHandle<Vec<Request>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let root = Url::parse(&format!("{origin}/backend-api")).unwrap();
@@ -108,15 +111,27 @@ fn fixture(fail_finalize: bool) -> (Url, thread::JoinHandle<Vec<Request>>) {
                 }
             } else {
                 let j: Value = serde_json::from_slice(&req.body).unwrap();
-                response(
-                    &mut s,
-                    "200 OK",
-                    Some(
-                        json!({"id":"message-1","role":"user","room_id":"room-fixture","request_id":j["request_id"]}),
-                    ),
-                );
+                let mut ack = json!({"id":"message-1","role":"user","room_id":"room-fixture","request_id":j["request_id"]});
+                if let Some(bad) = bad_ack {
+                    ack["idempotency_token"] = j["request_id"].clone();
+                    if bad == "missing" {
+                        ack.as_object_mut().unwrap().remove("request_id");
+                    } else {
+                        ack["request_id"] = json!(bad);
+                    }
+                }
+                response(&mut s, "200 OK", Some(ack));
             }
             requests.push(req);
+        }
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                listener.accept().is_err(),
+                "unexpected upload or message retry"
+            );
+            thread::sleep(Duration::from_millis(10));
         }
         requests
     });
@@ -137,7 +152,7 @@ fn exact_multi_file_protocol_over_localhost() {
     let mut m = message();
     m.dot_file_upload = Some(crate::DotFileJournal::new(&a, &m.text, &receipts).unwrap());
     let approved = p.approve(&a, &m, &receipts, true).unwrap();
-    let (root, join) = fixture(false);
+    let (root, join) = fixture(false, None);
     let result = approved
         .send_inner(
             &a,
@@ -228,6 +243,46 @@ fn exact_multi_file_protocol_over_localhost() {
     assert!(!body.to_string().contains("private-original"));
 }
 #[test]
+fn file_ack_without_exact_request_echo_is_unknown_and_never_retried() {
+    for bad in ["missing", "wrong-request"] {
+        let a = account();
+        let dir = tempfile::tempdir().unwrap();
+        let p = draft(&a, &dir);
+        let receipts = p.receipts().to_vec();
+        let mut m = message();
+        m.dot_file_upload = Some(crate::DotFileJournal::new(&a, &m.text, &receipts).unwrap());
+        let mut state = crate::Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let store = crate::Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store
+            .claim_dot_file_message(&mut state, a.id, m.clone())
+            .unwrap();
+        let (root, join) = fixture(false, Some(bad));
+        let result = p.approve(&a, &m, &receipts, true).unwrap().send_inner(
+            &a,
+            &m,
+            Some("synthetic-fixture"),
+            &AtomicBool::new(false),
+            root.clone(),
+            StoragePolicy::Fixture(root),
+        );
+        assert!(matches!(result, Err(Error::Protocol)));
+        assert!(matches!(
+            store.finish_dot_file_message(&mut state, a.id, &m, result),
+            Err(Error::Protocol)
+        ));
+        let row = state.messages(a.id).last().unwrap();
+        assert_eq!(row.delivery, Delivery::Unknown);
+        assert!(row.remote_id.is_none());
+        let requests = join.join().unwrap();
+        assert_eq!(requests.len(), 7);
+        let request: Value = serde_json::from_slice(&requests[6].body).unwrap();
+        assert_eq!(request["request_id"], m.id.to_string());
+    }
+}
+#[test]
 fn finalization_failure_does_not_send_partial_batch() {
     let a = account();
     let dir = tempfile::tempdir().unwrap();
@@ -235,7 +290,7 @@ fn finalization_failure_does_not_send_partial_batch() {
     let r = p.receipts().to_vec();
     let mut m = message();
     m.dot_file_upload = Some(crate::DotFileJournal::new(&a, &m.text, &r).unwrap());
-    let (root, join) = fixture(true);
+    let (root, join) = fixture(true, None);
     assert!(matches!(
         p.approve(&a, &m, &r, true).unwrap().send_inner(
             &a,

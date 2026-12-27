@@ -470,7 +470,8 @@ fn reviewed_unsent_queue_exact_http_once_and_ambiguous_ack() {
             assert_eq!(body["request_id"], id.to_string());
             let mut ack = accept_body(&req, "queue", text, remote);
             if id == second {
-                ack["room_id"] = json!("wrong-room");
+                // Idempotency token still matches; missing request echo is ambiguous.
+                ack.as_object_mut().unwrap().remove("request_id");
             }
             write_response(&mut stream, ack);
         }
