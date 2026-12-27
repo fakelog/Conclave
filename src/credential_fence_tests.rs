@@ -546,3 +546,125 @@ fn explicit_clear_review_rejects_replacement_and_rejoined_owner() {
     assert!(s.rooms[0].members.contains(&a.id));
     assert!(current.contains(b.id));
 }
+
+#[test]
+fn reviewed_install_never_clears_empty_and_only_publishes_explicit_target() {
+    let (mut s, a, b, mut current) = dot_clear_fixture();
+    let b_generation = current.generation(b.id);
+    let a_generation = current.generation(a.id);
+    for raw in [b"".as_slice(), b" ", b"rt_fake", b"bad token", b"bad\n"] {
+        assert!(InstallSessionReview::prepare(&s, &current, a.id, raw, false).is_err());
+        assert_eq!(current.generation(a.id), a_generation);
+    }
+    assert!(
+        InstallSessionReview::prepare(&s, &current, a.id, br#"{"accessToken":""}"#, true).is_err()
+    );
+    let review =
+        InstallSessionReview::prepare(&s, &current, a.id, b"synthetic-new", false).unwrap();
+    assert!(review.replacing());
+    assert!(review.candidate(&s, &current, false).is_err());
+    assert_eq!(current.generation(a.id), a_generation);
+    let review =
+        InstallSessionReview::prepare(&s, &current, a.id, b"synthetic-new", false).unwrap();
+    for account in [&a, &b] {
+        s.add_schedule(
+            Schedule::new(
+                account.clone(),
+                "future",
+                "fixture",
+                crate::now_ms(),
+                60,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let next = review.candidate(&s, &current, true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &s);
+    let report = store
+        .replace_credentials_fenced(
+            &mut s,
+            &mut current,
+            next,
+            std::slice::from_ref(&a),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(report.changed_accounts, BTreeSet::from([a.id]));
+    assert_eq!(report.paused_schedules, 1);
+    assert_ne!(current.generation(a.id), a_generation);
+    assert_eq!(current.generation(b.id), b_generation);
+    assert_eq!(current.get(a.id).unwrap().as_str(), "synthetic-new");
+    assert_eq!(current.get(b.id).unwrap().as_str(), "synthetic-beta");
+}
+
+#[test]
+fn reviewed_install_rejects_stale_generation_route_and_membership() {
+    let (mut s, a, b, mut current) = dot_clear_fixture();
+    let review =
+        InstallSessionReview::prepare(&s, &current, a.id, b"synthetic-new", false).unwrap();
+    current.set(a.id, "other".into()).unwrap();
+    current.set(a.id, "synthetic-alpha".into()).unwrap();
+    assert!(review.candidate(&s, &current, true).is_err());
+    let review =
+        InstallSessionReview::prepare(&s, &current, a.id, b"synthetic-new", false).unwrap();
+    s.account_mut(a.id)
+        .unwrap()
+        .set_proxy("http://127.0.0.1:3128/")
+        .unwrap();
+    assert!(review.candidate(&s, &current, true).is_err());
+    s.account_mut(a.id).unwrap().set_proxy("").unwrap();
+    assert!(
+        InstallSessionReview::prepare(
+            &s,
+            &current,
+            a.id,
+            br#"{"accessToken":"new-fixture","chatgptAccountId":"different"}"#,
+            true
+        )
+        .is_err()
+    );
+    let review = InstallSessionReview::prepare(
+        &s,
+        &current,
+        a.id,
+        br#"{"accessToken":"new-fixture"}"#,
+        true,
+    )
+    .unwrap();
+    let group = s
+        .create_owned_room("team", vec![a.id, b.id], crate::RoomMode::Manual)
+        .unwrap();
+    assert!(review.candidate(&s, &current, true).is_err());
+    let review =
+        InstallSessionReview::prepare(&s, &current, a.id, b"synthetic-new", false).unwrap();
+    s.remove_owned_member(group, a.id).unwrap();
+    s.add_owned_member(group, a.id).unwrap();
+    assert!(review.candidate(&s, &current, true).is_err());
+}
+
+#[test]
+fn reviewed_initial_install_and_identical_import_have_correct_generation() {
+    let (s, a, _, mut current) = dot_clear_fixture();
+    current.remove(a.id);
+    let review = InstallSessionReview::prepare(
+        &s,
+        &current,
+        a.id,
+        br#"{"accessToken":"new-fixture"}"#,
+        true,
+    )
+    .unwrap();
+    assert!(!review.replacing());
+    let next = review.candidate(&s, &current, true).unwrap();
+    let generation = next.generation(a.id).unwrap();
+    assert!(current.generation(a.id).is_none());
+    let identical =
+        InstallSessionReview::prepare(&s, &next, a.id, br#"{"accessToken":"new-fixture"}"#, true)
+            .unwrap()
+            .candidate(&s, &next, true)
+            .unwrap();
+    assert_eq!(identical.generation(a.id), Some(generation));
+}

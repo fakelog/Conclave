@@ -26,6 +26,7 @@ impl View {
             && self.saved_document.is_none()
             && self.workbench_tool.is_none()
             && self.rename_dialog.is_none()
+            && self.install_account_dialog.is_none()
             && !self.dot_watch.as_ref().is_some_and(|w| w.account() == id)
             && !self.group_watch.as_ref().is_some_and(|(room, _, _, _)| {
                 self.data.room_owner(id).ok() == Some(RoomOwner::Group(*room))
@@ -168,7 +169,7 @@ impl View {
             .and_then(|candidate| self.install_credential_map(candidate, &[account]));
         match result {
             Ok(report) => {
-                self.invalidate_cleared_dot(id, w, cx);
+                self.invalidate_changed_dot(id, w, cx);
                 self.status = format!(
                     "Session credential cleared; {} schedules paused for review. Other accounts and encrypted vault unchanged.",
                     report.paused_schedules
@@ -180,7 +181,12 @@ impl View {
         cx.notify();
     }
 
-    fn invalidate_cleared_dot(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn invalidate_changed_dot(
+        &mut self,
+        id: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dots.remove(&id);
         self.group_history_gaps.remove(&id);
         // Single-slot caches may belong to an unrelated account. Remove by
@@ -204,6 +210,14 @@ impl View {
         invalidate!(dot_create_draft, |d| d.account_id() == id);
         invalidate!(dot_delete_draft, |d| d.account_id() == id);
         invalidate!(dot_runtime_change, |d| d.account_id() == id);
+        if self
+            .other_profile_runtime_draft
+            .as_ref()
+            .is_some_and(|d| d.account_id() == id)
+        {
+            self.other_profile_runtime_draft = None;
+            self.other_profile_runtime_generation = None;
+        }
         invalidate!(dot_image, |d| d.target.id == id);
         invalidate!(dot_files, |d| d.prepared.target().id == id);
         invalidate!(dot_saved_preview, |d| d.target.id == id);

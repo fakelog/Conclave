@@ -1,5 +1,8 @@
 extern crate gpui_kit as gpui;
 
+#[path = "conclave/account_install.rs"]
+mod account_install;
+
 #[path = "conclave/account_clear.rs"]
 mod account_clear;
 
@@ -1011,6 +1014,7 @@ struct View {
     app_settings_query: Entity<InputState>,
     rename_dialog: Option<account_rename::RenameDialog>,
     clear_account_dialog: Option<account_clear::ClearAccountDialog>,
+    install_account_dialog: Option<account_install::InstallAccountDialog>,
 }
 fn appearance_dark(preference: AppearancePreference, actual: WindowAppearance) -> bool {
     preference.is_dark(ThemeMode::from(actual).is_dark())
@@ -1207,6 +1211,7 @@ impl View {
                 .placeholder("Session credential")
                 .masked(true)
         });
+        cx.observe(&secret, |_, _, cx| cx.notify()).detach();
         let add_secret = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("New account session credential")
@@ -1488,6 +1493,7 @@ impl View {
             app_settings_query,
             rename_dialog: None,
             clear_account_dialog: None,
+            install_account_dialog: None,
         }
     }
     /// Match application surfaces and the GPUI component theme to the same
@@ -1559,6 +1565,7 @@ impl View {
             || self.saved_document.is_some()
             || self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
+            || self.install_account_dialog.is_some()
             || self.vault_busy
         {
             return;
@@ -1884,7 +1891,21 @@ impl View {
         cx.notify();
     }
     fn unlock(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.proxy_locked(id) || self.vault_busy {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        if self
+            .data
+            .account(id)
+            .is_ok_and(|a| a.provider == Provider::Dot)
+        {
+            self.open_account_install(id, false, w, cx);
+            return;
+        }
+        // Empty input is not a credential removal command.
+        if self.secret.read(cx).value().trim().is_empty() {
+            self.status = "Enter a nonempty session credential. Nothing changed.".into();
+            cx.notify();
             return;
         }
         if self
@@ -1933,49 +1954,7 @@ impl View {
         cx.notify();
     }
     fn import_dot_credentials(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(a) = self.data.account(id).cloned() else {
-            return;
-        };
-        let raw = zeroize::Zeroizing::new(self.secret.read(cx).value().to_string());
-        self.secret.update(cx, |i, cx| i.set_value("", w, cx));
-        let result = (|| -> conclave::Result<_> {
-            let mut candidate = self.credentials.clone();
-            let draft = conclave::dot_credentials::CredentialImport::prepare(&a, raw.as_bytes())?;
-            draft.install(&a, &mut candidate, true)?;
-            self.install_credential_map(candidate, &[a])
-        })();
-        if result.is_ok() {
-            self.dot_watch = None;
-            if let Some((_, flag)) = &self.dot_live {
-                flag.store(true, Ordering::Release);
-            }
-            self.dot_image = None;
-            self.dot_files = None;
-            self.dot_saved_preview = None;
-            self.dots.remove(&id);
-            self.dot_threads_observed = None;
-            self.dot_goal_observed = None;
-            self.dot_usage_limits = None;
-            self.dot_usage_models = None;
-            self.dot_goal_change = None;
-            self.dot_library_observed = None;
-            self.dot_page_draft = None;
-            self.dot_runtime_status = None;
-            self.dot_runtime_change = None;
-            self.dot_create_draft = None;
-            self.dot_delete_draft = None;
-        }
-        self.status = match result {
-            Ok(report) => format!(
-                "Reviewed credential JSON imported into session only; {} schedules paused for review",
-                report.paused_schedules
-            ),
-            Err(e) => e.to_string(),
-        };
-        cx.notify();
+        self.open_account_install(id, true, w, cx);
     }
     fn vault_action(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.vault_busy
@@ -7569,6 +7548,7 @@ impl View {
                 cx.notify();
                 return;
             }
+            self.close_install_review(w, cx);
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.
             self.prompt_fill = None;
@@ -7720,6 +7700,7 @@ impl View {
         if self.command_palette.is_some()
             || self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
+            || self.install_account_dialog.is_some()
             || self.adding
             || self.room_creating
             || self.workbench_tool.is_some()
@@ -8671,6 +8652,7 @@ impl View {
             && self.saved_document.is_none()
             && self.rename_dialog.is_none()
             && self.clear_account_dialog.is_none()
+            && self.install_account_dialog.is_none()
             && self.saved_document.is_none()
     }
     fn dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -11159,7 +11141,10 @@ impl View {
     // These local-only surfaces keep their existing reviewed operation handlers.
     fn open_workbench_tool(&mut self, page: WorkbenchPage, w: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
-        if self.rename_dialog.is_some() || self.clear_account_dialog.is_some() {
+        if self.rename_dialog.is_some()
+            || self.clear_account_dialog.is_some()
+            || self.install_account_dialog.is_some()
+        {
             return;
         }
         if self.saved_document.is_some() {
@@ -12407,7 +12392,17 @@ impl View {
                             .child(Input::new(&self.secret))
                             .child(
                                 Button::new("unlock")
-                                    .label("Set session credential")
+                                    .label(if a.provider == Provider::Dot {
+                                        "Review access token"
+                                    } else {
+                                        "Set session credential"
+                                    })
+                                    .disabled(
+                                        self.secret.read(cx).value().trim().is_empty()
+                                            || self.proxy_locked(id)
+                                            || (a.provider == Provider::Dot
+                                                && !self.install_account_route_idle(id, cx)),
+                                    )
                                     .on_click(
                                         cx.listener(move |this, _, w, cx| this.unlock(id, w, cx)),
                                     ),
@@ -12652,8 +12647,8 @@ impl View {
                                 }
                             }
                             panel = panel
-                                .child(div().text_xs().child("Optional: paste reviewed access-token JSON into masked credential field above. No browser extraction."))
-                                .child(Button::new("dot-json-import").label("Import reviewed JSON (session only)").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.import_dot_credentials(id,w,cx))))
+                                .child(div().text_xs().child("Optional: paste a single access-token JSON record into the masked credential field above. Review the destination before installing; no browser extraction."))
+                                .child(Button::new("dot-json-import").label("Review JSON import").disabled(self.secret.read(cx).value().trim().is_empty() || !self.install_account_route_idle(id,cx)).on_click(cx.listener(move|this,_,w,cx|this.import_dot_credentials(id,w,cx))))
 
                                 .child(div().text_xs().child(format!(
                                     "ChatGPT workspace: {}",
@@ -13847,6 +13842,9 @@ mod desktop_chat_layout_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_account_clear_smoke.rs"]
 mod desktop_account_clear_smoke;
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_account_install_smoke.rs"]
+mod desktop_account_install_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_settings_accounts_layout_smoke.rs"]
 mod desktop_settings_accounts_layout_smoke;

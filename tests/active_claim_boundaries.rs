@@ -1,7 +1,7 @@
 //! Active-route admission and stale callback fixtures. These tests use only
 //! durable local claims and synthetic outcomes; no adapter/provider call.
 use conclave::{
-    Account, Credentials, Delivery, DotFileJournal, Error, Message, Provider, Role, Room, RoomMode,
+    Account, Credentials, Delivery, DotFileJournal, Error, Message, Provider, Room, RoomMode,
     SendOutcome, Snapshot, Store,
     dot_native::NativeTurnEvent,
     dot_native_commit::NativeClaimSpec,

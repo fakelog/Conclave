@@ -93,6 +93,103 @@ impl ClearSessionReview {
     }
 }
 
+/// User-reviewed, immutable access token input. Its target and ownership
+/// are exact, and existing credential generation is pinned. The secret resides
+/// only in the non-cloneable CredentialImport's zeroizing allocation.
+pub struct InstallSessionReview {
+    import: crate::dot_credentials::CredentialImport,
+    generation: Option<Id>,
+    owner: crate::room_ownership::RoomOwner,
+    membership: Option<crate::MemberEpoch>,
+}
+impl InstallSessionReview {
+    fn ownership(
+        state: &Snapshot,
+        id: Id,
+    ) -> Result<(crate::room_ownership::RoomOwner, Option<crate::MemberEpoch>)> {
+        use crate::room_ownership::RoomOwner;
+        let owner = state
+            .active_account(id, crate::active_route::RouteUse::Management)?
+            .owner();
+        let membership = match owner {
+            RoomOwner::Direct => None,
+            RoomOwner::Group(room) => Some(
+                state
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == room)
+                    .ok_or(Error::Conflict)?
+                    .member_epoch(id)?,
+            ),
+        };
+        Ok((owner, membership))
+    }
+
+    /// Explicit raw bearer or strict single JSON import, never account discovery,
+    /// token renewal, refresh-token input or implicit account creation.
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &Credentials,
+        id: Id,
+        raw: &[u8],
+        json: bool,
+    ) -> Result<Self> {
+        let active = state.active_account(id, crate::active_route::RouteUse::Management)?;
+        let a = active.account();
+        let generation = credentials.generation(id);
+        if credentials.contains(id) && generation.is_none() {
+            return Err(Error::Conflict);
+        }
+        let (owner, membership) = Self::ownership(state, id)?;
+        let import = if json {
+            crate::dot_credentials::CredentialImport::prepare(a, raw)?
+        } else {
+            crate::dot_credentials::CredentialImport::prepare_access_token(a, raw)?
+        };
+        Ok(Self {
+            import,
+            generation,
+            owner,
+            membership,
+        })
+    }
+
+    pub fn account(&self) -> &Account {
+        self.import.target()
+    }
+    pub fn replacing(&self) -> bool {
+        self.generation.is_some()
+    }
+    pub fn owner(&self) -> crate::room_ownership::RoomOwner {
+        self.owner
+    }
+    pub fn matches(&self, state: &Snapshot, credentials: &Credentials) -> bool {
+        let id = self.account().id;
+        state
+            .active_account_for(self.account(), crate::active_route::RouteUse::Management)
+            .is_ok()
+            && credentials.contains(id) == self.generation.is_some()
+            && credentials.generation(id) == self.generation
+            && Self::ownership(state, id).is_ok_and(|p| p == (self.owner, self.membership))
+    }
+
+    /// One-use candidate for the durable fence, only after explicit confirm.
+    pub fn candidate(
+        self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        approved: bool,
+    ) -> Result<Credentials> {
+        if !approved || !self.matches(state, credentials) {
+            return Err(Error::Conflict);
+        }
+        let mut next = credentials.clone();
+        let current = state.account(self.account().id)?;
+        self.import.install(current, &mut next, true)?;
+        Ok(next)
+    }
+}
+
 impl Store {
     /// Commit schedule pauses before publishing a prepared full credential map.
     ///

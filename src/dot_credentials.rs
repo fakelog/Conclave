@@ -107,6 +107,21 @@ impl CredentialImport {
         })
     }
 
+    /// A single manually supplied raw access token, pinned to the explicit
+    /// account. This verifies only the bearer syntax, never the provider.
+    pub fn prepare_access_token(account: &Account, raw: &[u8]) -> Result<Self> {
+        validate_account(account)?;
+        if raw.len() > MAX_DOT_ACCESS_TOKEN {
+            return Err(Error::Limit);
+        }
+        let token = std::str::from_utf8(raw).map_err(|_| Error::Invalid("Dot access token"))?;
+        validate_access_token(token)?;
+        Ok(Self {
+            account: account.clone(),
+            access_token: Zeroizing::new(token.to_owned()),
+        })
+    }
+
     /// A bounded manually supplied input (e.g. explicit stdin). The caller
     /// must present/import the selected target account for explicit approval.
     /// Allocated JSON/token buffers owned by this module are zeroizing; parser
@@ -163,9 +178,8 @@ impl CredentialImport {
         credentials: &mut Credentials,
         explicit_import_approval: bool,
     ) -> Result<()> {
-        let secret = self.into_session_secret(current, explicit_import_approval)?;
-        credentials.0.insert(current.id, secret);
-        Ok(())
+        let mut secret = self.into_session_secret(current, explicit_import_approval)?;
+        credentials.set(current.id, std::mem::take(&mut *secret))
     }
 
     /// Optional CLI path: use the approved secret for one explicitly requested

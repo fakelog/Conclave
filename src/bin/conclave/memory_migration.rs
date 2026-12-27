@@ -150,6 +150,7 @@ impl View {
             || self.add_dialog.is_some()
             || self.command_palette.is_some()
             || self.rename_dialog.is_some()
+            || self.install_account_dialog.is_some()
             || self.saved_document.is_some()
         {
             return;
