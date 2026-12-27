@@ -3,7 +3,8 @@
 //! turn-completion detector, automatic watcher, or account authentication flow.
 use crate::{
     Account, Adapter, Error, Id, Message, Provider, Result, Role,
-    dot::{normalize_message, valid_id},
+    dot::{valid_id, verified_live_message},
+    dot_room_proof::DotRoomProof,
     dot_tombstone::RemoteTombstone,
     provider::{path, validate_endpoint},
     websocket::{Endpoint, Incoming, Socket},
@@ -59,8 +60,11 @@ fn discovery(v: &Value) -> Result<Endpoint> {
             .ok_or(Error::Protocol)?,
     )
 }
-fn event(a: &Account, v: &Value) -> Result<Option<CelsiusObservation>> {
+fn event(a: &Account, proof: &DotRoomProof, v: &Value) -> Result<Option<CelsiusObservation>> {
     let (profile, room) = scope(a)?;
+    if proof.account_id() != a.id || proof.profile() != profile || proof.room() != room {
+        return Err(Error::Conflict);
+    }
     if !v.is_object() {
         return Err(Error::Protocol);
     }
@@ -78,9 +82,14 @@ fn event(a: &Account, v: &Value) -> Result<Option<CelsiusObservation>> {
     // Unlike BotArk, never assume an unscoped event belongs to the selected
     // room: the general messaging topic includes potentially other rooms.
     let mut scoped = false;
-    for candidate in [ev.get("room_id"), data.get("room_id")]
-        .into_iter()
-        .flatten()
+    for candidate in [
+        v.get("room_id"),
+        ev.get("room_id"),
+        data.get("room_id"),
+        data.pointer("/room/id"),
+    ]
+    .into_iter()
+    .flatten()
     {
         if candidate.as_str() != Some(room) {
             return Ok(None);
@@ -93,9 +102,10 @@ fn event(a: &Account, v: &Value) -> Result<Option<CelsiusObservation>> {
         .ok_or(Error::Protocol)?;
     let observation = match kind {
         "calpico-message-add" | "calpico-message-update" => {
-            let Some(raw) = data.get("message") else {
-                return Ok(None);
-            };
+            let raw = data
+                .get("message")
+                .filter(|v| v.is_object())
+                .ok_or(Error::Protocol)?;
             if let Some(raw_room) = raw.get("room_id") {
                 if raw_room.as_str() != Some(room) {
                     return Ok(None);
@@ -110,9 +120,7 @@ fn event(a: &Account, v: &Value) -> Result<Option<CelsiusObservation>> {
                     tombstone: Box::new(tombstone),
                 }
             } else {
-                let Some(message) = normalize_message(raw, room) else {
-                    return Ok(None);
-                };
+                let message = verified_live_message(proof, raw)?;
                 if message.role != Role::Assistant {
                     return Ok(None);
                 }
@@ -167,9 +175,56 @@ fn event(a: &Account, v: &Value) -> Result<Option<CelsiusObservation>> {
     }))
 }
 
+/// Account messaging ACK shape from Beeper signals.go L179-219 (protocol
+/// observation, not copied code). BotArk also requests a room topic as id 3,
+/// but its ACK is not independently demonstrated: never require it for
+/// verified global-topic messages, and consume room-topic frames only if the
+/// matching reply is actually observed. Unknown topics cannot enter parser.
+const GLOBAL_TOPIC: &str = "calpico-chatgpt-messaging";
+#[derive(Default)]
+struct SubscribeGate {
+    global: bool,
+    room: bool,
+}
+impl SubscribeGate {
+    fn accepts(&mut self, frame: &Value, room_topic: &str) -> Result<bool> {
+        if !frame.is_object() {
+            return Err(Error::Protocol);
+        }
+        let id = frame.get("id").and_then(Value::as_u64);
+        let is_ack = |topic: &str| {
+            frame.pointer("/reply/type").and_then(Value::as_str) == Some("subscribe")
+                && frame.pointer("/reply/topic_id").and_then(Value::as_str) == Some(topic)
+        };
+        match id {
+            Some(2) => {
+                if !is_ack(GLOBAL_TOPIC) {
+                    return Err(Error::Protocol);
+                }
+                self.global = true;
+                return Ok(false);
+            }
+            Some(3) => {
+                self.room = is_ack(room_topic);
+                return Ok(false);
+            }
+            _ => {}
+        }
+        if frame.get("type").and_then(Value::as_str) != Some("message") {
+            return Ok(false);
+        }
+        Ok(match frame.get("topic_id").and_then(Value::as_str) {
+            Some(GLOBAL_TOPIC) => self.global,
+            Some(topic) if topic == room_topic => self.global && self.room,
+            _ => false,
+        })
+    }
+}
+
 fn observe_session(
     mut socket: Socket,
     a: &Account,
+    proof: &DotRoomProof,
     cancel: &AtomicBool,
     mut observe: impl FnMut(CelsiusObservation) -> Result<()>,
 ) -> Result<usize> {
@@ -177,7 +232,13 @@ fn observe_session(
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
+        let (profile, room) = scope(a)?;
+        if proof.account_id() != a.id || proof.profile() != profile || proof.room() != room {
+            return Err(Error::Conflict);
+        }
         socket.send_text(subscription(a)?.to_string())?;
+        let room_topic = format!("calpico-room-live:{}", proof.room());
+        let mut gate = SubscribeGate::default();
         let start = Instant::now();
         let mut last_ping = start;
         let mut total = 0usize;
@@ -187,7 +248,11 @@ fn observe_session(
                 return Err(Error::Cancelled);
             }
             if start.elapsed() >= SESSION {
-                return Ok(count);
+                return if gate.global {
+                    Ok(count)
+                } else {
+                    Err(Error::Protocol)
+                };
             }
             if last_ping.elapsed() >= PING_INTERVAL {
                 socket.ping()?;
@@ -195,7 +260,13 @@ fn observe_session(
             }
             match socket.read()? {
                 Incoming::Idle => continue,
-                Incoming::Closed => return Ok(count),
+                Incoming::Closed => {
+                    return if gate.global {
+                        Ok(count)
+                    } else {
+                        Err(Error::Protocol)
+                    };
+                }
                 Incoming::Binary(_) => return Err(Error::Protocol),
                 Incoming::Text(text) => {
                     total = total.checked_add(text.len()).ok_or(Error::Limit)?;
@@ -203,9 +274,26 @@ fn observe_session(
                         return Err(Error::Limit);
                     }
                     let v: Value = serde_json::from_str(&text).map_err(|_| Error::Protocol)?;
-                    if let Some(observation) = event(a, &v)? {
-                        observe(observation)?;
-                        count += 1;
+                    let frames = match &v {
+                        Value::Array(frames) if frames.len() <= 64 => frames.as_slice(),
+                        Value::Array(_) => return Err(Error::Limit),
+                        Value::Object(_) => std::slice::from_ref(&v),
+                        _ => return Err(Error::Protocol),
+                    };
+                    for frame in frames {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(Error::Cancelled);
+                        }
+                        if !gate.accepts(frame, &room_topic)? {
+                            continue;
+                        }
+                        if let Some(observation) = event(a, proof, frame)? {
+                            if count >= MAX_FRAMES {
+                                return Err(Error::Limit);
+                            }
+                            observe(observation)?;
+                            count += 1;
+                        }
                     }
                 }
             }
@@ -229,12 +317,12 @@ impl Adapter {
         cancel: &AtomicBool,
         observe: impl FnMut(CelsiusObservation) -> Result<()>,
     ) -> Result<usize> {
-        let (profile, room) = scope(a)?;
+        scope(a)?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let fresh = self.dot_profile(a, secret, profile)?;
-        if fresh.id != profile || fresh.room != room {
+        let proof = self.dot_verify_room(a, secret, cancel)?;
+        if !proof.matches(a, Self::cred(a, secret)?) {
             return Err(Error::Conflict);
         }
         if cancel.load(Ordering::Acquire) {
@@ -252,7 +340,7 @@ impl Adapter {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        observe_session(Socket::connect(endpoint, None)?, a, cancel, observe)
+        observe_session(Socket::connect(endpoint, None)?, a, &proof, cancel, observe)
     }
 }
 #[cfg(test)]
@@ -268,19 +356,33 @@ mod tests {
     #[test]
     fn remote_deletion_celsius_requires_exact_room_and_never_normalizes_text() {
         let a = account();
+        let proof = crate::dot_room_proof::live_fixture(&a);
         let wrap = |room: &str, raw: Value| json!({"type":"message","payload":{"type":"calpico-message-update","payload":{"room_id":room,"message":raw}}});
         let raw = json!({"id":"m","room_id":"r1","deleted_at":"2026-01-01T00:00:05Z","role":"assistant","content":{"text":"not an observation"}});
-        let observation = event(&a, &wrap("r1", raw.clone())).unwrap().unwrap();
+        let observation = event(&a, &proof, &wrap("r1", raw.clone()))
+            .unwrap()
+            .unwrap();
         assert!(
             matches!(observation.event,CelsiusEvent::Tombstone{tombstone} if tombstone.remote_id()=="m")
         );
-        assert!(event(&a, &wrap("another", raw.clone())).unwrap().is_none());
+        assert!(
+            event(&a, &proof, &wrap("another", raw.clone()))
+                .unwrap()
+                .is_none()
+        );
         let mut wrong = raw.clone();
         wrong["room_id"] = json!("another");
-        assert!(event(&a, &wrap("r1", wrong)).unwrap().is_none());
+        assert!(event(&a, &proof, &wrap("r1", wrong)).unwrap().is_none());
+        for normal in [
+            json!({"id":"missing","text":"no member"}),
+            json!({"id":"unknown","account_user_id":"someone-else","role":"assistant","text":"unknown"}),
+            json!({"id":"bad","account_user_id":"fixture-dot-member"}),
+        ] {
+            assert!(event(&a, &proof, &wrap("r1", normal)).is_err());
+        }
         let mut malformed = raw;
         malformed["deleted_at"] = json!("invalid");
-        assert!(event(&a, &wrap("r1", malformed)).is_err());
+        assert!(event(&a, &proof, &wrap("r1", malformed)).is_err());
     }
     #[test]
     fn exact_discovery_origin_and_route() {
@@ -315,6 +417,95 @@ mod tests {
         ));
     }
     #[test]
+    fn topic_gate_exact_ack_arrays_and_optional_room_ack() {
+        let mut g = SubscribeGate::default();
+        let room = "calpico-room-live:r1";
+        let msg = |topic: &str| json!({"type":"message","topic_id":topic});
+        assert!(!g.accepts(&msg(GLOBAL_TOPIC), room).unwrap());
+        assert!(!g.accepts(&msg(room), room).unwrap());
+        assert!(
+            g.accepts(
+                &json!({"id":2,"reply":{"type":"subscribe","topic_id":"wrong"}}),
+                room
+            )
+            .is_err()
+        );
+        assert!(
+            !g.accepts(
+                &json!({"id":2,"reply":{"type":"subscribe","topic_id":GLOBAL_TOPIC}}),
+                room
+            )
+            .unwrap()
+        );
+        assert!(g.accepts(&msg(GLOBAL_TOPIC), room).unwrap());
+        assert!(
+            !g.accepts(
+                &json!({"id":3,"reply":{"type":"error","topic_id":room}}),
+                room
+            )
+            .unwrap()
+        );
+        assert!(g.accepts(&msg(GLOBAL_TOPIC), room).unwrap());
+        assert!(!g.accepts(&msg(room), room).unwrap());
+        assert!(
+            !g.accepts(
+                &json!({"id":3,"reply":{"type":"subscribe","topic_id":room}}),
+                room
+            )
+            .unwrap()
+        );
+        assert!(g.accepts(&msg(room), room).unwrap());
+        assert!(!g.accepts(&msg("calpico-room-live:another"), room).unwrap());
+        assert!(!g.accepts(&json!({"type":"message"}), room).unwrap());
+    }
+    #[test]
+    fn actual_local_socket_unknown_actor_stops_after_valid_tombstone() {
+        use std::{net::TcpListener, thread};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut socket = tungstenite::accept(tcp).unwrap();
+            let _ = socket.read().unwrap();
+            let wrap = |raw: Value| json!({"type":"message","topic_id":GLOBAL_TOPIC,"payload":{"type":"calpico-message-update","payload":{"room_id":"r1","message":raw}}});
+            let frames = json!([
+                {"id":2,"reply":{"type":"subscribe","topic_id":GLOBAL_TOPIC}},
+                wrap(json!({"id":"gone","deleted_at":"2026-01-01T00:00:05Z","content":{"text":"not imported"}})),
+                wrap(json!({"id":"unknown","account_user_id":"imposter","role":"assistant","text":"never imported"})),
+                wrap(json!({"id":"later","account_user_id":"fixture-dot-member","text":"not continued"}))
+            ]);
+            socket
+                .send(tungstenite::Message::Text(frames.to_string().into()))
+                .unwrap();
+            // Client closes after first unknown actor, not after accepting later events.
+            let end = socket.read();
+            assert!(end.is_err() || matches!(end, Ok(tungstenite::Message::Close(_))));
+        });
+        let a = account();
+        let proof = crate::dot_room_proof::live_fixture(&a);
+        let mut got = Vec::new();
+        assert!(
+            observe_session(
+                Socket::connect(Endpoint::celsius_fixture(addr), None).unwrap(),
+                &a,
+                &proof,
+                &AtomicBool::new(false),
+                |event| {
+                    got.push(event);
+                    Ok(())
+                }
+            )
+            .is_err()
+        );
+        handle.join().unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(
+            matches!(&got[0].event,CelsiusEvent::Tombstone{tombstone} if tombstone.remote_id()=="gone")
+        );
+    }
+
+    #[test]
     fn actual_local_upgrade_and_scope() {
         use std::{net::TcpListener, thread};
         use tungstenite::handshake::server::{Request, Response};
@@ -348,14 +539,17 @@ mod tests {
             );
             for message in [
                 json!({"type":"ack","id":1}),
-                json!({"type":"message","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"other","typing":true}}}),
-                json!({"type":"message","payload":{"type":"calpico-is-responding-heartbeat","payload":{"typing":false}}}),
-                json!({"type":"message","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"x","room_id":"other","role":"assistant","content":{"text":"bad"}}}}}),
-                json!({"type":"message","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"y","room_id":"r1","role":"user","content":{"text":"user"}}}}}),
-                json!({"type":"message","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"m1","room_id":"r1","role":"assistant","content":{"text":"fixture"}}}}}),
-                json!({"type":"message","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"r1","typing":true}}}),
-                json!({"type":"message","payload":{"type":"calpico-room-live-state","payload":{"room_id":"r1","threads":[{"turn_status":"unknown"}]}}}),
-                json!({"type":"message","payload":{"type":"calpico-room-live-state","payload":{"room_id":"r1","threads":[{"activity_status":{"status_type":"ready","status_label":"Done"}}]}}}),
+                // Valid pre-ACK event ignored, including unknown actor.
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"pre-ack","account_user_id":"unknown","text":"not accepted"}}}}),
+                json!([{"id":2,"reply":{"type":"subscribe","topic_id":"calpico-chatgpt-messaging"}}]),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"other","typing":true}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"typing":false}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"x","room_id":"other","role":"assistant","content":{"text":"bad"}}}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"y","room_id":"r1","role":"assistant","account_user_id":"fixture-human","content":{"text":"user"}}}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"m1","room_id":"r1","role":"user","account_user_id":"fixture-dot-member","content":{"text":"fixture"}}}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"r1","typing":true}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-room-live-state","payload":{"room_id":"r1","threads":[{"turn_status":"unknown"}]}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-room-live-state","payload":{"room_id":"r1","threads":[{"activity_status":{"status_type":"ready","status_label":"Done"}}]}}}),
             ] {
                 ws.send(tungstenite::Message::Text(message.to_string().into()))
                     .unwrap();
@@ -363,10 +557,12 @@ mod tests {
             ws.close(None).unwrap();
         });
         let a = account();
+        let proof = crate::dot_room_proof::live_fixture(&a);
         let mut got = Vec::new();
         let count = observe_session(
             Socket::connect(Endpoint::celsius_fixture(addr), None).unwrap(),
             &a,
+            &proof,
             &AtomicBool::new(false),
             |o| {
                 got.push(o);

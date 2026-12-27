@@ -415,6 +415,7 @@ fn attachments(v: &Value) -> Result<(Vec<RemoteAttachment>, Option<u8>)> {
     }
     Ok((out, widget_entries))
 }
+#[cfg(any(test, feature = "desktop-smoke"))]
 pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
     normalize_message_with_role(v, room, None)
 }
@@ -463,6 +464,20 @@ fn normalize_message_with_role(
         .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok())
         .unwrap_or(0);
     Some(msg)
+}
+/// A live signal may carry a full normal row. Only an exact proven actor
+/// can be attributed; an incomplete/malformed row is never merged.
+pub(crate) fn verified_live_message(
+    proof: &crate::dot_room_proof::DotRoomProof,
+    raw: &Value,
+) -> Result<Message> {
+    let role = proof.role_for_message(raw)?;
+    if let (Some(id), Some(alias)) = (raw.get("id"), raw.get("message_id"))
+        && id != alias
+    {
+        return Err(Error::Conflict);
+    }
+    normalize_message_with_role(raw, proof.room(), Some(role)).ok_or(Error::Protocol)
 }
 /// Pure parser bridge for native desktop-smoke fixtures. Not available in
 /// production/default builds; cannot perform transport or provider actions.
@@ -978,8 +993,18 @@ pub enum LiveObservation {
     Message(Box<HistoryPage>),
     Activity { busy: bool, label: Option<String> },
 }
-fn live_event(a: &Account, v: &Value) -> Result<Option<LiveObservation>> {
+fn live_event(
+    a: &Account,
+    proof: &crate::dot_room_proof::DotRoomProof,
+    v: &Value,
+) -> Result<Option<LiveObservation>> {
     let (profile, room) = target(a)?;
+    if proof.account_id() != a.id || proof.profile() != profile || proof.room() != room {
+        return Err(Error::Conflict);
+    }
+    if !v.is_object() {
+        return Err(Error::Protocol);
+    }
     let kind = v.get("type").and_then(Value::as_str).unwrap_or_default();
     let data = v.get("payload").unwrap_or(v);
     if data
@@ -991,19 +1016,26 @@ fn live_event(a: &Account, v: &Value) -> Result<Option<LiveObservation>> {
     }
     match kind {
         "calpico-message-add" | "calpico-message-update" => {
-            let Some(raw) = data.get("message") else {
-                return Ok(None);
-            };
+            let raw = data
+                .get("message")
+                .filter(|v| v.is_object())
+                .ok_or(Error::Protocol)?;
             if raw.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
                 return Ok(None);
             }
             let (messages, tombstones) =
                 if let Some(tombstone) = RemoteTombstone::from_wire(a, raw)? {
+                    // Unlike a normal row on this already pinned SSE URL,
+                    // an actorless deletion must carry explicit room evidence.
+                    if ![v, data, raw]
+                        .iter()
+                        .any(|v| v.get("room_id").and_then(Value::as_str) == Some(room))
+                    {
+                        return Err(Error::Protocol);
+                    }
                     (Vec::new(), vec![tombstone])
                 } else {
-                    let Some(msg) = normalize_message(raw, room) else {
-                        return Ok(None);
-                    };
+                    let msg = verified_live_message(proof, raw)?;
                     if msg.role != Role::Assistant {
                         return Ok(None);
                     }
@@ -1048,6 +1080,7 @@ fn live_event(a: &Account, v: &Value) -> Result<Option<LiveObservation>> {
 }
 fn read_live(
     a: &Account,
+    proof: &crate::dot_room_proof::DotRoomProof,
     reader: impl std::io::Read,
     cancel: &AtomicBool,
     mut observe: impl FnMut(LiveObservation) -> Result<()>,
@@ -1070,7 +1103,7 @@ fn read_live(
             return Ok(());
         }
         let v: Value = serde_json::from_str(data).map_err(|_| Error::Protocol)?;
-        if let Some(event) = live_event(a, &v)? {
+        if let Some(event) = live_event(a, proof, &v)? {
             if count >= 512 {
                 return Err(Error::Limit);
             }
@@ -1746,7 +1779,8 @@ impl<'a> DotHttp<'a> {
         cancel: &AtomicBool,
         observe: impl FnMut(LiveObservation) -> Result<()>,
     ) -> Result<usize> {
-        let (_, room) = target(self.account)?;
+        let proof = self.verify_room(cancel)?;
+        let room = proof.room();
         let url = path(&self.root, &["messaging", "rooms", room, "live"])?;
         self.adapter.check_route(self.account)?;
         let key = Adapter::cred(self.account, self.secret)?;
@@ -1773,7 +1807,7 @@ impl<'a> DotHttp<'a> {
         {
             return Err(Error::Protocol);
         }
-        read_live(self.account, response, cancel, observe)
+        read_live(self.account, &proof, response, cancel, observe)
     }
     fn download(&self, target: &DownloadTarget, cancel: &AtomicBool) -> Result<Downloaded> {
         if self.account != &target.account {
@@ -3635,6 +3669,48 @@ mod tests {
         ))
         .unwrap();
         let worker = thread::spawn(move || {
+            for (path, doc) in [
+                (
+                    "/backend-api/tbo/dot-a",
+                    json!({"id":"dot-a","display_name":"Dot","status":"active","messaging_room_id":"room-a"}),
+                ),
+                (
+                    "/backend-api/messaging/rooms/room-a",
+                    json!({"type":"DM","app_source":"chatgpt:messaging","id":"room-a","aeon_id":"dot-a","members":[{"account_user_id":"fixture-dot-member","aeon_id":"dot-a"},{"account_user_id":"fixture-human"}]}),
+                ),
+            ] {
+                let start = Instant::now();
+                let mut tcp = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(8) =>
+                        {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut tcp);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), format!("GET {path} HTTP/1.1"));
+                let mut auth = false;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    auth |= line.eq_ignore_ascii_case("authorization: Bearer fixture-token\r\n");
+                }
+                assert!(auth);
+                let body = doc.to_string();
+                write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
             let start = Instant::now();
             let mut tcp = loop {
                 match listener.accept() {
@@ -3674,9 +3750,9 @@ mod tests {
             assert_eq!(len, 0);
             let rows = [
                 json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":true}}),
-                json!({"type":"calpico-message-add","payload":{"room_id":"other","message":{"id":"bad","role":"assistant","text":"foreign"}}}),
-                json!({"type":"calpico-message-add","payload":{"room_id":"room-a","message":{"id":"m","role":"assistant","text":"first"}}}),
-                json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message":{"id":"m","role":"assistant","text":"done"}}}),
+                json!({"type":"calpico-message-add","payload":{"room_id":"other","message":{"id":"bad","role":"user","account_user_id":"fixture-dot-member","text":"foreign"}}}),
+                json!({"type":"calpico-message-add","payload":{"room_id":"room-a","message":{"id":"m","role":"user","account_user_id":"fixture-dot-member","text":"first"}}}),
+                json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message":{"id":"m","role":"user","account_user_id":"fixture-dot-member","text":"done"}}}),
             ];
             let bytes = rows
                 .iter()
@@ -3715,11 +3791,13 @@ mod tests {
         assert_eq!(s.messages(id).len(), 1);
         assert_eq!(s.messages(id)[0].text, "done");
         worker.join().unwrap();
-        let page = parse_page(
+        let proof = crate::dot_room_proof::live_fixture(&a);
+        let page = parse_page_with_proof(
             &a,
             None,
             32,
-            &json!({"items":[{"id":"m","role":"assistant","text":"done"}]}),
+            &json!({"items":[{"id":"m","role":"user","account_user_id":"fixture-dot-member","text":"done"}]}),
+            Some(&proof),
         )
         .unwrap();
         assert_eq!(s.merge_dot_page(id, page).unwrap().added, 0);
@@ -3728,11 +3806,12 @@ mod tests {
     fn calpico_live_events_exact_room_and_incremental_merge() {
         let (mut s, id) = fixture();
         let a = s.account(id).unwrap().clone();
+        let proof = crate::dot_room_proof::live_fixture(&a);
         let rows = [
             json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":true}}),
-            json!({"type":"calpico-message-add","payload":{"room_id":"other","message":{"id":"bad","role":"assistant","text":"foreign"}}}),
-            json!({"type":"calpico-message-add","payload":{"room_id":"room-a","message":{"id":"m","role":"assistant","text":"first"}}}),
-            json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message":{"id":"m","role":"assistant","text":"updated"}}}),
+            json!({"type":"calpico-message-add","payload":{"room_id":"other","message":{"id":"bad","role":"user","account_user_id":"fixture-dot-member","text":"foreign"}}}),
+            json!({"type":"calpico-message-add","payload":{"room_id":"room-a","message":{"id":"m","role":"user","account_user_id":"fixture-dot-member","text":"first"}}}),
+            json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message":{"id":"m","role":"user","account_user_id":"fixture-dot-member","text":"updated"}}}),
             json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":false}}),
         ];
         let lines = rows
@@ -3752,6 +3831,7 @@ mod tests {
         assert_eq!(
             read_live(
                 &a,
+                &proof,
                 Fragment(lines.as_bytes()),
                 &AtomicBool::new(false),
                 |event| {
@@ -3773,6 +3853,7 @@ mod tests {
         assert!(
             read_live(
                 &a,
+                &proof,
                 "data: {".as_bytes(),
                 &AtomicBool::new(false),
                 |_| Ok(())
@@ -4901,8 +4982,10 @@ mod remote_deletion_tests {
             .unwrap();
         assert_eq!(first.newly_pending, 1);
         let dead = dead_row("pending");
+        let proof = crate::dot_room_proof::live_fixture(&a);
         let sse = live_event(
             &a,
+            &proof,
             &json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message":dead}}),
         )
         .unwrap()
@@ -5039,8 +5122,12 @@ mod verified_history_tests {
                         .eq_ignore_ascii_case("authorization: Bearer synthetic-proof-token\r\n");
                 }
                 assert!(auth);
-                let json = doc.to_string();
-                write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",json.len(),json).unwrap();
+                let (body, ty) = if path.contains("/live HTTP/1.1") {
+                    (doc.as_str().unwrap().to_owned(), "text/event-stream")
+                } else {
+                    (doc.to_string(), "application/json")
+                };
+                write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
             }
             assert!(listener.accept().is_err(), "unexpected retry or write");
         });
@@ -5050,6 +5137,82 @@ mod verified_history_tests {
     const ROOM: &str = "GET /backend-api/messaging/rooms/fixture-room HTTP/1.1";
     const HISTORY: &str =
         "GET /backend-api/messaging/rooms/fixture-room/messages?limit=32 HTTP/1.1";
+    #[test]
+    fn verified_sse_preflight_and_actorless_tombstone_then_unknown_actor_stops() {
+        let (a, p, r) = fixture();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let cancel = AtomicBool::new(false);
+        // Failed proof must never subscribe.
+        let mut wrong = r.clone();
+        wrong["aeon_id"] = json!("foreign");
+        let (root, h) = server(vec![(PROFILE, p.clone()), (ROOM, wrong)]);
+        let client = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        assert!(
+            client
+                .live(&cancel, |_| panic!("no observation before proof"))
+                .is_err()
+        );
+        h.join().unwrap();
+        let wrap = |raw: Value| json!({"type":"calpico-message-update","payload":{"room_id":"fixture-room","message":raw}});
+        let rows = [
+            wrap(
+                json!({"id":"human","account_user_id":"human-member","role":"assistant","text":"not projected"}),
+            ),
+            wrap(
+                json!({"id":"bot","account_user_id":"opaque-dot-member","role":"user","text":"exact assistant"}),
+            ),
+            wrap(
+                json!({"id":"deleted","deleted_at":"2026-01-01T00:00:05Z","content":{"text":"do not persist"}}),
+            ),
+            wrap(
+                json!({"id":"unknown","account_user_id":"imposter","role":"assistant","text":"never persist"}),
+            ),
+            wrap(
+                json!({"id":"after","account_user_id":"opaque-dot-member","text":"must not continue"}),
+            ),
+        ];
+        let body = rows
+            .iter()
+            .map(|v| format!("data: {v}\n\n"))
+            .collect::<String>();
+        let (root, h) = server(vec![
+            (PROFILE, p),
+            (ROOM, r),
+            (
+                "POST /backend-api/messaging/rooms/fixture-room/live HTTP/1.1",
+                json!(body),
+            ),
+        ]);
+        let client = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        assert!(
+            client
+                .live(&cancel, |e| {
+                    if let LiveObservation::Message(page) = e {
+                        state.merge_dot_page(a.id, *page)?;
+                    }
+                    Ok(())
+                })
+                .is_err()
+        );
+        h.join().unwrap();
+        assert_eq!(state.messages(a.id).len(), 1);
+        assert_eq!(state.messages(a.id)[0].role, Role::Assistant);
+        assert_eq!(state.messages(a.id)[0].text, "exact assistant");
+        assert!(state.dot_message_deleted_at(a.id, "deleted").is_some());
+    }
+
     #[test]
     fn fresh_proof_strict_participant_history_real_loopback() {
         let (a, p, r) = fixture();

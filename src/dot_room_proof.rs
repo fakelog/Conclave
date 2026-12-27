@@ -267,6 +267,22 @@ impl DotRoomProof {
     }
 }
 
+/// Synthetic proof constructor strictly for local unit/transport fixtures.
+/// Never used by production subscription entry points.
+#[cfg(test)]
+pub(crate) fn live_fixture(a: &Account) -> DotRoomProof {
+    let profile = a.remote_profile.as_deref().unwrap();
+    let room = a.remote_room.as_deref().unwrap();
+    let profile_wire = serde_json::json!({"id":profile,"display_name":"Fixture","messaging_room_id":room,"status":"active"});
+    let room_wire = serde_json::json!({"type":"DM","app_source":"chatgpt:messaging","id":room,"aeon_id":profile,"members":[{"account_user_id":"fixture-dot-member","aeon_id":profile},{"account_user_id":"fixture-human"}]});
+    DotRoomProof::from_observed(
+        a,
+        "fixture-token",
+        crate::dot::parse_profile(&profile_wire).unwrap(),
+        &room_wire,
+    )
+    .unwrap()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

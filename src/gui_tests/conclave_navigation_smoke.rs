@@ -3000,11 +3000,47 @@ fn exercise_verified_history_guards(width: f32, height: f32) {
         assert!(view.read(cx).busy.is_empty());
         assert!(view.read(cx).credentials.is_empty());
         assert!(view.read(cx).dot_watch.is_none());
+        for (button, label) in [
+            ("dot-live", "Observe SSE"),
+            ("dot-celsius-live", "Observe Celsius"),
+        ] {
+            for _ in 0..18 {
+                let target = w.find(button).bounds();
+                let center = target.center().y;
+                if center >= scroll.origin.y + px(2.)
+                    && center <= scroll.origin.y + scroll.size.height - px(2.)
+                {
+                    break;
+                }
+                w.scroll(
+                    "workbench-scroll",
+                    gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                        px(0.),
+                        px(if center < scroll.origin.y {
+                            120.
+                        } else {
+                            -120.
+                        }),
+                    )),
+                    cx,
+                );
+            }
+            let control = w.find(button);
+            assert_eq!(control.role(), Some(AxRole::Button));
+            assert_eq!(control.label(), Some(label));
+            assert_eq!(control.disabled(), Some(true));
+            w.click(button, cx);
+            assert!(view.read(cx).dot_live.is_none());
+        }
         w.click("app-settings-open", cx);
         assert!(w.try_find("dot-verified-history").is_none());
+        assert!(w.try_find("dot-live").is_none());
+        assert!(w.try_find("dot-celsius-live").is_none());
         w.click(SharedString::from(format!("room-{room}")), cx);
         assert!(view.read(cx).selection == Selection::Room(room));
         assert!(w.try_find("dot-verified-history").is_none());
+        assert!(w.try_find("dot-live").is_none());
+        assert!(w.try_find("dot-celsius-live").is_none());
         assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
         assert!(view.read(cx).busy.is_empty());
     })

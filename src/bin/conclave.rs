@@ -3644,13 +3644,19 @@ impl View {
             cx.notify();
             return;
         };
+        let Some(generation) = self.credentials.generation(id) else {
+            return;
+        };
         // One observer at a time; all paths merge through the same scoped
         // history model. The manual history read remains available.
         self.dot_watch = None;
         let flag = Arc::new(AtomicBool::new(false));
         self.dot_live = Some((a.clone(), flag.clone()));
         self.dot_live_mode = mode;
-        self.status = format!("Opening one bounded {} subscription…", mode.label());
+        self.status = format!(
+            "Verifying selected Dot room and opening one bounded {} subscription…",
+            mode.label()
+        );
         cx.notify();
         let (tx, rx) = async_channel::bounded(32);
         let expected = a.clone();
@@ -3685,6 +3691,7 @@ impl View {
                         || this.data.require_direct_owner(id).is_err()
                         || this.dot_pane != DotPane::Chat
                         || this.data.account(id)? != &expected
+                        || this.credentials.generation(id) != Some(generation)
                         || !this.dot_live.as_ref().is_some_and(|(target, current)| {
                             target == &expected && Arc::ptr_eq(current, &flag)
                         })
@@ -3764,6 +3771,7 @@ impl View {
                         && !this.busy.contains_key(&id)
                         && this.dot_pane == DotPane::Chat
                         && this.data.account(id).ok() == Some(&expected)
+                        && this.credentials.generation(id) == Some(generation)
                     {
                         this.status = if let Some(e) = merge_error {
                             format!(
@@ -12550,7 +12558,7 @@ impl View {
                                 .child(Button::new("dot-verified-history").small().label("Verify room & read recent history")
                                     .disabled(!self.verified_dot_read_allowed(id))
                                     .on_click(cx.listener(move|this,_,_,cx|this.read_verified_dot_history(id,cx))))
-                                .child(div().text_xs().text_color(rgb(MUTED)).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Refresh and watch use verified participants; legacy live still uses unverified attribution."))
+                                .child(div().text_xs().text_color(rgb(MUTED)).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Refresh, watch and live require verified participants. Celsius accepts only acknowledged topics."))
                                 .child(div().text_xs().text_color(rgb(MUTED)).child("One observer at a time; observations do not confirm a completed reply."))
                                 .child(h_flex().gap_1()
                                     .children([DotLiveMode::Sse, DotLiveMode::Celsius].into_iter().map(|mode| {
