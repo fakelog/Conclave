@@ -15,6 +15,7 @@ This is a Rust port, not a replacement API. All provider methods below follow na
 | Thread roster | dotClient.ts listDotThreads | GET /tbo/{id}/threads, no fabricated ID |
 | src/dot_goal.rs | dotClient.ts withAppServerWs, getDotThreadGoal, setDotThreadGoal, clearDotThreadGoal; dotAuth.ts dotAppServerProtocols | fixed app-server WS and exact root thread; read/review/write/read-back, direct only |
 | Account library/page create | dotClient.ts listDotLibraryNodes, createDotPage; DotInfoSections.tsx | GET /files/library/nodes and POST /pages, account scope, local review |
+| Usage and models | dotClient.ts getDotRateLimits, listDotModels | exact read-only account/rateLimits/read and model/list RPC; first page, no entitlement claim, GPUI+CLI |
 | Local schedules | DotPool src/schedule.rs | Rust-native local automation; **not** a claim of remote Dot tasks API |
 
 Unverified or absent protocol features remain explicitly deferred. No browser credential retrieval, CAPTCHA bypass, bundled secrets, automatic live tests, or attempts to access real accounts. Images and files in test fixtures are synthetic.

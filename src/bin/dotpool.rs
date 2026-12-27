@@ -56,6 +56,7 @@ enum DotPane {
     Media,
     Library,
     Goals,
+    Usage,
     Runtime,
     Settings,
 }
@@ -67,10 +68,20 @@ impl DotPane {
             Self::Media => "Media",
             Self::Library => "Library",
             Self::Goals => "Goals",
+            Self::Usage => "Usage",
             Self::Runtime => "Runtime",
             Self::Settings => "Settings",
         }
     }
+}
+#[derive(Clone, Copy)]
+enum DotUsageRead {
+    Limits,
+    Models,
+}
+enum DotUsageResult {
+    Limits(dotpool::dot_goal::DotRateLimits),
+    Models(dotpool::dot_goal::DotModelRoster),
 }
 struct DotImageDraft {
     target: Account,
@@ -148,6 +159,8 @@ struct View {
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, dotpool::dot_goal::GoalObservation)>,
+    dot_usage_limits: Option<(Account, dotpool::dot_goal::DotRateLimits)>,
+    dot_usage_models: Option<(Account, dotpool::dot_goal::DotModelRoster)>,
     dot_goal_draft: Entity<TextareaState>,
     dot_goal_change: Option<(Account, dotpool::dot_goal::GoalChange)>,
     dot_library_observed: Option<dotpool::dot::LibraryRoster>,
@@ -369,6 +382,8 @@ impl View {
             dot_live: None,
             dot_threads_observed: None,
             dot_goal_observed: None,
+            dot_usage_limits: None,
+            dot_usage_models: None,
             dot_goal_draft,
             dot_goal_change: None,
             dot_library_observed: None,
@@ -584,6 +599,8 @@ impl View {
         }
         self.dot_threads_observed = None;
         self.dot_goal_observed = None;
+        self.dot_usage_limits = None;
+        self.dot_usage_models = None;
         self.dot_goal_change = None;
         self.dot_library_observed = None;
         self.dot_page_draft = None;
@@ -620,6 +637,8 @@ impl View {
             self.dots.remove(&id);
             self.dot_threads_observed = None;
             self.dot_goal_observed = None;
+            self.dot_usage_limits = None;
+            self.dot_usage_models = None;
             self.dot_goal_change = None;
             self.dot_library_observed = None;
             self.dot_page_draft = None;
@@ -647,6 +666,8 @@ impl View {
         }
         self.dot_threads_observed = None;
         self.dot_goal_observed = None;
+        self.dot_usage_limits = None;
+        self.dot_usage_models = None;
         self.dot_goal_change = None;
         self.dot_library_observed = None;
         self.dot_page_draft = None;
@@ -1328,6 +1349,83 @@ impl View {
                 };cx.notify();
             });
         }).detach();
+    }
+    fn read_dot_usage(&mut self, id: Id, kind: DotUsageRead, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Usage
+            || self.proxy_locked(id)
+            || self.vault_busy
+        {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
+            self.status =
+                "Usage app-server route does not support explicit proxy/workspace; no fallback."
+                    .into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = match kind {
+            DotUsageRead::Limits => {
+                self.dot_usage_limits = None;
+                "Reading account rate limits…".into()
+            }
+            DotUsageRead::Models => {
+                self.dot_usage_models = None;
+                "Reading the first model roster page…".into()
+            }
+        };
+        cx.notify();
+        let expected = a.clone();
+        let worker_flag = flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            let adapter = Adapter::for_account(&a)?;
+            match kind {
+                DotUsageRead::Limits => adapter
+                    .dot_rate_limits(&a, Some(secret.as_str()), &worker_flag)
+                    .map(DotUsageResult::Limits),
+                DotUsageRead::Models => adapter
+                    .dot_model_roster(&a, Some(secret.as_str()), &worker_flag)
+                    .map(DotUsageResult::Models),
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire)
+                    || this.selection != Selection::Account(id)
+                    || this.dot_pane != DotPane::Usage
+                    || this.data.account(id).ok() != Some(&expected)
+                {
+                    cx.notify();
+                    return;
+                }
+                this.status = match result {
+                    Ok(DotUsageResult::Limits(limits)) => {
+                        this.dot_usage_limits = Some((expected, limits));
+                        "Account rate limits observed; values may change.".into()
+                    }
+                    Ok(DotUsageResult::Models(roster)) => {
+                        this.dot_usage_models = Some((expected, roster));
+                        "First model roster page observed; entitlement not confirmed.".into()
+                    }
+                    Err(e) => format!("Usage read failed: {e}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn read_dot_goal(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
@@ -3829,6 +3927,8 @@ impl View {
             self.session_name.update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_image = None;
             self.dot_goal_change = None;
+            self.dot_usage_limits = None;
+            self.dot_usage_models = None;
             self.dot_page_draft = None;
             self.dot_runtime_change = None;
             self.mcp_preview = None;
@@ -4869,12 +4969,12 @@ impl View {
                                     [
                                         [DotPane::Chat, DotPane::Profiles, DotPane::Media],
                                         [DotPane::Library, DotPane::Goals, DotPane::Runtime],
-                                        [DotPane::Settings, DotPane::Settings, DotPane::Settings],
+                                        [DotPane::Usage, DotPane::Settings, DotPane::Settings],
                                     ]
                                     .into_iter()
                                     .enumerate()
                                     .map(|(n, row)| {
-                                        let count = if n == 2 { 1 } else { 3 };
+                                        let count = if n == 2 { 2 } else { 3 };
                                         h_flex().gap_1().children(row.into_iter().take(count).map(
                                             |pane| {
                                                 let b = Button::new(SharedString::from(format!(
@@ -5138,6 +5238,32 @@ impl View {
                                 .child(div().text_xs().child(format!("Create {} page '{}' in account {}",draft.layout().as_str(),draft.title(),a.name)))
                                 .child(Button::new("dot-page-confirm").primary().label("Create reviewed page once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.create_dot_page(id,w,cx))))
                                 .child(Button::new("dot-page-cancel").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.dot_page_draft=None;cx.notify();}))));
+                        }
+                        if self.dot_pane == DotPane::Usage {
+                            let disabled = self.proxy_locked(id)
+                                || self.vault_busy
+                                || a.proxy.is_some()
+                                || a.dot_account_id.is_some()
+                                || !self.credentials.contains(id);
+                            panel = panel
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Account usage and model roster"))
+                                .child(div().text_xs().child("Read-only account observations. Refresh manually; listings do not confirm model access."))
+                                .when(a.proxy.is_some() || a.dot_account_id.is_some(), |panel| panel.child(div().text_xs().child("Explicit workspace/proxy app-server routing is unsupported; no direct fallback.")))
+                                .child(Button::new("dot-usage-limits-read").label("Read rate limits").disabled(disabled).on_click(cx.listener(move |this, _, _, cx| this.read_dot_usage(id, DotUsageRead::Limits, cx))))
+                                .when_some(self.dot_usage_limits.as_ref().filter(|(target, _)| target == a), |panel, (_, limits)| panel
+                                    .child(div().text_xs().child(format!("Reported plan: {}", limits.plan_type.as_deref().unwrap_or("unknown"))))
+                                    .children([("Primary", limits.primary.as_ref()), ("Secondary", limits.secondary.as_ref())].into_iter().map(|(label, window)| {
+                                        let used = window.and_then(|w| w.used_percent).map_or("unknown".into(), |n| format!("{n}%"));
+                                        let reset = window.and_then(|w| w.resets_at).map_or("unknown".into(), |n| n.to_string());
+                                        div().text_xs().child(format!("{label}: {used} used • reset timestamp (raw): {reset}"))
+                                    })))
+                                .child(Button::new("dot-usage-models-read").label("Read model roster").disabled(disabled).on_click(cx.listener(move |this, _, _, cx| this.read_dot_usage(id, DotUsageRead::Models, cx))))
+                                .when_some(self.dot_usage_models.as_ref().filter(|(target, _)| target == a), |panel, (_, roster)| panel
+                                    .child(div().text_xs().child(format!("{} models on first page • {}", roster.models.len(), if roster.more_available {"more pages reported; not fetched"} else {"no further page reported"})))
+                                    .child(div().id("dot-usage-roster").max_h(px(240.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.models.iter().map(|m| {
+                                        v_flex().gap_1().child(div().text_sm().child(m.display_name.clone()))
+                                            .child(div().text_xs().child(format!("{} • {}{}{}", m.model, m.id, if m.hidden {" • hidden"} else {""}, if m.is_default {" • default"} else {""})))
+                                    })))));
                         }
                         if self.dot_pane == DotPane::Goals {
                             panel=panel
