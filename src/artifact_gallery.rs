@@ -71,7 +71,7 @@ fn sha<T: Serialize>(value: &T) -> Option<[u8; 32]> {
         .try_into()
         .ok()
 }
-fn route<'a>(data: &'a Snapshot, source: Source) -> Option<(&'a str, &'a [Message], [u8; 32])> {
+fn route(data: &Snapshot, source: Source) -> Option<(&str, &[Message], [u8; 32])> {
     match source {
         Source::Direct(id) => {
             data.require_direct_owner(id).ok()?;

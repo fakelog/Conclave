@@ -432,3 +432,91 @@ fn group_native_http_ack_observe_explicit_next_and_epoch_fences() {
         assert_eq!(body["request_id"], id.to_string());
     }
 }
+
+#[test]
+fn reviewed_unsent_queue_exact_http_once_and_ambiguous_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("queue.json")).lock().unwrap();
+    let mut state = Snapshot::default();
+    let a = make_account("queue");
+    state.add_account(a.clone()).unwrap();
+    let mut credentials = crate::Credentials::default();
+    credentials.set(a.id, "fixture-queue-token".into()).unwrap();
+    let first = store
+        .enqueue_dot_unsent(&mut state, a.id, &credentials, "first queue text".into())
+        .unwrap();
+    let second = store
+        .enqueue_dot_unsent(&mut state, a.id, &credentials, "second queue text".into())
+        .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let root = url::Url::parse(&format!(
+        "http://{}/backend-api",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    // Queue and review perform no socket action.
+    let review = state.preview_dot_unsent(a.id, &credentials).unwrap();
+    assert!(listener.accept().is_err());
+    assert_eq!(review.item().id(), first);
+    let server = thread::spawn(move || {
+        for (id, text, remote) in [
+            (first, "first queue text", "queue-remote"),
+            (second, "second queue text", "ambiguous-remote"),
+        ] {
+            let mut stream = accept_bounded(&listener);
+            let req = read_request(&mut stream);
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["request_id"], id.to_string());
+            let mut ack = accept_body(&req, "queue", text, remote);
+            if id == second {
+                ack["room_id"] = json!("wrong-room");
+            }
+            write_response(&mut stream, ack);
+        }
+        // Any repeat, including ambiguous second ACK, would be a bug.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            assert!(listener.accept().is_err(), "unexpected third request");
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    for (id, expected) in [(first, Delivery::Accepted), (second, Delivery::Unknown)] {
+        let review = state.preview_dot_unsent(a.id, &credentials).unwrap();
+        let claim = store
+            .claim_dot_unsent(
+                &mut state,
+                &credentials,
+                &review,
+                review.approval_sha256(),
+                false,
+            )
+            .unwrap();
+        let persisted: Snapshot =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        let row = persisted
+            .messages(a.id)
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap();
+        assert_eq!(row.delivery, Delivery::Sending);
+        assert_eq!(claim.message_id(), id);
+        let adapter = Adapter::for_account(claim.target()).unwrap();
+        let result = DotHttp {
+            adapter: &adapter,
+            account: claim.target(),
+            secret: Some("fixture-queue-token"),
+            root: root.clone(),
+        }
+        .send_text(row, id, &AtomicBool::new(false));
+        assert_eq!(
+            store
+                .finish_dot_unsent_claim(&mut state, &credentials, claim, result)
+                .unwrap(),
+            expected
+        );
+    }
+    assert!(state.dot_unsent.is_empty());
+    assert_eq!(state.messages(a.id).len(), 2);
+    server.join().unwrap();
+}

@@ -11,6 +11,8 @@ mod conclave_native;
 mod prompt_variables;
 #[path = "conclave/saved_document.rs"]
 mod saved_document;
+#[path = "conclave/unsent.rs"]
+mod unsent;
 #[path = "conclave/virtual_direct.rs"]
 mod virtual_direct;
 use conclave::{
@@ -850,6 +852,8 @@ struct View {
     dot_threads_observed: Option<(Account, conclave::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, conclave::dot_goal::GoalObservation)>,
     dot_auth_hints_open: bool,
+    unsent_ui: unsent::UnsentUi,
+    unsent_dispatches: BTreeMap<Id, Account>,
     dot_outbox_open: bool,
     dot_outbox_offset: usize,
     dot_outbox_review: Option<(Account, Id)>,
@@ -1301,6 +1305,8 @@ impl View {
             dot_threads_observed: None,
             dot_goal_observed: None,
             dot_auth_hints_open: false,
+            unsent_ui: unsent::UnsentUi::default(),
+            unsent_dispatches: BTreeMap::new(),
             dot_outbox_open: false,
             dot_outbox_offset: 0,
             dot_outbox_review: None,
@@ -1532,6 +1538,7 @@ impl View {
     }
     fn proxy_locked(&self, id: Id) -> bool {
         self.vault_busy
+            || self.unsent_alias_lease(id)
             || self.data.native_journal.active_account(id)
             || self.busy.contains_key(&id)
             || self.data.rooms.iter().any(|r| {
@@ -4896,7 +4903,10 @@ impl View {
             return;
         }
 
-        if self.busy.contains_key(&id) || self.data.native_journal.active_account(id) {
+        if self.busy.contains_key(&id)
+            || self.unsent_alias_lease(id)
+            || self.data.native_journal.active_account(id)
+        {
             return;
         }
         if self
@@ -7169,6 +7179,7 @@ impl View {
             self.dot_auth_hints_open = false;
             self.html_export_review = None;
             self.json_export_review = None;
+            self.unsent_ui = unsent::UnsentUi::default();
             self.dot_outbox_open = false;
             self.dot_outbox_offset = 0;
             self.dot_outbox_review = None;
@@ -9353,7 +9364,7 @@ impl View {
             })
             .when(is_dot && !self.group_management && self.data.require_direct_owner(id).is_ok(),|panel|panel.child(
                 v_flex().flex_shrink_0().w_full().px(px(32.)).items_center().child(
-                    div().id("chat-outbox-panel").w_full().max_w(px(796.)).max_h(px(440.)).overflow_y_scroll().child(self.dot_outbox_panel(id,cx)).test_support()
+                    div().id("chat-outbox-panel").w_full().max_w(px(796.)).max_h(px(440.)).overflow_y_scroll().child(self.unsent_panel(id,cx)).child(self.dot_outbox_panel(id,cx)).test_support()
                 )
             ))
             .child(
@@ -9410,6 +9421,7 @@ impl View {
                                     let draft=self.composer.read(cx).value();
                                     (32.+22.*(draft.lines().map(|line|line.chars().count().saturating_sub(1)/55+1).sum::<usize>().saturating_sub(1) as f32)).min(200.)
                                 })).text_size(px(14.)).line_height(px(22.))))
+                            .when(is_dot, |bar|bar.child(Button::new("queue-locally").small().ghost().label("Queue").disabled(self.unsent_disabled_reason(id,cx).is_some()).tooltip(self.unsent_disabled_reason(id,cx).unwrap_or("Queue text locally without sending")).on_click(cx.listener(move|this,_,w,cx|this.enqueue_unsent(id,w,cx)))))
                             .child(
                                 Button::new("send")
                                     .primary().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")

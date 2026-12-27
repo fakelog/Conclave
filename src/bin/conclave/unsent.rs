@@ -1,0 +1,470 @@
+//! Local unsent Dot queue UI; a reviewed claim hands exactly one journal row
+//! to the existing adapter. There is deliberately no timer/automatic drain.
+use super::*;
+use conclave::dot_unsent::{QueueMove, QueueReview};
+use gpui_kit::component::ActiveTheme;
+
+#[derive(Default)]
+pub(super) struct UnsentUi {
+    pub(super) open: bool,
+    review: Option<QueueReview>,
+    cancel: Option<(Id, Id)>,
+}
+impl View {
+    fn unsent_account(&self, id: Id) -> Option<&Account> {
+        if self.selection != Selection::Account(id)
+            || self.group_management
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.dot_pane == DotPane::Native
+            || self.data.require_direct_owner(id).is_err()
+        {
+            return None;
+        }
+        self.data
+            .account(id)
+            .ok()
+            .filter(|a| a.provider == Provider::Dot)
+    }
+    pub(super) fn unsent_disabled_reason(
+        &self,
+        id: Id,
+        cx: &Context<Self>,
+    ) -> Option<&'static str> {
+        let Some(a) = self.unsent_account(id) else {
+            return Some("Queue is available only in direct Dot chat");
+        };
+        if self.vault_busy {
+            return Some("Credential operation in progress");
+        }
+        if a.remote_room.is_none() || a.remote_profile.is_none() {
+            return Some("Select an exact Dot profile and room");
+        }
+        if self.native.has_draft(cx)
+            || self.dot_image.is_some()
+            || self.generic_files_pending(cx)
+            || self.prompt_fill.is_some()
+        {
+            return Some("Queue accepts text only; finish or discard the pending preview");
+        }
+        if self.restored_draft_stale() {
+            return Some("Copy or discard quarantined text first");
+        }
+        if self.composer.read(cx).value().trim().is_empty() {
+            return Some("Enter text to queue");
+        }
+        None
+    }
+    pub(super) fn enqueue_unsent(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.restored_draft_send_ok(cx) {
+            return;
+        }
+        if let Some(reason) = self.unsent_disabled_reason(id, cx) {
+            self.status = reason.into();
+            cx.notify();
+            return;
+        }
+        let text = self.composer.read(cx).value().to_string();
+        match self
+            .store
+            .enqueue_dot_unsent(&mut self.data, id, &self.credentials, text)
+        {
+            Ok(_) => {
+                self.unsent_ui.open = true;
+                self.unsent_ui.review = None;
+                self.unsent_ui.cancel = None;
+                self.restored_draft = None;
+                self.composer.update(cx, |s, cx| s.set_value("", w, cx));
+                self.status = "Queued locally • nothing sent".into();
+            }
+            Err(e) => self.status = format!("Queue blocked: {e}"),
+        }
+        cx.notify();
+    }
+    pub(super) fn unsent_alias_lease(&self, id: Id) -> bool {
+        self.data.account(id).is_ok_and(|a| {
+            self.unsent_dispatches
+                .values()
+                .any(|t| t.id == id || conclave::room_dispatch_fence::dot_alias(t, a))
+        })
+    }
+    fn unsent_busy(&self, target: &Account) -> bool {
+        self.vault_busy
+            || self
+                .data
+                .accounts
+                .iter()
+                .filter(|a| {
+                    a.id == target.id || conclave::room_dispatch_fence::dot_alias(target, a)
+                })
+                .any(|a| {
+                    self.proxy_locked(a.id)
+                        || self.native.has_job_for(a.id)
+                        || self.dot_live.as_ref().is_some_and(|(t, _)| {
+                            t.id == a.id || conclave::room_dispatch_fence::dot_alias(t, a)
+                        })
+                })
+    }
+    fn open_unsent_review(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.unsent_ui.review = None;
+        self.unsent_ui.cancel = None;
+        if self.unsent_account(id).is_none() || self.vault_busy {
+            return;
+        }
+        match self.data.preview_dot_unsent(id, &self.credentials) {
+            Ok(review) => self.unsent_ui.review = Some(review),
+            Err(e) => self.status = format!("Queue review blocked: {e}"),
+        }
+        cx.notify();
+    }
+    fn move_unsent(&mut self, id: Id, item: Id, direction: QueueMove, cx: &mut Context<Self>) {
+        if self.unsent_account(id).is_none() || self.vault_busy {
+            return;
+        }
+        self.unsent_ui.review = None;
+        self.unsent_ui.cancel = None;
+        self.status = match self
+            .store
+            .move_dot_unsent(&mut self.data, id, item, direction)
+        {
+            Ok(()) => "Local queue reordered".into(),
+            Err(e) => format!("Reorder blocked: {e}"),
+        };
+        cx.notify();
+    }
+    fn copy_unsent(&mut self, id: Id, item: Id, cx: &mut Context<Self>) {
+        if self.unsent_account(id).is_none() || self.vault_busy {
+            return;
+        }
+        if let Some(item) = self
+            .data
+            .dot_unsent
+            .items()
+            .iter()
+            .find(|i| i.id() == item && i.target().id == id)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(item.text().to_string()));
+            self.status = "Unsent text copied locally".into();
+            cx.notify();
+        }
+    }
+    fn cancel_unsent(&mut self, id: Id, item: Id, cx: &mut Context<Self>) {
+        if self.unsent_account(id).is_none() || self.vault_busy {
+            return;
+        }
+        self.unsent_ui.review = None;
+        if self.unsent_ui.cancel.take() == Some((id, item)) {
+            self.status = match self.store.cancel_dot_unsent(&mut self.data, id, item, true) {
+                Ok(()) => "Unsent item removed locally".into(),
+                Err(e) => format!("Remove blocked: {e}"),
+            };
+        } else {
+            self.unsent_ui.cancel = Some((id, item));
+        }
+        cx.notify();
+    }
+    fn send_reviewed_unsent(&mut self, id: Id, cx: &mut Context<Self>) {
+        let Some(review) = self.unsent_ui.review.take() else {
+            return;
+        };
+        let Some(target) = self.unsent_account(id).cloned() else {
+            cx.notify();
+            return;
+        };
+        // Independent queued text: never reinterpret current composer or attachments.
+        if review.item().target() != &target
+            || self.unsent_busy(&target)
+            || self.native.has_draft(cx)
+            || self.dot_image.is_some()
+            || self.generic_files_pending(cx)
+            || self.prompt_fill.is_some()
+        {
+            self.status = "Review expired or this route is busy; nothing sent".into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Credential required; review again".into();
+            cx.notify();
+            return;
+        };
+        let claim = match self.store.claim_dot_unsent(
+            &mut self.data,
+            &self.credentials,
+            &review,
+            review.approval_sha256(),
+            false,
+        ) {
+            Ok(claim) => claim,
+            Err(e) => {
+                self.status = format!("Queue claim blocked: {e}; review again");
+                cx.notify();
+                return;
+            }
+        };
+        let mid = claim.message_id();
+        let Some(row) = self.data.messages(id).iter().find(|m| m.id == mid).cloned() else {
+            self.status = "Claim persisted; exact journal row unavailable. Do not retry.".into();
+            cx.notify();
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.unsent_dispatches.insert(id, target.clone());
+        self.status = "Sending reviewed queued text • no automatic retries".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&target)?.send(
+                &target,
+                Some(secret.as_str()),
+                std::slice::from_ref(&row),
+                mid,
+                &flag,
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                this.unsent_dispatches.remove(&id);
+                this.status = match this.store.finish_dot_unsent_claim(
+                    &mut this.data,
+                    &this.credentials,
+                    claim,
+                    result,
+                ) {
+                    Ok(Delivery::Accepted) => "Queued text accepted • not a reply".into(),
+                    Ok(_) => "Queued text delivery Unknown • never automatically retried".into(),
+                    Err(e) => {
+                        format!("Queue completion could not be persisted: {e}. Do not retry.")
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub(super) fn unsent_panel(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = self
+            .data
+            .dot_unsent
+            .items()
+            .iter()
+            .filter(|i| i.target().id == id)
+            .collect::<Vec<_>>();
+        let count = items.len();
+        let mut panel = v_flex().gap_1();
+        if count == 0 {
+            return panel;
+        }
+        panel = panel.child(
+            Button::new("unsent-toggle")
+                .small()
+                .ghost()
+                .label(format!(
+                    "{} local unsent ({count})",
+                    if self.unsent_ui.open { "Hide" } else { "Show" }
+                ))
+                .aria_expanded(self.unsent_ui.open)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.unsent_ui.open = !this.unsent_ui.open;
+                    this.unsent_ui.review = None;
+                    this.unsent_ui.cancel = None;
+                    cx.notify();
+                })),
+        );
+        if !self.unsent_ui.open {
+            return panel;
+        }
+        let preview = self.data.preview_dot_unsent(id, &self.credentials);
+        let can_review = preview.is_ok() && !self.vault_busy;
+        panel=panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Local text only. Nothing is sent until you review and confirm the next item."))
+            .child(Button::new("unsent-review-next").small().label("Review Send next").disabled(!can_review).tooltip(if can_review {"Review exact text and target"} else {"Set the credential or remove the invalidated first item"}).on_click(cx.listener(move|this,_,_,cx|this.open_unsent_review(id,cx))))
+            .child(div().id("unsent-records").max_h(rems(10.)).overflow_y_scroll().child(v_flex().gap_1().children(items.iter().enumerate().map(|(ix,item)|{
+                let key=item.id();
+                let invalid=item.route_invalidated();
+                let cancel=self.unsent_ui.cancel==Some((id,key));
+                v_flex().id(SharedString::from(format!("unsent-row-{key}"))).gap_1().border_1().border_color(cx.theme().border).rounded_md().p_2()
+                    .child(div().text_xs().child(format!("{} • {}",ix+1,if invalid {"Target changed; cannot send"}else{"Unsent locally"})))
+                    .child(div().text_sm().child(item.text().chars().take(180).collect::<String>()))
+                    .child(h_flex().gap_1().flex_wrap()
+                        .child(Button::new(SharedString::from(format!("unsent-up-{key}"))).small().ghost().label("Up").disabled(ix==0||self.vault_busy).on_click(cx.listener(move|this,_,_,cx|this.move_unsent(id,key,QueueMove::Up,cx))))
+                        .child(Button::new(SharedString::from(format!("unsent-down-{key}"))).small().ghost().label("Down").disabled(ix+1==count||self.vault_busy).on_click(cx.listener(move|this,_,_,cx|this.move_unsent(id,key,QueueMove::Down,cx))))
+                        .child(Button::new(SharedString::from(format!("unsent-copy-{key}"))).small().ghost().label("Copy text").disabled(self.vault_busy).on_click(cx.listener(move|this,_,_,cx|this.copy_unsent(id,key,cx))))
+                        .child(Button::new(SharedString::from(format!("unsent-cancel-{key}"))).small().label(if cancel{"Confirm remove unsent"}else{"Remove"}).disabled(self.vault_busy).on_click(cx.listener(move|this,_,_,cx|this.cancel_unsent(id,key,cx))))
+                        .when(cancel,|p|p.child(Button::new(SharedString::from(format!("unsent-keep-{key}"))).small().ghost().label("Keep").on_click(cx.listener(|this,_,_,cx|{this.unsent_ui.cancel=None;cx.notify();})))))
+                    .test_support()
+            }))).test_support());
+        if let Some(review) = self
+            .unsent_ui
+            .review
+            .as_ref()
+            .filter(|r| r.item().target().id == id)
+        {
+            let a = review.item().target();
+            let stale = preview
+                .as_ref()
+                .ok()
+                .is_none_or(|v| v.approval_sha256() != review.approval_sha256());
+            panel=panel.child(v_flex().id("unsent-review").gap_1().border_1().border_color(cx.theme().border).rounded_md().p_2()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Send next to {}",a.name)))
+                .child(div().text_xs().child(format!("Profile: {} • Room: {}",a.remote_profile.as_deref().unwrap_or(""),a.remote_room.as_deref().unwrap_or(""))))
+                .child(div().text_xs().child(format!("Workspace: {} • local account {}",a.dot_account_id.as_deref().unwrap_or("credential default"),a.id)))
+                .child(div().text_xs().child(format!("Proxy: {}",a.proxy.as_deref().unwrap_or("direct"))))
+                .when(review.requires_credential_reauthorization(),|p|p.child(div().text_xs().child("Credential changed or app restarted. Confirm to authorize this exact text with the current credential.")))
+                .when(stale,|p|p.child(div().text_xs().child("Review expired. Review the current head again.")))
+                .child(div().id("unsent-exact-text").max_h(rems(7.)).overflow_y_scroll().child(div().text_sm().child(review.item().text().to_string()).test_text(review.item().text().to_string())).test_support())
+                .child(h_flex().gap_1()
+                    .child(Button::new("unsent-confirm-send").primary().small().label("Send reviewed text once").disabled(stale||self.unsent_busy(a)||self.native.has_draft(cx)||self.dot_image.is_some()||self.generic_files_pending(cx)||self.prompt_fill.is_some()).on_click(cx.listener(move|this,_,_,cx|this.send_reviewed_unsent(id,cx))))
+                    .child(Button::new("unsent-discard-review").small().ghost().label("Cancel review").on_click(cx.listener(|this,_,_,cx|{this.unsent_ui.review=None;cx.notify();}))))
+                .test_support());
+        }
+        panel
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui_kit::{
+        component::{Theme, ThemeMode},
+        test::TestWindowExt,
+    };
+    use std::{cell::RefCell, rc::Rc};
+    #[::core::prelude::v1::test]
+    fn native_unsent_queue_explicit_local_review_and_stale_fence() {
+        std::thread::Builder::new()
+            .name("unsent-smoke".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut a =
+            Account::new("Fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some("fixture-profile".into());
+        a.remote_room = Some("fixture-room".into());
+        let id = a.id;
+        let mut data = Snapshot::default();
+        data.add_account(a).unwrap();
+        store.save(&data).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(1000.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let v = cell.borrow_mut().take().unwrap();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{id}")), cx);
+            for draft in ["first exact queue text", "second exact queue text"] {
+                v.update(cx, |v, cx| {
+                    v.composer
+                        .update(cx, |input, cx| input.set_value(draft, w, cx));
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert!(w.find("queue-locally").visible());
+                assert_ne!(w.find("queue-locally").disabled(), Some(true));
+                w.click("queue-locally", cx);
+                assert!(v.read(cx).composer.read(cx).value().is_empty());
+            }
+            assert!(v.read(cx).data.messages(id).is_empty());
+            assert!(v.read(cx).busy.is_empty());
+            let ids = v
+                .read(cx)
+                .data
+                .dot_unsent
+                .items()
+                .iter()
+                .map(|i| i.id())
+                .collect::<Vec<_>>();
+            assert_eq!(ids.len(), 2);
+            let persisted: Snapshot =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(persisted.dot_unsent.items().len(), 2);
+            // No credential is needed to queue, but review cannot be sent.
+            assert_eq!(w.find("unsent-review-next").disabled(), Some(true));
+            w.click(SharedString::from(format!("unsent-up-{}", ids[1])), cx);
+            assert_eq!(v.read(cx).data.dot_unsent.items()[0].id(), ids[1]);
+            // Synthetic only. Do not open a provider connection; the only send
+            // callback below has stale review and must return before claim.
+            v.update(cx, |v, cx| {
+                v.credentials.set(id, "FIXTURE_ONLY".into()).unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("unsent-review-next", cx);
+            let review = v.read(cx).unsent_ui.review.as_ref().unwrap();
+            assert_eq!(review.item().text(), "second exact queue text");
+            assert!(review.requires_credential_reauthorization());
+            assert!(w.try_find("unsent-exact-text").is_some());
+            v.update(cx, |v, cx| {
+                v.credentials.set(id, "FIXTURE_ROTATED".into()).unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("unsent-confirm-send").disabled(), Some(true));
+            v.update(cx, |v, cx| v.send_reviewed_unsent(id, cx));
+            assert!(v.read(cx).busy.is_empty());
+            assert!(v.read(cx).data.messages(id).is_empty());
+            assert_eq!(v.read(cx).data.dot_unsent.items().len(), 2);
+            assert!(v.read(cx).status.contains("claim blocked"));
+            let remove = SharedString::from(format!("unsent-cancel-{}", ids[1]));
+            w.render_frame(cx);
+            w.click(remove.clone(), cx);
+            assert_eq!(v.read(cx).data.dot_unsent.items().len(), 2);
+            w.click(remove, cx);
+            assert_eq!(v.read(cx).data.dot_unsent.items()[0].id(), ids[0]);
+            assert_eq!(v.read(cx).data.dot_unsent.items().len(), 1);
+            let persisted: Snapshot =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(persisted.dot_unsent.items()[0].id(), ids[0]);
+            assert!(persisted.messages(id).is_empty());
+            v.update(cx, |v, cx| {
+                v.credentials.remove(id);
+                cx.notify();
+            });
+            assert!(v.read(cx).dot_live.is_none());
+            assert!(v.read(cx).dot_watch.is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let screen = cx.capture_screenshot(handle).unwrap();
+        assert!(screen.pixels().any(|p| p.0 != screen.get_pixel(0, 0).0));
+    }
+}
