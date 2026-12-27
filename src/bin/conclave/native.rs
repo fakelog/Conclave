@@ -361,6 +361,10 @@ impl NativeViewState {
             turn_leases: BTreeMap::new(),
         }
     }
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn details_open_for_test(&self) -> bool {
+        self.details_open
+    }
     pub(super) fn has_jobs(&self) -> bool {
         !self.jobs.is_empty()
     }
@@ -1634,7 +1638,8 @@ impl View {
                     .child(div().text_xs().text_color(rgb(MUTED)).child(if self.native.details_open {"⌃"} else {"›"})).test_support())
                 .child(h_flex().flex_1().min_w_0().justify_end().gap_1().items_center()
                     .when(supported&&target.is_some(),|bar|bar.child(Button::new("native-export-toggle").small().label("Export…").on_click(cx.listener(|this,_,_,cx|{this.native.export_open=true;cx.notify();}))))
-                    .child(Button::new("native-back-chat").small().label("Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}}))))
+                    .child(Button::new("native-back-chat").small().label("Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}})))
+                    .child(self.inspector_toggle_button(cx)))
                 .test_support())
             .child(div().id("native-journal").flex_1().min_w_0().min_h_0().overflow_y_scroll().px_6().py_2()
                 .child(v_flex().w_full().items_center().child(v_flex().w_full().max_w(px(796.)).min_w_0().gap_3()

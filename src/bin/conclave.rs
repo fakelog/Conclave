@@ -6308,12 +6308,36 @@ impl View {
     // Local display-only state; the rail never changes a chat or its draft.
     // BotArk Sidebar.tsx keeps the avatar navigation while moving expand and
     // quick actions to the rail's bottom. Expanded controls are restored intact.
+    fn toggle_account_pin(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.group_management
+            || self.data.require_direct_owner(id).is_err()
+        {
+            self.status = "Select a direct account before changing its local pin.".into();
+            cx.notify();
+            return;
+        }
+        let pinned = !self.data.is_account_pinned(id);
+        self.status = match self.store.save_account_pin(&mut self.data, id, pinned) {
+            Ok(()) if pinned => "Pinned this account locally.".into(),
+            Ok(()) => "Unpinned this account locally.".into(),
+            Err(error) => format!("Pin not changed: {error}"),
+        };
+        cx.notify();
+    }
     fn collapsed_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::{
             IconName,
             avatar::{Avatar, AvatarGroup},
         };
         let rooms = &self.data.rooms;
+        let mut direct_accounts: Vec<_> = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| self.data.require_direct_owner(a.id).is_ok())
+            .collect();
+        direct_accounts.sort_by_key(|a| !self.data.is_account_pinned(a.id));
         v_flex()
             .id("sidebar-collapsed-rail")
             .test_support()
@@ -6355,33 +6379,21 @@ impl View {
                             .flex_1()
                             .items_center()
                             .overflow_y_scroll()
-                            .children(
-                                self.data
-                                    .accounts
-                                    .iter()
-                                    .filter(|a| self.data.require_direct_owner(a.id).is_ok())
-                                    .map(|a| {
-                                        let id = a.id;
-                                        Button::new(SharedString::from(format!("account-{id}")))
-                                            .ghost()
-                                            .size(px(44.))
-                                            .p_0()
-                                            .rounded(px(11.))
-                                            .accessibility_label(a.name.clone())
-                                            .tooltip(a.name.clone())
-                                            .when(self.selection == Selection::Account(id), |b| {
-                                                b.primary()
-                                            })
-                                            .child(
-                                                Avatar::new()
-                                                    .name(a.name.clone())
-                                                    .with_size(px(34.)),
-                                            )
-                                            .on_click(cx.listener(move |this, _, w, cx| {
-                                                this.navigate(Selection::Account(id), w, cx)
-                                            }))
-                                    }),
-                            ),
+                            .children(direct_accounts.into_iter().map(|a| {
+                                let id = a.id;
+                                Button::new(SharedString::from(format!("account-{id}")))
+                                    .ghost()
+                                    .size(px(44.))
+                                    .p_0()
+                                    .rounded(px(11.))
+                                    .accessibility_label(a.name.clone())
+                                    .tooltip(a.name.clone())
+                                    .when(self.selection == Selection::Account(id), |b| b.primary())
+                                    .child(Avatar::new().name(a.name.clone()).with_size(px(34.)))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.navigate(Selection::Account(id), w, cx)
+                                    }))
+                            })),
                     )
                     .when(!rooms.is_empty(), |rail| {
                         rail.child(
@@ -6531,6 +6543,12 @@ impl View {
             .collect();
         let rooms = self.data.rooms.clone();
         let direct_count = accounts.len();
+        let (pinned, accounts): (Vec<_>, Vec<_>) = accounts
+            .into_iter()
+            .partition(|a| self.data.is_account_pinned(a.id));
+        // Source BotList.tsx excludes pinned bots from all regular sections.
+        // Show a card grid only if a real local pin exists.
+        let columns = if pinned.len() <= 2 { 2 } else { 3 };
         let group_count = rooms.len();
         // Same local message rows used by the transcript; only one line.
         // Never read credentials, other chats, or remote history for previews.
@@ -6599,6 +6617,21 @@ impl View {
                 .child(v_flex().min_h_0().flex_1()
                     .when(direct_count==0,|s|s.child(div().text_xs().text_color(rgb(MUTED)).child("No direct chats")))
                     .when(direct_count>0,|s|s.child(v_flex().id("sidebar-direct-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
+                        .when(!pinned.is_empty(),|list|list.child(v_flex().id("sidebar-pinned-grid").test_support().gap_1().pb_2()
+                            .children(pinned.chunks(columns).map(|row|{
+                                h_flex().gap_1().items_center()
+                                    .children(row.iter().map(|a|{
+                                        let id=a.id;
+                                        Button::new(SharedString::from(format!("account-{id}"))).flex_1().min_w_0().h(px(98.)).rounded(px(16.))
+                                            .accessibility_label(format!("{} · pinned",a.name)).tooltip(a.name.clone())
+                                            .when(self.selection==Selection::Account(id),|b|b.primary())
+                                            .child(v_flex().w_full().min_w_0().items_center().gap_1()
+                                                .child(Avatar::new().name(a.name.clone()).with_size(px(48.)))
+                                                .child(div().w_full().min_w_0().text_center().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(a.name.clone())))
+                                            .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Account(id),w,cx)))
+                                    }))
+                                    .children((row.len()..columns).map(|_|div().flex_1().min_w_0()))
+                            }))))
                         .children(accounts.into_iter().map(|a|{
                             let id=a.id;
                             let selected=self.selection==Selection::Account(id);
@@ -7484,6 +7517,30 @@ impl View {
         }
         self.scroll_direct_search(cx);
     }
+    fn inspector_toggle_button(&self, cx: &mut Context<Self>) -> Button {
+        use gpui_kit::assets::IconName;
+        let title = if self.inspector {
+            "Hide conversation details"
+        } else {
+            "Show conversation details"
+        };
+        Button::new("toggle-inspector")
+            .icon(if self.inspector {
+                IconName::PanelRightClose
+            } else {
+                IconName::PanelRightOpen
+            })
+            .ghost()
+            .rounded(px(16.))
+            .w(px(32.))
+            .h(px(32.))
+            .tooltip(title)
+            .accessibility_label(title)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.inspector = !this.inspector;
+                cx.notify();
+            }))
+    }
     fn chat(
         &self,
         title: String,
@@ -7554,7 +7611,6 @@ impl View {
                             .when(room,|pill|pill.child(gpui_kit::component::avatar::AvatarGroup::new().small().limit(3).ellipsis()
                                 .children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|member|self.data.account(*member).ok()).map(|account|gpui_kit::component::avatar::Avatar::new().name(account.name.clone())))))
                             .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title.clone()))
-                            .on_click(cx.listener(|this,_,_,cx|{this.inspector=!this.inspector;this.workbench_page=WorkbenchPage::Chat;cx.notify();}))
                             .test_support()
                     )
                     .child(h_flex().flex_1().min_w_0().justify_end().gap_1()
@@ -7564,7 +7620,7 @@ impl View {
                     .when(room, |bar| {
                         bar.child(
                             Button::new("group-members-workbench")
-                                .icon(IconName::PanelRight).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Members").accessibility_label("Members")
+                                .icon(IconName::User).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Members").accessibility_label("Members")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.inspector = true;
                                     this.workbench_page = WorkbenchPage::Chat;
@@ -7572,7 +7628,7 @@ impl View {
                                 })),
                         )
                     })
-                    .when(busy || dot_unready || !room,|bar|bar.child(if busy && !room && self.native.has_job_for(id) {
+                    .when(busy || dot_unready,|bar|bar.child(if busy && !room && self.native.has_job_for(id) {
                         Button::new("native-open-from-chat")
                             .icon(IconName::Settings).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Native").accessibility_label("Native")
                             .on_click(cx.listener(move|this,_,_,cx|{
@@ -7582,7 +7638,7 @@ impl View {
                         Button::new("stop")
                             .icon(IconName::Square).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Stop locally").accessibility_label("Stop locally")
                             .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
-                    } else if dot_unready {
+                    } else {
                         Button::new("dot-chat-connect")
                             .icon(IconName::Settings).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Connect").accessibility_label("Connect")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -7591,9 +7647,13 @@ impl View {
                                 this.inspector = true;
                                 cx.notify();
                             }))
-                    } else {
-                        Button::new("ready").icon(IconName::PanelRight).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Conversation details").accessibility_label("Conversation details").on_click(cx.listener(|this,_,_,cx|{this.inspector=!this.inspector;this.workbench_page=WorkbenchPage::Chat;cx.notify();}))
                     }))
+                    .when(!room && !self.group_management,|bar|bar.child(Button::new("pin-account").ghost().small().compact()
+                        .label(if self.data.is_account_pinned(id){"Unpin"}else{"Pin"})
+                        .accessibility_label(if self.data.is_account_pinned(id){"Unpin account"}else{"Pin account"})
+                        .disabled(self.data.require_direct_owner(id).is_err())
+                        .on_click(cx.listener(move|this,_,_,cx|this.toggle_account_pin(id,cx)))))
+                    .child(self.inspector_toggle_button(cx))
                     )
                     .test_support(),
             )
@@ -10731,6 +10791,8 @@ impl Render for View {
                 },
             }
         };
+        let show_feedback =
+            !self.status.trim().is_empty() && self.status != "Local workspace • ready";
         v_flex()
             .id("conclave-root")
             .key_context("Conclave")
@@ -10750,45 +10812,62 @@ impl Render for View {
                     .flex_1()
                     .min_h_0()
                     .child(self.sidebar(cx))
-                    .child(div().flex_1().min_w_0().h_full().child(center))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(div().flex_1().min_h_0().min_w_0().child(center))
+                            .when(show_feedback, |lane| {
+                                lane.child(
+                                    h_flex()
+                                        .id("inline-status")
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_4()
+                                        .py_2()
+                                        .border_t_1()
+                                        .border_color(rgb(LINE))
+                                        .child(
+                                            div()
+                                                .id("inline-status-text")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(rgb(if self.dark {
+                                                    0xe9e5db
+                                                } else {
+                                                    INK
+                                                }))
+                                                .child(
+                                                    self.status
+                                                        .clone()
+                                                        .test_text(self.status.clone()),
+                                                )
+                                                .test_support(),
+                                        )
+                                        .child(
+                                            Button::new("dismiss-inline-status")
+                                                .ghost()
+                                                .small()
+                                                .compact()
+                                                .label("×")
+                                                .accessibility_label("Dismiss status")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.status.clear();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .test_support(),
+                                )
+                            }),
+                    )
                     .when(
                         !self.app_settings_open
                             && !self.room_creating
                             && (self.inspector || self.group_management),
                         |d| d.child(self.inspector_panel(workbench_narrow, cx)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .h(px(30.))
-                    .px_4()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(self.status.clone()),
-                    )
-                    .when(
-                        !self.app_settings_open && !self.room_creating && !self.group_management,
-                        |footer| {
-                            footer.child(
-                                Button::new("toggle-inspector")
-                                    .small()
-                                    .label(if self.inspector {
-                                        "Hide workbench"
-                                    } else {
-                                        "Show workbench"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.inspector = !this.inspector;
-                                        cx.notify()
-                                    })),
-                            )
-                        },
                     ),
             )
     }
@@ -11079,3 +11158,7 @@ mod desktop_inspector_hierarchy_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_prompt_layout_smoke.rs"]
 mod desktop_prompt_layout_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_header_toggle_smoke.rs"]
+mod desktop_header_toggle_smoke;

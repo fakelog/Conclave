@@ -1574,6 +1574,10 @@ fn exercise_sidebar_layout(
         ] {
             assert!(window.try_find(id).is_none());
         }
+        assert!(
+            window.try_find("sidebar-pinned-grid").is_none(),
+            "unpinned workspace unexpectedly has tiles"
+        );
         let direct_bounds = window.find("sidebar-direct-list").bounds();
         let group_bounds = window.find("sidebar-group-list").bounds();
         let settings_bounds = window.find("app-settings-open").bounds();
@@ -1781,6 +1785,107 @@ fn exercise_sidebar_layout(
         assert!(window.try_find("slack-workspace").is_none());
         assert!(window.find("add").visible() && window.find("new-room").visible());
         assert!(view.read(cx).credentials.is_empty() && view.read(cx).busy.is_empty());
+        // Only explicit persisted pins appear in the tile grid. Do not create
+        // synthetic pins in production or duplicate them in the regular list.
+        view.update(cx, |this, cx| {
+            this.store
+                .save_account_pin(&mut this.data, directs[0], true)
+                .unwrap();
+            if direct_count > 1 {
+                this.store
+                    .save_account_pin(&mut this.data, directs[1], true)
+                    .unwrap();
+                this.store
+                    .save_account_pin(&mut this.data, directs[2], true)
+                    .unwrap();
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        for _ in 0..5 {
+            window.scroll(
+                "sidebar-direct-list",
+                ScrollDelta::Pixels(point(px(0.), px(500.))),
+                cx,
+            );
+        }
+        let grid = window.find("sidebar-pinned-grid").bounds();
+        let tile = window.find(button("account", directs[0])).bounds();
+        assert!(
+            tile.size.height >= px(90.)
+                && tile.origin.y >= grid.origin.y
+                && tile.origin.y + tile.size.height <= grid.origin.y + grid.size.height
+        );
+        if direct_count > 1 {
+            let second = window.find(button("account", directs[1])).bounds();
+            let third = window.find(button("account", directs[2])).bounds();
+            let unpinned = window.find(button("account", directs[3])).bounds();
+            assert!(tile.origin.x < second.origin.x && second.origin.x < third.origin.x);
+            assert_eq!(tile.origin.y, second.origin.y);
+            assert_eq!(tile.origin.y, third.origin.y);
+            assert!(unpinned.origin.y >= grid.origin.y + grid.size.height);
+            assert!(unpinned.size.height < px(60.));
+        }
+        window.click(button("account", directs[0]), cx);
+        assert!(view.read(cx).selection == Selection::Account(directs[0]));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    if let Some(path) = std::env::var_os(format!("{env}_PINNED")) {
+        cx.capture_screenshot(handle).unwrap().save(path).unwrap();
+    }
+    cx.update_window(handle, |_, window, cx| {
+        let group = *groups.last().unwrap();
+        // Model fixture simulates an exact membership change; real UI routing
+        // still must hide the pinned card and restore it after leaving.
+        view.update(cx, |this, cx| {
+            this.data.add_owned_member(group, directs[0]).unwrap();
+            this.store.save(&this.data).unwrap();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find(button("account", directs[0])).is_none());
+        if direct_count == 1 {
+            assert!(window.try_find("sidebar-pinned-grid").is_none());
+        }
+        window.click("sidebar-collapse", cx);
+        assert!(window.try_find(button("account", directs[0])).is_none());
+        view.update(cx, |this, cx| {
+            this.data.remove_owned_member(group, directs[0]).unwrap();
+            this.store.save(&this.data).unwrap();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find(button("account", directs[0])).visible());
+        window.click("sidebar-expand", cx);
+        assert!(view.read(cx).data.is_account_pinned(directs[0]));
+        assert!(window.find("sidebar-pinned-grid").visible());
+        assert!(window.find(button("account", directs[0])).visible());
+        view.update(cx, |this, cx| {
+            this.store
+                .save_account_pin(&mut this.data, directs[0], false)
+                .unwrap();
+            if direct_count > 1 {
+                this.store
+                    .save_account_pin(&mut this.data, directs[1], false)
+                    .unwrap();
+                this.store
+                    .save_account_pin(&mut this.data, directs[2], false)
+                    .unwrap();
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-pinned-grid").is_none());
+        assert!(window.find(button("account", directs[0])).visible());
+        assert!(
+            window
+                .find(button("account", directs[0]))
+                .bounds()
+                .size
+                .height
+                < px(60.)
+        );
     })
     .unwrap();
 }
