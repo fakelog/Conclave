@@ -300,3 +300,58 @@ fn queued_forward_tombstone_refuses_both_dispatchers_without_consuming() {
         }
     }
 }
+
+#[test]
+fn stamped_prior_membership_cannot_be_rereviewed_as_current_forward_author() {
+    let (_dir, store, mut state, room, author, target, _, row) = fixture();
+    let account = state.account(author).unwrap().clone();
+    let epoch = state.rooms[0].member_epoch(author).unwrap();
+    let canonical = state.messages(author).last().unwrap().clone();
+    let stamp =
+        crate::room_projected_provenance::ProjectionProvenance::new(&account, epoch, &canonical)
+            .unwrap();
+    state.rooms[0]
+        .projection_provenance
+        .insert(row, stamp.clone());
+    store.save(&state).unwrap();
+    assert!(ForwardDraft::prepare(&state, room, row, target).is_ok());
+
+    // The canonical row must have its exact local identity under the stamp,
+    // not merely the same remote ID/text. No persist call with invalid state.
+    let mut changed = state.clone();
+    changed
+        .conversations
+        .get_mut(&author)
+        .unwrap()
+        .messages
+        .last_mut()
+        .unwrap()
+        .id = Id::new_v4();
+    assert!(ForwardDraft::prepare(&changed, room, row, target).is_err());
+
+    // Leave/rejoin retains both histories, and the identical remote row
+    // remains visible locally, but belongs to the original epoch.
+    let old_draft = ForwardDraft::prepare(&state, room, row, target).unwrap();
+    state.remove_owned_member(room, author).unwrap();
+    state.add_owned_member(room, author).unwrap();
+    assert_ne!(state.rooms[0].member_epoch(author).unwrap(), epoch);
+    assert_eq!(state.rooms[0].projection_provenance.get(&row), Some(&stamp));
+    assert_eq!(state.messages(author).last().unwrap(), &canonical);
+    store.save(&state).unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+    assert!(ForwardDraft::prepare(&state, room, row, target).is_err());
+    assert!(
+        store
+            .queue_group_forward(&mut state, old_draft, true, &BTreeSet::new())
+            .is_err()
+    );
+    assert_eq!(std::fs::read(store.path()).unwrap(), before);
+    assert!(state.rooms[0].queue.is_empty());
+    assert!(state.rooms[0].forward_provenance.is_empty());
+    assert!(state.rooms[0].messages.iter().any(|m| m.id == row));
+
+    // Legacy no-stamp rows retain their preexisting contract; no migration
+    // silently invents or erases stored provenance.
+    let (_dir, _store, legacy, legacy_room, _, legacy_target, _, legacy_row) = fixture();
+    assert!(ForwardDraft::prepare(&legacy, legacy_room, legacy_row, legacy_target).is_ok());
+}

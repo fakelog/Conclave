@@ -11,6 +11,74 @@ pub(super) struct GroupFinalDialog {
     review: Option<FinalExportReview>,
     error: Option<String>,
 }
+/// BotArk RoomView onMentionReply prepares the composer; use exact
+/// UUID recipient chips instead of a possibly ambiguous display-name alias.
+fn followup_recipients(
+    data: &Snapshot,
+    group: Id,
+    author: Id,
+    text: &str,
+    prior: Option<&GroupRecipients>,
+) -> conclave::Result<GroupRecipients> {
+    let mut selection = GroupRecipients::capture(data, group)?;
+    if !selection.roster.contains_key(&author) {
+        return Err(Error::Conflict);
+    }
+    if prior.is_some_and(|prior| {
+        !prior.matches(data, group)
+            || (!prior.selected.is_empty() && prior.selected != BTreeSet::from([author]))
+    }) {
+        return Err(Error::Invalid("clear conflicting recipient chips first"));
+    }
+    if group_text_has_explicit_recipient(text)
+        && conclave::group_address::group_user_targets(data, group, text).ok() != Some(vec![author])
+    {
+        return Err(Error::Invalid(
+            "resolve conflicting or ambiguous @aliases first",
+        ));
+    }
+    selection.selected.insert(author);
+    Ok(selection)
+}
+#[cfg(test)]
+mod followup_recipient_tests {
+    use super::followup_recipients;
+    use crate::GroupRecipients;
+    use conclave::{Account, Provider, RoomMode, Snapshot};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn followup_never_guesses_ambiguous_names_or_overwrites_other_choices() {
+        let mut state = Snapshot::default();
+        let mut members = Vec::new();
+        for (index, name) in ["Same Bot", "Same_Bot", "Other"].into_iter().enumerate() {
+            let mut account =
+                Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            account.remote_profile = Some(format!("profile-{index}"));
+            account.remote_room = Some(format!("room-{index}"));
+            members.push(account.id);
+            state.add_account(account).unwrap();
+        }
+        let (author, duplicate, other) = (members[0], members[1], members[2]);
+        let group = state
+            .create_owned_room("Synthetic", members, RoomMode::Manual)
+            .unwrap();
+        let selection = followup_recipients(&state, group, author, "draft", None).unwrap();
+        assert_eq!(selection.selected, BTreeSet::from([author]));
+        for input in ["@Same_Bot ambiguous", "@Other conflict", "@missing", "@"] {
+            assert!(followup_recipients(&state, group, author, input, None).is_err());
+        }
+        let mut selection = GroupRecipients::capture(&state, group).unwrap();
+        selection.toggle(duplicate).unwrap();
+        assert!(followup_recipients(&state, group, author, "draft", Some(&selection)).is_err());
+        assert_eq!(selection.selected, BTreeSet::from([duplicate]));
+        let selection = followup_recipients(&state, group, other, "@Other keep", None).unwrap();
+        assert_eq!(selection.selected, BTreeSet::from([other]));
+        state.remove_owned_member(group, other).unwrap();
+        state.add_owned_member(group, other).unwrap();
+        assert!(followup_recipients(&state, group, other, "draft", Some(&selection)).is_err());
+    }
+}
 impl View {
     fn group_reply_route_ok(&self, group: Id) -> bool {
         self.selection == Selection::Room(group)
@@ -41,6 +109,56 @@ impl View {
         };
         cx.notify();
     }
+    fn follow_up_group_reply(
+        &mut self,
+        pin: &GroupReplyPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let group = pin.group();
+        let result = (|| -> conclave::Result<_> {
+            if !self.group_reply_route_ok(group)
+                || self.group_final_dialog.is_some()
+                || self.group_forward.is_some()
+                || self.room_caps_dialog.is_some()
+                || self.vault_busy
+                || self.busy.contains_key(&group)
+                || self.restored_draft_stale()
+                || self.native.has_draft(cx)
+                || self.dot_image.is_some()
+                || self.generic_files_pending(cx)
+                || self.prompt_fill.is_some()
+                || w.has_active_dialog(cx)
+                || w.has_active_sheet(cx)
+            {
+                return Err(Error::Conflict);
+            }
+            let author = pin.current_dot_author(&self.data).ok_or(Error::Conflict)?;
+            let selection = followup_recipients(
+                &self.data,
+                group,
+                author,
+                &self.composer.read(cx).value(),
+                self.group_recipients.as_ref(),
+            )?;
+            let name = self.data.account(author)?.name.clone();
+            Ok((selection, name))
+        })();
+        match result {
+            Ok((selection, name)) => {
+                self.group_recipients = Some(selection);
+                self.composer.read(cx).focus_handle(cx).focus(w, cx);
+                self.status = format!(
+                    "Follow up with {name}: draft preserved, exact recipient selected. Nothing sent."
+                );
+            }
+            Err(error) => {
+                self.status =
+                    format!("Follow up unavailable: {error}. Draft and recipients unchanged.");
+            }
+        }
+        cx.notify();
+    }
     pub(super) fn group_reply_actions(
         &self,
         pin: GroupReplyPin,
@@ -49,6 +167,14 @@ impl View {
     ) -> impl IntoElement {
         let id = pin.message();
         let copy_pin = pin.clone();
+        let follow_pin = pin.clone();
+        let followup_available = !final_deliverable
+            && pin.has_current_dot_projection(&self.data)
+            && self.group_reply_route_ok(pin.group())
+            && !self.vault_busy
+            && !self.busy.contains_key(&pin.group())
+            && !self.restored_draft_stale()
+            && self.group_forward.is_none();
         h_flex()
             .gap_1()
             .items_center()
@@ -72,6 +198,24 @@ impl View {
                     })
                     .on_click(cx.listener(move |v, _, _, cx| v.copy_group_reply(&copy_pin, cx))),
             )
+            .when(!final_deliverable, |p| {
+                p.child(
+                    Button::new(SharedString::from(format!("group-follow-up-{id}")))
+                        .small()
+                        .ghost()
+                        .label("Follow up")
+                        .accessibility_label("Follow up with this contribution's author")
+                        .tooltip(if followup_available {
+                            "Select this exact member in the composer; nothing sent"
+                        } else {
+                            "A current, undeleted Dot membership is required"
+                        })
+                        .disabled(!followup_available)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.follow_up_group_reply(&follow_pin, w, cx)
+                        })),
+                )
+            })
             .when(final_deliverable, |p| {
                 p.child(
                     Button::new(SharedString::from(format!("group-export-final-{id}")))

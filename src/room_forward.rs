@@ -118,6 +118,7 @@ impl ForwardDraft {
         {
             return Err(Error::Invalid("select exact Dot profile and room"));
         }
+        let source_epoch = room.member_epoch(author_id)?;
         if author.provider == Provider::Dot {
             // Dot group rows are projections of an accepted canonical assistant
             // observation. Require the exact provider row, never use a private
@@ -139,6 +140,19 @@ impl ForwardDraft {
                 .iter()
                 .filter(|m| m.remote_id.as_deref() == Some(remote));
             let observed = canonical.next().ok_or(Error::Conflict)?;
+            // A stamped projection identifies one historical membership
+            // and one canonical source row. Even if the same Dot rejoins
+            // with the same remote ID/content, never re-review a prior
+            // epoch as a new author. Legacy no-stamp behavior is unchanged.
+            if room
+                .projection_provenance
+                .get(&source.id)
+                .is_some_and(|stamp| {
+                    !stamp.matches(&author, source_epoch) || !stamp.matches_source(observed)
+                })
+            {
+                return Err(Error::Conflict);
+            }
             if canonical.next().is_some()
                 || observed.role != Role::Assistant
                 || observed.delivery != Delivery::Accepted
@@ -150,7 +164,6 @@ impl ForwardDraft {
                 return Err(Error::Conflict);
             }
         }
-        let source_epoch = room.member_epoch(author_id)?;
         let target_epoch = room.member_epoch(target.id)?;
         let prefix = forward_prefix(&author.name);
         if prefix

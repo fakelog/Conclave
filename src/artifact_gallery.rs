@@ -181,6 +181,60 @@ impl GroupReplyPin {
         }
         Some(m)
     }
+    /// Cheap display-only hint. The actual click must resolve and verify
+    /// the complete row/canonical source; do not rescan all source history
+    /// for each rendered transcript row.
+    pub fn has_current_dot_projection(&self, data: &Snapshot) -> bool {
+        let Some(group) = data.rooms.iter().find(|r| r.id == self.group()) else {
+            return false;
+        };
+        let Some(stamp) = group.projection_provenance.get(&self.message) else {
+            return false;
+        };
+        group.member_epoch(stamp.member).is_ok_and(|epoch| {
+            data.account(stamp.member)
+                .is_ok_and(|account| stamp.matches(account, epoch))
+        })
+    }
+    /// Resolve the exact current Dot author of a non-final contribution.
+    /// Unlike local copy/exports, draft addressing cannot assign an older
+    /// or legacy-unproven projection to a later membership.
+    pub fn current_dot_author(&self, data: &Snapshot) -> Option<Id> {
+        let row = self.resolve(data)?;
+        if row.final_deliverable {
+            return None;
+        }
+        let member = row.member?;
+        let group = data.rooms.iter().find(|r| r.id == self.group())?;
+        let account = data
+            .active_account(member, crate::active_route::RouteUse::Group(self.group()))
+            .ok()?
+            .account();
+        let epoch = group.member_epoch(member).ok()?;
+        let stamp = group.projection_provenance.get(&row.id)?;
+        if !stamp.matches(account, epoch)
+            || row.remote_id.as_deref() != Some(stamp.remote_id.as_str())
+            || data
+                .dot_message_deleted_at(member, &stamp.remote_id)
+                .is_some()
+        {
+            return None;
+        }
+        let mut canonical = data
+            .messages(member)
+            .iter()
+            .filter(|m| m.remote_id.as_deref() == Some(stamp.remote_id.as_str()));
+        let source = canonical.next()?;
+        if canonical.next().is_some()
+            || !stamp.matches_source(source)
+            || source.text != row.text
+            || source.created_at_ms != row.created_at_ms
+            || source.dot_attachments != row.dot_attachments
+        {
+            return None;
+        }
+        Some(member)
+    }
     pub fn final_key(&self, data: &Snapshot) -> Option<Key> {
         let m = self.resolve(data)?;
         if !m.final_deliverable {
@@ -567,5 +621,101 @@ impl FinalExportReview {
         }
         self.output
             .write(self.markdown.as_bytes(), MAX_FINAL_MARKDOWN_BYTES)
+    }
+}
+
+#[cfg(test)]
+mod followup_tests {
+    use super::*;
+    use crate::{Account, Delivery, Provider, RoomMode};
+
+    fn fixture() -> (Snapshot, Id, Id, Id) {
+        let mut state = Snapshot::default();
+        let mut account =
+            Account::new("Same name", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some("followup-author".into());
+        account.remote_room = Some("followup-room".into());
+        let author = account.id;
+        state.add_account(account.clone()).unwrap();
+        let mut other =
+            Account::new("Same name", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        other.remote_profile = Some("other-author".into());
+        other.remote_room = Some("other-room".into());
+        let other_id = other.id;
+        state.add_account(other).unwrap();
+        let group = state
+            .create_owned_room(
+                "Follow up fixture",
+                vec![author, other_id],
+                RoomMode::Manual,
+            )
+            .unwrap();
+        let mut source = Message::new(
+            Role::Assistant,
+            "[FINAL] observed, not a final".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        source.remote_id = Some("observed-reply".into());
+        source.final_deliverable = false;
+        state.append(author, source.clone()).unwrap();
+        let epoch = state.rooms[0].member_epoch(author).unwrap();
+        let stamp =
+            crate::room_projected_provenance::ProjectionProvenance::new(&account, epoch, &source)
+                .unwrap();
+        let mut row = source;
+        row.id = Id::new_v4();
+        row.member = Some(author);
+        let id = row.id;
+        state.rooms[0].projection_provenance.insert(id, stamp);
+        state.rooms[0].messages.push(row);
+        state.validate().unwrap();
+        (state, group, author, id)
+    }
+    fn pin(state: &Snapshot, group: Id, row: Id) -> GroupReplyPin {
+        GroupReplyScope::capture(state, group)
+            .unwrap()
+            .pin(
+                state.rooms[0]
+                    .messages
+                    .iter()
+                    .find(|m| m.id == row)
+                    .unwrap(),
+            )
+            .unwrap()
+    }
+    #[test]
+    fn exact_followup_author_never_remaps_legacy_rejoined_deleted_or_changed_row() {
+        let (state, group, author, row) = fixture();
+        let original = pin(&state, group, row);
+        assert_eq!(original.current_dot_author(&state), Some(author));
+        let mut changed = state.clone();
+        changed.rooms[0].projection_provenance.clear();
+        assert_eq!(pin(&changed, group, row).current_dot_author(&changed), None);
+        assert!(
+            original.resolve(&changed).is_some(),
+            "local history remains copyable"
+        );
+        let mut changed = state.clone();
+        changed.conversations.get_mut(&author).unwrap().messages[0].text = "source changed".into();
+        assert_eq!(original.current_dot_author(&changed), None);
+        let mut changed = state.clone();
+        changed.remove_owned_member(group, author).unwrap();
+        assert_eq!(pin(&changed, group, row).current_dot_author(&changed), None);
+        changed.add_owned_member(group, author).unwrap();
+        assert_eq!(original.current_dot_author(&changed), None);
+        assert_eq!(pin(&changed, group, row).current_dot_author(&changed), None);
+        let mut changed = state.clone();
+        let account = changed.account(author).unwrap().clone();
+        let marker = crate::dot_tombstone::RemoteTombstone::from_wire(&account,
+            &serde_json::json!({"id":"observed-reply","room_id":"followup-room","deleted_at":"2026-01-01T00:00:00Z"}))
+            .unwrap().unwrap();
+        changed.dot_tombstones.insert(&account, marker).unwrap();
+        assert_eq!(original.current_dot_author(&changed), None);
+        assert_eq!(
+            changed.rooms[0].messages[0].id, row,
+            "retained history unchanged"
+        );
     }
 }

@@ -2,7 +2,7 @@
 use super::{DotPane, Selection, View};
 use conclave::{Account, Provider, Snapshot, Store};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions,
+    AppContext as _, Bounds, Entity, Focusable as _, SharedString, WindowBounds, WindowOptions,
     component::{Theme, ThemeMode},
     px, size,
     test::TestWindowExt,
@@ -453,6 +453,74 @@ fn exercise_group_membership() {
             1,
             "one rendered canonical group observation"
         );
+        // BotArk Follow up is a local composer action, not a dispatch:
+        // exact author chip, focused existing draft, never sends or quotes.
+        let before_followup = std::fs::read(view.read(cx).store.path()).unwrap();
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |input, cx| {
+                input.set_value("Clarify this observation, please", window, cx);
+            })
+        });
+        window.render_frame(cx);
+        let follow = button("group-follow-up", projected);
+        assert!(window.find(follow.clone()).visible());
+        assert_ne!(window.find(follow.clone()).disabled(), Some(true));
+        window.click(follow.clone(), cx);
+        assert!(
+            view.read(cx)
+                .composer
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "Clarify this observation, please"
+        );
+        assert_eq!(
+            view.read(cx).group_recipients.as_ref().unwrap().selected,
+            std::collections::BTreeSet::from([joining])
+        );
+        assert_eq!(
+            std::fs::read(view.read(cx).store.path()).unwrap(),
+            before_followup
+        );
+        assert!(view.read(cx).data.rooms[0].queue.is_empty());
+        window.click("group-recipient-clear", cx);
+        window.click(button("group-recipient", anchor), cx);
+        window.click(follow.clone(), cx);
+        assert_eq!(
+            view.read(cx).group_recipients.as_ref().unwrap().selected,
+            std::collections::BTreeSet::from([anchor])
+        );
+        assert!(view.read(cx).status.contains("conflicting recipient chips"));
+        window.click("group-recipient-clear", cx);
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |input, cx| {
+                input.set_value("@group_anchor preserve this explicit address", window, cx);
+            })
+        });
+        window.render_frame(cx);
+        window.click(follow, cx);
+        assert!(view.read(cx).group_recipients.is_none());
+        assert!(
+            view.read(cx)
+                .status
+                .contains("conflicting or ambiguous @aliases")
+        );
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "@group_anchor preserve this explicit address"
+        );
+        assert_eq!(
+            std::fs::read(view.read(cx).store.path()).unwrap(),
+            before_followup
+        );
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |input, cx| input.set_value("", window, cx))
+        });
+        window.render_frame(cx);
         // Actual group contribution forward preview. It pins the observed
         // message and exact other member; discard without claiming or sending.
         window.click(
@@ -610,6 +678,12 @@ fn exercise_group_membership() {
                 .try_find(button("chat-message", projected_id.unwrap()))
                 .is_some(),
             "group observation retained"
+        );
+        assert_eq!(
+            window
+                .find(button("group-follow-up", projected_id.unwrap()))
+                .disabled(),
+            Some(true)
         );
         window.click(button("account", joining), cx);
         assert!(view.read(cx).selection == Selection::Account(joining));
