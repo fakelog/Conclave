@@ -378,6 +378,7 @@ fn exercise_chat_palette() {
                     SharedString::from("conversation-composer"),
                     SharedString::from("conversation-composer-frame"),
                     SharedString::from("workbench-scroll"),
+                    SharedString::from("app-settings-open"),
                 ];
                 let bounds = ids.map(|id| {
                     let element = window.find(id.clone());
@@ -421,6 +422,13 @@ fn exercise_chat_palette() {
             (6, "inspector fill", colors.sidebar, 80),
             (6, "inspector text", colors.sidebar_foreground, 8),
             (6, "inspector card border", colors.border, 16),
+            (7, "settings profile fill", colors.button_secondary, 100),
+            (
+                7,
+                "settings profile text",
+                colors.button_secondary_foreground,
+                8,
+            ),
         ];
         for (index, name, token, min) in witnesses {
             let pixels = count_token(&image, bounds[index], scale, token);
@@ -430,6 +438,14 @@ fn exercise_chat_palette() {
                 if dark { "dark" } else { "light" }
             );
         }
+        assert_ne!(
+            colors.button_secondary, colors.sidebar,
+            "profile fill must visibly differ from sidebar"
+        );
+        assert!(
+            contrast(colors.button_secondary, colors.sidebar) > 1.08,
+            "profile fill must be distinguishable without custom colors"
+        );
         for (name, bg, fg) in [
             ("chat", colors.background, colors.foreground),
             ("user", colors.secondary, colors.secondary_foreground),
@@ -439,6 +455,11 @@ fn exercise_chat_palette() {
                 colors.popover_foreground,
             ),
             ("sidebar", colors.sidebar, colors.sidebar_foreground),
+            (
+                "settings profile",
+                colors.button_secondary,
+                colors.button_secondary_foreground,
+            ),
             (
                 "selected",
                 colors.button_primary,

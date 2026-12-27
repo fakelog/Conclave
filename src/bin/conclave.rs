@@ -9280,7 +9280,7 @@ impl View {
                     )
                     .child(
                         Button::new("app-settings-open")
-                            .ghost()
+                            .secondary()
                             .with_size(px(34.))
                             .rounded(px(17.))
                             .icon(IconName::Settings)
@@ -9481,7 +9481,7 @@ impl View {
                         .child(Button::new("mcp-workspace").small().label("MCP")
                             .accessibility_id("conclave.sidebar.mcp").aria_selected(self.selection==Selection::Mcp).on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Mcp,w,cx))))))
                 .child(h_flex().gap_1().items_center()
-                    .child(Button::new("app-settings-open").ghost().h(px(36.)).flex_1().min_w_0().rounded(px(18.))
+                    .child(Button::new("app-settings-open").secondary().h(px(36.)).flex_1().min_w_0().rounded(px(18.))
                         .accessibility_label("Settings & accounts").accessibility_id("conclave.sidebar.settings")
                         .aria_selected(self.app_settings_open)
                         .child(h_flex().w_full().items_center().gap_2()
