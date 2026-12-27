@@ -665,6 +665,7 @@ impl View {
             )
     }
     fn settings_general_page(&self, weak: &WeakEntity<View>) -> SettingPage {
+        let prompt_weak = weak.clone();
         let meta_weak = weak.clone();
         let notice_value = weak.clone();
         let notice_set = weak.clone();
@@ -722,6 +723,13 @@ impl View {
                     ]),
                 ),
             )
+            .group(SettingGroup::new().title("Prompt library")
+                .item(SettingItem::new("Manage prompt templates",SettingField::render(move|_,_,app|{
+                    let disabled=prompt_weak.upgrade().is_none_or(|e|e.read(app).vault_busy);
+                    Button::new("settings-prompt-library").small().label("Manage templates").disabled(disabled)
+                        .on_click(settings_click(&prompt_weak,|view,w,cx|view.open_settings_prompt_library(w,cx)))
+                })).id("settings-prompt-library-entry").description("Create, edit, pin and organize local prompt templates. Insertion into a chat draft is unavailable from Settings.")
+                    .keywords(["General & Security","prompt library","templates","prompts"])))
             .group(SettingGroup::new().title("Desktop notifications")
                 .item(SettingItem::new("New live Dot messages",SettingField::switch(
                     move |app|notice_value.upgrade().is_some_and(|e|e.read(app).data.local_settings.dot_live_notifications),
@@ -772,7 +780,7 @@ impl View {
             );
         v_flex().id("app-settings-page").size_full().min_h_0().min_w_0().gap_0()
             .child(h_flex().flex_shrink_0().px_4().py_3().gap_3().items_center().border_b_1().border_color(cx.theme().border)
-                .child(Button::new("app-settings-back").small().label("Back").on_click(settings_click(&weak,|this,w,cx|{this.close_metadata_dialog(w,cx);this.clear_quarantine_settings();this.app_settings_open=false;cx.notify();})))
+                .child(Button::new("app-settings-back").small().label("Back").on_click(settings_click(&weak,|this,w,cx|{this.close_metadata_dialog(w,cx);this.close_workbench_tool(w,cx);this.clear_quarantine_settings();this.app_settings_open=false;cx.notify();})))
                 .child(div().flex_1().min_w_0().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings & accounts"))
                 .child(Button::new("app-settings-accounts").small().label("Workspace overview").disabled(self.vault_busy)
                     .on_click(settings_click(&weak,|this,w,cx|{

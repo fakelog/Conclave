@@ -1437,6 +1437,7 @@ struct View {
         Selection,
         WorkbenchPage,
     )>,
+    prompt_settings_scope: Option<app_settings::SettingsScopePin>,
     workbench_section_closed: Option<(Selection, DotPane, WorkbenchPage)>,
     room_dispatch_closed: Option<Id>,
     room_members_closed: Option<Id>,
@@ -1969,6 +1970,7 @@ impl View {
             inspector: true,
             workbench_page: WorkbenchPage::Chat,
             workbench_tool: None,
+            prompt_settings_scope: None,
             workbench_section_closed: None,
             room_dispatch_closed: None,
             room_members_closed: None,
@@ -11179,6 +11181,9 @@ impl View {
         cx.notify();
     }
     fn prompt_begin_new(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.prompt_tool_scope_ok(cx) {
+            return;
+        }
         self.prompt_fill = None;
         self.prompt_reset(w, cx);
         self.prompt_editor_open = true;
@@ -11186,7 +11191,7 @@ impl View {
         cx.notify();
     }
     fn prompt_insert_editor_token(&mut self, token: &str, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.prompt_editor_open {
+        if !self.prompt_editor_open || !self.prompt_tool_scope_ok(cx) {
             return;
         }
         let field = self.prompt_body.read(cx);
@@ -11218,7 +11223,7 @@ impl View {
         cx.notify();
     }
     fn prompt_begin_edit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt_transfer.is_some() {
+        if self.prompt_transfer.is_some() || !self.prompt_tool_scope_ok(cx) {
             return;
         }
         if let Ok(t) = self.data.prompts.get(id) {
@@ -11246,7 +11251,7 @@ impl View {
         }
     }
     fn prompt_save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.prompt_editor_open {
+        if !self.prompt_editor_open || !self.prompt_tool_scope_ok(cx) {
             return;
         }
         let result = (|| -> conclave::Result<()> {
@@ -11284,7 +11289,11 @@ impl View {
         let Selection::Account(id) = self.selection else {
             return Err(Error::Conflict);
         };
-        if self.group_management
+        if self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || !self.prompt_tool_scope_ok(cx)
+            || self.group_management
             || self.dot_image.is_some()
             || self.generic_files_pending(cx)
             || self.native.has_draft(cx)
@@ -11366,7 +11375,11 @@ impl View {
     }
     fn prompt_insert(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         let result = (|| -> conclave::Result<bool> {
-            if self.group_management
+            if self.app_settings_open
+                || self.adding
+                || self.room_creating
+                || !self.prompt_tool_scope_ok(cx)
+                || self.group_management
                 || self.dot_image.is_some()
                 || self.generic_files_pending(cx)
                 || self.native.has_draft(cx)
@@ -11425,6 +11438,9 @@ impl View {
         cx.notify();
     }
     fn prompt_pin_delete(&mut self, id: Id, pin: Option<bool>, cx: &mut Context<Self>) {
+        if !self.prompt_tool_scope_ok(cx) {
+            return;
+        }
         let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             if let Some(pinned) = pin {
@@ -11445,9 +11461,8 @@ impl View {
         };
         cx.notify();
     }
-    fn prompt_transfer_allowed(&self) -> bool {
-        self.workbench_tool
-            .is_some_and(|(_, _, page)| page == WorkbenchPage::Prompts)
+    fn prompt_transfer_allowed(&self, cx: &App) -> bool {
+        self.prompt_tool_scope_ok(cx)
             && !self.prompt_editor_open
             && self.prompt_fill.is_none()
             && !self.vault_busy
@@ -11458,7 +11473,7 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.prompt_transfer_allowed() || self.prompt_transfer.is_some() {
+        if !self.prompt_transfer_allowed(cx) || self.prompt_transfer.is_some() {
             return;
         }
         self.prompt_delete_review = None;
@@ -11480,7 +11495,7 @@ impl View {
         cx.notify();
     }
     fn prompt_transfer_prepare(&mut self, cx: &mut Context<Self>) {
-        if !self.prompt_transfer_allowed() {
+        if !self.prompt_transfer_allowed(cx) {
             return;
         }
         let Some(transfer) = self.prompt_transfer.as_mut() else {
@@ -11513,7 +11528,7 @@ impl View {
         cx.notify();
     }
     fn prompt_transfer_confirm(&mut self, cx: &mut Context<Self>) {
-        if !self.prompt_transfer_allowed() {
+        if !self.prompt_transfer_allowed(cx) {
             return;
         }
         let Some(transfer) = self.prompt_transfer.as_mut() else {
@@ -11577,10 +11592,10 @@ impl View {
                 .child(Input::new(&self.prompt_transfer_path).id("prompt-transfer-path")
                     .accessibility_id("conclave.prompt-library.transfer-path").aria_label(if import {"Source file (absolute .json path)"} else {"New file (absolute .json path)"}))))
             .child(Button::new("prompt-transfer-review").label(if import {"Review import"} else {"Review export"})
-                .disabled(!self.prompt_transfer_allowed())
+                .disabled(!self.prompt_transfer_allowed(cx))
                 .on_click(cx.listener(|this,_,_,cx|this.prompt_transfer_prepare(cx))));
         if let Some((path, review)) = &transfer.reviewed {
-            let confirm_enabled = self.prompt_transfer_allowed()
+            let confirm_enabled = self.prompt_transfer_allowed(cx)
                 && self.prompt_transfer_path.read(cx).value().as_ref() == path;
             let mut summary = v_flex()
                 .id("prompt-transfer-summary")
@@ -12016,7 +12031,7 @@ impl View {
                 menu
             });
         v_flex().id("prompt-library-list").gap_2()
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Local plain text. Direct chats can fill explicit {{name}} values; groups retain literal templates. No automatic clipboard or context access. Insert only into an empty draft."))
+            .child(div().text_xs().text_color(rgb(MUTED)).child(if self.app_settings_open {"Manage local templates. Return to a chat to insert into a draft. No provider connection is made."} else {"Local plain text. Direct chats can fill explicit {{name}} values; groups retain literal templates. No automatic clipboard or context access. Insert only into an empty draft."}))
             .child(h_flex().gap_2().items_center()
                 .child(div().flex_1().min_w_0().id("prompt-library-search").child(Input::new(&self.prompt_query)).test_support())
                 .child(category_button)
@@ -12038,10 +12053,10 @@ impl View {
             }))))
             .child(h_flex().gap_1().flex_wrap()
                 .child(Button::new("prompt-import-json").small().label("Import JSON")
-                    .disabled(!self.prompt_transfer_allowed())
+                    .disabled(!self.prompt_transfer_allowed(cx))
                     .on_click(cx.listener(|this,_,w,cx|this.prompt_transfer_begin(PromptTransferKind::Import,w,cx))))
                 .child(Button::new("prompt-export-json").small().label("Export JSON")
-                    .disabled(!self.prompt_transfer_allowed())
+                    .disabled(!self.prompt_transfer_allowed(cx))
                     .on_click(cx.listener(|this,_,w,cx|this.prompt_transfer_begin(PromptTransferKind::Export,w,cx)))))
             .test_support().into_any_element()
     }
@@ -12146,10 +12161,30 @@ impl View {
             _ => false,
         }
     }
+    fn prompt_tool_scope_ok(&self, cx: &App) -> bool {
+        self.workbench_tool.is_some_and(|(_, selection, page)| {
+            page == WorkbenchPage::Prompts && self.workbench_tool_route_ok(page, selection)
+        }) && !self.vault_busy
+            && if self.app_settings_open {
+                self.prompt_settings_scope.as_ref() == Some(&self.app_settings_scope_pin(cx))
+            } else {
+                self.prompt_settings_scope.is_none()
+            }
+    }
+    fn open_settings_prompt_library(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.app_settings_open
+            || self.app_settings_page(cx) != AppSettingsPage::General
+            || self.vault_busy
+        {
+            return;
+        }
+        self.open_workbench_tool(WorkbenchPage::Prompts, w, cx);
+    }
     fn close_workbench_tool(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
         if let Some((id, _, page)) = self.workbench_tool.take() {
             if page == WorkbenchPage::Prompts {
+                self.prompt_settings_scope = None;
                 self.prompt_fill = None;
                 self.prompt_reset(w, cx);
             } else if page == WorkbenchPage::Export {
@@ -12169,10 +12204,15 @@ impl View {
         if self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.install_account_dialog.is_some()
+            || self.metadata_dialog.is_some()
+            || self.group_final_dialog.is_some()
+            || self.room_caps_dialog.is_some()
+            || self.room_rename_dialog.is_some()
+            || self.memory_migration_dialog.is_some()
         {
             return;
         }
-        if self.saved_document.is_some() {
+        if self.saved_document.is_some() || (page == WorkbenchPage::Prompts && self.vault_busy) {
             return;
         }
         let selection = self.selection;
@@ -12184,6 +12224,8 @@ impl View {
         if self.workbench_tool.is_some() {
             self.close_workbench_tool(w, cx);
         }
+        let settings_scope = (page == WorkbenchPage::Prompts && self.app_settings_open)
+            .then(|| self.app_settings_scope_pin(cx));
         let weak = cx.weak_entity();
         let title = match page {
             WorkbenchPage::Prompts => "Prompt library",
@@ -12207,7 +12249,9 @@ impl View {
                         .min_h_0()
                         .max_h(window.viewport_size().height * 0.60)
                         .overflow_y_scroll();
-                    if view.workbench_tool_route_ok(page, selection) {
+                    if view.workbench_tool_route_ok(page, selection)
+                        && (page != WorkbenchPage::Prompts || view.prompt_tool_scope_ok(cx))
+                    {
                         view.workbench_aux_panel(page, panel, cx)
                             .test_support()
                             .into_any_element()
@@ -12250,6 +12294,7 @@ impl View {
                             }) {
                                 view.workbench_tool = None;
                                 if page == WorkbenchPage::Prompts {
+                                    view.prompt_settings_scope = None;
                                     view.prompt_fill = None;
                                     view.prompt_reset(w, cx);
                                 }
@@ -12266,6 +12311,7 @@ impl View {
         });
         opening_id.set(Some(handle));
         self.workbench_tool = Some((handle, selection, page));
+        self.prompt_settings_scope = settings_scope;
         cx.notify();
     }
     // Settings overview actions use the same exact local ownership and
