@@ -12,6 +12,8 @@ mod account_clear;
 #[path = "conclave/account_rename.rs"]
 mod account_rename;
 
+#[path = "conclave/composer_attachments.rs"]
+mod composer_attachments;
 #[path = "conclave/group_reply.rs"]
 mod group_reply;
 #[path = "conclave/memory_migration.rs"]
@@ -568,30 +570,7 @@ impl DotFilesDraft {
                 "absolute approved folder and bounded file list",
             ));
         }
-        let mut selected = Vec::new();
-        for line in selection.lines().filter(|line| !line.trim().is_empty()) {
-            let parts: Vec<_> = line.split('|').map(str::trim).collect();
-            let [path, name, mime] = parts.as_slice() else {
-                return Err(Error::Invalid(
-                    "each file line needs path | upload name | MIME",
-                ));
-            };
-            let (path, name, mime) = (*path, *name, *mime);
-            if !std::path::Path::new(path).is_absolute() || path.chars().any(char::is_control) {
-                return Err(Error::Invalid("absolute file path"));
-            }
-            if selected.len() == conclave::dot_upload::MAX_FILES {
-                return Err(Error::Limit);
-            }
-            selected.push(conclave::dot_upload::FileSelection {
-                path: std::path::Path::new(path),
-                name,
-                mime_type: mime,
-            });
-        }
-        if selected.is_empty() {
-            return Err(Error::Invalid("select 1–8 generic files"));
-        }
+        let selected = Self::parse_rows(&selection)?;
         let prepared = if let Some(picker) = picker {
             if picker.target != *account || picker.image {
                 return Err(Error::Conflict);
@@ -614,6 +593,39 @@ impl DotFilesDraft {
             prepared,
             journal,
         })
+    }
+    fn parse_rows(
+        selection: &str,
+    ) -> conclave::Result<Vec<conclave::dot_upload::FileSelection<'_>>> {
+        if selection.len() > 16 * 1024 {
+            return Err(Error::Limit);
+        }
+        let mut selected = Vec::new();
+        for line in selection.lines().filter(|line| !line.trim().is_empty()) {
+            let parts: Vec<_> = line.split('|').map(str::trim).collect();
+            let [path, name, mime] = parts.as_slice() else {
+                return Err(Error::Invalid(
+                    "each file line needs path | upload name | MIME",
+                ));
+            };
+            let (path, name, mime) = (*path, *name, *mime);
+            if !std::path::Path::new(path).is_absolute() || path.chars().any(char::is_control) {
+                return Err(Error::Invalid("absolute file path"));
+            }
+            if selected.len() == conclave::dot_upload::MAX_FILES {
+                return Err(Error::Limit);
+            }
+            conclave::dot_upload::validate_selection_metadata(name, mime)?;
+            selected.push(conclave::dot_upload::FileSelection {
+                path: std::path::Path::new(path),
+                name,
+                mime_type: mime,
+            });
+        }
+        if selected.is_empty() {
+            return Err(Error::Invalid("select 1–8 generic files"));
+        }
+        Ok(selected)
     }
     fn matches(&self, account: &Account, root: &str, selection: &str, prompt: &str) -> bool {
         self.prepared.target() == account
@@ -10784,7 +10796,7 @@ impl View {
                             .child(Button::new("group-recipient-all").small().label("All").tooltip("Select all members").accessibility_label("Select all members").disabled(busy||group_unready).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,true,cx))))
                             .child(Button::new("group-recipient-clear").small().label("Clear").disabled(busy||count==0).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,false,cx))))))
                     })
-                    .when(is_dot && self.generic_files_pending(cx),|panel|panel.child(div().text_xs().text_color(rgb(MUTED)).child("Attachment selected • preview, send or discard in Media")))
+                    .when(is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()),|panel|panel.child(self.composer_attachments_panel(id,cx)))
                     .when(is_dot || room || !self.kept_drafts.entries().is_empty(), |panel|panel.child(self.kept_drafts_panel(cx)))
                     .child(
                         h_flex().id("conversation-composer-frame")
@@ -10814,7 +10826,7 @@ impl View {
                             .child(
                                 Button::new("send")
                                     .primary().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")
-                                    .disabled(busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && self.generic_files_pending(cx)) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
+                                    .disabled(busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some())) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)

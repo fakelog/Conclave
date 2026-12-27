@@ -588,3 +588,232 @@ fn exercise_image_picker_preview() {
     })
     .unwrap();
 }
+
+#[test]
+fn native_composer_attachment_chips_standard_and_compact() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name("conclave-composer-attachments".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_composer_attachment_chips(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_composer_attachment_chips(width: f32, height: f32) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("one.txt");
+    let q = dir.path().join("two.csv");
+    let photo = dir.path().join("photo.png");
+    std::fs::write(&p, b"first synthetic").unwrap();
+    std::fs::write(&q, b"a,b\n1,2").unwrap();
+    image::RgbImage::from_pixel(3, 2, image::Rgb([30, 80, 120]))
+        .save(&photo)
+        .unwrap();
+    let mut a = Account::new(
+        "Composer fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    a.remote_profile = Some("composer-profile".into());
+    a.remote_room = Some("composer-room".into());
+    let id = a.id;
+    let mut data = Snapshot::default();
+    data.add_account(a.clone()).unwrap();
+    let store = Store::new(dir.path().join("composer.json")).lock().unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let v = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let remove_id = |path: &std::path::Path, name: &str, mime: &str| {
+        let raw = serde_json::to_vec(&(path.as_os_str().to_string_lossy(), name, mime)).unwrap();
+        let digest = ring::digest::digest(&ring::digest::SHA256, &raw);
+        let key: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        SharedString::from(format!("composer-remove-file-{key}"))
+    };
+    let reveal = |w: &mut gpui_kit::Window, id: &'static str, cx: &mut gpui_kit::App| {
+        for _ in 0..40 {
+            let b = w.find(id).bounds();
+            let area = w.find("workbench-scroll").bounds();
+            if w.find(id).visible()
+                && b.origin.y >= area.origin.y
+                && b.origin.y + b.size.height <= area.origin.y + area.size.height
+            {
+                return;
+            }
+            let delta = if b.origin.y < area.origin.y {
+                160.
+            } else {
+                -160.
+            };
+            w.scroll(
+                "workbench-scroll",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(delta))),
+                cx,
+            );
+            w.render_frame(cx);
+        }
+        panic!("could not reveal {id}");
+    };
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(id, "synthetic-composer-fixture-only".into())
+                .unwrap();
+            v.dot_pane = DotPane::Chat;
+            v.inspector = false;
+            v.composer
+                .update(cx, |input, cx| input.set_value("literal caption", w, cx));
+            let (picked, rows) =
+                super::PickedDotFiles::prepare(a.clone(), vec![p.clone(), q.clone()]).unwrap();
+            v.picked_dot_files = Some(picked);
+            v.dot_files_input
+                .update(cx, |input, cx| input.set_value(rows, w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find("composer-attachments").visible());
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.visible() && t.text() == "2 attachments")
+        );
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.visible() && t.text() == "one.txt")
+        );
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.visible() && t.text() == "two.csv")
+        );
+        assert_eq!(w.find("send").disabled(), Some(true));
+        w.click("composer-attachment-review", cx);
+        let v = view.read(cx);
+        assert!(v.inspector && v.dot_pane == DotPane::Media);
+        assert!(v.dot_files.is_none() && v.busy.is_empty()); // opening review never reads
+        reveal(w, "dot-files-review", cx);
+        w.click("dot-files-review", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .dot_files
+                .as_ref()
+                .unwrap()
+                .journal
+                .files
+                .len(),
+            2
+        );
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.visible() && t.text().starts_with("Reviewed locally ·"))
+        );
+        w.click(remove_id(&p, "one.txt", "text/plain"), cx);
+        let v = view.read(cx);
+        assert!(v.dot_files.is_none());
+        assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, vec![q.clone()]);
+        assert!(!v.dot_files_input.read(cx).value().contains("one.txt"));
+        assert!(v.dot_files_input.read(cx).value().contains("two.csv"));
+        assert_eq!(v.composer.read(cx).value().as_ref(), "literal caption");
+        w.render_frame(cx);
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.visible() && t.text() == "1 attachment")
+        );
+        w.click(remove_id(&q, "two.csv", "text/csv"), cx);
+        assert!(view.read(cx).picked_dot_files.is_none());
+        assert!(view.read(cx).dot_files_input.read(cx).value().is_empty());
+        w.render_frame(cx);
+        assert!(w.try_find("composer-attachments").is_none());
+        // Selected image uses the existing sanitized preview, without a second
+        // chooser or new path grant. Composer route is local and explicit.
+        view.update(cx, |v, cx| {
+            let super::PickedDotSelection::Image(picked) =
+                super::PickedDotFiles::classify(a.clone(), vec![photo.clone()]).unwrap()
+            else {
+                panic!("image selection")
+            };
+            v.picked_dot_files = Some(picked);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find("composer-image-chip").visible());
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.visible() && t.text() == "photo.png")
+        );
+        assert_eq!(w.find("send").disabled(), Some(true));
+        w.click("composer-attachment-review", cx);
+        reveal(w, "dot-prepare-image", cx);
+        w.click("dot-prepare-image", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).dot_image.is_some());
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.visible() && t.text().starts_with("Reviewed locally · 3×2"))
+        );
+        assert_eq!(w.find("send").disabled(), Some(true));
+        w.click("composer-remove-image", cx);
+        let v = view.read(cx);
+        assert!(v.dot_image.is_none() && v.picked_image().is_none());
+        assert_eq!(v.composer.read(cx).value().as_ref(), "literal caption");
+        assert!(v.data.messages(id).is_empty() && v.busy.is_empty() && v.dot_files.is_none());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        view.update(cx, |v, cx| {
+            v.credentials.remove(id);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    println!(
+        "Native composer attachment chips: selection/review/remove files+image, exact route, no upload {width}x{height}"
+    );
+}

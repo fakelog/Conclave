@@ -1,0 +1,439 @@
+//! Direct Dot composer attachment chips. Selection/preview are local only.
+//! The established Media review remains the sole route to an explicit send.
+use super::*;
+use gpui_kit::component::ActiveTheme;
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileChip {
+    path: std::path::PathBuf,
+    name: String,
+    mime: String,
+}
+impl FileChip {
+    fn stable_id(&self) -> SharedString {
+        // Name/path are private local input; stable authoring identity is
+        // hash-based, not an index or disclosed filesystem path.
+        let raw = serde_json::to_vec(&(
+            self.path.as_os_str().to_string_lossy(),
+            &self.name,
+            &self.mime,
+        ))
+        .unwrap_or_default();
+        let digest = ring::digest::digest(&ring::digest::SHA256, &raw);
+        let key: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        format!("composer-remove-file-{key}").into()
+    }
+    fn row(&self) -> String {
+        format!("{} | {} | {}", self.path.display(), self.name, self.mime)
+    }
+}
+fn chips(selection: &str) -> conclave::Result<Vec<FileChip>> {
+    let rows = DotFilesDraft::parse_rows(selection)?;
+    let mut names = BTreeSet::new();
+    rows.into_iter()
+        .map(|row| {
+            if !names.insert(row.name) {
+                return Err(Error::Conflict);
+            }
+            Ok(FileChip {
+                path: row.path.to_owned(),
+                name: row.name.to_owned(),
+                mime: row.mime_type.to_owned(),
+            })
+        })
+        .collect()
+}
+fn matching_picker(picked: &PickedDotFiles, account: &Account, chips: &[FileChip]) -> bool {
+    !picked.image
+        && picked.target == *account
+        && !picked.paths.is_empty()
+        && picked.paths.len() == chips.len()
+        && picked
+            .paths
+            .iter()
+            .zip(chips)
+            .all(|(path, chip)| path == &chip.path)
+}
+
+impl View {
+    fn composer_attachment_route(&self, id: Id) -> Option<&Account> {
+        if self.selection != Selection::Account(id)
+            || self.group_management
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.install_account_dialog.is_some()
+            || self.clear_account_dialog.is_some()
+            || self.workbench_tool.is_some()
+        {
+            return None;
+        }
+        self.data
+            .active_account(id, conclave::active_route::RouteUse::Direct)
+            .ok()
+            .map(|active| active.account())
+            .filter(|a| a.provider == Provider::Dot)
+    }
+    fn composer_attachment_chips(&self, id: Id, cx: &App) -> conclave::Result<Vec<FileChip>> {
+        let account = self.composer_attachment_route(id).ok_or(Error::Conflict)?;
+        let rows = chips(&self.dot_files_input.read(cx).value())?;
+        if let Some(picked) = self.picked_dot_files.as_ref()
+            && !matching_picker(picked, account, &rows)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(rows)
+    }
+    fn remove_composer_file(
+        &mut self,
+        id: Id,
+        expected_selection: &str,
+        chip: &FileChip,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.proxy_locked(id)
+            || self.dot_picker_request.is_some()
+            || self.dot_image.is_some()
+            || self.picked_image().is_some()
+            || self.dot_files_input.read(cx).value().as_ref() != expected_selection
+        {
+            return;
+        }
+        let Ok(mut rows) = self.composer_attachment_chips(id, cx) else {
+            return;
+        };
+        let Some(index) = rows.iter().position(|current| current == chip) else {
+            return;
+        };
+        // Shrink the exact chooser grant, never replace it with a broad root.
+        if let Some(picked) = self.picked_dot_files.as_mut() {
+            picked.paths.remove(index);
+        }
+        rows.remove(index);
+        self.dot_files = None; // no partial reuse of reviewed bytes/digest
+        if rows.is_empty() {
+            self.picked_dot_files = None;
+        }
+        let replacement = rows
+            .iter()
+            .map(FileChip::row)
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.dot_files_input
+            .update(cx, |input, cx| input.set_value(replacement, w, cx));
+        self.status = if rows.is_empty() {
+            "Attachment removed. Nothing uploaded.".into()
+        } else {
+            "Attachment removed. Review the remaining files again; nothing uploaded.".into()
+        };
+        cx.notify();
+    }
+    fn remove_composer_image(&mut self, id: Id, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_attachment_route(id).is_none() || self.proxy_locked(id) {
+            return;
+        }
+        if self.picked_image().is_some() {
+            // The chooser grant and its preview belong together.
+            self.picked_dot_files = None;
+        }
+        self.dot_image = None;
+        // Do not erase an independently typed generic selection.
+        self.status = "Chosen image removed. Nothing uploaded.".into();
+        cx.notify();
+    }
+    fn open_composer_attachment_review(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.composer_attachment_route(id).is_none()
+            || self.proxy_locked(id)
+            || self.dot_picker_request.is_some()
+        {
+            return;
+        }
+        if !self.open_inspector_pane(id, DotPane::Media, cx) {
+            return;
+        }
+        self.inspector = true;
+        // Do not reread already-reviewed immutable bytes on navigation.
+        // The user may inspect exact SHA/caption and explicitly Send there.
+        cx.notify();
+    }
+    pub(super) fn composer_attachments_panel(
+        &self,
+        id: Id,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let account = self.composer_attachment_route(id);
+        let idle = account.is_some() && !self.proxy_locked(id);
+        let path_picker_pending = self.dot_picker_request.is_some();
+        let image_picker = self.picked_image();
+        let image_review = self
+            .dot_image
+            .as_ref()
+            .filter(|d| account == Some(&d.target));
+        let image_mode = image_picker.is_some() || self.dot_image.is_some();
+        let invalid_image = image_picker
+            .is_some_and(|p| p.paths.len() != 1 || account != Some(&p.target))
+            || self
+                .dot_image
+                .as_ref()
+                .is_some_and(|d| account != Some(&d.target));
+        let selection = self.dot_files_input.read(cx).value().to_string();
+        let file_rows = if image_mode || path_picker_pending {
+            None
+        } else {
+            self.composer_attachment_chips(id, cx).ok()
+        };
+        let reviewed = self.dot_files.as_ref().filter(|draft| {
+            account.is_some_and(|a| {
+                draft.matches(
+                    a,
+                    &self.workspace_root.read(cx).value(),
+                    &selection,
+                    &self.composer.read(cx).value(),
+                )
+            })
+        });
+        let count = if image_mode {
+            1
+        } else {
+            file_rows.as_ref().map_or(0, Vec::len)
+        };
+        let heading = if path_picker_pending {
+            "Choosing attachments…".into()
+        } else if count > 0 {
+            format!("{count} attachment{}", if count == 1 { "" } else { "s" })
+        } else {
+            "Attachment selection needs attention".into()
+        };
+        let target = account.map_or_else(
+            || "Exact target unavailable".into(),
+            |a| {
+                format!(
+                    "Target: {} · room {}",
+                    a.name,
+                    a.remote_room.as_deref().unwrap_or("not selected")
+                )
+            },
+        );
+        let mut panel = v_flex()
+            .id("composer-attachments")
+            .gap_1()
+            .min_w_0()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("composer-attachment-count")
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(heading.clone().test_text(heading))
+                            .test_support(),
+                    )
+                    .child(
+                        div()
+                            .id("composer-attachment-target")
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .text_ellipsis()
+                            .child(target.clone().test_text(target))
+                            .test_support(),
+                    )
+                    .child(
+                        Button::new("composer-attachment-review")
+                            .small()
+                            .label(if image_mode {
+                                if image_review.is_some() {
+                                    "Open image review"
+                                } else {
+                                    "Review image"
+                                }
+                            } else if reviewed.is_some() {
+                                "Open file review"
+                            } else {
+                                "Review files"
+                            })
+                            .disabled(!idle || path_picker_pending)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_composer_attachment_review(id, cx)
+                            })),
+                    ),
+            )
+            .when(path_picker_pending, |p| {
+                p.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("No bytes have been read. Finish or cancel the file chooser."),
+                )
+            });
+        if image_mode {
+            if self.nonimage_generic_files_pending(cx) {
+                panel=panel.child(div().text_xs().text_color(muted).child("Other file rows are also pending. Remove the image or discard those rows in Media."));
+            }
+            let label = image_picker
+                .and_then(|p| p.paths.first())
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("image.png")
+                .to_owned();
+            let detail = if invalid_image {
+                "Selection invalidated; remove and choose again".into()
+            } else if let Some(d) = image_review {
+                let r = d.image.receipt();
+                format!(
+                    "Reviewed locally · {}×{} · {} bytes PNG",
+                    r.width, r.height, r.bytes
+                )
+            } else {
+                "Selected · preview required".into()
+            };
+            panel = panel.child(
+                h_flex()
+                    .id("composer-image-chip")
+                    .gap_2()
+                    .items_center()
+                    .min_w_0()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_md()
+                    .p_2()
+                    .when_some(image_review, |p, d| {
+                        p.child(
+                            img(d.preview.clone())
+                                .size(px(36.))
+                                .object_fit(ObjectFit::Contain)
+                                .flex_shrink_0(),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_ellipsis()
+                                    .child(label.clone().test_text(label.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(detail.clone().test_text(detail)),
+                            ),
+                    )
+                    .child(
+                        Button::new("composer-remove-image")
+                            .small()
+                            .ghost()
+                            .label("Remove")
+                            .accessibility_label(format!("Remove {label}"))
+                            .disabled(!idle)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.remove_composer_image(id, w, cx)
+                            })),
+                    )
+                    .test_support(),
+            );
+        } else if let Some(rows) = file_rows {
+            // Compact wrap matches the composer attachment hierarchy.
+            // Bound the scroll region so eight chips cannot obscure chat.
+            panel = panel.child(
+                div()
+                    .id("composer-file-chips")
+                    .min_w_0()
+                    .max_h(px(108.))
+                    .overflow_y_scroll()
+                    .child(h_flex().flex_wrap().gap_2().items_center().children(
+                        rows.into_iter().enumerate().map(|(i, chip)| {
+                            let name = chip.name.clone();
+                            let detail = if let Some(receipt) =
+                                reviewed.and_then(|d| d.journal.files.get(i))
+                            {
+                                format!(
+                                    "Reviewed locally · {} bytes · {}",
+                                    receipt.bytes, receipt.mime_type
+                                )
+                            } else {
+                                format!("Selected · {}", chip.mime)
+                            };
+                            let remove = chip.stable_id();
+                            let expected = selection.clone();
+                            h_flex()
+                                .id(SharedString::from(format!("composer-chip-{remove}")))
+                                .gap_2()
+                                .items_center()
+                                .border_1()
+                                .border_color(border)
+                                .rounded_md()
+                                .p_2()
+                                .flex_shrink_0()
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .max_w(px(210.))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_ellipsis()
+                                                .child(name.clone().test_text(name.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .text_ellipsis()
+                                                .child(detail.clone().test_text(detail)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(remove)
+                                        .small()
+                                        .ghost()
+                                        .label("Remove")
+                                        .accessibility_label(format!("Remove {name}"))
+                                        .disabled(!idle)
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.remove_composer_file(id, &expected, &chip, w, cx)
+                                        })),
+                                )
+                                .test_support()
+                        }),
+                    ))
+                    .test_support(),
+            );
+        } else if !path_picker_pending {
+            panel=panel.child(div().text_xs().text_color(muted).child("Selection is invalid or changed. Open Media to inspect or discard it; no bytes are approved."));
+        }
+        panel
+            .when(!image_mode, |p| {
+                p.child(
+                    Button::new("composer-attachments-discard")
+                        .small()
+                        .ghost()
+                        .label(if path_picker_pending {
+                            "Cancel selection"
+                        } else {
+                            "Discard all"
+                        })
+                        .disabled(!idle)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.composer_attachment_route(id).is_some()
+                                && !this.proxy_locked(id)
+                            {
+                                this.discard_dot_files(w, cx);
+                            }
+                        })),
+                )
+            })
+            .test_support()
+    }
+}
