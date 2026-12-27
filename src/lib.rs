@@ -13,6 +13,7 @@ pub mod hermes;
 pub mod mcp;
 pub mod model;
 pub mod models;
+pub mod muse;
 pub mod orca;
 pub mod provider;
 pub mod regional;
