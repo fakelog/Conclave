@@ -13378,7 +13378,7 @@ impl View {
                             .child(Input::new(&self.dot_download_path))
                             .child(div().text_xs().child("Choose an exact new output filename, then click the observed file below. No overwrite or auto-open."))
                             .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
-                                self.data.messages(id).iter().rev().filter_map(|m|m.remote_id.as_ref().filter(|remote|self.data.dot_message_deleted_at(id,remote).is_none()).map(|remote|(remote,m))).flat_map(|(remote,m)|m.dot_attachments.iter().filter_map(move|att|att.file_id.as_ref().filter(|file|file.starts_with("file_")||file.starts_with("file-")).map(|file|(remote,file,att)))).take(32).enumerate().map(|(n,(remote,file,att))|{
+                                self.data.messages(id).iter().rev().filter_map(|m|m.remote_id.as_ref().filter(|remote|self.data.dot_message_deleted_at(id,remote).is_none()).map(|remote|(remote,m))).flat_map(|(remote,m)|m.dot_attachments.iter().filter_map(move|att|att.file_id.as_ref().filter(|file|conclave::dot::valid_id(file)).map(|file|(remote,file,att)))).take(32).enumerate().map(|(n,(remote,file,att))|{
                                     let remote=remote.clone();let file=file.clone();
                                     Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx)))
                                 })

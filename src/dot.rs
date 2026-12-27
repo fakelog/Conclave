@@ -772,10 +772,9 @@ impl Snapshot {
         self.require_direct_owner(id)?;
         let a = self.account(id)?;
         target(a)?;
-        if !valid_id(message)
-            || !valid_id(file)
-            || !(file.starts_with("file_") || file.starts_with("file-"))
-        {
+        // Room file identities are opaque (including CalpicoFile_*).
+        // Authorization comes from the exact observed row, not a prefix.
+        if !valid_id(message) || !valid_id(file) {
             return Err(Error::Invalid("observed Dot file ID"));
         }
         if self.dot_message_deleted_at(id, message).is_some() {
@@ -808,10 +807,25 @@ struct DownloadUrl {
     send_bearer: bool,
 }
 fn download_url(raw: &str) -> Result<DownloadUrl> {
+    scoped_download_url(raw, false)
+}
+/// Only verified room-file metadata may grant the exact Estuary content path.
+/// Never grant a generic ChatGPT API URL or follow redirects.
+fn scoped_download_url(raw: &str, verified_room_file: bool) -> Result<DownloadUrl> {
     if raw.len() > 8192 {
         return Err(Error::Limit);
     }
-    let u = url::Url::parse(raw).map_err(|_| Error::Protocol)?;
+    let relative_estuary = verified_room_file
+        && matches!(
+            raw.split('?').next(),
+            Some("/backend-api/estuary/content" | "/backend-api/estuary/content/")
+        );
+    let u = if relative_estuary {
+        url::Url::parse(&format!("https://chatgpt.com{raw}"))
+    } else {
+        url::Url::parse(raw)
+    }
+    .map_err(|_| Error::Protocol)?;
     if u.scheme() != "https"
         || u.port_or_known_default() != Some(443)
         || !u.username().is_empty()
@@ -823,7 +837,15 @@ fn download_url(raw: &str) -> Result<DownloadUrl> {
     let host = u.host_str().ok_or(Error::Protocol)?;
     // Narrow supported origin subset. Do not follow redirects or arbitrary
     // blob hosts. Same-origin bearer only on the explicit file route.
-    let same = host == "chatgpt.com" && u.path().starts_with("/backend-api/files/");
+    let same = host == "chatgpt.com"
+        && if verified_room_file {
+            matches!(
+                u.path(),
+                "/backend-api/estuary/content" | "/backend-api/estuary/content/"
+            )
+        } else {
+            u.path().starts_with("/backend-api/files/")
+        };
     let storage = host == "files.oaiusercontent.com"
         || host
             .strip_suffix(".oaiusercontent.com")
@@ -840,6 +862,29 @@ fn download_url(raw: &str) -> Result<DownloadUrl> {
         url: u,
         send_bearer: same,
     })
+}
+fn resolve_download_metadata(v: &Value, file: &str, room: Option<&str>) -> Result<DownloadUrl> {
+    if !v.is_object()
+        || v.get("file_id").is_some_and(|id| id.as_str() != Some(file))
+        || room.is_some_and(|room| {
+            // At least one independent identity must be present. Both
+            // aliases must agree when both exist; room may be omitted but
+            // must match exactly when supplied.
+            (v.get("id").is_none() && v.get("file_id").is_none())
+                || v.get("id").is_some_and(|id| id.as_str() != Some(file))
+                || v.get("room_id").is_some_and(|id| id.as_str() != Some(room))
+        })
+    {
+        return Err(Error::Protocol);
+    }
+    let raw = v
+        .get("download_url")
+        .and_then(Value::as_str)
+        .ok_or(Error::Protocol)?;
+    match room {
+        Some(_) => scoped_download_url(raw, true),
+        None => download_url(raw),
+    }
 }
 #[derive(Debug, Serialize)]
 pub struct DownloadReceipt {
@@ -1833,21 +1878,53 @@ impl<'a> DotHttp<'a> {
         read_live(self.account, &proof, response, cancel, observe)
     }
     fn download(&self, target: &DownloadTarget, cancel: &AtomicBool) -> Result<Downloaded> {
-        if self.account != &target.account {
+        let resolved = self.resolve_download(target, cancel)?;
+        fetch_file(self, target, resolved, cancel)
+    }
+    /// Direct-room attachment metadata is distinct from account Library
+    /// metadata. Never retry a failed room lookup through the Library route.
+    fn resolve_download(
+        &self,
+        target: &DownloadTarget,
+        cancel: &AtomicBool,
+    ) -> Result<DownloadUrl> {
+        if self.account != &target.account || !valid_id(&target.file_id) {
             return Err(Error::Conflict);
         }
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        if let Some(node) = &target.library_node_id {
-            // Explicitly re-read the current bounded roster to ensure the
-            // node still names exactly the same file in this account.
-            let fresh = self.library(25)?;
-            fresh.download_target(self.account, node, &target.file_id)?;
-        } else if target.message_id.is_none() {
-            return Err(Error::Conflict);
+        let (url, room) = match (&target.library_node_id, &target.message_id) {
+            (Some(node), None) => {
+                // Existing explicit library lookup stays separately scoped.
+                let fresh = self.library(25)?;
+                fresh.download_target(self.account, node, &target.file_id)?;
+                (
+                    path(&self.root, &["files", "download", &target.file_id])?,
+                    None,
+                )
+            }
+            (None, Some(message)) if valid_id(message) => {
+                // Revalidate the exact current profile/room and credential,
+                // including remote DM member identity, before requesting files.
+                let proof = self.verify_room(cancel)?;
+                if !proof.matches(self.account, Adapter::cred(self.account, self.secret)?) {
+                    return Err(Error::Conflict);
+                }
+                let room = proof.room().to_owned();
+                (
+                    path(
+                        &self.root,
+                        &["messaging", "rooms", &room, "files", &target.file_id],
+                    )?,
+                    Some(room),
+                )
+            }
+            _ => return Err(Error::Conflict),
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
         }
-        let url = path(&self.root, &["files", "download", &target.file_id])?;
         let v = Adapter::json(self.adapter.request(
             self.account,
             self.secret,
@@ -1855,17 +1932,10 @@ impl<'a> DotHttp<'a> {
             reqwest::Method::GET,
             None,
         )?)?;
-        if v.get("file_id")
-            .is_some_and(|id| id.as_str() != Some(target.file_id.as_str()))
-        {
-            return Err(Error::Protocol);
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
         }
-        let resolved = download_url(
-            v.get("download_url")
-                .and_then(Value::as_str)
-                .ok_or(Error::Protocol)?,
-        )?;
-        fetch_file(self, target, resolved, cancel)
+        resolve_download_metadata(&v, &target.file_id, room.as_deref())
     }
     fn account_memories(&self, cancel: &AtomicBool) -> Result<AccountMemoryObservation> {
         if cancel.load(Ordering::Acquire) {
@@ -4005,6 +4075,9 @@ mod tests {
                     !lower.starts_with("authorization:")
                         && !lower.starts_with("chatgpt-account-id:")
                         && !lower.starts_with("x-openai-expected-account-id:")
+                        && !lower.starts_with("cookie:")
+                        && !lower.starts_with("origin:")
+                        && !lower.starts_with("referer:")
                 );
             }
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nfixture").unwrap();
@@ -5601,6 +5674,169 @@ mod verified_history_tests {
         assert!(state.dot_message_deleted_at(a.id, "deleted").is_some());
     }
 
+    #[test]
+    fn room_attachment_metadata_exact_opaque_id_and_room_proof_loopback() {
+        let (a, p, r) = fixture();
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let raw = json!({"items":[{"id":"media-msg","room_id":"fixture-room","role":"assistant",
+            "content":{"attachments":[{"type":"file","file_id":"CalpicoFile_fixture","file":{"id":"CalpicoFile_fixture","name":"fixture.png","mime_type":"image/png","download_url":"https://secret.invalid?sig=never-store"}}]}}]});
+        let page = parse_page(&a, None, 32, &raw).unwrap();
+        state.merge_dot_page(a.id, page).unwrap();
+        assert!(
+            !serde_json::to_string(&state)
+                .unwrap()
+                .contains("never-store")
+        );
+        assert!(
+            state
+                .dot_download_target(a.id, "media-msg", "../CalpicoFile_fixture")
+                .is_err()
+        );
+        assert!(
+            state
+                .dot_download_target(a.id, "media-msg", "CalpicoFile_other")
+                .is_err()
+        );
+        let target = state
+            .dot_download_target(a.id, "media-msg", "CalpicoFile_fixture")
+            .unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        const META: &str =
+            "GET /backend-api/messaging/rooms/fixture-room/files/CalpicoFile_fixture HTTP/1.1";
+        let cases = [
+            (
+                json!({"id":"CalpicoFile_fixture","download_url":"https://files.oaiusercontent.com/attachment?sig=synthetic"}),
+                Some(false),
+            ),
+            (
+                json!({"file_id":"CalpicoFile_fixture","room_id":"fixture-room","download_url":"https://chatgpt.com/backend-api/estuary/content?id=synthetic"}),
+                Some(true),
+            ),
+            (
+                json!({"id":"CalpicoFile_fixture","file_id":"CalpicoFile_fixture","download_url":"/backend-api/estuary/content/?id=synthetic"}),
+                Some(true),
+            ),
+            (
+                json!({"id":"different","file_id":"CalpicoFile_fixture","download_url":"https://files.oaiusercontent.com/attachment"}),
+                None,
+            ),
+            (
+                json!({"id":"CalpicoFile_fixture","file_id":"different","download_url":"https://files.oaiusercontent.com/attachment"}),
+                None,
+            ),
+            (
+                json!({"id":"CalpicoFile_fixture","room_id":"wrong-room","download_url":"https://files.oaiusercontent.com/attachment"}),
+                None,
+            ),
+            (
+                json!({"download_url":"https://files.oaiusercontent.com/attachment"}),
+                None,
+            ),
+            (
+                json!({"id":"CalpicoFile_fixture","download_url":"/backend-api/estuary/elsewhere"}),
+                None,
+            ),
+            (
+                json!({"id":"CalpicoFile_fixture","download_url":"https://chatgpt.com/backend-api/files/file-unrelated"}),
+                None,
+            ),
+            (
+                json!({"id":"CalpicoFile_fixture","download_url":"https://chatgpt.com/backend-api/estuary/content/extra"}),
+                None,
+            ),
+            (
+                json!({"id":"CalpicoFile_fixture","download_url":"https://files.oaiusercontent.com.attacker.invalid/attachment"}),
+                None,
+            ),
+            (
+                json!({"id":"CalpicoFile_fixture","download_url":"//attacker.invalid/backend-api/estuary/content"}),
+                None,
+            ),
+        ];
+        for (metadata, expected) in cases {
+            let (root, h) = server(vec![
+                (PROFILE, p.clone()),
+                (ROOM, r.clone()),
+                (META, metadata),
+            ]);
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("synthetic-proof-token"),
+                root,
+            };
+            let actual = http.resolve_download(&target, &AtomicBool::new(false));
+            match expected {
+                Some(auth) => assert_eq!(actual.unwrap().send_bearer, auth),
+                None => assert!(actual.is_err()),
+            }
+            h.join().unwrap();
+        }
+        // Failed proof must never reach any file metadata request.
+        let mut stale = r.clone();
+        stale["aeon_id"] = json!("foreign-aeon");
+        let (root, h) = server(vec![(PROFILE, p), (ROOM, stale)]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        assert!(
+            http.resolve_download(&target, &AtomicBool::new(false))
+                .is_err()
+        );
+        h.join().unwrap();
+        // Historical source stays stored but never creates a new download
+        // target after exact tombstone evidence is observed.
+        let before = state.messages(a.id).to_vec();
+        let tombstone=parse_page(&a,None,32,&json!({"items":[{"id":"media-msg","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:00Z"}]})).unwrap();
+        state.merge_dot_page(a.id, tombstone).unwrap();
+        assert_eq!(state.messages(a.id), before);
+        assert!(
+            state
+                .dot_download_target(a.id, "media-msg", "CalpicoFile_fixture")
+                .is_err()
+        );
+        // Library keeps its distinct existing route and same-origin allowlist.
+        assert!(resolve_download_metadata(&json!({"file_id":"file-1","download_url":"https://chatgpt.com/backend-api/files/file-1"}),"file-1",None).unwrap().send_bearer);
+        assert!(resolve_download_metadata(&json!({"file_id":"file-1","download_url":"https://chatgpt.com/backend-api/estuary/content?id=synthetic"}),"file-1",None).is_err());
+    }
+
+    #[test]
+    fn library_attachment_metadata_remains_separate_loopback() {
+        let (a, _, _) = fixture();
+        let roster = json!({"nodes":[{"node_id":"libfile_1","file_id":"file-library","title":"fixture","node_type":"file"}],"has_more":false});
+        let target = parse_library(&a, 25, &roster)
+            .unwrap()
+            .download_target(&a, "libfile_1", "file-library")
+            .unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let (root, h) = server(vec![
+            (
+                "GET /backend-api/files/library/nodes?limit=25&include_pages=true HTTP/1.1",
+                roster,
+            ),
+            (
+                "GET /backend-api/files/download/file-library HTTP/1.1",
+                json!({"file_id":"file-library","download_url":"https://files.oaiusercontent.com/library?sig=fixture"}),
+            ),
+        ]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        assert!(
+            !http
+                .resolve_download(&target, &AtomicBool::new(false))
+                .unwrap()
+                .send_bearer
+        );
+        h.join().unwrap();
+    }
     #[test]
     fn fresh_proof_strict_participant_history_real_loopback() {
         let (a, p, r) = fixture();
