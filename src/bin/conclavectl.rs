@@ -1318,6 +1318,30 @@ fn run() -> conclave::Result<()> {
             )?;
             let approval = image.approve(sha)?;
             let adapter = data.adapter_for_active(&a, RouteUse::Direct)?;
+            if a.provider == Provider::Dot {
+                let message =
+                    Message::new_dot_image(&a, (*prompt).into(), image.receipt().clone())?;
+                let mid = message.id;
+                store.claim_dot_image_message(&mut data, id, message.clone())?;
+                let result = adapter.send_image(
+                    &a,
+                    Some(secret.as_str()),
+                    data.messages(id),
+                    approval,
+                    mid,
+                    &AtomicBool::new(false),
+                );
+                match store.finish_dot_image_message(&mut data, id, &message, result)? {
+                    SendOutcome::Accepted {
+                        remote_id: Some(remote_id),
+                    } => println!(
+                        "{}",
+                        serde_json::json!({"status":"accepted","remote_id":remote_id})
+                    ),
+                    _ => return Err(conclave::Error::Protocol),
+                }
+                return Ok(());
+            }
             let mut msg = Message::new(Role::User, (*prompt).into(), None, Delivery::Sending)?;
             msg.image = Some(image.receipt().clone());
             let mid = data.append(id, msg)?;
@@ -1338,22 +1362,6 @@ fn run() -> conclave::Result<()> {
                     )?;
                     store.save(&data)?;
                     println!("{text}");
-                }
-                Ok(SendOutcome::Accepted {
-                    remote_id: Some(remote_id),
-                }) if a.provider == Provider::Dot => {
-                    data.transition(id, mid, Delivery::Accepted)?;
-                    let m = data
-                        .conversations
-                        .get_mut(&id)
-                        .and_then(|c| c.messages.iter_mut().find(|m| m.id == mid))
-                        .ok_or(conclave::Error::Conflict)?;
-                    m.remote_id = Some(remote_id.clone());
-                    store.save(&data)?;
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"accepted","remote_id":remote_id})
-                    );
                 }
                 Ok(SendOutcome::Accepted { .. }) => {
                     data.transition(id, mid, Delivery::Unknown)?;

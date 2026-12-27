@@ -100,6 +100,7 @@ pub(crate) fn validate_room(room: &Room, known: &BTreeSet<Id>) -> Result<()> {
             || row.final_deliverable
             || row.image.is_some()
             || row.dot_file_upload.is_some()
+            || row.dot_image_approval.is_some()
             || epochs
                 .insert(stamp.epoch.id, route)
                 .is_some_and(|old| old != route)

@@ -266,6 +266,7 @@ fn projected(source: &Message, member: Id, local_id: Id) -> Message {
     // belongs to an uncorrelated remote observation, not this group's turn.
     result.final_deliverable = false;
     result.image = None;
+    result.dot_image_approval = None;
     result.dot_file_upload = None;
     // Direct observation hints are private local display metadata, not group context.
     result.dot_observation = None;

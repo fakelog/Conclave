@@ -86,6 +86,7 @@ pub fn current_transcript_row<'a>(
     redacted.text = REMOTE_DELETED_NOTICE.into();
     redacted.dot_attachments.clear();
     redacted.image = None;
+    redacted.dot_image_approval = None;
     redacted.dot_file_upload = None;
     redacted.dot_observation = None;
     redacted.final_deliverable = false;

@@ -542,10 +542,20 @@ pub(super) fn render_row(
                             }))
                         })
                         .when_some(m.image.as_ref(), |p, image| {
-                            p.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                "Image: {}×{} • {} bytes • stored only as metadata",
-                                image.width, image.height, image.bytes
-                            )))
+                            p.when(m.text.is_empty(), |p| {
+                                p.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("Image only (no caption)"),
+                                )
+                            })
+                            .child(
+                                div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                    "Image: {}×{} • {} bytes • stored only as metadata",
+                                    image.width, image.height, image.bytes
+                                )),
+                            )
                         })
                         .test_support(),
                 )

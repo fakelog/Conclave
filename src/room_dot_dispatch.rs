@@ -302,6 +302,7 @@ fn check_echo(next: &mut Snapshot, d: &DotRoomDispatch, remote: &str) -> Result<
         || echo.text != d.message.text
         || echo.image.is_some()
         || echo.dot_file_upload.is_some()
+        || echo.dot_image_approval.is_some()
         || !echo.dot_attachments.is_empty()
     {
         return Err(Error::Protocol);

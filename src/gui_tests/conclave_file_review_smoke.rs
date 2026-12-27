@@ -540,6 +540,23 @@ fn exercise_image_picker_preview() {
         assert_eq!(image.receipt(), expected.receipt());
         assert_eq!(image.png(), expected.png());
         assert_eq!(w.find("dot-send-image").disabled(), Some(true));
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.visible() && t.text() == "No caption (image only)")
+        );
+        let approval =
+            conclave::DotImageApproval::new(v.data.account(id).unwrap(), "", image.receipt())
+                .unwrap();
+        assert!(texts(w).iter().any(|t| t.visible()
+            && t.text() == format!("Approval SHA-256: {}", approval.approval_sha256())));
+        let typed = conclave::Message::new_dot_image(
+            v.data.account(id).unwrap(),
+            String::new(),
+            image.receipt().clone(),
+        )
+        .unwrap();
+        assert!(typed.text.is_empty() && typed.dot_image_approval.is_some());
         assert!(v.credentials.is_empty() && v.data.messages(id).is_empty() && v.busy.is_empty());
         assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
         // Source replacement cannot change immutable already rendered PNG.

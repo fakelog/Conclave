@@ -5973,6 +5973,26 @@ impl View {
             cx.notify();
             return;
         }
+        if self
+            .data
+            .active_account_for(&a, conclave::active_route::RouteUse::Direct)
+            .is_err()
+        {
+            self.status = "Exact image destination changed; review again.".into();
+            cx.notify();
+            return;
+        }
+        if self.dot_watch_leases.contains_key(&id)
+            || self
+                .dot_live
+                .as_ref()
+                .is_some_and(|(target, _)| target.id == id)
+        {
+            self.status =
+                "Wait for the stopped Dot observer before sending the reviewed image.".into();
+            cx.notify();
+            return;
+        }
         let Some(secret) = self.credentials.get(id) else {
             self.status = "Enter session credential first".into();
             cx.notify();
@@ -5980,23 +6000,22 @@ impl View {
         };
         let text = self.composer.read(cx).value().to_string();
         let image = d.image.clone();
-        let prepared = (|| -> conclave::Result<Id> {
-            let mut m = Message::new(Role::User, text, None, Delivery::Sending)?;
-            m.image = Some(image.receipt().clone());
-            let mut next = self.data.clone();
-            let mid = next.append(id, m)?;
-            self.store.save(&next)?;
-            self.data = next;
-            Ok(mid)
+        let prepared = (|| -> conclave::Result<Message> {
+            image.confirm(&image.receipt().sha256)?;
+            let message = Message::new_dot_image(&a, text, image.receipt().clone())?;
+            self.store
+                .claim_dot_image_message(&mut self.data, id, message.clone())?;
+            Ok(message)
         })();
-        let mid = match prepared {
-            Ok(mid) => mid,
+        let expected = match prepared {
+            Ok(message) => message,
             Err(e) => {
                 self.status = format!("No upload: {e}");
                 cx.notify();
                 return;
             }
         };
+        let mid = expected.id;
         self.dot_image = None;
         if self.picked_image().is_some() {
             self.picked_dot_files = None;
@@ -6023,42 +6042,13 @@ impl View {
             let res = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.busy.remove(&id);
-                let result = (|| -> conclave::Result<bool> {
-                    let mut next = this.data.clone();
-                    let accepted = matches!(res, Ok(SendOutcome::Accepted { remote_id: Some(_) }));
-                    next.transition(
-                        id,
-                        mid,
-                        if accepted {
-                            Delivery::Accepted
-                        } else {
-                            Delivery::Unknown
-                        },
-                    )?;
-                    if let Ok(SendOutcome::Accepted {
-                        remote_id: Some(remote_id),
-                    }) = res
-                    {
-                        let m = next
-                            .conversations
-                            .get_mut(&id)
-                            .and_then(|c| c.messages.iter_mut().find(|m| m.id == mid))
-                            .ok_or(Error::Conflict)?;
-                        m.remote_id = Some(remote_id);
-                    }
-                    this.store.save(&next)?;
-                    this.data = next;
-                    Ok(accepted)
-                })();
-                this.status = match result {
-                    Ok(true) => "Dot accepted image message. Refresh history for replies.".into(),
-                    Ok(false) => {
-                        "Image delivery unconfirmed. No retry; a registered orphan may remain."
-                            .into()
-                    }
-                    Err(e) => format!(
-                        "Final receipt could not be saved: {e}. Do not resend automatically."
-                    ),
+                let result=this.store.finish_dot_image_message(&mut this.data,id,&expected,res);
+                this.status=match result {
+                    Ok(SendOutcome::Accepted{remote_id:Some(_)})=>"Dot accepted image message. Refresh history for replies.".into(),
+                    Ok(_)=>"Image delivery unconfirmed. No retry.".into(),
+                    Err(e) if this.data.messages(id).iter().any(|m|m.id==mid&&m.delivery==Delivery::Unknown)=>
+                        format!("Image delivery unconfirmed: {e}. No retry; a registered orphan may remain."),
+                    Err(e)=>format!("Final image receipt could not be saved: {e}. Do not resend automatically."),
                 };
                 cx.notify();
             });
@@ -10660,7 +10650,7 @@ impl View {
                                     element.when(m.text.is_empty(), |p|p.child(div().text_xs().text_color(rgb(MUTED)).child("Files only (no caption)"))).children(journal.files.iter().map(|file| div().text_xs().text_color(rgb(MUTED)).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))
                                 })
                                 .when_some(m.image.as_ref(), |element, image| {
-                                    element.child(div().text_xs().text_color(rgb(MUTED)).child(
+                                    element.when(m.text.is_empty(),|p|p.child(div().text_xs().text_color(rgb(MUTED)).child("Image only (no caption)"))).child(div().text_xs().text_color(rgb(MUTED)).child(
                                         format!(
                                             "Image: {}×{} • {} bytes • stored only as metadata",
                                             image.width, image.height, image.bytes
@@ -10883,7 +10873,7 @@ impl View {
             let message=row.id;
             let unknown=row.state==conclave::dot_outbox::OutboxState::Unknown;
             let reviewed=self.dot_outbox_review.as_ref().is_some_and(|(a,mid)|*mid==message&&self.data.account(id).ok()==Some(a));
-            let snippet:String=row.text.chars().take(180).collect();
+            let snippet:String=if row.text.is_empty()&&row.image.is_some() {"Image only (no caption)".into()} else {row.text.chars().take(180).collect()};
             v_flex().gap_1().border_1().border_color(rgb(LINE)).rounded_md().p_2()
                 .child(div().id(SharedString::from(format!("outbox-state-{message}-{:?}",row.state))).text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{:?}",row.state)).test_support())
                 .child(div().text_xs().child(snippet))
@@ -13589,12 +13579,19 @@ impl View {
                                                 .text_xs()
                                                 .child(format!("SHA-256: {}", receipt.sha256)),
                                         )
+                                        .child({
+                                            let caption=self.composer.read(cx).value();
+                                            let display=if caption.is_empty() {"No caption (image only)".to_owned()} else if caption.trim().is_empty() {format!("Whitespace-only caption ({} bytes, kept verbatim)",caption.len())} else {caption.to_string()};
+                                            div().id("dot-image-caption-review").text_xs().child(display.clone().test_text(display)).test_support()
+                                        })
+                                        .when_some(conclave::DotImageApproval::new(a,&self.composer.read(cx).value(),receipt).ok(),|p,approval|
+                                            p.child(div().id("dot-image-approval-digest").text_xs().child(format!("Approval SHA-256: {}",approval.approval_sha256())).test_support()))
                                         .child(
                                             Button::new("dot-send-image")
-                                                .label("Send reviewed image + composer text")
+                                                .label(if self.composer.read(cx).value().is_empty() {"Send reviewed image only"} else {"Send reviewed image + caption"})
                                                 .primary()
-                                                .disabled(self.proxy_locked(id)||!self.credentials.contains(id)||self.composer.read(cx).value().trim().is_empty()||self.nonimage_generic_files_pending(cx))
-                                                .tooltip("Add composer text and session credential before sending")
+                                                .disabled(self.proxy_locked(id)||!self.credentials.contains(id)||self.nonimage_generic_files_pending(cx)||self.composer.read(cx).value().len()>conclave::MAX_TEXT)
+                                                .tooltip("Send the reviewed image and exact optional caption")
                                                 .on_click(cx.listener(move |this, _, w, cx| {
                                                     this.send_dot_image(id, w, cx)
                                                 })),

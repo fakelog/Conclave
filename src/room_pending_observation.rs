@@ -387,6 +387,7 @@ fn projection(source: &Message, member: Id, id: Id) -> Message {
     row.member = Some(member);
     row.final_deliverable = false;
     row.image = None;
+    row.dot_image_approval = None;
     row.dot_file_upload = None;
     row.dot_observation = None;
     row

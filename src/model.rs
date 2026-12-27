@@ -497,6 +497,84 @@ impl DotFileJournal {
         Ok(self == &Self::new(account, prompt, reviewed_files)?)
     }
 }
+/// Local authorization for one exact Dot image/caption/account. The
+/// sanitized PNG bytes remain ephemeral; the digest is not remote evidence.
+/// Optional on historical Message rows so legacy captioned images still load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DotImageApproval {
+    account: Id,
+    profile: String,
+    room: String,
+    workspace: Option<String>,
+    approval_sha256: String,
+}
+impl DotImageApproval {
+    pub fn new(
+        a: &Account,
+        caption: &str,
+        receipt: &crate::attachment::ImageReceipt,
+    ) -> Result<Self> {
+        a.validate()?;
+        receipt.validate()?;
+        if a.provider != Provider::Dot || caption.len() > MAX_TEXT {
+            return Err(Error::Invalid("Dot image caption"));
+        }
+        let profile = a
+            .remote_profile
+            .clone()
+            .filter(|s| crate::dot::valid_id(s))
+            .ok_or(Error::Invalid("select exact Dot profile"))?;
+        let room = a
+            .remote_room
+            .clone()
+            .filter(|s| crate::dot::valid_id(s))
+            .ok_or(Error::Invalid("select exact Dot room"))?;
+        let raw = serde_json::to_vec(&("conclave.dot-image-approval.v1", a, caption, receipt))
+            .map_err(|_| Error::Local)?;
+        let approval_sha256 = ring::digest::digest(&ring::digest::SHA256, &raw)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(Self {
+            account: a.id,
+            profile,
+            room,
+            workspace: a.dot_account_id.clone(),
+            approval_sha256,
+        })
+    }
+    pub fn approval_sha256(&self) -> &str {
+        &self.approval_sha256
+    }
+    pub fn validate(&self) -> Result<()> {
+        if self.account.is_nil()
+            || !crate::dot::valid_id(&self.profile)
+            || !crate::dot::valid_id(&self.room)
+            || self
+                .workspace
+                .as_ref()
+                .is_some_and(|s| !crate::dot::valid_id(s) || !s.is_ascii())
+            || self.approval_sha256.len() != 64
+            || !self
+                .approval_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(Error::Invalid("Dot image approval"));
+        }
+        Ok(())
+    }
+    pub fn matches(
+        &self,
+        a: &Account,
+        caption: &str,
+        receipt: &crate::attachment::ImageReceipt,
+    ) -> Result<bool> {
+        Ok(self == &Self::new(a, caption, receipt)?)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
@@ -513,6 +591,8 @@ pub struct Message {
     pub final_deliverable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<crate::attachment::ImageReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot_image_approval: Option<DotImageApproval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dot_attachments: Vec<crate::dot::RemoteAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -532,7 +612,7 @@ impl Message {
     }
     /// Explicit generic Dot files permit an empty or whitespace-only caption,
     /// kept verbatim and bound by the exact approved manifest digest.
-    /// No other Message constructor permits empty text.
+    /// Ordinary text-only construction remains nonempty.
     pub fn new_dot_file(account: &Account, text: String, journal: DotFileJournal) -> Result<Self> {
         if text.len() > MAX_TEXT || !journal.matches(account, &text, &journal.files)? {
             return Err(Error::Conflict);
@@ -540,6 +620,19 @@ impl Message {
         let mut message = Self::validated(Role::User, text, None, Delivery::Sending);
         message.dot_file_upload = Some(journal);
         Ok(message)
+    }
+    /// One sanitized Dot image with literal optional caption. No fake
+    /// text is inserted; its distinct local approval binds caption and route.
+    pub fn new_dot_image(
+        account: &Account,
+        text: String,
+        receipt: crate::attachment::ImageReceipt,
+    ) -> Result<Self> {
+        let approval = DotImageApproval::new(account, &text, &receipt)?;
+        let mut m = Self::validated(Role::User, text, None, Delivery::Sending);
+        m.image = Some(receipt);
+        m.dot_image_approval = Some(approval);
+        Ok(m)
     }
     fn validated(role: Role, text: String, member: Option<Id>, delivery: Delivery) -> Self {
         Self {
@@ -552,6 +645,7 @@ impl Message {
             member,
             remote_id: None,
             image: None,
+            dot_image_approval: None,
             dot_attachments: Vec::new(),
             dot_observation: None,
             dot_file_upload: None,
@@ -685,6 +779,21 @@ impl Snapshot {
             }) {
                 return Err(Error::Conflict);
             }
+            if c.messages.iter().any(|m| {
+                m.dot_image_approval.as_ref().is_some_and(|j| {
+                    a.provider != Provider::Dot
+                        || j.account != c.account
+                        || a.remote_profile.as_deref() != Some(j.profile.as_str())
+                        || a.remote_room.as_deref() != Some(j.room.as_str())
+                        || a.dot_account_id != j.workspace
+                        || (m.delivery == Delivery::Sending
+                            && m.image.as_ref().is_none_or(|receipt| {
+                                !j.matches(a, &m.text, receipt).unwrap_or(false)
+                            }))
+                })
+            }) {
+                return Err(Error::Conflict);
+            }
             if c.messages
                 .iter()
                 .filter_map(|m| m.dot_file_upload.as_ref())
@@ -714,6 +823,17 @@ impl Snapshot {
                     .iter()
                     .any(|m| m.outbox_reviewed_at_ms.is_some() || m.dot_observation.is_some())
             {
+                return Err(Error::Conflict);
+            }
+            if c.messages.iter().any(|m| {
+                m.dot_image_approval.as_ref().is_some_and(|j| {
+                    a.provider != Provider::Dot
+                        || j.account != c.account
+                        || *key != format!("{}:remote:{}", c.account, j.room)
+                        || j.workspace != a.dot_account_id
+                        || m.delivery == Delivery::Sending
+                })
+            }) {
                 return Err(Error::Conflict);
             }
             if c.messages
@@ -756,6 +876,7 @@ impl Snapshot {
             crate::room_projected_provenance::validate_for_snapshot(room, self)?;
             if room.messages.iter().any(|m| {
                 m.dot_file_upload.is_some()
+                    || m.dot_image_approval.is_some()
                     || m.outbox_reviewed_at_ms.is_some()
                     || m.dot_observation.is_some()
             }) {
@@ -944,7 +1065,7 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
     for m in messages {
         // Local file-only rows are accepted only through the typed,
         // nonempty validated manifest below. Never fabricate caption text.
-        if (m.text.is_empty() && m.dot_file_upload.is_none())
+        if (m.text.is_empty() && m.dot_file_upload.is_none() && m.dot_image_approval.is_none())
             || m.text.len() > MAX_TEXT
             || !msg_ids.insert(m.id)
             || m.member.is_some_and(|id| !ids.contains(&id))
@@ -986,6 +1107,22 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
                         .as_ref()
                         .is_some_and(|id| !crate::dot::valid_id(id))
             })
+            || m.dot_image_approval.as_ref().is_some_and(|j| {
+                j.validate().is_err()
+                    || !ids.contains(&j.account)
+                    || m.role != Role::User
+                    || m.member.is_some()
+                    || m.dot_file_upload.is_some()
+                    || m.image.is_none()
+                    || !matches!(
+                        m.delivery,
+                        Delivery::Sending | Delivery::Accepted | Delivery::Unknown
+                    )
+                    || (m.delivery == Delivery::Accepted) != m.remote_id.is_some()
+                    || m.remote_id
+                        .as_deref()
+                        .is_some_and(|id| !crate::dot::valid_id(id))
+            })
             || m.image
                 .as_ref()
                 .is_some_and(|i| m.role != Role::User || i.validate().is_err())
@@ -997,6 +1134,102 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
 }
 
 impl crate::Store {
+    /// Exact one-shot local Dot image claim. The caller must separately hold
+    /// the immutable reviewed PNG; only the receipt and approval persist.
+    pub fn claim_dot_image_message(
+        &self,
+        state: &mut Snapshot,
+        id: Id,
+        message: Message,
+    ) -> Result<()> {
+        let account = state
+            .active_account(id, crate::active_route::RouteUse::Direct)?
+            .account();
+        let receipt = message.image.as_ref().ok_or(Error::Conflict)?;
+        let approval = message.dot_image_approval.as_ref().ok_or(Error::Conflict)?;
+        if message.delivery != Delivery::Sending
+            || message.role != Role::User
+            || message.member.is_some()
+            || message.remote_id.is_some()
+            || message.dot_file_upload.is_some()
+            || !message.dot_attachments.is_empty()
+            || !approval.matches(account, &message.text, receipt)?
+            || state.native_journal.active_account(id)
+            || state
+                .messages(id)
+                .iter()
+                .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
+        {
+            return Err(Error::Conflict);
+        }
+        let mut next = state.clone();
+        next.append(id, message)?;
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
+    /// An ambiguous upload/message POST is Unknown, never auto-retried.
+    pub fn finish_dot_image_message(
+        &self,
+        state: &mut Snapshot,
+        id: Id,
+        expected: &Message,
+        result: Result<crate::SendOutcome>,
+    ) -> Result<crate::SendOutcome> {
+        if expected.delivery != Delivery::Sending
+            || expected.dot_image_approval.is_none()
+            || !state.messages(id).iter().any(|m| m == expected)
+        {
+            return Err(Error::Conflict);
+        }
+        let route_current = state
+            .active_account(id, crate::active_route::RouteUse::Direct)
+            .is_ok_and(|a| {
+                expected.dot_image_approval.as_ref().is_some_and(|j| {
+                    expected.image.as_ref().is_some_and(|receipt| {
+                        j.matches(a.account(), &expected.text, receipt)
+                            .unwrap_or(false)
+                    })
+                })
+            });
+        let result = match result {
+            Ok(_) if !route_current => Err(Error::Conflict),
+            Ok(crate::SendOutcome::Accepted {
+                remote_id: Some(remote),
+            }) if crate::dot::valid_id(&remote)
+                && !state
+                    .messages(id)
+                    .iter()
+                    .any(|m| m.remote_id.as_deref() == Some(remote.as_str())) =>
+            {
+                Ok(crate::SendOutcome::Accepted {
+                    remote_id: Some(remote),
+                })
+            }
+            Ok(_) => Err(Error::Protocol),
+            Err(e) => Err(e),
+        };
+        let mut next = state.clone();
+        next.transition(
+            id,
+            expected.id,
+            if result.is_ok() {
+                Delivery::Accepted
+            } else {
+                Delivery::Unknown
+            },
+        )?;
+        if let Ok(crate::SendOutcome::Accepted { remote_id }) = &result {
+            next.conversations
+                .get_mut(&id)
+                .and_then(|c| c.messages.iter_mut().find(|m| m.id == expected.id))
+                .ok_or(Error::Conflict)?
+                .remote_id = remote_id.clone();
+        }
+        self.save(&next)?;
+        *state = next;
+        result
+    }
     /// Persist one exact Sending journal before the caller is allowed to
     /// dispatch the consumed approval. No files or provider calls occur here.
     pub fn claim_dot_file_message(

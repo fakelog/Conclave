@@ -729,7 +729,10 @@ pub(crate) fn accepted_verified_message(
     Ok(remote)
 }
 fn send_body(text: &str, id: Id, attachments: Vec<Value>) -> Result<Value> {
-    if text.trim().is_empty() || text.len() > MAX_TEXT || attachments.len() > 1 {
+    if (text.trim().is_empty() && attachments.is_empty())
+        || text.len() > MAX_TEXT
+        || attachments.len() > 1
+    {
         return Err(Error::Invalid("Dot message"));
     }
     let rid = id.to_string();
@@ -1759,7 +1762,15 @@ impl<'a> DotHttp<'a> {
         if latest.role != Role::User
             || latest.delivery != Delivery::Sending
             || latest.dot_file_upload.is_some()
+            || latest.member.is_some()
+            || latest.remote_id.is_some()
+            || !latest.dot_attachments.is_empty()
             || latest.image.as_ref() != Some(image.receipt())
+            || latest.dot_image_approval.as_ref().is_none_or(|approval| {
+                !approval
+                    .matches(self.account, &latest.text, image.receipt())
+                    .unwrap_or(false)
+            })
         {
             return Err(Error::Conflict);
         }
@@ -1817,6 +1828,7 @@ impl<'a> DotHttp<'a> {
             || latest.role != Role::User
             || latest.delivery != Delivery::Sending
             || latest.image.is_some()
+            || latest.dot_image_approval.is_some()
             || latest.dot_file_upload.is_some()
         {
             return Err(Error::Conflict);
@@ -3478,24 +3490,18 @@ mod tests {
             Delivery::Sending,
         )
         .unwrap();
-        let mut picture = Message::new(
-            Role::User,
-            "one explicit image".into(),
-            None,
-            Delivery::Sending,
-        )
-        .unwrap();
-        picture.image = Some(image.receipt().clone());
+        let mut unselected =
+            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        unselected.set_dot_account_id("team-fixture").unwrap();
+        let mut image_target = unselected.clone();
+        image_target.remote_profile = Some("dot-a".into());
+        image_target.remote_room = Some("room-a".into());
+        let picture =
+            Message::new_dot_image(&image_target, String::new(), image.receipt().clone()).unwrap();
         let bad_text =
             Message::new(Role::User, "ambiguous text".into(), None, Delivery::Sending).unwrap();
-        let mut bad_image = Message::new(
-            Role::User,
-            "ambiguous image".into(),
-            None,
-            Delivery::Sending,
-        )
-        .unwrap();
-        bad_image.image = Some(image.receipt().clone());
+        let bad_image =
+            Message::new_dot_image(&image_target, " \t\n".into(), image.receipt().clone()).unwrap();
         let bad_text_id = bad_text.id;
         let bad_image_id = bad_image.id;
         let text_id = text.id;
@@ -3504,7 +3510,7 @@ mod tests {
             let profile = json!({"id":"dot-a","display_name":"Fixture","messaging_room_id":"room-a","active_root_thread_id":"thread-a","status":"active"});
             let room_proof = json!({"type":"DM","app_source":"chatgpt:messaging","id":"room-a","aeon_id":"dot-a","members":[{"account_user_id":"fixture-dot","aeon_id":"dot-a"},{"account_user_id":"fixture-human"}]});
             let sent_text = json!({"id":"sent-text","room_id":"room-a","role":"user","account_user_id":"fixture-human","request_id":text_id.to_string(),"text":"one explicit text","created_at":"2026-01-01T00:00:01Z"});
-            let sent_image = json!({"id":"sent-image","room_id":"room-a","role":"user","account_user_id":"fixture-human","request_id":image_id.to_string(),"text":"one explicit image","created_at":"2026-01-01T00:00:03Z"});
+            let sent_image = json!({"id":"sent-image","room_id":"room-a","role":"user","account_user_id":"fixture-human","request_id":image_id.to_string(),"content":{"text":"","attachments":[{"type":"file","file_id":"file-1"}]},"created_at":"2026-01-01T00:00:03Z"});
             let reply = json!({"id":"reply-text","room_id":"room-a","role":"assistant","account_user_id":"fixture-dot","text":"fixture reply","created_at":"2026-01-01T00:00:02Z"});
             let image_reply = json!({"id":"reply-image","room_id":"room-a","role":"assistant","account_user_id":"fixture-dot","text":"fixture image reply","created_at":"2026-01-01T00:00:04Z"});
             let all = json!({"items":[image_reply,sent_image,reply,sent_text],"has_more":false});
@@ -3632,7 +3638,7 @@ mod tests {
                             } else {
                                 assert_eq!(
                                     b["content"],
-                                    json!({"text":"one explicit image","attachments":[{"type":"file","file_id":"file-1"}]})
+                                    json!({"text":"","attachments":[{"type":"file","file_id":"file-1"}]})
                                 );
                                 sent_image.clone()
                             }
@@ -3679,7 +3685,7 @@ mod tests {
                             } else {
                                 (
                                     bad_image_id,
-                                    json!({"text":"ambiguous image","attachments":[{"type":"file","file_id":"file-1"}]}),
+                                    json!({"text":" \t\n","attachments":[{"type":"file","file_id":"file-1"}]}),
                                 )
                             };
                             assert_eq!(b["request_id"], id.to_string());
@@ -3710,9 +3716,7 @@ mod tests {
             }
         });
         let mut s = Snapshot::default();
-        let mut a =
-            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
-        a.set_dot_account_id("team-fixture").unwrap();
+        let a = unselected;
         let aid = a.id;
         s.add_account(a.clone()).unwrap();
         let ad = Adapter::for_account(&a).unwrap();
@@ -3731,6 +3735,40 @@ mod tests {
         s.choose_dot(aid, &p).unwrap();
         let a = s.account(aid).unwrap().clone();
         let http = mock(&ad, &a, &root);
+        assert_eq!(a, image_target);
+        // Legacy or edited caption/receipt cannot reach a proof GET or any
+        // image upload; the fixture expects history next.
+        let mut changed = picture.clone();
+        changed.text = "tampered caption".into();
+        assert!(matches!(
+            http.send_image(
+                &changed,
+                image.approve(&image.receipt().sha256).unwrap(),
+                &AtomicBool::new(false)
+            ),
+            Err(Error::Conflict)
+        ));
+        let mut legacy = picture.clone();
+        legacy.dot_image_approval = None;
+        assert!(matches!(
+            http.send_image(
+                &legacy,
+                image.approve(&image.receipt().sha256).unwrap(),
+                &AtomicBool::new(false)
+            ),
+            Err(Error::Conflict)
+        ));
+        let mut wrong = picture.clone();
+        wrong.image.as_mut().unwrap().width = 3;
+        assert!(matches!(
+            http.send_image(
+                &wrong,
+                image.approve(&image.receipt().sha256).unwrap(),
+                &AtomicBool::new(false)
+            ),
+            Err(Error::Conflict)
+        ));
+
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("workspace.json");
         let store = crate::Store::new(db.clone()).lock().unwrap();
@@ -3756,25 +3794,14 @@ mod tests {
                 .added,
             1
         );
-        s.append(aid, picture.clone()).unwrap();
-        store.save(&s).unwrap();
-        let approved = image.approve(&image.receipt().sha256).unwrap();
-        let crate::SendOutcome::Accepted {
-            remote_id: Some(remote),
-        } = http
-            .send_image(&picture, approved, &AtomicBool::new(false))
-            .unwrap()
-        else {
-            panic!()
-        };
-        picture.remote_id = Some(remote);
-        picture.delivery = Delivery::Accepted;
-        let pos = s
-            .messages(aid)
-            .iter()
-            .position(|m| m.id == image_id)
+        store
+            .claim_dot_image_message(&mut s, aid, picture.clone())
             .unwrap();
-        s.conversations.get_mut(&aid).unwrap().messages[pos] = picture;
+        let approved = image.approve(&image.receipt().sha256).unwrap();
+        let result = http.send_image(&picture, approved, &AtomicBool::new(false));
+        assert!(
+            matches!(store.finish_dot_image_message(&mut s,aid,&picture,result).unwrap(),crate::SendOutcome::Accepted{remote_id:Some(id)} if id=="sent-image")
+        );
         assert_eq!(
             s.merge_dot_page(aid, http.history_page(None, 32).unwrap())
                 .unwrap()
@@ -3796,6 +3823,8 @@ mod tests {
         assert_eq!(restored.messages(aid)[0].id, text_id);
         assert_eq!(restored.messages(aid)[2].id, image_id);
         assert!(restored.messages(aid)[2].image.is_some());
+        assert!(restored.messages(aid)[2].dot_image_approval.is_some());
+        assert!(restored.messages(aid)[2].text.is_empty());
         assert!(
             !std::fs::read_to_string(db)
                 .unwrap()
@@ -3805,11 +3834,21 @@ mod tests {
             http.send_text(&bad_text, bad_text_id, &AtomicBool::new(false)),
             Err(Error::Protocol)
         ));
+        store
+            .claim_dot_image_message(&mut restored, aid, bad_image.clone())
+            .unwrap();
         let approved = image.approve(&image.receipt().sha256).unwrap();
-        assert!(matches!(
-            http.send_image(&bad_image, approved, &AtomicBool::new(false)),
-            Err(Error::Protocol)
-        ));
+        let result = http.send_image(&bad_image, approved, &AtomicBool::new(false));
+        assert!(matches!(result, Err(Error::Protocol)));
+        assert!(
+            store
+                .finish_dot_image_message(&mut restored, aid, &bad_image, result)
+                .is_err()
+        );
+        let row = restored.messages(aid).last().unwrap();
+        assert_eq!(row.text, " \t\n");
+        assert_eq!(row.delivery, Delivery::Unknown);
+        assert!(row.remote_id.is_none());
         worker.join().unwrap();
     }
     #[test]
