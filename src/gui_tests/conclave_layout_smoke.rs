@@ -142,8 +142,9 @@ fn exercise(width: f32, height: f32) {
             "workbench-category-Overview",
             "workbench-category-Memory",
             "workbench-category-Pages",
-            "workbench-category-Workspace",
-            "workbench-category-Advanced",
+            "workbench-prompts",
+            "workbench-context",
+            "workbench-export",
             "app-settings-open",
             "dot-chat-connect",
             "direct-search-toggle",
@@ -152,9 +153,8 @@ fn exercise(width: f32, height: f32) {
             assert!(w.find(id).visible(), "{width}: {id}");
         }
         for id in [
-            "workbench-prompts",
-            "workbench-context",
-            "workbench-export",
+            "workbench-category-Workspace",
+            "workbench-category-Advanced",
             "read-context",
             "review-transcript-html",
             "vault-open",
@@ -167,15 +167,14 @@ fn exercise(width: f32, height: f32) {
     capture_frame(&mut cx, "chat");
     cx.update_window(handle, |_, w, cx| {
         w.click("collapse-workbench-section", cx);
-        assert!(w.try_find("refresh-room").is_none());
+        assert!(w.try_find("open-dot-outbox").is_none());
         w.click("collapse-workbench-section", cx);
-        assert!(w.find("refresh-room").visible());
         w.click("workbench-category-Memory", cx);
         assert!(w.find("dot-memory-count").visible());
-        assert!(w.try_find("refresh-room").is_none());
         w.click("workbench-category-Pages", cx);
         assert!(w.find("dot-library-read").visible());
-        w.click("workbench-category-Advanced", cx);
+        crate::reveal_inspector_section(w, "dot-pane-Media", cx);
+        w.click("dot-pane-Media", cx);
         assert!(
             w.try_find("dot-prepare-image").is_some(),
             "Media section exists"
@@ -210,29 +209,31 @@ fn exercise(width: f32, height: f32) {
     })
     .unwrap();
     cx.update_window(handle, |_, w, cx| {
-        if w.try_find("workbench-prompts").is_none() {
-            w.click("workbench-category-Workspace", cx);
-        }
         w.click("workbench-prompts", cx);
-        assert!(w.find("prompt-save-local").visible());
-        assert!(w.try_find("vault-open").is_none());
-        if w.try_find("workbench-context").is_none() {
-            w.click("workbench-category-Workspace", cx);
-        }
+        w.render_frame(cx);
+        assert!(w.find("workbench-tool-dialog").visible());
+        assert!(w.try_find("prompt-save-local").is_some());
+        w.click("workbench-tool-close", cx);
+        w.render_frame(cx);
         w.click("workbench-context", cx);
+        w.render_frame(cx);
         assert!(w.find("read-context").visible());
-        if w.try_find("workbench-export").is_none() {
-            w.click("workbench-category-Workspace", cx);
-        }
+        w.click("workbench-tool-close", cx);
+        w.render_frame(cx);
         w.click("workbench-export", cx);
+        w.render_frame(cx);
         assert!(w.find("review-transcript-html").visible());
         assert!(w.try_find("read-context").is_none());
     })
     .unwrap();
     capture_frame(&mut cx, "export");
     cx.update_window(handle, |_, w, cx| {
+        w.click("workbench-tool-close", cx);
+        w.render_frame(cx);
         w.click("app-settings-open", cx);
+        w.click("app-settings-vault", cx);
         assert!(w.find("vault-open").visible());
+        w.click("app-settings-general", cx);
         assert!(w.find("appearance-dark").visible());
         assert!(w.try_find("review-transcript-html").is_none());
     })

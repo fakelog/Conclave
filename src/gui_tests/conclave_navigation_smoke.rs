@@ -103,7 +103,7 @@ fn exercise_navigation() {
         assert!(view.read(cx).status.contains("draft"));
 
         // Palette, workspace and schedule navigation share the same guard,
-        // behind the collapsed footer tools just like the production sidebar.
+        // whether in toolbar, workspace nav or collapsed footer tools.
         window.click("advanced-navigation", cx);
         for button in ["command-palette", "workspace", "prompt-schedules"] {
             window.click(button, cx);
@@ -137,7 +137,8 @@ fn exercise_navigation() {
             ("Settings", DotPane::Settings, "unlock"),
         ] {
             let category = match tab {
-                "Media" | "Runtime" => "Advanced",
+                "Media" => "Pages",
+                "Runtime" => "Overview",
                 "Goals" => "Memory",
                 "Library" => "Pages",
                 _ => "Overview",
@@ -151,6 +152,11 @@ fn exercise_navigation() {
                     cx,
                 );
             }
+            crate::reveal_inspector_section(
+                window,
+                SharedString::from(format!("dot-pane-{tab}")),
+                cx,
+            );
             window.click(SharedString::from(format!("dot-pane-{tab}")), cx);
             assert!(view.read(cx).dot_pane == pane, "tab {tab}");
             assert!(
@@ -165,6 +171,7 @@ fn exercise_navigation() {
             if window.try_find("dot-pane-Usage").is_none() {
                 window.click("workbench-category-Overview", cx);
             }
+            crate::reveal_inspector_section(window, "dot-pane-Usage", cx);
             window.click("dot-pane-Usage", cx);
             assert!(view.read(cx).dot_pane.label() == "Usage");
             assert!(window.try_find("unlock").is_none());
@@ -172,6 +179,7 @@ fn exercise_navigation() {
         if window.try_find("dot-pane-Chat").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
         window.click("dot-pane-Chat", cx);
         assert!(view.read(cx).dot_pane == DotPane::Chat);
         assert!(window.try_find("dot-chat-connect").is_some());
@@ -940,10 +948,8 @@ fn exercise_prompt_variable_fill() {
         if window.try_find("dot-pane-Chat").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
         window.click("dot-pane-Chat", cx);
-        if window.try_find("workbench-prompts").is_none() {
-            window.click("workbench-category-Workspace", cx);
-        }
         window.click("workbench-prompts", cx);
         assert!(window.find(template_button.clone()).visible());
         window.click(template_button.clone(), cx);
@@ -1076,17 +1082,18 @@ fn exercise_prompt_variable_fill() {
         window.render_frame(cx);
         window.click(template_button.clone(), cx);
         assert!(view.read(cx).prompt_fill.is_some());
-        window.click(button("account", second), cx);
+        view.update(cx, |v, cx| {
+            v.navigate(Selection::Account(second), window, cx)
+        });
+        window.render_frame(cx);
         assert!(view.read(cx).prompt_fill.is_none());
         assert!(view.read(cx).composer.read(cx).value().is_empty());
         window.click(button("account", first), cx);
         if window.try_find("dot-pane-Chat").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
         window.click("dot-pane-Chat", cx);
-        if window.try_find("workbench-prompts").is_none() {
-            window.click("workbench-category-Workspace", cx);
-        }
         window.click("workbench-prompts", cx);
         window.click(template_button.clone(), cx);
         assert!(view.read(cx).prompt_fill.is_some());
@@ -1301,6 +1308,7 @@ fn exercise_local_auth_hints() {
         if window.try_find("dot-pane-Settings").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Settings", cx);
         window.click("dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         assert!(!visible(window, "Synthetic Claimed Name"));
@@ -1342,6 +1350,7 @@ fn exercise_local_auth_hints() {
         if window.try_find("dot-pane-Settings").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Settings", cx);
         window.click("dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         assert!(!visible(window, "Synthetic Claimed Name"));
@@ -1360,6 +1369,7 @@ fn exercise_local_auth_hints() {
         if window.try_find("dot-pane-Settings").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Settings", cx);
         window.click("dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         window.click("local-auth-hints", cx);
@@ -1379,6 +1389,7 @@ fn exercise_local_auth_hints() {
         if window.try_find("dot-pane-Settings").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Settings", cx);
         window.click("dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         window.click("local-auth-hints", cx);
@@ -1403,6 +1414,7 @@ fn exercise_local_auth_hints() {
         if window.try_find("dot-pane-Settings").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Settings", cx);
         window.click("dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         assert!(!visible(window, "Synthetic Claimed Name"));
@@ -1542,7 +1554,8 @@ fn exercise_sidebar_layout(
         for stable in [
             "add",
             "new-room",
-            "local-search",
+            "command-palette",
+            "workspace",
             "app-settings-open",
             "advanced-navigation",
             "sidebar-direct-list",
@@ -1554,8 +1567,7 @@ fn exercise_sidebar_layout(
             );
         }
         for id in [
-            "workspace",
-            "command-palette",
+            "local-search",
             "prompt-schedules",
             "slack-workspace",
             "mcp-workspace",
@@ -1573,7 +1585,7 @@ fn exercise_sidebar_layout(
         );
         if group_count == 1 {
             assert!(
-                group_bounds.size.height >= px(40.) && group_bounds.size.height <= px(48.),
+                group_bounds.size.height >= px(50.) && group_bounds.size.height <= px(58.),
                 "single group must use natural row size: {group_bounds:?}"
             );
             assert!(
@@ -1589,8 +1601,13 @@ fn exercise_sidebar_layout(
         }
         assert!(window.find(button("account", directs[0])).visible());
         assert!(window.find(button("room", groups[0])).visible());
+        window.click("command-palette", cx);
+        assert!(view.read(cx).selection == Selection::Palette);
+        window.click("workspace", cx);
+        assert!(view.read(cx).selection == Selection::Workspace);
         window.click(button("account", directs[0]), cx);
         assert!(view.read(cx).selection == Selection::Account(directs[0]));
+        crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
         window.click("dot-pane-Chat", cx);
     })
     .unwrap();
@@ -1678,6 +1695,7 @@ fn exercise_sidebar_layout(
         assert!(view.read(cx).selection == Selection::Room(*groups.last().unwrap()));
         window.click("advanced-navigation", cx);
         assert!(window.find("slack-workspace").visible() && window.find("mcp-workspace").visible());
+        assert!(window.find("local-search").visible());
         window.click("advanced-navigation", cx);
         assert!(window.try_find("slack-workspace").is_none());
         assert!(window.find("add").visible() && window.find("new-room").visible());

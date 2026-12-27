@@ -115,6 +115,7 @@ fn exercise_model_roster() {
         if window.try_find("dot-pane-Usage").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Usage", cx);
         window.click("dot-pane-Usage", cx);
         assert!(view.read(cx).selection == Selection::Account(first));
         assert!(view.read(cx).dot_pane == DotPane::Usage);
@@ -240,6 +241,7 @@ fn exercise_model_roster() {
         if window.try_find("dot-pane-Usage").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Usage", cx);
         window.click("dot-pane-Usage", cx);
         // Even a synthetic stale account-bound observation is hidden and
         // cannot create action buttons for the second selected account.

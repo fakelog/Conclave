@@ -199,6 +199,20 @@ fn exercise(w: u32, h: u32) {
         let composer = window.find("conversation-composer").bounds();
         assert_eq!(header.size.height, px(52.));
         assert!(composer.origin.y > header.origin.y + header.size.height);
+        let identity=window.find("conversation-identity-pill").bounds();
+        let outbox=window.find("chat-outbox-panel").bounds();
+        let frame=window.find("conversation-composer-frame").bounds();
+        assert!(identity.origin.y >= header.origin.y && identity.origin.y+identity.size.height <= header.origin.y+header.size.height);
+        assert!((identity.origin.x+identity.size.width/2.-(header.origin.x+header.size.width/2.)).abs() < px(12.));
+        assert!(outbox.origin.y+outbox.size.height <= composer.origin.y);
+        for tool in ["chat-attach-image","workbench-prompts","workbench-context","send"] {
+            let bounds=window.find(tool).bounds();
+            assert!(bounds.origin.x>=frame.origin.x && bounds.origin.x+bounds.size.width<=frame.origin.x+frame.size.width);
+            assert!(bounds.origin.y>=frame.origin.y && bounds.origin.y+bounds.size.height<=frame.origin.y+frame.size.height);
+        }
+        let export=window.find("workbench-export").bounds();
+        assert!(export.origin.x>identity.origin.x);
+        println!("Direct layout {w}x{h} header={header:?} identity={identity:?} outbox={outbox:?} composer-frame={frame:?}");
         let user = window.find(button("chat-message", first_user)).bounds();
         let assistant = window
             .find(button("chat-message", first_assistant))
@@ -266,7 +280,12 @@ fn exercise(w: u32, h: u32) {
         });
         window.render_frame(cx);
         assert!(window.find("send").visible());
+        let frame = window.find("conversation-composer-frame").bounds();
+        let recipients = window.find("group-recipient-clear").bounds();
+        assert!(recipients.origin.y + recipients.size.height <= frame.origin.y);
+        assert!(window.try_find("chat-outbox-panel").is_none());
         assert!(window.find("group-recipient-clear").visible());
+        println!("Group layout {w}x{h} frame={frame:?}, recipients={recipients:?}");
         assert!(view.read(cx).data.rooms[0].queue.is_empty());
         assert!(view.read(cx).credentials.is_empty());
         assert!(view.read(cx).busy.is_empty());

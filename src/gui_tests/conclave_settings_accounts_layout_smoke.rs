@@ -3,8 +3,8 @@
 use super::{DotPane, Selection, View};
 use conclave::{Account, Provider, RoomMode, Snapshot, Store, room_ownership::RoomOwner};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, ScrollDelta, SharedString, WindowBounds, WindowOptions, point,
-    px, size, test::TestWindowExt,
+    AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions, px, size,
+    test::TestWindowExt,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -98,6 +98,11 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert!(w.find("app-settings-back").visible());
         assert!(w.find("app-settings-accounts").visible());
         assert!(w.try_find("workbench-container").is_none());
+        assert!(w.find("app-settings-manage").visible());
+        assert!(w.find("app-settings-create-group").visible());
+        assert!(w.try_find(button("app-account-row", member)).is_none());
+        w.click("app-settings-manage", cx);
+        w.render_frame(cx);
         // The center contains every actual local account, including a
         // group-owned one that intentionally has no separate sidebar DM.
         let first = w.find(button("app-account-row", member));
@@ -137,32 +142,22 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
     let dimensions = output.dimensions();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        // Existing global credential and appearance IDs remain reachable.
-        if !w.find("appearance-light").visible() {
-            w.scroll(
-                "app-settings-scroll",
-                ScrollDelta::Pixels(point(px(0.), px(-500.))),
-                cx,
-            );
+        w.click("app-settings-dot", cx);
+        w.render_frame(cx);
+        assert!(w.find(button("app-account-row", member)).visible());
+        assert!(w.try_find(button("app-account-row", gateway)).is_none());
+        w.click("app-settings-provider-back", cx);
+        w.click("app-settings-vault", cx);
+        for id in ["vault-open", "vault-save", "vault-lock"] {
+            assert!(w.find(id).visible());
         }
-        for id in [
-            "vault-open",
-            "vault-save",
-            "vault-lock",
-            "appearance-light",
-            "appearance-dark",
-            "appearance-system",
-        ] {
-            assert!(
-                w.find(id).visible(),
-                "settings control must remain reachable: {id}"
-            );
+        assert!(w.try_find("appearance-light").is_none());
+        w.click("app-settings-general", cx);
+        for id in ["appearance-light", "appearance-dark", "appearance-system"] {
+            assert!(w.find(id).visible());
         }
-        w.scroll(
-            "app-settings-scroll",
-            ScrollDelta::Pixels(point(px(0.), px(700.))),
-            cx,
-        );
+        assert!(w.try_find("vault-open").is_none());
+        w.click("app-settings-connections", cx);
         w.render_frame(cx);
         w.click(button("app-account-open", direct), cx);
         w.render_frame(cx);
@@ -170,6 +165,8 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert!(view.read(cx).selection == Selection::Account(direct));
         assert!(view.read(cx).dot_pane == DotPane::Chat);
         w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        w.click("app-settings-connections", cx);
         w.render_frame(cx);
         // Account Settings is not a send or implicit sign-in action.
         w.click(button("app-account-settings", direct), cx);
@@ -187,6 +184,8 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         });
         w.render_frame(cx);
         w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        w.click("app-settings-connections", cx);
         w.render_frame(cx);
         w.click(button("app-account-settings", member), cx);
         w.render_frame(cx);
@@ -206,6 +205,8 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         w.render_frame(cx);
         w.click("app-settings-open", cx);
         w.render_frame(cx);
+        w.click("app-settings-connections", cx);
+        w.render_frame(cx);
         w.click(button("app-account-settings", member), cx);
         w.render_frame(cx);
         assert!(!view.read(cx).app_settings_open);
@@ -222,11 +223,15 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert!(view.read(cx).selection == Selection::Room(group));
         w.click("app-settings-open", cx);
         w.render_frame(cx);
+        w.click("app-settings-connections", cx);
+        w.render_frame(cx);
         w.click(button("app-account-open", member), cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Room(group));
         assert!(!view.read(cx).group_management);
         w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        w.click("app-settings-connections", cx);
         w.render_frame(cx);
         w.click(button("app-account-settings", gateway), cx);
         w.render_frame(cx);

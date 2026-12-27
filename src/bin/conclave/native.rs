@@ -309,6 +309,7 @@ pub(super) struct NativeViewState {
     removal_review: Option<RemovalReview>,
     export_path: Entity<InputState>,
     export_open: bool,
+    details_open: bool,
     export_review: Option<conclave::dot_native_export::NativeExportPlan>,
     // Changes to local view identity fence read/start/resume observations;
     // durable turn journals intentionally continue across navigation.
@@ -353,6 +354,7 @@ impl NativeViewState {
             removal_review: None,
             export_path,
             export_open: false,
+            details_open: false,
             export_review: None,
             view_generation: Id::new_v4(),
             jobs: BTreeMap::new(),
@@ -1192,39 +1194,43 @@ impl View {
             self.native.journal_page,
         );
         let total = page.counts.total();
-        body =
-            body.child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Local journal · {thread}")),
-            )
+        body = body
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child(page.counts.label()),
+                    .text_center()
+                    .child(format!("Local Native journal · {thread}")),
             )
-            .child(h_flex().gap_1().flex_wrap().children(
-                JournalFilter::ALL.into_iter().map(|filter| {
-                    let btn = Button::new(SharedString::from(format!(
-                        "native-journal-filter-{}",
-                        filter.id()
-                    )))
-                    .small()
-                    .label(filter.label());
-                    let btn = if self.native.journal_filter == filter {
-                        btn.primary()
-                    } else {
-                        btn
-                    };
-                    btn.on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.native_set_journal_filter(filter, cx)
-                        }),
+            .when(
+                self.native.details_open || self.native.journal_filter != JournalFilter::All,
+                |body| {
+                    body.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(page.counts.label()),
                     )
-                }),
-            ));
+                    .child(h_flex().gap_1().flex_wrap().children(
+                        JournalFilter::ALL.into_iter().map(|filter| {
+                            let btn = Button::new(SharedString::from(format!(
+                                "native-journal-filter-{}",
+                                filter.id()
+                            )))
+                            .small()
+                            .label(filter.label());
+                            let btn = if self.native.journal_filter == filter {
+                                btn.primary()
+                            } else {
+                                btn
+                            };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.native_set_journal_filter(filter, cx)
+                            }))
+                        }),
+                    ))
+                },
+            );
         if page.matching == 0 {
             return body.child(div().text_sm().child(if total == 0 {
                 "No local records for this exact native thread."
@@ -1236,33 +1242,38 @@ impl View {
         let end = start + page.rows.len() - 1;
         let previous = page.page.saturating_sub(1);
         let next = page.page + 1;
-        body = body.child(
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .items_center()
-                .child(
-                    Button::new("native-journal-newer")
-                        .small()
-                        .label("Newer")
-                        .disabled(page.page == 0)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.native_set_journal_page(previous, cx)
-                        })),
+        body = body.when(
+            self.native.details_open || page.matching > JOURNAL_PAGE_SIZE,
+            |body| {
+                body.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            Button::new("native-journal-newer")
+                                .small()
+                                .label("Newer")
+                                .disabled(page.page == 0)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.native_set_journal_page(previous, cx)
+                                })),
+                        )
+                        .child(div().text_xs().child(format!(
+                            "{start}–{end} of {} matching · chronological page",
+                            page.matching
+                        )))
+                        .child(
+                            Button::new("native-journal-older")
+                                .small()
+                                .label("Older")
+                                .disabled(end >= page.matching)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.native_set_journal_page(next, cx)
+                                })),
+                        ),
                 )
-                .child(div().text_xs().child(format!(
-                    "{start}–{end} of {} matching · chronological page",
-                    page.matching
-                )))
-                .child(
-                    Button::new("native-journal-older")
-                        .small()
-                        .label("Older")
-                        .disabled(end >= page.matching)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.native_set_journal_page(next, cx)
-                        })),
-                ),
+            },
         );
         body.children(page.rows.into_iter().rev().map(|r| {
             let rid = r.id();
@@ -1286,9 +1297,7 @@ impl View {
                 .gap_2()
                 .w_full()
                 .min_w_0()
-                .py_3()
-                .border_b_1()
-                .border_color(rgb(LINE))
+                .py_2()
                 .child(
                     div()
                         .text_sm()
@@ -1350,9 +1359,9 @@ impl View {
                             .child(
                                 div()
                                     .min_w_0()
-                                    .px_3()
+                                    .px(px(14.))
                                     .py_2()
-                                    .rounded_lg()
+                                    .rounded(px(18.))
                                     .border_1()
                                     .border_color(rgb(LINE))
                                     .bg(rgb(if self.dark { 0x30332e } else { 0xece7dd }))
@@ -1382,11 +1391,11 @@ impl View {
                     h_flex()
                         .w_full()
                         .min_w_0()
-                        .gap_2()
+                        .gap(px(10.))
                         .items_start()
                         .child(
                             div()
-                                .size(px(20.))
+                                .size(px(28.))
                                 .flex_shrink_0()
                                 .rounded_full()
                                 .bg(rgb(ACCENT))
@@ -1399,7 +1408,7 @@ impl View {
                         )
                         .child(
                             v_flex()
-                                .max_w(relative(0.87))
+                                .max_w(relative(0.78))
                                 .min_w_0()
                                 .gap_1()
                                 .child(
@@ -1411,9 +1420,9 @@ impl View {
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .px_3()
+                                        .px(px(14.))
                                         .py_2()
-                                        .rounded_lg()
+                                        .rounded(px(18.))
                                         .border_1()
                                         .border_color(rgb(LINE))
                                         .bg(rgb(if self.dark { 0x30332e } else { WHITE }))
@@ -1467,22 +1476,24 @@ impl View {
                         tools.len() - 16
                     )))
                 })
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(format!(
-                            "Record {rid} · Accepted remote turn ID: {}",
-                            r.remote_turn_id().unwrap_or("not observed")
-                        ))
-                        .child(format!(
-                            "Updated {} · {:?} · Interrupt: {:?}",
-                            journal_time(r.updated_at_ms()),
-                            r.mode(),
-                            r.interrupt()
-                        )),
-                )
+                .when(self.native.details_open, |card| {
+                    card.child(
+                        v_flex()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "Record {rid} · Accepted remote turn ID: {}",
+                                r.remote_turn_id().unwrap_or("not observed")
+                            ))
+                            .child(format!(
+                                "Updated {} · {:?} · Interrupt: {:?}",
+                                journal_time(r.updated_at_ms()),
+                                r.mode(),
+                                r.interrupt()
+                            )),
+                    )
+                })
                 .child(
                     h_flex().w_full().justify_end().child(
                         Button::new(SharedString::from(format!(
@@ -1613,15 +1624,21 @@ impl View {
         // Keep the native draft fixed below the scrollable journal/review.
         // All controls retain their exact route/owner gates and original IDs.
         v_flex().size_full().min_w_0().min_h_0()
-            .child(v_flex().id("native-layout-header").flex_shrink_0().min_w_0().gap_2().px_4().py_3().border_b_1().border_color(rgb(LINE))
-                .child(h_flex().min_w_0().h(px(42.)).items_center().gap_1()
-                    .child(div().flex_1().min_w_0())
-                    .child(h_flex().gap_1().items_center().rounded_full().border_1().border_color(rgb(LINE)).px_3().py_1()
-                        .child(div().size(px(18.)).rounded_full().bg(rgb(ACCENT)).flex().items_center().justify_center().text_xs().text_color(rgb(WHITE)).child("N"))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Native App-Server")))
-                    .child(h_flex().flex_1().min_w_0().justify_end().gap_1().items_center()
-                        .when(supported&&target.is_some(),|bar|bar.child(Button::new("native-export-toggle").small().label("Export…").on_click(cx.listener(|this,_,_,cx|{this.native.export_open=true;cx.notify();}))))
-                        .child(Button::new("native-back-chat").small().label("Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}})))))
+            .child(h_flex().id("native-layout-header").h(px(52.)).flex_shrink_0().min_w_0().gap_1().px_4().items_center()
+                .child(div().flex_1().min_w_0())
+                .child(h_flex().id("native-details-toggle").cursor_pointer().h(px(40.)).max_w(relative(0.50)).min_w_0().gap_2().items_center().rounded_full().border_1().border_color(rgb(LINE)).px_3()
+                    .on_click(cx.listener(|this,_,_,cx|{this.native.details_open=!this.native.details_open;cx.notify();}))
+                    .child(div().size(px(24.)).flex_shrink_0().rounded_full().bg(rgb(ACCENT)).flex().items_center().justify_center().text_xs().text_color(rgb(WHITE)).child("N"))
+                    .child(v_flex().min_w_0().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(a.name.clone()))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child("Native App-Server")))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(if self.native.details_open {"⌃"} else {"›"})).test_support())
+                .child(h_flex().flex_1().min_w_0().justify_end().gap_1().items_center()
+                    .when(supported&&target.is_some(),|bar|bar.child(Button::new("native-export-toggle").small().label("Export…").on_click(cx.listener(|this,_,_,cx|{this.native.export_open=true;cx.notify();}))))
+                    .child(Button::new("native-back-chat").small().label("Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}}))))
+                .test_support())
+            .child(div().id("native-journal").flex_1().min_w_0().min_h_0().overflow_y_scroll().px_6().py_2()
+                .child(v_flex().w_full().items_center().child(v_flex().w_full().max_w(px(796.)).min_w_0().gap_3()
+                    .when(self.native.details_open||target.is_none()||!supported||live_lease||is_native_job||self.native.observed.is_some(),|lane|lane.child(v_flex().min_w_0().gap_2().p_2().rounded_lg().border_1().border_color(rgb(LINE))
                 .when(!supported,|v|v.child(div().text_xs().text_color(rgb(MUTED)).child("Native unavailable for this route (default App-Server, direct owner only).")))
                 .when(live_lease,|v|v.child(div().text_xs().text_color(rgb(MUTED)).child("Waiting for Calpico live observer before Native operations.")))
                 .child(h_flex().min_w_0().flex_wrap().gap_1().items_center()
@@ -1633,6 +1650,10 @@ impl View {
                     .child(Button::new("native-review-resume").small().label("Resume…").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Resume,cx))))
                     .when(is_native_job&&worker.is_none(),|bar|bar.child(Button::new("native-cancel-thread-operation").small().label("Cancel local operation").disabled(self.native.jobs.get(&id).is_some_and(|f|f.load(Ordering::Acquire))).on_click(cx.listener(move|this,_,_,cx|this.native_cancel_thread_operation(id,cx))))))
                 .when(target.is_none(),|v|v.child(div().text_xs().text_color(rgb(MUTED)).child("Select exact Native thread ID · direct owner only · no Calpico fallback.")))
+                .child(h_flex().min_w_0().flex_wrap().gap_1().items_center()
+                    .child(div().flex_1().min_w(px(100.)).child(Input::new(&self.native.model).small()))
+                    .child(div().flex_1().min_w(px(80.)).child(Input::new(&self.native.effort).small()))
+                    .child(Button::new("native-review-resumed-turn").small().label("Review resume + turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExplicitResume),cx)))))
                 .when_some(self.native.observed.as_ref().filter(|(expected,_)|expected==a),|v,(_,o)|{
                     let thread=o.target.thread().to_owned();
                     v.child(h_flex().min_w_0().flex_wrap().gap_1().items_center()
@@ -1647,9 +1668,7 @@ impl View {
                             .child(Button::new("native-open-worker-journal").small().label("View worker journal").on_click(cx.listener(move|this,_,w,cx|this.native_select_journal_thread(id,thread.clone(),w,cx)))))
                         .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Pinned {} · {}. Stop only on exact journal row.",lease.target.thread(),lease.record))))
                 })
-                .test_support())
-            .child(div().id("native-journal").flex_1().min_w_0().min_h_0().overflow_y_scroll().px_4().py_3()
-                .child(v_flex().w_full().items_center().child(v_flex().w_full().max_w(px(860.)).min_w_0().gap_3()
+                ))
                     .when(supported&&target.is_some()&&(self.native.export_open||!self.native.export_path.read(cx).value().trim().is_empty()||export_review.is_some()),|v|v.child(h_flex().min_w_0().gap_1().items_center()
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child("Local export"))
                         .child(div().flex_1().min_w_0().child(Input::new(&self.native.export_path).small()))
@@ -1687,17 +1706,11 @@ impl View {
                     })
                     .when(!reviewing,|v|v.child(self.native_journal_panel(id,supported,blocked,target,cx)))))
                 .test_support())
-            .child(v_flex().id("native-layout-composer").w_full().min_w_0().flex_shrink_0().items_center().px_4().pb_3().pt_2()
-                .child(v_flex().w_full().max_w(px(860.)).min_w_0().gap_1().p_2().rounded_lg().border_1().border_color(rgb(LINE))
-                    .child(h_flex().min_w_0().flex_wrap().gap_1().items_center()
-                        .child(div().flex_1().min_w(px(100.)).child(Input::new(&self.native.model).small()))
-                        .child(div().flex_1().min_w(px(80.)).child(Input::new(&self.native.effort).small()))
-                        .child(Button::new("native-review-resumed-turn").small().label("Review resume + turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExplicitResume),cx))))
-                        .child(Button::new("native-clear-draft").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.native.prompt.update(cx,|i,cx|i.set_value("",w,cx));this.native.review=None;cx.notify();}))))
-                    .child(h_flex().min_w_0().gap_2().items_center()
-                        .child(div().flex_1().min_w_0().child(Textarea::new(&self.native.prompt).appearance(false).bordered(false).h(px(58.))))
-                        .child(Button::new("native-review-turn").primary().small().label("Review turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExistingThread),cx)))))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Native draft · explicit review before sending · no implicit retry")))
+            .child(v_flex().id("native-layout-composer").w_full().min_w_0().flex_shrink_0().items_center().px_6().pb(px(20.)).pt_2()
+                .child(h_flex().w_full().max_w(px(796.)).min_w_0().gap_1().p(px(7.)).rounded(px(22.)).border_1().border_color(rgb(LINE)).items_end()
+                    .child(Button::new("native-clear-draft").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.native.prompt.update(cx,|i,cx|i.set_value("",w,cx));this.native.review=None;cx.notify();})))
+                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.native.prompt).appearance(false).bordered(false).h(px(32.))))
+                    .child(Button::new("native-review-turn").primary().small().label("Review turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExistingThread),cx)))))
                 .test_support())
     }
 }
@@ -2350,8 +2363,9 @@ mod tests {
             w.click(SharedString::from(format!("account-{one}")), cx);
             w.render_frame(cx);
             if w.try_find("dot-pane-Native").is_none() {
-                w.click("workbench-category-Advanced", cx);
+                w.click("workbench-category-Overview", cx);
             }
+            crate::reveal_inspector_section(w, "dot-pane-Native", cx);
             w.click("dot-pane-Native", cx);
             w.render_frame(cx);
             assert!(w.try_find("native-thread-index-0").is_some());
@@ -2368,6 +2382,8 @@ mod tests {
             assert!(w.try_find(row(unknown)).is_some());
             assert!(w.try_find(row(other_thread)).is_none());
             assert!(w.try_find(row(foreign)).is_none());
+            w.click("native-details-toggle", cx);
+            w.render_frame(cx);
             w.click("native-journal-filter-terminal", cx);
             w.render_frame(cx);
             assert!(w.try_find(row(completed)).is_some());
@@ -2561,8 +2577,9 @@ mod tests {
             w.click(SharedString::from(format!("account-{one}")), cx);
             w.render_frame(cx);
             if w.try_find("dot-pane-Native").is_none() {
-                w.click("workbench-category-Advanced", cx);
+                w.click("workbench-category-Overview", cx);
             }
+            crate::reveal_inspector_section(w, "dot-pane-Native", cx);
             w.click("dot-pane-Native", cx);
             w.render_frame(cx);
             assert!(
@@ -2701,8 +2718,9 @@ mod tests {
             w.click(SharedString::from(format!("account-{one}")), cx);
             w.render_frame(cx);
             if w.try_find("dot-pane-Native").is_none() {
-                w.click("workbench-category-Advanced", cx);
+                w.click("workbench-category-Overview", cx);
             }
+            crate::reveal_inspector_section(w, "dot-pane-Native", cx);
             w.click("dot-pane-Native", cx);
             w.render_frame(cx);
             w.click("native-index-select-0", cx);
@@ -2981,6 +2999,8 @@ mod tests {
             let header=w.find("native-layout-header").bounds();
             let journal=w.find("native-journal").bounds();
             let composer=w.find("native-layout-composer").bounds();
+            assert_eq!(header.size.height,px(52.));
+            assert!(composer.size.height<=px(100.));
             assert!(journal.size.height>px(120.),"journal should retain useful height: {:?}",journal);
             assert!(header.origin.y+header.size.height<=journal.origin.y+px(2.));
             assert!(journal.origin.y+journal.size.height<=composer.origin.y+px(2.));
@@ -3081,8 +3101,9 @@ mod tests {
             w.click(SharedString::from(format!("account-{one}")), cx);
             w.render_frame(cx);
             if w.try_find("dot-pane-Native").is_none() {
-                w.click("workbench-category-Advanced", cx);
+                w.click("workbench-category-Overview", cx);
             }
+            crate::reveal_inspector_section(w, "dot-pane-Native", cx);
             w.click("dot-pane-Native", cx);
             w.render_frame(cx);
             assert!(view.read(cx).dot_pane == DotPane::Native);

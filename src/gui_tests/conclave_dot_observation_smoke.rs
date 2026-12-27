@@ -175,6 +175,7 @@ fn exercise_observation() {
         if window.try_find("dot-pane-Chat").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
         window.click("dot-pane-Chat", cx);
         assert!(view.read(cx).selection == Selection::Account(aid));
         assert!(view.read(cx).dot_pane == DotPane::Chat);
@@ -271,6 +272,7 @@ fn exercise_observation() {
         if window.try_find("dot-pane-Chat").is_none() {
             window.click("workbench-category-Overview", cx);
         }
+        crate::reveal_inspector_section(window, "dot-pane-Chat", cx);
         window.click("dot-pane-Chat", cx);
         assert!(window.find(node(mid, 2)).visible());
         assert!(view.read(cx).group_watch.is_none());
