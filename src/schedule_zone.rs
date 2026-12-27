@@ -88,6 +88,11 @@ impl ZonedCalendarRule {
     /// separate. Never accept a bare local time or infer a user's timezone.
     pub fn parse(raw: &str) -> Result<Self> {
         let invalid = || Error::Invalid("IANA calendar rule (weekdays@HH:MM[Area/Place])");
+        // Longest supported clock prefix + brackets + bounded IANA name.
+        // Reject oversized malformed input before allocating a clock string.
+        if raw.len() > 96 {
+            return Err(invalid());
+        }
         let (clock, zone) = raw.rsplit_once('[').ok_or_else(invalid)?;
         let zone = zone.strip_suffix(']').ok_or_else(invalid)?;
         if !valid_zone_name(zone) {

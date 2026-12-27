@@ -4,6 +4,7 @@ use crate::{
     Account, Credentials, Delivery, Error, Id, Message, Provider, Result, Role, SendOutcome,
     Snapshot, Store,
     active_route::{RouteUse, WorkerRoutePin},
+    schedule_once::AbsoluteOnce,
     schedule_zone::ZonedCalendarRule,
 };
 use serde::{Deserialize, Serialize};
@@ -244,6 +245,10 @@ pub struct Schedule {
     /// repeat_minutes, calendar, zoned_calendar may be present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoned_calendar: Option<ZonedCalendarRule>,
+    /// Original absolute one-time instant remains recorded when paused or
+    /// consumed; legacy relative once has no such fixed instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute_once: Option<AbsoluteOnce>,
     pub next_at_ms: Option<u64>,
     pub history: Vec<Run>,
 }
@@ -284,6 +289,7 @@ impl Schedule {
             repeat_minutes,
             calendar: None,
             zoned_calendar: None,
+            absolute_once: None,
             next_at_ms: Some(next_at_ms),
             history: vec![],
         };
@@ -305,6 +311,7 @@ impl Schedule {
             repeat_minutes: None,
             calendar: Some(calendar),
             zoned_calendar: None,
+            absolute_once: None,
             next_at_ms: Some(calendar.next_after(now)?),
             history: vec![],
         };
@@ -327,11 +334,46 @@ impl Schedule {
             repeat_minutes: None,
             calendar: None,
             zoned_calendar: Some(calendar),
+            absolute_once: None,
             next_at_ms: Some(next),
             history: vec![],
         };
         schedule.validate()?;
         Ok(schedule)
+    }
+    pub fn new_absolute_once(
+        target: Account,
+        name: &str,
+        prompt: &str,
+        now: u64,
+        instant: AbsoluteOnce,
+    ) -> Result<Self> {
+        instant.validate()?;
+        if instant.timestamp_ms() <= now {
+            return Err(Error::Invalid("absolute once must be in the future"));
+        }
+        let schedule = Self {
+            id: Uuid::new_v4(),
+            name: name.trim().into(),
+            target,
+            prompt: prompt.trim().into(),
+            repeat_minutes: None,
+            calendar: None,
+            zoned_calendar: None,
+            absolute_once: Some(instant),
+            next_at_ms: Some(instant.timestamp_ms()),
+            history: vec![],
+        };
+        schedule.validate()?;
+        Ok(schedule)
+    }
+    /// Unconsumed paused absolute once can be reauthorized only for the
+    /// unchanged future instant; never rearm it by relative delay.
+    pub fn can_resume_absolute(&self, now: u64) -> bool {
+        self.absolute_once
+            .is_some_and(|instant| instant.timestamp_ms() > now)
+            && self.next_at_ms.is_none()
+            && self.history.is_empty()
     }
     pub fn is_recurring(&self) -> bool {
         self.repeat_minutes.is_some() || self.calendar.is_some() || self.zoned_calendar.is_some()
@@ -344,7 +386,9 @@ impl Schedule {
             .is_none_or(ZonedCalendarRule::database_current)
     }
     pub fn recurrence_label(&self) -> String {
-        if let Some(rule) = &self.zoned_calendar {
+        if let Some(instant) = self.absolute_once {
+            format!("Once at {}", instant.label())
+        } else if let Some(rule) = &self.zoned_calendar {
             rule.label()
         } else if let Some(rule) = self.calendar {
             rule.label()
@@ -380,9 +424,21 @@ impl Schedule {
         self.target.validate()?;
         let modes = usize::from(self.repeat_minutes.is_some())
             + usize::from(self.calendar.is_some())
-            + usize::from(self.zoned_calendar.is_some());
+            + usize::from(self.zoned_calendar.is_some())
+            + usize::from(self.absolute_once.is_some());
         if modes > 1 {
             return Err(Error::Conflict);
+        }
+        if let Some(instant) = self.absolute_once {
+            instant.validate()?;
+            let slot = instant.timestamp_ms();
+            if self.next_at_ms.is_some_and(|next| next != slot)
+                || self.history.len() > 1
+                || (!self.history.is_empty() && self.next_at_ms.is_some())
+                || self.history.iter().any(|r| r.manual || r.slot_ms != slot)
+            {
+                return Err(Error::Conflict);
+            }
         }
         if let Some(calendar) = &self.zoned_calendar {
             calendar.validate_slots(
@@ -452,6 +508,13 @@ impl Schedule {
     pub fn resume(&mut self, now: u64) -> Result<()> {
         if self.next_at_ms.is_some() || self.pending() || !self.calendar_available() {
             return Err(Error::Conflict);
+        }
+        if let Some(instant) = self.absolute_once {
+            if !self.can_resume_absolute(now) {
+                return Err(Error::Conflict);
+            }
+            self.next_at_ms = Some(instant.timestamp_ms());
+            return Ok(());
         }
         let floor = self.history.last().map_or(now, |r| now.max(r.slot_ms));
         self.next_at_ms = Some(if let Some(rule) = &self.zoned_calendar {
@@ -552,11 +615,14 @@ enum ScheduleMode {
     Delay { minutes: u32, repeat: Option<u32> },
     Calendar(CalendarRule),
     Zoned(ZonedCalendarRule),
+    Absolute(AbsoluteOnce),
 }
 impl ScheduleMode {
     fn parse(form: &ScheduleForm<'_>) -> Result<Self> {
         let repeat = form.repeat.trim();
-        if repeat.contains('[') {
+        if repeat.starts_with("once@") {
+            Ok(Self::Absolute(AbsoluteOnce::parse(repeat)?))
+        } else if repeat.contains('[') {
             Ok(Self::Zoned(ZonedCalendarRule::parse(repeat)?))
         } else if repeat.contains('@') {
             Ok(Self::Calendar(CalendarRule::parse_utc(repeat)?))
@@ -609,6 +675,9 @@ impl ScheduleCreateReview {
             }
             ScheduleMode::Zoned(rule) => {
                 Schedule::new_zoned_calendar(account, form.name, form.prompt, now, rule.clone())?
+            }
+            ScheduleMode::Absolute(instant) => {
+                Schedule::new_absolute_once(account, form.name, form.prompt, now, *instant)?
             }
         };
         if state.schedules.len() >= MAX_SCHEDULES {
@@ -1030,6 +1099,7 @@ impl Snapshot {
         self.active_account_for(&original.target, RouteUse::Direct)?;
         let next = original.next_at_ms.ok_or(Error::Conflict)?;
         if !original.calendar_available()
+            || original.absolute_once.is_some()
             || busy
             || schedule_route_pending(self, &original.target, None)
             || original.pending()
@@ -1136,7 +1206,10 @@ impl Snapshot {
             .ok_or(Error::NotFound)?;
         let original = &self.schedules[i];
         self.active_account_for(&original.target, RouteUse::Direct)?;
-        if original.is_recurring() || original.next_at_ms.is_some() || !original.history.is_empty()
+        if original.is_recurring()
+            || original.absolute_once.is_some()
+            || original.next_at_ms.is_some()
+            || !original.history.is_empty()
         {
             return Err(Error::Conflict);
         }

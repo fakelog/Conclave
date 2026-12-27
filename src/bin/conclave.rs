@@ -1584,11 +1584,11 @@ impl View {
         let schedule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Schedule name"));
         let schedule_delay = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("First delay (minutes, intervals only)")
+                .placeholder("First delay (minutes, relative only)")
                 .default_value("5")
         });
         let schedule_repeat = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Minutes or calendar rule (UTC Z / [IANA])")
+            InputState::new(window, cx).placeholder("Minutes, calendar rule or once@RFC3339")
         });
         let schedule_prompt = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Exact prompt to send automatically")
@@ -8244,7 +8244,7 @@ impl View {
         let now = conclave::now_ms();
         v_flex().size_full().min_h_0().gap_3().p_4()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Prompt schedules"))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. Calendar rules: daily@09:30Z, weekdays@09:30Z (Mon–Fri), weekly@mon@09:30Z; or use an explicit IANA zone, e.g. weekdays@09:30[Europe/Berlin]. First delay is ignored. Weekdays skip weekends. Native Hermes sessions and rooms not yet supported."))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. Calendar rules: daily@09:30Z, weekdays@09:30Z (Mon–Fri), weekly@mon@09:30Z; or use an explicit IANA zone, e.g. weekdays@09:30[Europe/Berlin]. Or use once@2027-01-04T09:30:00+05:00 for an exact one-time instant. First delay is ignored for typed rules. Weekdays skip weekends. Native Hermes sessions and rooms not yet supported."))
             .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|conclave::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                 let id=a.id;
                 Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);this.schedule_create_review=None;cx.notify();}))
@@ -8263,6 +8263,7 @@ impl View {
                     .when(route.provider==Provider::Dot,|p|p.child(div().text_xs().child(format!("Profile {} • Room {} • Workspace {}",route.remote_profile.as_deref().unwrap_or("unselected"),route.remote_room.as_deref().unwrap_or("unselected"),route.dot_account_id.as_deref().unwrap_or("default")))))
                     .child(div().text_xs().child(format!("First run: {}",review.first_slot_label())))
                     .when(s.zoned_calendar.is_some(),|p|p.child(div().text_xs().child("IANA civil time: first occurrence on clock rollback; nonexistent times run at the gap-end transition. Bundled TZDB version pinned.")))
+                    .when(s.absolute_once.is_some(),|p|p.child(div().text_xs().child("Absolute once: only the reviewed UTC slot (one-minute local tick grace), no early Run now, repeat or delay rearm.")))
                     .when(!route.model.is_empty(),|p|p.child(div().text_xs().child(format!("Model {}",route.model))))
                     .child(div().id("schedule-reviewed-prompt").max_h(px(100.)).overflow_y_scroll().child(div().text_sm().child(s.prompt.clone())))
                     .child(div().text_xs().child(if review.credential_available(){"Current session credential is pinned for confirmation."}else if route.provider==Provider::Hermes&&route.base_url.starts_with("http://127.0.0.1:"){"Local loopback Hermes can run without a session credential; changing credentials pauses schedules for review."}else{"No session credential loaded. Missing-credential slots skip; changing credentials pauses schedules for review."}))
@@ -8279,15 +8280,16 @@ impl View {
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} → {}",s.name,s.target.name)))
                     .child(div().text_xs().child(format!("{} • {}",s.recurrence_label(),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
                     .when(!s.calendar_available(),|v|v.child(div().text_xs().child("Timezone database changed. Schedule cannot run or resume; create a new reviewed schedule. History retained.")))
+                    .when(s.absolute_once.is_some()&&!enabled&&!s.can_resume_absolute(now),|v|v.child(div().text_xs().child("Absolute instant elapsed or consumed; cannot shift, rearm or replay.")))
                     .child(div().text_sm().child(s.prompt.clone()))
                     .child(div().text_xs().child(s.history.last().map_or("No history".into(),|r|format!("Last: {:?} • slot {}",r.outcome,r.slot_ms))))
                     .child(h_flex().gap_1()
                         .child(Button::new(SharedString::from(format!("edit-local-schedule-{id}"))).label("Edit name/prompt").disabled(self.schedule_edit.is_some()||s.pending()||(!s.is_recurring()&&!s.history.is_empty())).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_edit.is_some()||enabled||s.pending()).on_click(cx.listener(move |this,_,_,cx|this.remove_schedule(id,cx))))
-                        .when(!enabled&&!s.is_recurring()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
+                        .when(!enabled&&!s.is_recurring()&&s.absolute_once.is_none()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
                     .child(div().text_xs().children(s.history.iter().map(|r|div().child(format!("{:?} • slot {}",r.outcome,r.slot_ms)))))
-                    .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||!s.calendar_available()||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
-                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(!s.is_recurring()||!s.calendar_available()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
+                    .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.absolute_once.is_some()||!s.calendar_available()||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
+                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else if s.absolute_once.is_some(){"Resume exact instant"}else{"Resume recurring"}).disabled(!enabled&&((!s.is_recurring()&&!s.can_resume_absolute(now))||!s.calendar_available()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
             }))))
     }
     fn current_draft_pin(&self) -> conclave::Result<conclave::local_drafts::RoutePin> {
