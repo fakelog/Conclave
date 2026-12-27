@@ -334,3 +334,165 @@ impl Store {
         Ok(delivery)
     }
 }
+
+/// Transient correlation from a full verified HTTP history row. No arbitrary
+/// provider request IDs or relation IDs are retained in the local transcript.
+#[derive(Clone)]
+pub(crate) struct ReplyHistoryEvidence {
+    pub(crate) request: Id,
+    pub(crate) remote: String,
+    target: String,
+}
+impl std::fmt::Debug for ReplyHistoryEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplyHistoryEvidence([REDACTED])")
+    }
+}
+pub(crate) fn history_request(raw: &serde_json::Value) -> Option<Id> {
+    let value = raw.get("request_id")?.as_str()?;
+    let id = Id::parse_str(value).ok()?;
+    (!id.is_nil() && id.to_string() == value).then_some(id)
+}
+impl ReplyHistoryEvidence {
+    pub(crate) fn has_observed_deletion(
+        &self,
+        deletions: &std::collections::BTreeMap<String, u64>,
+    ) -> bool {
+        deletions.contains_key(&self.remote) || deletions.contains_key(&self.target)
+    }
+
+    /// Beeper a0b5a40f client.go Message/Page/Send expose request_id,
+    /// content and reply_to in the same GET response. This is intentionally
+    /// stricter than normal transcript parsing: absent fields never prove
+    /// a send, and an actor attribution must already be verified.
+    pub(crate) fn from_verified_row(
+        raw: &serde_json::Value,
+        room: &str,
+        row: &Message,
+    ) -> Option<Self> {
+        let request = history_request(raw)?;
+        let remote = raw.get("id")?.as_str()?;
+        if row.role != Role::User
+            || !text_target(row)
+            || raw.get("room_id")?.as_str()? != room
+            || row.remote_id.as_deref() != Some(remote)
+            || raw
+                .get("message_id")
+                .is_some_and(|id| id.as_str() != Some(remote))
+            || raw
+                .get("idempotency_token")
+                .is_some_and(|id| id.as_str() != Some(request.to_string().as_str()))
+            || raw.get("role").is_some_and(|r| r.as_str() != Some("user"))
+        {
+            return None;
+        }
+        let content = raw.get("content")?.as_object()?;
+        if content.get("text")?.as_str()? != row.text
+            || raw
+                .get("text")
+                .is_some_and(|text| text.as_str() != Some(row.text.as_str()))
+            || !content.get("attachments")?.as_array()?.is_empty()
+            || content
+                .keys()
+                .any(|k| !matches!(k.as_str(), "text" | "attachments"))
+            || raw
+                .get("attachments")
+                .is_some_and(|a| !a.as_array().is_some_and(Vec::is_empty))
+        {
+            return None;
+        }
+        let target = raw.pointer("/reply_to/message_id")?.as_str()?;
+        let relation = row.dot_observation.as_ref()?.reply.as_ref()?;
+        if !crate::dot::valid_id(target)
+            || target == remote
+            || !matches!(
+                relation,
+                crate::dot_reply::ReplyObservation::Reference {
+                    kind: crate::dot_reply::ReplyKind::Direct,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        Some(Self {
+            request,
+            remote: remote.into(),
+            target: target.into(),
+        })
+    }
+
+    /// Merge exactly one historical Unknown claim into its own local UUID.
+    /// This is observation of a remote accepted message, not a retry or send
+    /// authorization. Surrounding caller owns verified HTTP scope and
+    /// credential-generation fence. Any ambiguity leaves the journal intact.
+    pub(crate) fn reconcile(&self, state: &mut Snapshot, account: &Account, row: &Message) -> bool {
+        if state.active_account_for(account, RouteUse::Direct).is_err()
+            || state
+                .dot_message_deleted_at(account.id, &self.remote)
+                .is_some()
+            || state
+                .dot_message_deleted_at(account.id, &self.target)
+                .is_some()
+            || state
+                .messages(account.id)
+                .iter()
+                .any(|m| m.remote_id.as_deref() == Some(self.remote.as_str()))
+        {
+            return false;
+        }
+        let Some(local) = state
+            .messages(account.id)
+            .iter()
+            .find(|m| m.id == self.request)
+        else {
+            return false;
+        };
+        let Some(journal) = local.dot_reply_send.as_ref() else {
+            return false;
+        };
+        if local.delivery != Delivery::Unknown
+            || local.role != Role::User
+            || local.member.is_some()
+            || local.remote_id.is_some()
+            || local.outbox_reviewed_at_ms.is_some()
+            || local.dot_observation.is_some()
+            || !local.dot_attachments.is_empty()
+            || !journal.matches_outbound(account, local)
+            || journal.remote_target != self.target
+            || local.text != row.text
+            || !exact_target(state, account, journal.target)
+                .is_ok_and(|target| journal.matches_target(target))
+        {
+            return false;
+        }
+        let Some(local) = state
+            .conversations
+            .get_mut(&account.id)
+            .and_then(|c| c.messages.iter_mut().find(|m| m.id == self.request))
+        else {
+            return false;
+        };
+        local.delivery = Delivery::Accepted;
+        local.remote_id = Some(self.remote.clone());
+        local.dot_observation = row.dot_observation.clone();
+        if row.created_at_ms != 0 {
+            local.created_at_ms = row.created_at_ms;
+        }
+        true
+    }
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct ReplyHistoryBatch {
+    pub(crate) requests: std::collections::BTreeMap<Id, usize>,
+    pub(crate) evidence: Vec<ReplyHistoryEvidence>,
+}
+impl std::fmt::Debug for ReplyHistoryBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplyHistoryBatch")
+            .field("requests", &self.requests.len())
+            .field("evidence", &self.evidence.len())
+            .finish()
+    }
+}

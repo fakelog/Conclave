@@ -4583,12 +4583,11 @@ impl View {
                         return Err(Error::Conflict);
                     }
                     let secret=pin.credential(&this.data,&this.credentials)?.ok_or(Error::MissingCredential)?;
-                    let (proof,page)=verified.into_parts();
-                    if !proof.matches(pin.account(),secret.as_str()){return Err(Error::Conflict);}
-                    let subject=proof.subject_hint();
-                    let more=page.has_more();let skipped=page.skipped();
+                    if !verified.proof().matches(pin.account(),secret.as_str()){return Err(Error::Conflict);}
+                    let subject=verified.proof().subject_hint();
+                    let more=verified.page().has_more();let skipped=verified.page().skipped();
                     let mut next=this.data.clone();
-                    let count=next.merge_dot_page(id,page)?;
+                    let count=verified.merge_direct(&mut next,&this.credentials)?;
                     if count.added>0||count.updated>0{this.store.save(&next)?;this.data=next;}
                     Ok((count,more,skipped,subject))
                 })();

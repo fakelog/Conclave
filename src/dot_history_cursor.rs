@@ -310,8 +310,24 @@ impl HistoryCatchUp {
         }
         let mut next = state.clone();
         let mut total = Merge::default();
+        // Suppress ambiguous requests across the entire already-read chain,
+        // including skipped or deleted rows with the same request ID.
+        let mut reply_counts = BTreeMap::new();
+        for page in &self.pages {
+            for (request, count) in page.reply_request_counts() {
+                *reply_counts.entry(*request).or_default() += count;
+            }
+        }
+        // A partial or repeated window cannot establish a unique visible
+        // correlation. A later-page deletion also vetoes any earlier match.
+        if !self.report.gaps.is_empty() || self.report.duplicate_ids != 0 {
+            reply_counts.clear();
+        }
+        for page in &self.pages {
+            page.exclude_deleted_reply_requests(&self.deletions, &mut reply_counts);
+        }
         for page in self.pages {
-            let merged = next.merge_dot_page(id, page)?;
+            let merged = next.merge_dot_page_with_reply_history(id, page, &reply_counts)?;
             total.added = total.added.checked_add(merged.added).ok_or(Error::Limit)?;
             total.updated = total
                 .updated

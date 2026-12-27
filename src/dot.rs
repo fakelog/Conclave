@@ -647,6 +647,7 @@ pub struct HistoryPage {
     after: Option<String>,
     messages: Vec<Message>,
     tombstones: Vec<RemoteTombstone>,
+    reply_history: crate::dot_reply_send::ReplyHistoryBatch,
     cursors: crate::dot_history_cursor::PageCursors,
     has_more: bool,
     skipped: usize,
@@ -655,6 +656,21 @@ impl HistoryPage {
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
+    pub(crate) fn reply_request_counts(&self) -> &BTreeMap<Id, usize> {
+        &self.reply_history.requests
+    }
+    pub(crate) fn exclude_deleted_reply_requests(
+        &self,
+        deletions: &BTreeMap<String, u64>,
+        counts: &mut BTreeMap<Id, usize>,
+    ) {
+        for evidence in &self.reply_history.evidence {
+            if evidence.has_observed_deletion(deletions) {
+                counts.remove(&evidence.request);
+            }
+        }
+    }
+
     pub fn tombstones(&self) -> &[RemoteTombstone] {
         &self.tombstones
     }
@@ -713,6 +729,30 @@ impl VerifiedHistoryPage {
     pub fn into_parts(self) -> (crate::dot_room_proof::DotRoomProof, HistoryPage) {
         (self.proof, self.page)
     }
+    /// Verified full HTTP reads only, with the current exact credential.
+    /// Callers also fence worker credential generation.
+    pub fn merge_direct(
+        self,
+        state: &mut Snapshot,
+        credentials: &crate::Credentials,
+    ) -> Result<Merge> {
+        let id = self.proof.account_id();
+        let account = state
+            .active_account(id, crate::active_route::RouteUse::Direct)?
+            .account();
+        let secret = credentials.get(id).ok_or(Error::MissingCredential)?;
+        if !self.proof.matches(account, secret.as_str()) {
+            return Err(Error::Conflict);
+        }
+        // An incomplete single-page read cannot disambiguate other matching
+        // requests in the unread portion; merge transcript normally only.
+        let counts = if self.page.has_more() || self.page.skipped() != 0 {
+            BTreeMap::new()
+        } else {
+            self.page.reply_request_counts().clone()
+        };
+        state.merge_dot_page_with_reply_history(id, self.page, &counts)
+    }
 }
 #[cfg(test)]
 fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Result<HistoryPage> {
@@ -746,7 +786,13 @@ fn parse_page_with_proof(
     let mut messages = Vec::new();
     let mut skipped = 0;
     let mut tombstones = Vec::new();
+    let mut reply_history = crate::dot_reply_send::ReplyHistoryBatch::default();
     for row in list {
+        if proof.is_some()
+            && let Some(request) = crate::dot_reply_send::history_request(row)
+        {
+            *reply_history.requests.entry(request).or_default() += 1;
+        }
         if let Some(tombstone) = RemoteTombstone::from_wire(a, row)? {
             let remote = tombstone.remote_id();
             if Some(remote) == after || !seen.insert(remote.to_owned()) {
@@ -762,6 +808,14 @@ fn parse_page_with_proof(
                 if Some(remote.as_str()) == after || !seen.insert(remote.clone()) {
                     return Err(Error::Conflict);
                 }
+                if role == Some(Role::User)
+                    && let Some(evidence) =
+                        crate::dot_reply_send::ReplyHistoryEvidence::from_verified_row(
+                            row, room, &m,
+                        )
+                {
+                    reply_history.evidence.push(evidence);
+                }
                 messages.push(m);
             } else {
                 skipped += 1;
@@ -776,6 +830,7 @@ fn parse_page_with_proof(
         after: after.map(str::to_owned),
         messages,
         tombstones,
+        reply_history,
         cursors,
         has_more,
         skipped,
@@ -1286,6 +1341,7 @@ fn live_event(
                 after: None,
                 messages,
                 tombstones,
+                reply_history: Default::default(),
                 cursors: Default::default(),
                 has_more: false,
                 skipped: 0,
@@ -3095,6 +3151,7 @@ impl Snapshot {
                     after: None,
                     messages: vec![*message],
                     tombstones: vec![],
+                    reply_history: Default::default(),
                     cursors: Default::default(),
                     has_more: false,
                     skipped: 0,
@@ -3109,6 +3166,7 @@ impl Snapshot {
                     after: None,
                     messages: vec![],
                     tombstones: vec![*tombstone],
+                    reply_history: Default::default(),
                     cursors: Default::default(),
                     has_more: false,
                     skipped: 0,
@@ -3121,6 +3179,24 @@ impl Snapshot {
     /// Merge by remote ID, not by text/time. Existing local delivery and image
     /// receipts survive; updates never change a known role. All-or-nothing.
     pub fn merge_dot_page(&mut self, id: Id, page: HistoryPage) -> Result<Merge> {
+        // Legacy, sparse live and group paths never reconcile local delivery.
+        self.merge_dot_page_inner(id, page, None)
+    }
+    pub(crate) fn merge_dot_page_with_reply_history(
+        &mut self,
+        id: Id,
+        page: HistoryPage,
+        counts: &BTreeMap<Id, usize>,
+    ) -> Result<Merge> {
+        self.require_direct_owner(id)?;
+        self.merge_dot_page_inner(id, page, Some(counts))
+    }
+    fn merge_dot_page_inner(
+        &mut self,
+        id: Id,
+        page: HistoryPage,
+        reply_counts: Option<&BTreeMap<Id, usize>>,
+    ) -> Result<Merge> {
         let a = self.account(id)?;
         let (profile, room) = target(a)?;
         if id != page.account || profile != page.profile || room != page.room {
@@ -3157,6 +3233,18 @@ impl Snapshot {
                 });
             let remote = row.remote_id.as_ref().ok_or(Error::Protocol)?;
             if next.dot_message_deleted_at(id, remote).is_some() {
+                continue;
+            }
+            if let Some(counts) = reply_counts
+                && !known.contains_key(remote)
+                && let Some(evidence) = page
+                    .reply_history
+                    .evidence
+                    .iter()
+                    .find(|e| e.remote == *remote && counts.get(&e.request) == Some(&1))
+                && evidence.reconcile(&mut next, a, &row)
+            {
+                count.updated += 1;
                 continue;
             }
             if let Some(&i) = known.get(remote) {
@@ -7789,5 +7877,343 @@ mod reply_send_tests {
             recovered.messages(a.id).last().unwrap().id,
             claim.message().id
         );
+    }
+    fn unknown_claim(
+        store: &crate::Store,
+        state: &mut Snapshot,
+        credentials: &crate::Credentials,
+        a: &Account,
+        target: Id,
+    ) -> Id {
+        let draft = ReplyDraft::prepare(state, credentials, a.id, target).unwrap();
+        let claim = store
+            .claim_dot_reply(state, credentials, draft, "Literal reply".into(), false)
+            .unwrap();
+        let id = claim.message().id;
+        assert_eq!(
+            store
+                .finish_dot_reply(
+                    state,
+                    credentials,
+                    claim.complete_fixture(Err(Error::Transport))
+                )
+                .unwrap(),
+            Delivery::Unknown
+        );
+        id
+    }
+    fn observed_reply(id: Id) -> Value {
+        json!({"id":"remote-reply","room_id":"reply-room","account_user_id":"fixture-human","request_id":id.to_string(),
+            "content":{"text":"Literal reply","attachments":[]},"reply_to":{"message_id":"reply-target"},
+            "created_at":"2026-01-01T00:00:03Z"})
+    }
+    const HISTORY: &str = "GET /backend-api/messaging/rooms/reply-room/messages?limit=32 HTTP/1.1";
+    const HISTORY_NEXT: &str =
+        "GET /backend-api/messaging/rooms/reply-room/messages?limit=32&after=next-page HTTP/1.1";
+    #[test]
+    fn verified_http_history_reconciles_only_exact_unknown_reply_durably() {
+        let (_dir, store, mut state, credentials, a, target_id) = fixture();
+        let id = unknown_claim(&store, &mut state, &credentials, &a, target_id);
+        state = store.load().unwrap();
+        let prior = state
+            .messages(a.id)
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap()
+            .clone();
+        let (root, h) = fixture_server(vec![
+            (PROFILE, profile(), None),
+            (ROOM, room(), None),
+            (
+                HISTORY,
+                json!({"items":[observed_reply(id)],"has_more":false}),
+                None,
+            ),
+        ]);
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("fixture-reply-token"),
+            root,
+        };
+        let scan = http
+            .history_catch_up(
+                None,
+                credentials.generation(a.id).unwrap(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        h.join().unwrap();
+        assert_eq!(
+            scan.merge_direct(&mut state, &credentials).unwrap(),
+            Merge {
+                added: 0,
+                updated: 1
+            }
+        );
+        let row = state.messages(a.id).iter().find(|m| m.id == id).unwrap();
+        assert_eq!(row.delivery, Delivery::Accepted);
+        assert_eq!(row.remote_id.as_deref(), Some("remote-reply"));
+        assert_eq!(row.dot_reply_send, prior.dot_reply_send);
+        assert_eq!(row.text, prior.text);
+        assert!(row.dot_observation.as_ref().unwrap().reply.is_some());
+        assert_eq!(state.messages(a.id).len(), 2);
+        store.save(&state).unwrap();
+        assert_eq!(
+            store
+                .load()
+                .unwrap()
+                .messages(a.id)
+                .iter()
+                .find(|m| m.id == id),
+            Some(row)
+        );
+        // Subsequent observations merge by the already-bound remote ID and cannot create a duplicate.
+        let (root, h) = fixture_server(vec![
+            (PROFILE, profile(), None),
+            (ROOM, room(), None),
+            (
+                HISTORY,
+                json!({"items":[observed_reply(id)],"has_more":false}),
+                None,
+            ),
+        ]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("fixture-reply-token"),
+            root,
+        };
+        let verified = http
+            .verified_history_page(None, 32, &AtomicBool::new(false))
+            .unwrap();
+        h.join().unwrap();
+        assert_eq!(
+            verified.merge_direct(&mut state, &credentials).unwrap(),
+            Merge::default()
+        );
+        assert_eq!(state.messages(a.id).len(), 2);
+    }
+    #[test]
+    fn passive_reply_reconciliation_refuses_incomplete_conflicting_or_unproven_evidence() {
+        // Every case uses a separate durable Unknown claim.
+        for mode in [
+            "wrong-request",
+            "wrong-target",
+            "wrong-text",
+            "missing-attachments",
+            "missing-room",
+            "assistant",
+            "no-relation",
+            "duplicate-request",
+            "deleted-target-later",
+            "duplicate-request-later",
+            "incomplete",
+            "legacy",
+            "verified-generic",
+            "group-owner",
+            "stale-credential",
+            "known-remote",
+            "changed-target",
+            "sending",
+        ] {
+            let (_dir, store, mut state, mut credentials, a, target_id) = fixture();
+            let id = if mode == "sending" {
+                let draft = ReplyDraft::prepare(&state, &credentials, a.id, target_id).unwrap();
+                store
+                    .claim_dot_reply(
+                        &mut state,
+                        &credentials,
+                        draft,
+                        "Literal reply".into(),
+                        false,
+                    )
+                    .unwrap()
+                    .message()
+                    .id
+            } else {
+                unknown_claim(&store, &mut state, &credentials, &a, target_id)
+            };
+            let mut raw = observed_reply(id);
+            let mut extra = None;
+            match mode {
+                "wrong-request" => raw["request_id"] = json!(Id::new_v4().to_string()),
+                "wrong-target" => raw["reply_to"]["message_id"] = json!("other-target"),
+                "wrong-text" => raw["content"]["text"] = json!("Other text"),
+                "missing-attachments" => {
+                    raw["content"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("attachments");
+                }
+                "missing-room" => {
+                    raw.as_object_mut().unwrap().remove("room_id");
+                }
+                "assistant" => raw["account_user_id"] = json!("fixture-dot"),
+                "no-relation" => {
+                    raw.as_object_mut().unwrap().remove("reply_to");
+                }
+                "duplicate-request" | "duplicate-request-later" => {
+                    let mut second = raw.clone();
+                    second["id"] = json!("competing-reply");
+                    extra = Some(second);
+                }
+                "deleted-target-later" => {
+                    extra = Some(
+                        json!({"id":"reply-target","room_id":"reply-room","deleted_at":"2026-01-01T00:00:04Z"}),
+                    )
+                }
+                "known-remote" => {
+                    let mut row =
+                        Message::new(Role::User, "Prior copy".into(), None, Delivery::Accepted)
+                            .unwrap();
+                    row.remote_id = Some("remote-reply".into());
+                    state.append(a.id, row).unwrap();
+                }
+                "changed-target" => {
+                    state
+                        .conversations
+                        .get_mut(&a.id)
+                        .unwrap()
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.id == target_id)
+                        .unwrap()
+                        .text = "Changed local target".into();
+                }
+                _ => {}
+            }
+            if mode == "legacy" {
+                let page = parse_page(&a, None, 32, &json!({"items":[raw]})).unwrap();
+                state.merge_dot_page(a.id, page).unwrap();
+            } else {
+                let mut items = vec![raw];
+                if mode == "duplicate-request" {
+                    items.push(extra.take().unwrap());
+                }
+                let mut response = json!({"items":items,"has_more":false});
+                if extra.is_some() {
+                    response["has_more"] = json!(true);
+                    response["next_cursor"] = json!("next-page");
+                }
+                if mode == "incomplete" {
+                    response["has_more"] = json!(true);
+                }
+                let mut steps = vec![
+                    (PROFILE, profile(), None),
+                    (ROOM, room(), None),
+                    (HISTORY, response, None),
+                ];
+                if let Some(extra) = extra {
+                    steps.push((
+                        HISTORY_NEXT,
+                        json!({"items":[extra],"has_more":false}),
+                        None,
+                    ));
+                }
+                let (root, h) = fixture_server(steps);
+                let adapter = Adapter::for_account(&a).unwrap();
+                let http = DotHttp {
+                    adapter: &adapter,
+                    account: &a,
+                    secret: Some("fixture-reply-token"),
+                    root,
+                };
+                if mode == "verified-generic" {
+                    let (_, page) = http
+                        .verified_history_page(None, 32, &AtomicBool::new(false))
+                        .unwrap()
+                        .into_parts();
+                    h.join().unwrap();
+                    state.merge_dot_page(a.id, page).unwrap();
+                    assert_eq!(
+                        state
+                            .messages(a.id)
+                            .iter()
+                            .find(|m| m.id == id)
+                            .unwrap()
+                            .delivery,
+                        Delivery::Unknown
+                    );
+                    continue;
+                }
+                let scan = http
+                    .history_catch_up(
+                        None,
+                        credentials.generation(a.id).unwrap(),
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
+                h.join().unwrap();
+                if mode == "group-owner" {
+                    state
+                        .create_owned_room("group", vec![a.id], crate::RoomMode::Manual)
+                        .unwrap();
+                }
+                if mode == "stale-credential" {
+                    credentials.remove(a.id);
+                    credentials.set(a.id, "fixture-reply-token".into()).unwrap();
+                }
+                let result = scan.merge_direct(&mut state, &credentials);
+                if matches!(mode, "stale-credential" | "group-owner") {
+                    assert!(result.is_err());
+                } else {
+                    result.unwrap();
+                }
+            }
+            let local = state.messages(a.id).iter().find(|m| m.id == id).unwrap();
+            assert_eq!(
+                local.delivery,
+                if mode == "sending" {
+                    Delivery::Sending
+                } else {
+                    Delivery::Unknown
+                },
+                "{mode}"
+            );
+            assert!(local.remote_id.is_none(), "{mode}");
+        }
+    }
+    #[test]
+    fn explicit_verified_page_reconciles_unknown_but_changed_credential_does_not() {
+        for changed in [false, true] {
+            let (_dir, store, mut state, mut credentials, a, target_id) = fixture();
+            let id = unknown_claim(&store, &mut state, &credentials, &a, target_id);
+            let (root, h) = fixture_server(vec![
+                (PROFILE, profile(), None),
+                (ROOM, room(), None),
+                (
+                    HISTORY,
+                    json!({"items":[observed_reply(id)],"has_more":false}),
+                    None,
+                ),
+            ]);
+            let adapter = Adapter::for_account(&a).unwrap();
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("fixture-reply-token"),
+                root,
+            };
+            let verified = http
+                .verified_history_page(None, 32, &AtomicBool::new(false))
+                .unwrap();
+            h.join().unwrap();
+            if changed {
+                credentials.set(a.id, "replacement-fixture".into()).unwrap();
+            }
+            let result = verified.merge_direct(&mut state, &credentials);
+            assert_eq!(result.is_ok(), !changed);
+            let row = state.messages(a.id).iter().find(|m| m.id == id).unwrap();
+            assert_eq!(
+                row.delivery,
+                if changed {
+                    Delivery::Unknown
+                } else {
+                    Delivery::Accepted
+                }
+            );
+        }
     }
 }
