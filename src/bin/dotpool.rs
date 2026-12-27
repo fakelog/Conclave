@@ -5071,7 +5071,14 @@ fn main() {
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 mod desktop_smoke {
-    use super::*;
+    use super::{DotImageDraft, Selection, View};
+    use dotpool::{Account, Delivery, Message, Provider, Role, Snapshot, Store};
+    use gpui_kit::{
+        AppContext as _, Bounds, Image, ImageFormat, WindowBounds, WindowOptions,
+        component::{Theme, ThemeMode},
+        px, size,
+    };
+    use std::sync::Arc;
     #[test]
     fn native_dot_offscreen_window() {
         let dir = tempfile::tempdir().expect("temporary synthetic workspace");

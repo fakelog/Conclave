@@ -1478,6 +1478,113 @@ mod tests {
         worker.join().unwrap();
     }
     #[test]
+    fn actual_live_http_subscription_no_message_post_and_reconciliation() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+            time::{Duration, Instant},
+        };
+        let (mut s, id) = fixture();
+        let a = s.account(id).unwrap().clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            let start = Instant::now();
+            let mut tcp = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(8) =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut tcp);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                line.trim(),
+                "POST /backend-api/messaging/rooms/room-a/live HTTP/1.1"
+            );
+            let (mut accept, mut auth, mut len) = (false, false, 0usize);
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+                accept |= line.eq_ignore_ascii_case("accept: text/event-stream\r\n");
+                auth |= line.eq_ignore_ascii_case("authorization: Bearer fixture-token\r\n");
+                if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = raw.trim().parse().unwrap();
+                }
+            }
+            assert!(accept && auth);
+            assert_eq!(len, 0);
+            let rows = [
+                json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":true}}),
+                json!({"type":"calpico-message-add","payload":{"room_id":"other","message":{"id":"bad","role":"assistant","text":"foreign"}}}),
+                json!({"type":"calpico-message-add","payload":{"room_id":"room-a","message":{"id":"m","role":"assistant","text":"first"}}}),
+                json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message":{"id":"m","role":"assistant","text":"done"}}}),
+            ];
+            let bytes = rows
+                .iter()
+                .map(|v| format!("data: {v}\r\n\r\n"))
+                .collect::<String>();
+            write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).unwrap();
+            for part in bytes.as_bytes().chunks(7) {
+                tcp.write_all(part).unwrap();
+            }
+            assert!(listener.accept().is_err());
+        });
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("fixture-token"),
+            root,
+        };
+        let mut observed = 0;
+        let n = http
+            .live(&AtomicBool::new(false), |event| {
+                match event {
+                    LiveObservation::Message(page) => {
+                        s.merge_dot_page(id, *page)?;
+                    }
+                    LiveObservation::Activity { busy, .. } => {
+                        assert!(busy);
+                        observed += 1;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(observed, 1);
+        assert_eq!(s.messages(id).len(), 1);
+        assert_eq!(s.messages(id)[0].text, "done");
+        worker.join().unwrap();
+        let page = parse_page(
+            &a,
+            None,
+            32,
+            &json!({"items":[{"id":"m","role":"assistant","text":"done"}]}),
+        )
+        .unwrap();
+        assert_eq!(s.merge_dot_page(id, page).unwrap().added, 0);
+    }
+    #[test]
     fn calpico_live_events_exact_room_and_incremental_merge() {
         let (mut s, id) = fixture();
         let a = s.account(id).unwrap().clone();
