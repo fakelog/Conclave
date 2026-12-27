@@ -1772,13 +1772,13 @@ mod tests {
         dot_native_journal::{NativeMode, NativeState},
     };
 
-    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
-    use conclave::Store;
     use conclave::{Account, Id, Provider, RoomMode, Snapshot, dot_native::NativeThreadTarget};
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    use conclave::{Store, local_settings::AppearancePreference};
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     use gpui_kit::{
         AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions,
-        component::{Theme, ThemeMode},
+        component::{ActiveTheme as _, Theme, ThemeMode},
         px, size,
     };
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]

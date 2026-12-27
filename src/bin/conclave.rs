@@ -59,7 +59,7 @@ use conclave::{
 use gpui_kit::{
     base::{Disableable as _, TestSupportExt as _, TestTextExt as _},
     component::{
-        Sizable, Theme, ThemeMode,
+        ActiveTheme as _, Sizable, Theme, ThemeMode,
         button::{Button, ButtonVariants},
         h_flex,
         input::{Input, InputState, Textarea, TextareaState},
@@ -3201,7 +3201,6 @@ impl View {
     }
     fn local_dot_memory_draft_panel(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::{
-            ActiveTheme,
             form::{Field, Form},
             group_box::{GroupBox, GroupBoxVariants},
         };
@@ -3693,7 +3692,6 @@ impl View {
         draft: &conclave::dot::OtherProfileRuntimeDraft,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use gpui_kit::component::ActiveTheme as _;
         let before = draft.before();
         v_flex().id("other-profile-runtime-review").test_support().gap_2()
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} {}",if draft.desired_paused(){"Pause"}else{"Resume"},before.name)))
@@ -9499,7 +9497,6 @@ impl View {
     }
     fn add_form(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::{
-            ActiveTheme,
             form::{Field, Form},
             input::InputContentType,
         };
@@ -9609,7 +9606,6 @@ impl View {
     }
     fn room_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::{
-            ActiveTheme,
             avatar::Avatar,
             checkbox::Checkbox,
             form::{Field, Form},
@@ -10718,7 +10714,7 @@ impl View {
         room: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use gpui_kit::{assets::IconName, component::ActiveTheme as _};
+        use gpui_kit::assets::IconName;
         let colors = cx.theme().color_tokens();
         let target = if room {
             conclave::export_html::TranscriptTarget::Group(id)
@@ -11752,10 +11748,7 @@ impl View {
         transfer: &PromptTransfer,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use gpui_kit::component::{
-            ActiveTheme,
-            form::{Field, Form},
-        };
+        use gpui_kit::component::form::{Field, Form};
         let import = transfer.kind == PromptTransferKind::Import;
         let muted = cx.theme().muted_foreground;
         let mut panel=v_flex().id("prompt-transfer-panel").gap_2().min_w_0()
