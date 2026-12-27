@@ -1,6 +1,7 @@
 //! Native DotPool workspace. Portions of the designs and protocols are adapted
 //! from BotArk (MIT, Copyright (c) 2026 BotHub contributors).
 #![forbid(unsafe_code)]
+pub mod dsbot;
 pub mod export;
 pub mod grok;
 pub mod hark;

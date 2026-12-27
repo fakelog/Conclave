@@ -294,7 +294,7 @@ impl Adapter {
         a.validate()?;
         if matches!(
             a.provider,
-            Provider::Dot | Provider::Hark | Provider::GrokBot
+            Provider::Dot | Provider::Hark | Provider::GrokBot | Provider::DsBot
         ) {
             return self.send(a, secret, history, request_id, cancel);
         }
@@ -395,6 +395,9 @@ impl Adapter {
             .ok_or(Error::Invalid("empty prompt"))?;
         if latest.text.len() > MAX_TEXT {
             return Err(Error::Limit);
+        }
+        if a.provider == Provider::DsBot {
+            return self.ds_send(a, secret, &latest.text);
         }
         if a.provider == Provider::Hark {
             return self.hark_send(a, secret, &latest.text, request_id);

@@ -83,6 +83,7 @@ impl Provider {
                 | Self::GrokApi
                 | Self::GrokBot
                 | Self::Hark
+                | Self::DsBot
         )
     }
     pub fn default_url(self) -> &'static str {
@@ -94,6 +95,7 @@ impl Provider {
             Self::GrokApi => "https://api.x.ai/v1",
             Self::GrokBot => "https://api2.cursor.sh",
             Self::Hark => "https://app.hark.com/api",
+            Self::DsBot => "http://127.0.0.1:3080",
             _ => "",
         }
     }
@@ -126,6 +128,8 @@ pub struct Account {
     pub hark_project: Option<String>,
     #[serde(default)]
     pub grok_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ds_target: Option<String>,
     /// Explicit, credential-free network route; None means direct, never environment proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
@@ -143,6 +147,7 @@ impl Account {
             hermes_session: None,
             hark_project: None,
             grok_agent: None,
+            ds_target: None,
             proxy: None,
         };
         account.validate()?;
@@ -171,13 +176,19 @@ impl Account {
         if self.provider.supported()
             && !matches!(
                 self.provider,
-                Provider::Dot | Provider::Hark | Provider::GrokBot
+                Provider::Dot | Provider::Hark | Provider::GrokBot | Provider::DsBot
             )
             && (self.model.is_empty()
                 || self.model.len() > 160
                 || self.model.chars().any(char::is_control))
         {
             return Err(Error::Invalid("model"));
+        }
+        if let Some(target) = &self.ds_target {
+            if self.provider != Provider::DsBot {
+                return Err(Error::Invalid("DS Bot target assigned to another provider"));
+            }
+            crate::dsbot::parse_target(target)?;
         }
         if let Some(room) = &self.remote_room
             && (room.is_empty() || room.len() > 256 || room.chars().any(char::is_control))

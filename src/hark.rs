@@ -14,14 +14,14 @@ pub struct Project {
     pub id: String,
     pub title: String,
 }
-fn cookie(raw: &str) -> Result<String> {
+pub(crate) fn cookie(raw: &str) -> Result<String> {
     let raw = raw
         .trim()
         .strip_prefix("Cookie:")
         .unwrap_or(raw.trim())
         .trim();
     if raw.is_empty() || raw.len() > 16384 || raw.chars().any(char::is_control) {
-        return Err(Error::Invalid("Hark session cookie"));
+        return Err(Error::Invalid("session cookie"));
     }
     let mut seen = BTreeSet::new();
     let mut out = vec![];

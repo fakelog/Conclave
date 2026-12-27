@@ -4,7 +4,7 @@ use std::{env, process::ExitCode, sync::atomic::AtomicBool};
 use uuid::Uuid;
 fn usage() {
     println!(
-        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
+        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl ds-targets <account-id> (DOTPOOL_API_KEY = explicit Cookie)\ndotpoolctl ds-select <account-id> <bot:id-or-room:id>\ndotpoolctl ds-history <account-id>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
     );
 }
 fn main() -> ExitCode {
@@ -171,6 +171,44 @@ fn run() -> dotpool::Result<()> {
                 store.save(&data)?;
                 println!("{sid} {outcome:?}");
             }
+        }
+        [command @ ("ds-targets" | "ds-history"), id] => {
+            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let a = data.account(aid)?;
+            let secret = env::var("DOTPOOL_API_KEY")
+                .ok()
+                .map(zeroize::Zeroizing::new);
+            let adapter = Adapter::for_account(a)?;
+            let value = if *command == "ds-targets" {
+                serde_json::to_value(adapter.ds_targets(a, secret.as_ref().map(|s| s.as_str()))?)
+            } else {
+                serde_json::to_value(adapter.ds_history(a, secret.as_ref().map(|s| s.as_str()))?)
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value.map_err(|_| dotpool::Error::Local)?)
+                    .map_err(|_| dotpool::Error::Local)?
+            );
+        }
+        ["ds-select", id, key] => {
+            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let a = data.account(aid)?.clone();
+            dotpool::dsbot::parse_target(key)?;
+            let secret = env::var("DOTPOOL_API_KEY")
+                .ok()
+                .map(zeroize::Zeroizing::new);
+            let targets =
+                Adapter::for_account(&a)?.ds_targets(&a, secret.as_ref().map(|s| s.as_str()))?;
+            if !targets
+                .iter()
+                .any(|t| t.key().ok().as_deref() == Some(*key))
+            {
+                return Err(dotpool::Error::NotFound);
+            }
+            data.switch_remote(aid, a.ds_target.as_deref(), key)?;
+            data.account_mut(aid)?.ds_target = Some((*key).into());
+            store.save(&data)?;
+            println!("DS Bot target selected");
         }
         ["models", id] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
