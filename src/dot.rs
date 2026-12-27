@@ -511,7 +511,21 @@ fn normalize_message_with_role(
     let card_only = elicitation
         .as_ref()
         .is_some_and(|e| !matches!(e, crate::dot_elicitation::PassiveElicitation::Cleared));
-    let text = string(v, &["/content/text", "/text"]).unwrap_or_default();
+    let raw_text = string(v, &["/content/text", "/text"]);
+    // A missing/null caption in a sparse attachment observation is not an
+    // explicit provider edit to empty text. Keep that distinction before
+    // introducing the local media-only display placeholder.
+    let attachment_caption_omitted = !attachments.is_empty()
+        && raw_text.is_none()
+        && ["/content/text", "/text"]
+            .iter()
+            .all(|field| v.pointer(field).is_none_or(Value::is_null));
+    if !attachments.is_empty() && raw_text.is_none() && !attachment_caption_omitted {
+        // A present malformed text value is not omission evidence; never
+        // convert it into an explicit caption clear.
+        return None;
+    }
+    let text = raw_text.unwrap_or_default();
     if text.len() > MAX_TEXT
         || (text.trim().is_empty()
             && attachments.is_empty()
@@ -556,6 +570,10 @@ fn normalize_message_with_role(
     msg.dot_attachments = attachments;
     msg.dot_observation =
         crate::dot_observation::parse(v, widget_entries, elicitation, reply).ok()?;
+    if attachment_caption_omitted {
+        // Real media entries always provide an observed attachment category.
+        msg.dot_observation.as_mut()?.attachment_caption_omitted = true;
+    }
     msg.created_at_ms = string(v, &["/created_at"])
         .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
         .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok())
@@ -3130,7 +3148,13 @@ impl Snapshot {
                 count.updated += 1;
             }
         }
-        for row in page.messages {
+        for mut row in page.messages {
+            // Consume the transient wire marker before any canonical
+            // history row is persisted or projected.
+            let attachment_caption_omitted =
+                row.dot_observation.as_mut().is_some_and(|observation| {
+                    std::mem::take(&mut observation.attachment_caption_omitted)
+                });
             let remote = row.remote_id.as_ref().ok_or(Error::Protocol)?;
             if next.dot_message_deleted_at(id, remote).is_some() {
                 continue;
@@ -3194,6 +3218,7 @@ impl Snapshot {
                     && prev.member.is_none()
                     && prev.role == Role::Assistant
                     && !reply_only
+                    && !attachment_caption_omitted
                     && (!card_placeholder
                         || matches!(
                             prev.text.as_str(),
@@ -6195,6 +6220,299 @@ mod verified_history_tests {
             assert!(http.primary_observation(&AtomicBool::new(false)).is_err());
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn omitted_media_caption_preserves_known_text_without_weakening_explicit_edits() {
+        let (a, p, r) = fixture();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let row = |id: &str, revision: &str, file: &str, text: Option<Value>| {
+            let mut m = json!({"id":id,"room_id":"fixture-room","account_user_id":"opaque-dot-member",
+                "updated_at":revision,"content":{"attachments":[{"type":"file","file_id":file}]}});
+            if let Some(text) = text {
+                m["content"]["text"] = text;
+            }
+            m
+        };
+        let first = row(
+            "caption",
+            "2026-01-01T00:00:01Z",
+            "CalpicoFile_a",
+            Some(json!("Exact old caption")),
+        );
+        let (root, h) = server(vec![
+            (PROFILE, p.clone()),
+            (ROOM, r.clone()),
+            (HISTORY, json!({"items":[first]})),
+        ]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        state
+            .merge_dot_page(a.id, http.history_page(None, 32).unwrap())
+            .unwrap();
+        h.join().unwrap();
+        let page = |r: Value| {
+            parse_page_with_proof(&a, None, 32, &json!({"items":[r]}), Some(&proof)).unwrap()
+        };
+        let omitted = row("caption", "2026-01-01T00:00:02Z", "CalpicoFile_b", None);
+        let event=live_event(&a,&proof,&json!({"type":"calpico-message-update","payload":{"room_id":"fixture-room","message":omitted}})).unwrap().unwrap();
+        let LiveObservation::Message(observed) = event else {
+            panic!("expected live message")
+        };
+        assert_eq!(observed.messages()[0].text, "[Attachment only]");
+        assert!(
+            observed.messages()[0]
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .attachment_caption_omitted
+        );
+        assert!(
+            !serde_json::to_string(&observed.messages()[0])
+                .unwrap()
+                .contains("attachment_caption_omitted")
+        );
+        assert_eq!(state.merge_dot_page(a.id, *observed).unwrap().updated, 1);
+        assert_eq!(state.messages(a.id)[0].text, "Exact old caption");
+        assert!(
+            !state.messages(a.id)[0]
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .attachment_caption_omitted
+        );
+        assert!(
+            state
+                .dot_download_target(a.id, "caption", "CalpicoFile_b")
+                .is_ok()
+        );
+        assert!(
+            state
+                .dot_download_target(a.id, "caption", "CalpicoFile_a")
+                .is_err()
+        );
+        // Null at both places is also omission; a genuine later edit time
+        // updates metadata but not the old, still-uncontradicted caption.
+        let mut null = row(
+            "caption",
+            "2026-01-01T00:00:03Z",
+            "CalpicoFile_b",
+            Some(Value::Null),
+        );
+        null["text"] = Value::Null;
+        assert_eq!(state.merge_dot_page(a.id, page(null)).unwrap().updated, 1);
+        assert_eq!(state.messages(a.id)[0].text, "Exact old caption");
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let mut state = store.load().unwrap();
+        assert!(
+            !serde_json::to_string(&state)
+                .unwrap()
+                .contains("attachment_caption_omitted")
+        );
+        assert_eq!(state.messages(a.id)[0].text, "Exact old caption");
+        // A strictly older omitted-caption event cannot replace attachments
+        // or downgrade the observed explicit revision.
+        let before = state.messages(a.id).to_vec();
+        let stale = row("caption", "2026-01-01T00:00:02Z", "CalpicoFile_stale", None);
+        assert_eq!(
+            state.merge_dot_page(a.id, page(stale)).unwrap(),
+            Merge::default()
+        );
+        assert_eq!(state.messages(a.id), before);
+        // Literal placeholder text is actual explicit provider text, not
+        // mistaken for a locally generated omission; ordinary explicit edits
+        // and empty-caption clears keep their original semantics.
+        let literal = row(
+            "caption",
+            "2026-01-01T00:00:04Z",
+            "CalpicoFile_b",
+            Some(json!("[Attachment only]")),
+        );
+        let literal = page(literal);
+        assert!(
+            !literal.messages()[0]
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .attachment_caption_omitted
+        );
+        state.merge_dot_page(a.id, literal).unwrap();
+        assert_eq!(state.messages(a.id)[0].text, "[Attachment only]");
+        let mut fallback = row(
+            "caption",
+            "2026-01-01T00:00:05Z",
+            "CalpicoFile_b",
+            Some(Value::Null),
+        );
+        fallback["text"] = json!("Real fallback caption");
+        state.merge_dot_page(a.id, page(fallback)).unwrap();
+        assert_eq!(state.messages(a.id)[0].text, "Real fallback caption");
+        let explicit_empty = row(
+            "caption",
+            "2026-01-01T00:00:06Z",
+            "CalpicoFile_b",
+            Some(json!("")),
+        );
+        let explicit_empty = page(explicit_empty);
+        assert!(
+            !explicit_empty.messages()[0]
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .attachment_caption_omitted
+        );
+        state.merge_dot_page(a.id, explicit_empty).unwrap();
+        assert_eq!(state.messages(a.id)[0].text, "[Attachment only]");
+        // A non-null malformed caption with no valid fallback is not
+        // interpreted as explicit empty or as omitted evidence.
+        let malformed = row(
+            "caption",
+            "2026-01-01T00:00:07Z",
+            "CalpicoFile_bad",
+            Some(json!(42)),
+        );
+        assert!(verified_live_message(&proof, &malformed).is_err());
+        assert!(page(malformed).messages().is_empty());
+        // New media-only rows remain visible and downloadable; canonical
+        // state strips the temporary distinction when the row is inserted.
+        let new = row("new-media", "2026-01-01T00:00:07Z", "CalpicoFile_new", None);
+        state.merge_dot_page(a.id, page(new)).unwrap();
+        let media = state
+            .messages(a.id)
+            .iter()
+            .find(|m| m.remote_id.as_deref() == Some("new-media"))
+            .unwrap();
+        assert_eq!(media.text, "[Attachment only]");
+        assert!(
+            !media
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .attachment_caption_omitted
+        );
+        assert!(
+            state
+                .dot_download_target(a.id, "new-media", "CalpicoFile_new")
+                .is_ok()
+        );
+        let dead =
+            json!({"id":"caption","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:00Z"});
+        state.merge_dot_page(a.id, page(dead)).unwrap();
+        let before = state.messages(a.id).to_vec();
+        assert_eq!(
+            state
+                .merge_dot_page(
+                    a.id,
+                    page(row(
+                        "caption",
+                        "2026-01-01T00:00:09Z",
+                        "CalpicoFile_bad",
+                        None
+                    ))
+                )
+                .unwrap(),
+            Merge::default()
+        );
+        assert_eq!(state.messages(a.id), before);
+        assert!(
+            state
+                .dot_download_target(a.id, "caption", "CalpicoFile_b")
+                .is_err()
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn omitted_attachment_caption_update_preserves_group_projection() {
+        let (a, p, r) = fixture();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let owner = state
+            .create_owned_room("fixture group", vec![a.id], crate::RoomMode::Manual)
+            .unwrap();
+        let joined = state.rooms[0].member_epoch(a.id).unwrap().joined_at_ms;
+        let pin =
+            crate::room_async_projection::RoomProjection::capture(&state, a.id, owner, joined)
+                .unwrap();
+        let make = |revision: &str, text: Option<&str>, file: &str| {
+            let mut raw = json!({"id":"group-caption","room_id":"fixture-room","account_user_id":"opaque-dot-member","updated_at":revision,"content":{"attachments":[{"file_id":file}]}});
+            if let Some(text) = text {
+                raw["content"]["text"] = json!(text);
+            }
+            let mut message = verified_live_message(&proof, &raw).unwrap();
+            message.created_at_ms = joined + 1;
+            crate::dot_celsius::CelsiusObservation {
+                account: a.id,
+                profile: "fixture-aeon".into(),
+                room: "fixture-room".into(),
+                event: crate::dot_celsius::CelsiusEvent::Message {
+                    message: Box::new(message),
+                    update: true,
+                },
+            }
+        };
+        assert_eq!(
+            pin.merge_celsius(
+                &mut state,
+                make(
+                    "2026-01-01T00:00:01Z",
+                    Some("group caption"),
+                    "CalpicoFile_a"
+                )
+            )
+            .unwrap()
+            .group
+            .added,
+            1
+        );
+        let previous = state.rooms[0].messages[0].id;
+        let result = pin
+            .merge_celsius(
+                &mut state,
+                make("2026-01-01T00:00:02Z", None, "CalpicoFile_b"),
+            )
+            .unwrap();
+        assert_eq!(result.group.updated, 1);
+        let row = &state.rooms[0].messages[0];
+        assert_eq!(row.id, previous);
+        assert_eq!(row.text, "group caption");
+        assert_eq!(
+            row.dot_attachments[0].file_id.as_deref(),
+            Some("CalpicoFile_b")
+        );
+        assert!(row.dot_observation.is_none());
+        assert!(
+            !state.messages(a.id)[0]
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .attachment_caption_omitted
+        );
+        state.validate().unwrap();
     }
 
     #[test]

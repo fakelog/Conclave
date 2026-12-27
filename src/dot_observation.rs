@@ -32,6 +32,11 @@ pub struct DotObservationMetadata {
     /// creation time. Nanosecond precision preserves sub-millisecond ordering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_ns: Option<u64>,
+    /// Transient wire evidence only: a media observation supplied neither
+    /// content.text nor fallback text (or supplied null). The local
+    /// attachment-only placeholder is not a provider caption edit.
+    #[serde(skip)]
+    pub(crate) attachment_caption_omitted: bool,
 }
 fn safe_token(s: &str, max: usize) -> bool {
     !s.is_empty()
@@ -96,6 +101,7 @@ impl DotObservationMetadata {
     /// omitted components do not erase an earlier partial observation.
     pub(crate) fn merged_with(&self, observed: &Self) -> Self {
         let mut next = self.clone();
+        next.attachment_caption_omitted = false;
         if observed.turn_metadata_observed {
             next.turn_metadata_observed = true;
             next.turn_trigger = observed.turn_trigger.clone();
@@ -186,6 +192,7 @@ pub(crate) fn parse(
         elicitation,
         reply,
         updated_at_ns,
+        attachment_caption_omitted: false,
     };
     hint.validate()?;
     Ok(Some(hint))
