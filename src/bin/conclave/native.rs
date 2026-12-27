@@ -1625,20 +1625,31 @@ impl View {
         let turn_review = self.native.review.as_ref().filter(|r| &r.account == a);
         let reviewing =
             export_review.is_some() || removal_review.is_some() || turn_review.is_some();
+        let show_export = supported && target.is_some();
+        // Keep the intrinsic text actions/focus rings outside the identity
+        // capsule. The flexible left spacer yields at narrow widths.
+        // Reserve the standard compact control lane, on the same rem axis.
+        let native_action_min = rems(2. + 4.5 + 0.25 + if show_export { 4.75 + 0.25 } else { 0. });
         // Keep the native draft fixed below the scrollable journal/review.
         // All controls retain their exact route/owner gates and original IDs.
         v_flex().size_full().min_w_0().min_h_0()
             .child(h_flex().id("native-layout-header").h(px(52.)).flex_shrink_0().min_w_0().gap_1().px_4().items_center()
                 .child(div().flex_1().min_w_0())
-                .child(h_flex().id("native-details-toggle").cursor_pointer().h(px(40.)).max_w(relative(0.50)).min_w_0().gap_2().items_center().rounded_full().border_1().border_color(rgb(LINE)).px_3()
-                    .on_click(cx.listener(|this,_,_,cx|{this.native.details_open = !this.native.details_open;cx.notify();}))
-                    .child(div().size(px(24.)).flex_shrink_0().rounded_full().bg(rgb(ACCENT)).flex().items_center().justify_center().text_xs().text_color(rgb(WHITE)).child("N"))
-                    .child(v_flex().min_w_0().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(a.name.clone()))
-                        .child(div().text_xs().text_color(rgb(MUTED)).child("Native App-Server")))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(if self.native.details_open {"⌃"} else {"›"})).test_support())
-                .child(h_flex().flex_1().min_w_0().justify_end().gap_1().items_center()
-                    .when(supported&&target.is_some(),|bar|bar.child(Button::new("native-export-toggle").small().label("Export…").on_click(cx.listener(|this,_,_,cx|{this.native.export_open=true;cx.notify();}))))
-                    .child(Button::new("native-back-chat").small().label("Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}})))
+                .child(Button::new("native-details-toggle").outline().rounded_full().h(rems(2.5)).max_w(relative(0.50)).min_w_0()
+                    .accessibility_label(format!("{}: {} Native thread details",a.name,if self.native.details_open{"Hide"}else{"Show"}))
+                    .aria_expanded(self.native.details_open)
+                    .on_click(cx.listener(move|this,_,_,cx|{
+                        if this.selection!=Selection::Account(id)||this.dot_pane!=DotPane::Native||this.adding||this.app_settings_open||this.room_creating||this.group_management||this.workbench_tool.is_some(){return;}
+                        this.native.details_open=!this.native.details_open;cx.notify();
+                    }))
+                    .child(h_flex().min_w_0().gap_2().items_center()
+                        .child(div().size(rems(1.5)).flex_shrink_0().rounded_full().bg(rgb(ACCENT)).flex().items_center().justify_center().text_xs().text_color(rgb(WHITE)).child("N"))
+                        .child(v_flex().min_w_0().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(a.name.clone()))
+                            .child(div().text_xs().text_color(rgb(MUTED)).truncate().child("Native App-Server")))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(if self.native.details_open {"⌃"} else {"›"}))))
+                .child(h_flex().flex_1().min_w(native_action_min).justify_end().gap_1().items_center()
+                    .when(show_export,|bar|bar.child(Button::new("native-export-toggle").small().flex_shrink_0().min_w(rems(4.75)).label("Export…").on_click(cx.listener(|this,_,_,cx|{this.native.export_open=true;cx.notify();}))))
+                    .child(Button::new("native-back-chat").small().flex_shrink_0().min_w(rems(4.5)).label("Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}})))
                     .child(self.inspector_toggle_button(cx)))
                 .test_support())
             .child(div().id("native-journal").flex_1().min_w_0().min_h_0().overflow_y_scroll().px_6().py_2()
@@ -3012,6 +3023,16 @@ mod tests {
             assert!(composer.origin.y+composer.size.height<=px(height)+px(2.));
             assert!(w.try_find("native-review-turn").is_some());
             assert!(w.try_find("native-export-toggle").is_some());
+            let identity=w.find("native-details-toggle").bounds();
+            for control in ["native-export-toggle","native-back-chat","toggle-inspector"] {
+                let action=w.find(control);
+                let bounds=action.bounds();
+                assert!(action.visible(),"selected Native header action must be visible at {width}: {control}");
+                assert!(bounds.origin.x>=identity.origin.x+identity.size.width,"no Native capsule/action overlap at {width}: {control}, identity={identity:?}, action={bounds:?}");
+                assert!(bounds.origin.x+bounds.size.width<=header.origin.x+header.size.width);
+                assert!(bounds.origin.y>=header.origin.y&&bounds.origin.y+bounds.size.height<=header.origin.y+header.size.height);
+            }
+
             println!("Native layout logical {width}x{height}: header {:?}, journal {:?}, composer {:?}",header,journal,composer);
             w.scale_factor()
         }).unwrap();
