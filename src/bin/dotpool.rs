@@ -409,6 +409,7 @@ struct View {
     dot_goal_change: Option<(Account, dotpool::dot_goal::GoalChange)>,
     dot_library_observed: Option<dotpool::dot::LibraryRoster>,
     dot_create_name: Entity<InputState>,
+    dot_create_color: Entity<InputState>,
     dot_create_draft: Option<dotpool::dot::ProfileCreateDraft>,
     dot_delete_draft: Option<dotpool::dot::DeleteDraft>,
     dot_page_title: Entity<InputState>,
@@ -553,6 +554,12 @@ impl View {
         cx.observe(&dot_files_input, |_, _, cx| cx.notify())
             .detach();
         let dot_create_name = cx.new(|cx| InputState::new(window, cx).placeholder("New Dot name"));
+        let dot_create_color =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional color token"));
+        cx.observe(&dot_create_name, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&dot_create_color, |_, _, cx| cx.notify())
+            .detach();
         let dot_page_title = cx.new(|cx| InputState::new(window, cx).placeholder("New page title"));
         let dot_goal_draft = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("New goal text; review before applying")
@@ -671,6 +678,7 @@ impl View {
             dot_goal_change: None,
             dot_library_observed: None,
             dot_create_name,
+            dot_create_color,
             dot_create_draft: None,
             dot_delete_draft: None,
             dot_page_title,
@@ -1268,6 +1276,7 @@ impl View {
             return;
         };
         let name = self.dot_create_name.read(cx).value().to_string();
+        let color = self.dot_create_color.read(cx).value().to_string();
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         self.dot_create_draft = None;
@@ -1277,10 +1286,11 @@ impl View {
         let expected = a.clone();
         let worker_flag = flag.clone();
         let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_preview_create_profile(
+            Adapter::for_account(&a)?.dot_preview_create_profile_color(
                 &a,
                 Some(secret.as_str()),
                 &name,
+                Some(&color),
                 &worker_flag,
             )
         });
@@ -1296,10 +1306,16 @@ impl View {
                     return;
                 }
                 this.status = match result {
-                    Ok(draft) => {
+                    Ok(draft)
+                        if draft.matches_inputs(
+                            &this.dot_create_name.read(cx).value(),
+                            Some(&this.dot_create_color.read(cx).value()),
+                        ) =>
+                    {
                         this.dot_create_draft = Some(draft);
                         "Review new Dot. No mutation sent.".into()
                     }
+                    Ok(_) => "Name or color changed; preview again.".into(),
                     Err(e) => format!("Could not preview creation: {e}"),
                 };
                 cx.notify();
@@ -1317,8 +1333,13 @@ impl View {
         let Some(draft) = self.dot_create_draft.take() else {
             return;
         };
-        if !draft.matches(&a) {
-            self.status = "Dot creation target changed; review again".into();
+        if !draft.matches(&a)
+            || !draft.matches_inputs(
+                &self.dot_create_name.read(cx).value(),
+                Some(&self.dot_create_color.read(cx).value()),
+            )
+        {
+            self.status = "Dot creation target or name/color changed; review again".into();
             cx.notify();
             return;
         }
@@ -1328,6 +1349,8 @@ impl View {
             return;
         };
         self.dot_create_name
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        self.dot_create_color
             .update(cx, |i, cx| i.set_value("", w, cx));
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
@@ -5285,6 +5308,8 @@ impl View {
             self.dot_delete_draft = None;
             self.dot_create_name
                 .update(cx, |i, cx| i.set_value("", w, cx));
+            self.dot_create_color
+                .update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_runtime_change = None;
             self.mcp_preview = None;
             self.dot_watch = None;
@@ -6758,10 +6783,12 @@ impl View {
                                     .child(Button::new("delete-profile-confirm").primary().label("Delete reviewed Dot once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_delete(id,cx))))
                                     .child(Button::new("delete-profile-cancel").label("Discard deletion review").on_click(cx.listener(|this,_,_,cx|{this.dot_delete_draft=None;cx.notify();}))))
                                 .child(Input::new(&self.dot_create_name))
+                                .child(Input::new(&self.dot_create_color))
                                 .child(Button::new("dot-create-preview").label("Review new Dot").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_creation(id,cx))))
                                 .when_some(self.dot_create_draft.as_ref().filter(|d|d.matches(a)),|panel,draft|panel
+                                     .child(div().text_xs().child(format!("Requested color: {:?}",draft.color())))
                                     .child(div().text_xs().child(format!("Create Dot {:?} in this account, workspace {:?}; {} currently observed profiles. Remote profile/thread initialized; existing selection unchanged.",draft.name(),a.dot_account_id.as_deref().unwrap_or("credential default"),draft.existing_count())))
-                                    .child(Button::new("dot-create-confirm").primary().label("Create reviewed Dot once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.apply_dot_creation(id,w,cx))))
+                                    .child(Button::new("dot-create-confirm").primary().label("Create reviewed Dot once").disabled(self.proxy_locked(id)||!draft.matches_inputs(&self.dot_create_name.read(cx).value(),Some(&self.dot_create_color.read(cx).value()))).on_click(cx.listener(move|this,_,w,cx|this.apply_dot_creation(id,w,cx))))
                                     .child(Button::new("dot-create-cancel").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.dot_create_draft=None;cx.notify();}))));
                         }
                         if self.dot_pane == DotPane::Chat {

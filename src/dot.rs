@@ -43,6 +43,8 @@ fn message_id(v: &Value) -> Option<String> {
 pub struct Profile {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     pub room: String,
     pub primary: bool,
     pub thread: Option<String>,
@@ -55,6 +57,10 @@ impl Profile {
             || !valid_id(&self.room)
             || self.name.trim().is_empty()
             || !clean(&self.name, 256)
+            || self
+                .color
+                .as_ref()
+                .is_some_and(|c| !clean(c, 64) || c.trim().is_empty())
             || self.thread.as_ref().is_some_and(|s| !valid_id(s))
             || self
                 .status
@@ -81,6 +87,7 @@ pub fn parse_profile(v: &Value) -> Result<Profile> {
         .unwrap_or("Dot")
         .trim()
         .into(),
+        color: string(v, &["/color"]).map(str::to_owned),
         room: string(v, &["/messaging_room_id", "/messagingRoomId"])
             .unwrap_or_default()
             .into(),
@@ -130,12 +137,20 @@ pub fn parse_roster(v: &Value) -> Result<Vec<Profile>> {
 pub struct ProfileCreateDraft {
     account: Account,
     name: String,
+    color: Option<String>,
     roster: Vec<Profile>,
     credential_digest: ring::digest::Digest,
 }
 impl ProfileCreateDraft {
     pub fn name(&self) -> &str {
         &self.name
+    }
+    pub fn color(&self) -> Option<&str> {
+        self.color.as_deref()
+    }
+    pub fn matches_inputs(&self, name: &str, color: Option<&str>) -> bool {
+        self.name == name.trim()
+            && self.color.as_deref() == color.map(str::trim).filter(|c| !c.is_empty())
     }
     pub fn existing_count(&self) -> usize {
         self.roster.len()
@@ -153,6 +168,10 @@ impl ProfileCreateDraft {
 pub struct ProfileCreateReceipt {
     pub id: String,
     pub observed_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_color: Option<String>,
     pub room: Option<String>,
     pub thread: Option<String>,
     pub requested_additional: bool,
@@ -208,6 +227,10 @@ fn create_profile_receipt(draft: &ProfileCreateDraft, v: &Value) -> Result<Profi
     Ok(ProfileCreateReceipt {
         id: id.into(),
         observed_name: name.into(),
+        requested_color: draft.color.clone(),
+        observed_color: string(v, &["/color"])
+            .filter(|c| !c.trim().is_empty() && clean(c, 64))
+            .map(str::to_owned),
         room: room.map(str::to_owned),
         thread: thread.map(str::to_owned),
         requested_additional: draft.additional(),
@@ -1643,12 +1666,30 @@ impl<'a> DotHttp<'a> {
             None,
         )?)?)
     }
+    #[cfg(test)]
     fn preview_create_profile(
         &self,
         name: &str,
         cancel: &AtomicBool,
     ) -> Result<ProfileCreateDraft> {
+        self.preview_create_profile_color(name, None, cancel)
+    }
+    fn preview_create_profile_color(
+        &self,
+        name: &str,
+        color: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<ProfileCreateDraft> {
         let name = name.trim();
+        let color = color.map(str::trim).filter(|c| !c.is_empty());
+        if color.is_some_and(|c| {
+            c.len() > 64
+                || !c
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'#' | b'_' | b'-'))
+        }) {
+            return Err(Error::Invalid("optional Dot color token"));
+        }
         if name.is_empty() || !clean(name, 256) {
             return Err(Error::Invalid("Dot display name"));
         }
@@ -1663,6 +1704,7 @@ impl<'a> DotHttp<'a> {
         Ok(ProfileCreateDraft {
             account: self.account.clone(),
             name: name.into(),
+            color: color.map(str::to_owned),
             roster,
             credential_digest: ring::digest::digest(&ring::digest::SHA256, credential.as_bytes()),
         })
@@ -1692,12 +1734,15 @@ impl<'a> DotHttp<'a> {
         // Exact BotArk createDot request (dotClient.ts). There is no retry
         // or fallback after POST and no implicit profile/room selection.
         let u = path(&self.root, &["tbo"])?;
-        let body = json!({
+        let mut body = json!({
             "display_name": draft.name,
             "create_thread": true,
             "create_additional": draft.additional(),
             "should_initialize": true
         });
+        if let Some(color) = draft.color.as_deref() {
+            body["color"] = json!(color);
+        }
         let response = Adapter::json(self.adapter.request(
             self.account,
             self.secret,
@@ -1938,7 +1983,17 @@ impl Adapter {
         name: &str,
         cancel: &AtomicBool,
     ) -> Result<ProfileCreateDraft> {
-        DotHttp::new(self, a, secret)?.preview_create_profile(name, cancel)
+        self.dot_preview_create_profile_color(a, secret, name, None, cancel)
+    }
+    pub fn dot_preview_create_profile_color(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        name: &str,
+        color: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<ProfileCreateDraft> {
+        DotHttp::new(self, a, secret)?.preview_create_profile_color(name, color, cancel)
     }
     /// Consume a reviewed preview. Never retry, auto-select or create on refresh.
     pub fn dot_create_profile(
@@ -2458,6 +2513,7 @@ mod tests {
             ("stale", false, true, false, false),
             ("credential", false, false, true, false),
             ("ambiguous", true, false, false, true),
+            ("additional-colored", true, false, false, false),
         ];
         for (label, existing, stale, changed_credential, ambiguous) in scenarios {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2531,19 +2587,20 @@ mod tests {
                         ("200 OK", json!({"items":items, "has_more":false}))
                     } else {
                         assert_eq!(request, "POST /backend-api/tbo HTTP/1.1");
-                        assert_eq!(
-                            serde_json::from_slice::<Value>(&bytes).unwrap(),
-                            json!({
-                                "display_name":"New Dot", "create_thread":true,
-                                "create_additional":existing, "should_initialize":true
-                            })
-                        );
+                        let mut expected = json!({
+                            "display_name":"New Dot", "create_thread":true,
+                            "create_additional":existing, "should_initialize":true
+                        });
+                        if label == "additional-colored" {
+                            expected["color"] = json!("violet");
+                        }
+                        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
                         if ambiguous {
                             ("503 Service Unavailable", json!({}))
                         } else {
                             (
                                 "200 OK",
-                                json!({"id":"new-profile","display_name":"New Dot","messaging_room_id":"new-room","active_root_thread_id":"new-thread"}),
+                                json!({"id":"new-profile","display_name":"New Dot","messaging_room_id":"new-room","active_root_thread_id":"new-thread","color":if label=="additional-colored"{Some("violet")}else{None}}),
                             )
                         }
                     };
@@ -2566,9 +2623,17 @@ mod tests {
                 secret: Some("fixture-token"),
                 root: root.clone(),
             };
-            let draft = http
-                .preview_create_profile("  New Dot  ", &AtomicBool::new(false))
-                .unwrap();
+            let draft = if label == "additional-colored" {
+                http.preview_create_profile_color(
+                    " New Dot ",
+                    Some("violet"),
+                    &AtomicBool::new(false),
+                )
+                .unwrap()
+            } else {
+                http.preview_create_profile("  New Dot  ", &AtomicBool::new(false))
+                    .unwrap()
+            };
             assert_eq!(draft.name(), "New Dot");
             assert_eq!(draft.existing_count(), usize::from(existing));
             let other = DotHttp {
@@ -2591,6 +2656,10 @@ mod tests {
                 assert_eq!(receipt.id, "new-profile");
                 assert_eq!(receipt.room.as_deref(), Some("new-room"));
                 assert_eq!(receipt.requested_additional, existing);
+                if label == "additional-colored" {
+                    assert_eq!(receipt.requested_color.as_deref(), Some("violet"));
+                    assert_eq!(receipt.observed_color.as_deref(), Some("violet"));
+                }
                 assert!(a.remote_profile.is_none() && a.remote_room.is_none());
             }
             worker.join().unwrap();
