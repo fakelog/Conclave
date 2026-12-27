@@ -5,6 +5,8 @@ mod account_install;
 
 #[path = "conclave/app_settings.rs"]
 mod app_settings;
+#[path = "conclave/live_notices.rs"]
+mod live_notices;
 
 #[path = "conclave/account_clear.rs"]
 mod account_clear;
@@ -1377,6 +1379,7 @@ struct View {
     group_recipients: Option<GroupRecipients>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
+    live_notice_gate: conclave::local_settings::LiveNoticeGate,
     dot_threads_observed: Option<(Account, conclave::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, conclave::dot_goal::GoalObservation)>,
     dot_auth_hints_open: bool,
@@ -1877,6 +1880,7 @@ impl View {
             group_recipients: None,
             dot_live: None,
             dot_live_mode: DotLiveMode::Sse,
+            live_notice_gate: Default::default(),
             dot_threads_observed: None,
             dot_goal_observed: None,
             dot_auth_hints_open: false,
@@ -4224,6 +4228,7 @@ impl View {
         let flag = Arc::new(AtomicBool::new(false));
         self.dot_live = Some((a.clone(), flag.clone()));
         self.dot_live_mode = mode;
+        let live_started_ms = conclave::now_ms();
         self.status = format!(
             "Verifying selected Dot room and opening one bounded {} subscription…",
             mode.label()
@@ -4289,8 +4294,13 @@ impl View {
                         }
                     };
                     if merged.added > 0 || merged.updated > 0 {
+                        let notice = merged.added > 0
+                            && this.qualifies_live_dot_notice(&next, id, live_started_ms, cx);
                         this.store.save(&next)?;
                         this.data = next;
+                        if notice {
+                            this.request_live_dot_notice(cx);
+                        }
                         this.status = format!(
                             "{}: room message observed (not turn completion)",
                             mode.label()
@@ -14092,6 +14102,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_app_identity(live_notices::APP_ID, "Conclave");
             bind_navigation_keys(cx);
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1260.), px(820.)), cx)),

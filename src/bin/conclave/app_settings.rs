@@ -665,6 +665,9 @@ impl View {
             )
     }
     fn settings_general_page(&self, weak: &WeakEntity<View>) -> SettingPage {
+        let notice_value = weak.clone();
+        let notice_set = weak.clone();
+        let notice_test = weak.clone();
         let weak = weak.clone();
         SettingPage::new(AppSettingsPage::General.title())
             .resettable(false)
@@ -718,6 +721,20 @@ impl View {
                     ]),
                 ),
             )
+            .group(SettingGroup::new().title("Desktop notifications")
+                .item(SettingItem::new("New live Dot messages",SettingField::switch(
+                    move |app|notice_value.upgrade().is_some_and(|e|e.read(app).data.local_settings.dot_live_notifications),
+                    move|enabled,app|{let _=notice_set.update(app,|view,cx|view.set_dot_live_notifications(enabled,cx));}
+                )).id("settings-dot-notifications").disabled(self.vault_busy)
+                    .description("Opt in to generic desktop notices for newly observed assistant messages during explicit live observation, while Conclave is unfocused. No message text, names or account IDs leave Conclave.")
+                    .keywords(["General & Security","notifications","desktop","live Dot"]))
+                .item(SettingItem::new("Test desktop notification",SettingField::render(move|_,_,app|{
+                    let enabled=notice_test.upgrade().is_some_and(|e|{let v=e.read(app);v.data.local_settings.dot_live_notifications&&!v.vault_busy});
+                    Button::new("settings-notification-test").small().label("Request test").disabled(!enabled)
+                        .on_click(settings_click(&notice_test,|view,_,cx|view.test_dot_live_notification(cx)))
+                    })).id("settings-notification-test-field")
+                    .description("Desktop support and delivery depend on your system; no provider connection is made.")
+                    .keywords(["General & Security","notifications","desktop","test"])))
     }
 
     pub(super) fn app_settings_view(

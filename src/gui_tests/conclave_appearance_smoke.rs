@@ -31,6 +31,7 @@ fn exercise() {
             &mut data,
             LocalSettings {
                 appearance: AppearancePreference::Dark,
+                ..LocalSettings::default()
             },
         )
         .unwrap();
@@ -82,6 +83,40 @@ fn exercise() {
         for button in ["appearance-light", "appearance-dark", "appearance-system"] {
             assert!(window.find(button).visible(), "appearance button {button}");
         }
+        assert!(!view.read(cx).data.local_settings.dot_live_notifications);
+        assert_eq!(
+            window.find("settings-notification-test").disabled(),
+            Some(true)
+        );
+        window
+            .within("settings-dot-notifications")
+            .click("check", cx);
+        assert!(
+            view.read(cx)
+                .store
+                .load()
+                .unwrap()
+                .local_settings
+                .dot_live_notifications
+        );
+        assert_ne!(
+            window.find("settings-notification-test").disabled(),
+            Some(true)
+        );
+        // Do not click the test button on a real OS backend; the separate
+        // TestAppContext fixture verifies its generic payload without showing it.
+        window
+            .within("settings-dot-notifications")
+            .click("check", cx);
+        assert!(
+            !view
+                .read(cx)
+                .store
+                .load()
+                .unwrap()
+                .local_settings
+                .dot_live_notifications
+        );
         window.click("appearance-light", cx);
         assert!(!view.read(cx).dark);
         assert!(!Theme::global(cx).is_dark());
