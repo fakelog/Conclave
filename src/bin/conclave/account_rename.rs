@@ -314,6 +314,13 @@ impl View {
                     conclave::group_address::group_alias(review.label())
                 )));
             }
+            if !review.quarantined_queue().is_empty() {
+                body = body.child(div().id("account-rename-queue").text_sm().child(format!(
+                    "{} queued messages tied to the old exact account will be quarantined. They are not retargeted or sent.",
+                    review.quarantined_queue().len()
+                )).test_support());
+            }
+            body = body.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Kept drafts tied to the old exact account may require explicit copy or discard."));
             if !review.paused_schedules().is_empty() {
                 body=body.child(div().id("account-rename-paused").text_sm().child(format!("{} enabled schedules will be paused. Existing exact target pins are retained, not rewritten. Recreate changed schedules explicitly before running them.",review.paused_schedules().len())).test_support());
                 body = body.child(

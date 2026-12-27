@@ -10,6 +10,7 @@ pub struct AccountRenameReview {
     members: Vec<(Id, String)>,
     label: String,
     paused: Vec<Id>,
+    quarantined_queue: Vec<Id>,
 }
 
 fn require_idle(state: &Snapshot, id: Id, busy: &BTreeSet<Id>) -> Result<()> {
@@ -93,12 +94,21 @@ impl AccountRenameReview {
             .map(|s| s.id)
             .collect();
         paused.sort_unstable();
+        let mut quarantined_queue: Vec<_> = state
+            .dot_unsent
+            .items()
+            .iter()
+            .filter(|item| item.target().id == id && !item.route_invalidated())
+            .map(|item| item.id())
+            .collect();
+        quarantined_queue.sort_unstable();
         Ok(Self {
             account,
             owner,
             members,
             label: candidate.name,
             paused,
+            quarantined_queue,
         })
     }
     pub fn account(&self) -> &Account {
@@ -112,6 +122,9 @@ impl AccountRenameReview {
     }
     pub fn paused_schedules(&self) -> &[Id] {
         &self.paused
+    }
+    pub fn quarantined_queue(&self) -> &[Id] {
+        &self.quarantined_queue
     }
     pub fn apply(&self, state: &mut Snapshot, busy: &BTreeSet<Id>) -> Result<()> {
         if Self::prepare(state, self.account.id, &self.label, busy)? != *self {
@@ -160,6 +173,62 @@ mod tests {
         let id = a.id;
         s.add_account(a).unwrap();
         id
+    }
+    #[test]
+    fn queue_change_invalidates_rename_review_and_commit_quarantines_exact_items() {
+        let mut s = Snapshot::default();
+        let mut a = Account::new(
+            "old local name",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.remote_profile = Some("synthetic-profile".into());
+        a.remote_room = Some("synthetic-room".into());
+        let id = a.id;
+        s.add_account(a).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state.json")).lock().unwrap();
+        let mut keys = crate::Credentials::default();
+        keys.set(id, "SYNTHETIC_LOCAL_ONLY".into()).unwrap();
+        store.save(&s).unwrap();
+        let first = store
+            .enqueue_dot_unsent(&mut s, id, &keys, "first local draft".into())
+            .unwrap();
+        let review =
+            AccountRenameReview::prepare(&s, id, "new local name", &BTreeSet::new()).unwrap();
+        assert_eq!(review.quarantined_queue(), &[first]);
+        let second = store
+            .enqueue_dot_unsent(&mut s, id, &keys, "second local draft".into())
+            .unwrap();
+        assert!(
+            store
+                .save_account_rename(&mut s, &review, &BTreeSet::new())
+                .is_err()
+        );
+        let review =
+            AccountRenameReview::prepare(&s, id, "new local name", &BTreeSet::new()).unwrap();
+        assert_eq!(
+            review
+                .quarantined_queue()
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([first, second])
+        );
+        store
+            .save_account_rename(&mut s, &review, &BTreeSet::new())
+            .unwrap();
+        assert_eq!(s.account(id).unwrap().name, "new local name");
+        assert_eq!(s.dot_unsent.items().len(), 2);
+        assert!(
+            s.dot_unsent
+                .items()
+                .iter()
+                .all(|item| item.route_invalidated())
+        );
+        assert!(s.messages(id).is_empty());
     }
     #[test]
     fn exact_commit_only_name_and_reviewed_pauses() {
