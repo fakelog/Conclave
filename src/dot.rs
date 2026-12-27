@@ -355,19 +355,27 @@ impl RemoteAttachment {
         Ok(())
     }
 }
-fn attachments(v: &Value) -> Result<Vec<RemoteAttachment>> {
+fn attachments(v: &Value) -> Result<(Vec<RemoteAttachment>, Option<u8>)> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
+    let mut widget_entries: Option<u8> = None;
     for key in ["attachments", "images", "videos", "media", "files"] {
         let loc = format!("/content/{key}");
         let Some(rows) = v.pointer(&loc) else {
             continue;
         };
         let rows = rows.as_array().ok_or(Error::Protocol)?;
+        let widget_count = widget_entries.get_or_insert(0);
         if rows.len() > MAX_ATTACHMENTS {
             return Err(Error::Limit);
         }
         for row in rows {
+            // Upstream direct Dot explicitly excludes widget attachments from
+            // media. Never treat a widget's file ID as a download capability.
+            if row.get("type").and_then(Value::as_str) == Some("widget") {
+                *widget_count = widget_count.checked_add(1).ok_or(Error::Limit)?;
+                continue;
+            }
             let file_id = string(row, &["/file_id", "/file/id"])
                 .filter(|s| valid_id(s))
                 .map(str::to_owned);
@@ -399,14 +407,14 @@ fn attachments(v: &Value) -> Result<Vec<RemoteAttachment>> {
             }
         }
     }
-    Ok(out)
+    Ok((out, widget_entries))
 }
 pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
     if v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
         return None;
     }
     let id = message_id(v)?;
-    let attachments = attachments(v).ok()?;
+    let (attachments, widget_entries) = attachments(v).ok()?;
     let text = string(v, &["/content/text", "/text"]).unwrap_or_default();
     if text.len() > MAX_TEXT || (text.trim().is_empty() && attachments.is_empty()) {
         return None;
@@ -432,6 +440,7 @@ pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
     let mut msg = Message::new(role, text.into(), None, Delivery::Accepted).ok()?;
     msg.remote_id = Some(id);
     msg.dot_attachments = attachments;
+    msg.dot_observation = crate::dot_observation::parse(v, widget_entries).ok()?;
     msg.created_at_ms = string(v, &["/created_at"])
         .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
         .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok())
@@ -2171,6 +2180,18 @@ impl Snapshot {
                 if !row.dot_attachments.is_empty() && prev.dot_attachments != row.dot_attachments {
                     prev.dot_attachments = row.dot_attachments.clone();
                     changed = true;
+                }
+                if let Some(observed) = &row.dot_observation
+                    && prev.delivery == Delivery::Accepted
+                {
+                    let merged = prev
+                        .dot_observation
+                        .as_ref()
+                        .map_or_else(|| observed.clone(), |prior| prior.merged_with(observed));
+                    if prev.dot_observation.as_ref() != Some(&merged) {
+                        prev.dot_observation = Some(merged);
+                        changed = true;
+                    }
                 }
 
                 if prev.text != row.text && prev.member.is_none() && prev.role == Role::Assistant {

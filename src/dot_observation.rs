@@ -1,0 +1,119 @@
+//! Passive metadata for Calpico room observations, deliberately limited to
+//! fields demonstrated by BotArk's MIT dotNormalizers.ts. The direct Dot
+//! contract does not normalize rich widget payloads, option/reaction chips or
+//! tool items. Widgets are observed only as unsupported attachment entries;
+//! their IDs, URLs, commands, HTML, actions and data are never retained.
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Five known attachment categories, each limited to MAX_ATTACHMENTS by the
+/// room parser. Count wire entries, not a fabricated set of unique widgets.
+pub const MAX_WIDGET_ENTRIES: u8 = (crate::dot::MAX_ATTACHMENTS * 5) as u8;
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DotObservationMetadata {
+    /// A present metadata object is authoritative even when empty.
+    pub turn_metadata_observed: bool,
+    pub turn_trigger: Option<String>,
+    pub thread_turn_id: Option<String>,
+    /// None means attachment categories were absent in this observation.
+    /// Some(0) is an explicit observation with no widget entries.
+    pub unsupported_widget_entries: Option<u8>,
+}
+fn safe_token(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+impl DotObservationMetadata {
+    pub fn validate(&self) -> Result<()> {
+        if (!self.turn_metadata_observed
+            && (self.turn_trigger.is_some() || self.thread_turn_id.is_some()))
+            || (!self.turn_metadata_observed && self.unsupported_widget_entries.is_none())
+            || self
+                .turn_trigger
+                .as_deref()
+                .is_some_and(|s| !safe_token(s, 64))
+            || self
+                .thread_turn_id
+                .as_deref()
+                .is_some_and(|s| !safe_token(s, 256))
+            || self
+                .unsupported_widget_entries
+                .is_some_and(|n| n > MAX_WIDGET_ENTRIES)
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+    /// Plain local labels only. Turn fields do not establish ACK, causality,
+    /// finality, successful tool use, or any interactive capability.
+    pub fn display_lines(&self) -> Vec<String> {
+        if self.validate().is_err() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(s) = &self.turn_trigger {
+            out.push(format!("Observed turn trigger: {s}"));
+        }
+        if let Some(s) = &self.thread_turn_id {
+            out.push(format!("Observed thread turn ID: {s}"));
+        }
+        if let Some(n) = self.unsupported_widget_entries.filter(|n| *n > 0) {
+            out.push(format!(
+                "Unsupported widget attachment entries: {n} (not rendered)"
+            ));
+        }
+        out
+    }
+    /// Merge only components actually observed in the incoming page/live
+    /// message. Explicit empty metadata/attachment arrays clear prior hints;
+    /// omitted components do not erase an earlier partial observation.
+    pub(crate) fn merged_with(&self, observed: &Self) -> Self {
+        let mut next = self.clone();
+        if observed.turn_metadata_observed {
+            next.turn_metadata_observed = true;
+            next.turn_trigger = observed.turn_trigger.clone();
+            next.thread_turn_id = observed.thread_turn_id.clone();
+        }
+        if observed.unsupported_widget_entries.is_some() {
+            next.unsupported_widget_entries = observed.unsupported_widget_entries;
+        }
+        next
+    }
+}
+pub(crate) fn parse(v: &Value, widgets: Option<u8>) -> Result<Option<DotObservationMetadata>> {
+    // The upstream normalizer uses primary message_metadata object when
+    // present (including {}); otherwise falls back to metadata. Do not look
+    // into content/arbitrary nested fields or infer other capability types.
+    let fields = v
+        .get("message_metadata")
+        .and_then(Value::as_object)
+        .or_else(|| v.get("metadata").and_then(Value::as_object));
+    if fields.is_none() && widgets.is_none() {
+        return Ok(None);
+    }
+    let hint = DotObservationMetadata {
+        turn_metadata_observed: fields.is_some(),
+        turn_trigger: fields
+            .and_then(|m| m.get("turn_trigger"))
+            .and_then(Value::as_str)
+            .filter(|s| safe_token(s, 64))
+            .map(str::to_owned),
+        thread_turn_id: fields
+            .and_then(|m| m.get("thread_turn_id"))
+            .and_then(Value::as_str)
+            .filter(|s| safe_token(s, 256))
+            .map(str::to_owned),
+        unsupported_widget_entries: widgets,
+    };
+    hint.validate()?;
+    Ok(Some(hint))
+}
+
+#[cfg(test)]
+#[path = "dot_observation_tests.rs"]
+mod tests;

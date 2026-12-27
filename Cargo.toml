@@ -6,7 +6,7 @@ edition = "2024"
 rust-version = "1.100"
 description = "Native multi-agent AI workspace"
 license = "MIT"
-repository = "https://github.com/fakelog/DotPool"
+repository = "https://github.com/fakelog/Conclave"
 
 [features]
 default = ["desktop"]

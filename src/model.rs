@@ -477,6 +477,8 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dot_attachments: Vec<crate::dot::RemoteAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot_observation: Option<crate::dot_observation::DotObservationMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dot_file_upload: Option<DotFileJournal>,
     /// Local review only: never changes an Unknown provider delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -498,6 +500,7 @@ impl Message {
             remote_id: None,
             image: None,
             dot_attachments: Vec::new(),
+            dot_observation: None,
             dot_file_upload: None,
             outbox_reviewed_at_ms: None,
         })
@@ -541,6 +544,11 @@ pub struct Snapshot {
         skip_serializing_if = "crate::room_pending_observation::PendingObservationLedger::is_empty"
     )]
     pub group_pending: crate::room_pending_observation::PendingObservationLedger,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::local_settings::LocalSettings::is_default"
+    )]
+    pub local_settings: crate::local_settings::LocalSettings,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -557,6 +565,7 @@ impl Default for Snapshot {
             prompts: Default::default(),
             native_journal: Default::default(),
             group_pending: Default::default(),
+            local_settings: Default::default(),
         }
     }
 }
@@ -584,7 +593,9 @@ impl Snapshot {
             validate_messages(&c.messages, &ids)?;
             let a = self.account(c.account)?;
             if a.provider != Provider::Dot
-                && c.messages.iter().any(|m| m.outbox_reviewed_at_ms.is_some())
+                && c.messages
+                    .iter()
+                    .any(|m| m.outbox_reviewed_at_ms.is_some() || m.dot_observation.is_some())
             {
                 return Err(Error::Conflict);
             }
@@ -613,7 +624,9 @@ impl Snapshot {
             validate_messages(&c.messages, &ids)?;
             let a = self.account(c.account)?;
             if a.provider != Provider::Dot
-                && c.messages.iter().any(|m| m.outbox_reviewed_at_ms.is_some())
+                && c.messages
+                    .iter()
+                    .any(|m| m.outbox_reviewed_at_ms.is_some() || m.dot_observation.is_some())
             {
                 return Err(Error::Conflict);
             }
@@ -655,11 +668,11 @@ impl Snapshot {
         for room in &self.rooms {
             room.validate(&ids)?;
             crate::room_projected_provenance::validate_for_snapshot(room, self)?;
-            if room
-                .messages
-                .iter()
-                .any(|m| m.dot_file_upload.is_some() || m.outbox_reviewed_at_ms.is_some())
-            {
+            if room.messages.iter().any(|m| {
+                m.dot_file_upload.is_some()
+                    || m.outbox_reviewed_at_ms.is_some()
+                    || m.dot_observation.is_some()
+            }) {
                 return Err(Error::Conflict);
             }
             for (member, delivery) in &room.member_deliveries {
@@ -820,6 +833,14 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
                 && (m.remote_id.is_none()
                     || m.role == Role::System
                     || m.dot_attachments.iter().any(|a| a.validate().is_err())))
+            || m.dot_observation.as_ref().is_some_and(|meta| {
+                meta.validate().is_err()
+                    || m.role == Role::System
+                    || m.delivery != Delivery::Accepted
+                    || m.remote_id
+                        .as_deref()
+                        .is_none_or(|id| !crate::dot::valid_id(id))
+            })
             || m.outbox_reviewed_at_ms.is_some_and(|at| {
                 // Local review time is not a remote timestamp. An exact
                 // history read may correct created_at after this review.

@@ -14,6 +14,7 @@ use conclave::{
     grok::Agent as GrokAgent,
     hark::Project as HarkProject,
     hermes::{Approval, Event as HermesEvent, Session as HermesSession},
+    local_settings::AppearancePreference,
     mcp::{Server as McpServer, Session as McpSession, Tool as McpTool},
 };
 use gpui_kit::{
@@ -688,9 +689,27 @@ struct View {
     dark: bool,
     inspector: bool,
 }
+fn appearance_dark(preference: AppearancePreference, actual: WindowAppearance) -> bool {
+    preference.is_dark(ThemeMode::from(actual).is_dark())
+}
+fn appearance_mode(dark: bool) -> ThemeMode {
+    if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    }
+}
 impl View {
     fn new(store: Store, data: Snapshot, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let status = "Local workspace • ready".into();
+        let dark = appearance_dark(data.local_settings.appearance, window.appearance());
+        Theme::change(appearance_mode(dark), Some(&mut *window), cx);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.data.local_settings.appearance == AppearancePreference::System {
+                this.sync_saved_appearance(window, cx);
+            }
+        })
+        .detach();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Account name"));
         let endpoint = cx.new(|cx| {
             InputState::new(window, cx)
@@ -979,9 +998,39 @@ impl View {
             hermes_runs: BTreeMap::new(),
             approvals: BTreeMap::new(),
             approving: BTreeSet::new(),
-            dark: false,
+            dark,
             inspector: true,
         }
+    }
+    /// Match application surfaces and the GPUI component theme to the same
+    /// effective platform color. System changes never rewrite the preference.
+    fn sync_saved_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = appearance_dark(self.data.local_settings.appearance, window.appearance());
+        if dark != self.dark {
+            self.dark = dark;
+            Theme::change(appearance_mode(dark), Some(window), cx);
+        }
+        cx.notify();
+    }
+    fn set_appearance(
+        &mut self,
+        appearance: AppearancePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_busy || self.data.local_settings.appearance == appearance {
+            return;
+        }
+        let mut next = self.data.local_settings;
+        next.appearance = appearance;
+        self.status = match self.store.save_local_settings(&mut self.data, next) {
+            Ok(()) => {
+                self.sync_saved_appearance(window, cx);
+                format!("Local appearance saved: {}", appearance.label())
+            }
+            Err(e) => format!("Appearance unchanged: {e}"),
+        };
+        cx.notify();
     }
     fn save(&mut self) {
         if let Err(e) = self.store.save(&self.data) {
@@ -6913,6 +6962,8 @@ impl View {
                                         div().text_sm().child(m.text.clone())
                                     },
                                 )
+                                .when_some(m.dot_observation.as_ref().filter(|_|!room),|p,metadata|
+                                    p.children(metadata.display_lines().into_iter().map(|line|div().text_xs().text_color(rgb(MUTED)).child(line))))
                                 .children(m.dot_attachments.iter().map(|att| {
                                     div().text_xs().text_color(rgb(MUTED)).child(format!(
                                         "Remote attachment: {} • {} • {}",
@@ -8620,24 +8671,33 @@ impl View {
                     .on_click(cx.listener(|this, _, _, cx| this.clear_session_credentials(cx))),
             )
             .child(
-                Button::new("toggle-theme")
-                    .label(if self.dark {
-                        "Light appearance"
-                    } else {
-                        "Dark appearance"
-                    })
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.dark = !this.dark;
-                        Theme::change(
-                            if this.dark {
-                                ThemeMode::Dark
-                            } else {
-                                ThemeMode::Light
-                            },
-                            Some(w),
-                            cx,
-                        );
-                        cx.notify()
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("APPEARANCE"),
+            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                "Saved: {} • showing {}",
+                self.data.local_settings.appearance.label(),
+                if self.dark { "Dark" } else { "Light" }
+            )))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .children(AppearancePreference::ALL.into_iter().map(|appearance| {
+                        let selected = self.data.local_settings.appearance == appearance;
+                        let button =
+                            Button::new(SharedString::from(format!(
+                                "appearance-{}",
+                                appearance.label().to_ascii_lowercase()
+                            )))
+                            .small()
+                            .label(appearance.label())
+                            .disabled(self.vault_busy)
+                            .on_click(cx.listener(
+                                move |this, _, w, cx| this.set_appearance(appearance, w, cx),
+                            ));
+                        if selected { button.primary() } else { button }
                     })),
             )
     }
@@ -8954,3 +9014,26 @@ mod desktop_outbox_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_html_export_smoke.rs"]
 mod desktop_html_export_smoke;
+
+#[cfg(test)]
+mod appearance_mapping_tests {
+    use super::{AppearancePreference, appearance_dark};
+    use gpui_kit::WindowAppearance;
+    #[test]
+    fn native_window_appearance_mapping_includes_vibrant_modes() {
+        for (native, dark) in [
+            (WindowAppearance::Light, false),
+            (WindowAppearance::VibrantLight, false),
+            (WindowAppearance::Dark, true),
+            (WindowAppearance::VibrantDark, true),
+        ] {
+            assert_eq!(appearance_dark(AppearancePreference::System, native), dark);
+            assert!(!appearance_dark(AppearancePreference::Light, native));
+            assert!(appearance_dark(AppearancePreference::Dark, native));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_appearance_smoke.rs"]
+mod desktop_appearance_smoke;

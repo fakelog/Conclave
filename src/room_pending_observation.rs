@@ -367,6 +367,7 @@ fn projection(source: &Message, member: Id, id: Id) -> Message {
     row.final_deliverable = false;
     row.image = None;
     row.dot_file_upload = None;
+    row.dot_observation = None;
     row
 }
 fn existing_projection(state: &Snapshot, scope: &Scope, source: &Message) -> Result<Option<Id>> {
