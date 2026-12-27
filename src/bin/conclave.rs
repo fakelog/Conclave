@@ -78,13 +78,6 @@ use std::{
 
 gpui_kit::actions!(conclave_nav, [OpenPalette, OpenSearch]);
 
-const SAND: u32 = 0xf3eee5;
-const INK: u32 = 0x292b28;
-const MUTED: u32 = 0x77746d;
-const LINE: u32 = 0xe0d9ce;
-const ACCENT: u32 = 0x315c51;
-const WHITE: u32 = 0xfffdf9;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
     Workspace,
@@ -7188,7 +7181,7 @@ impl View {
     }
     fn mcp_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.mcp_selected;
-        let mut panel=v_flex().size_full().p_6().gap_3().child(div().text_xl().font_weight(FontWeight::BOLD).child("MCP Workspace")).child(div().text_sm().text_color(rgb(MUTED)).child("Explicit loopback Streamable HTTP servers. Every tool invocation requires an exact one-time approval.")).child(Input::new(&self.mcp_name)).child(Input::new(&self.mcp_endpoint)).child(Button::new("mcp-add").primary().label("Add MCP server").on_click(cx.listener(|this,_,w,cx|this.mcp_add(w,cx))))
+        let mut panel=v_flex().size_full().p_6().gap_3().child(div().text_xl().font_weight(FontWeight::BOLD).child("MCP Workspace")).child(div().text_sm().text_color(cx.theme().muted_foreground).child("Explicit loopback Streamable HTTP servers. Every tool invocation requires an exact one-time approval.")).child(Input::new(&self.mcp_name)).child(Input::new(&self.mcp_endpoint)).child(Button::new("mcp-add").primary().label("Add MCP server").on_click(cx.listener(|this,_,w,cx|this.mcp_add(w,cx))))
         .child(h_flex().gap_2().children(self.data.mcp_servers.iter().map(|s|{let id=s.id;Button::new(SharedString::from(format!("mcp-{id}"))).label(s.name.clone()).when(selected==Some(id),|b|b.primary()).on_click(cx.listener(move|this,_,_,cx|{this.mcp_selected=Some(id);this.mcp_tool=None;this.mcp_preview=None;cx.notify()}))})));
         if let Some(id) = selected {
             panel = panel.child(
@@ -7220,7 +7213,7 @@ impl View {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(cx.theme().muted_foreground)
                                         .child(t.description.clone()),
                                 )
                         }))),
@@ -7245,7 +7238,7 @@ impl View {
                 panel = panel.child(
                     v_flex()
                         .border_1()
-                        .border_color(rgb(ACCENT))
+                        .border_color(cx.theme().primary)
                         .rounded_lg()
                         .p_3()
                         .gap_2()
@@ -7827,7 +7820,7 @@ impl View {
     fn slack_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut view=v_flex().p_4().gap_3().size_full().min_h_0()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Slack Socket Mode"))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicit App/Bot tokens, session only. Bound messages are saved before ACK. Incoming Slack text cannot automatically run agents."))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Explicit App/Bot tokens, session only. Bound messages are saved before ACK. Incoming Slack text cannot automatically run agents."))
             .child(Input::new(&self.slack_app)).child(Input::new(&self.slack_bot))
             .child(h_flex().gap_2().child(Button::new("slack-connect").label("Connect").disabled(self.slack_worker.is_some()).on_click(cx.listener(|this,_,w,cx|this.slack_connect(w,cx))))
                 .child(Button::new("slack-disconnect").label("Disconnect").disabled(self.slack_worker.is_none()).on_click(cx.listener(|this,_,_,cx|{if let Some(w)=&this.slack_worker{w.stop();}this.slack_online=false;this.status="Disconnect requested".into();cx.notify();}))))
@@ -8253,7 +8246,7 @@ impl View {
         let now = conclave::now_ms();
         v_flex().size_full().min_h_0().gap_3().p_4()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Prompt schedules"))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. Calendar rules: daily@09:30Z, weekdays@09:30Z (Mon–Fri), weekly@mon@09:30Z; or use an explicit IANA zone, e.g. weekdays@09:30[Europe/Berlin]. First delay is ignored. Weekdays skip weekends. Native Hermes sessions and rooms not yet supported."))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. Calendar rules: daily@09:30Z, weekdays@09:30Z (Mon–Fri), weekly@mon@09:30Z; or use an explicit IANA zone, e.g. weekdays@09:30[Europe/Berlin]. First delay is ignored. Weekdays skip weekends. Native Hermes sessions and rooms not yet supported."))
             .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|conclave::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                 let id=a.id;
                 Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);this.schedule_create_review=None;cx.notify();}))
@@ -8266,7 +8259,7 @@ impl View {
                 let s=review.candidate();
                 let route=&s.target;
                 let current=self.schedule_create_review_current(cx);
-                v.child(v_flex().id("schedule-create-review").test_support().gap_1().p_3().border_1().border_color(rgb(LINE))
+                v.child(v_flex().id("schedule-create-review").test_support().gap_1().p_3().border_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review {} → {} ({})",s.name,route.name,route.provider.label())))
                     .child(div().text_xs().child({let label=format!("Account {} • {}",route.id,s.recurrence_label());label.clone().test_text(label)}))
                     .when(route.provider==Provider::Dot,|p|p.child(div().text_xs().child(format!("Profile {} • Room {} • Workspace {}",route.remote_profile.as_deref().unwrap_or("unselected"),route.remote_room.as_deref().unwrap_or("unselected"),route.dot_account_id.as_deref().unwrap_or("default")))))
@@ -8284,7 +8277,7 @@ impl View {
             .child(div().id("schedule-list").flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2().children(self.data.schedules.iter().map(|s|{
                 let id=s.id;
                 let enabled=s.next_at_ms.is_some();
-                v_flex().gap_1().p_3().border_1().border_color(rgb(LINE))
+                v_flex().gap_1().p_3().border_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} → {}",s.name,s.target.name)))
                     .child(div().text_xs().child(format!("{} • {}",s.recurrence_label(),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
                     .when(!s.calendar_available(),|v|v.child(div().text_xs().child("Timezone database changed. Schedule cannot run or resume; create a new reviewed schedule. History retained.")))
@@ -8958,7 +8951,7 @@ impl View {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(cx.theme().muted_foreground)
                     .child("Direct chats, rooms and archived sessions • never contacts a provider"),
             )
             .child(
@@ -8989,7 +8982,7 @@ impl View {
                     .gap_2()
                     .p_3()
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(cx.theme().border)
                     .child(
                         h_flex()
                             .justify_between()
@@ -9034,7 +9027,7 @@ impl View {
                                     .gap_1()
                                     .p_3()
                                     .border_1()
-                                    .border_color(rgb(LINE))
+                                    .border_color(cx.theme().border)
                                     .child(
                                         div()
                                             .text_sm()
@@ -9099,9 +9092,10 @@ impl View {
             .h_full()
             .min_h_0()
             .flex_shrink_0()
-            .bg(rgb(if self.dark { 0x252725 } else { SAND }))
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
             .border_r_1()
-            .border_color(rgb(if self.dark { 0x3d403a } else { LINE }))
+            .border_color(cx.theme().sidebar_border)
             .items_center()
             .child(div().h(px(42.)).flex_shrink_0())
             .child(
@@ -9171,7 +9165,7 @@ impl View {
                                 .overflow_y_scroll()
                                 .pt_1()
                                 .border_t_1()
-                                .border_color(rgb(if self.dark { 0x3d403a } else { LINE }))
+                                .border_color(cx.theme().sidebar_border)
                                 .children(rooms.iter().map(|r| {
                                     let id = r.id;
                                     let avatars: Vec<_> = r
@@ -9365,8 +9359,8 @@ impl View {
         // Independent scroll regions preserve the groups directly above the footer.
         let group_height = px(28. + 54. * group_count as f32);
         v_flex().w(px(248.)).h_full().min_h_0().flex_shrink_0()
-            .bg(rgb(if self.dark{0x252725}else{SAND})).border_r_1()
-            .border_color(rgb(if self.dark{0x3d403a}else{LINE}))
+            .bg(cx.theme().sidebar).text_color(cx.theme().sidebar_foreground).border_r_1()
+            .border_color(cx.theme().sidebar_border)
             .gap_0()
             .child(h_flex().h(px(54.)).px_3().flex_shrink_0().items_center().justify_end()
                 .child(h_flex().items_center().gap_1()
@@ -9392,7 +9386,7 @@ impl View {
                     .when(self.selection==Selection::Workspace,|b|b.primary())
                     .on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Workspace,w,cx))))
                 .child(v_flex().min_h_0().flex_1()
-                    .when(direct_count==0,|s|s.child(div().text_xs().text_color(rgb(MUTED)).child("No direct chats")))
+                    .when(direct_count==0,|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No direct chats")))
                     .when(direct_count>0,|s|s.child(v_flex().id("sidebar-direct-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
                         .when(!pinned.is_empty(),|list|list.child(v_flex().id("sidebar-pinned-grid").test_support().gap_1().pb_2()
                             .children(pinned.chunks(columns).map(|row|{
@@ -9417,7 +9411,7 @@ impl View {
                             let last=self.data.messages(id).last();
                             let stamp=last.map(|m|short_time(m.created_at_ms)).unwrap_or_default();
                             let secondary=last.map(|m|preview(&m.text)).filter(|s|!s.is_empty()).unwrap_or_else(||"No local messages".into());
-                            let muted=if selected{0xe0d9ce}else{MUTED};
+                            let muted=if selected{cx.theme().button_primary_foreground}else{cx.theme().muted_foreground};
                             Button::new(SharedString::from(format!("account-{id}"))).ghost().w_full().min_w_0().h(px(54.)).px_2().rounded(px(11.))
                                 .accessibility_label(a.name.clone()).accessibility_id(format!("conclave.sidebar.account.{id}"))
                                 .aria_selected(selected).tooltip(a.name.clone())
@@ -9427,14 +9421,14 @@ impl View {
                                     .child(v_flex().flex_1().min_w_0().gap_0()
                                         .child(h_flex().items_center().min_w_0().gap_1()
                                             .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(a.name))
-                                            .when(!stamp.is_empty(),|row|row.child(div().flex_shrink_0().text_xs().text_color(rgb(muted)).child(stamp))))
-                                        .child(div().text_xs().text_color(rgb(muted)).truncate().child(secondary))))
+                                            .when(!stamp.is_empty(),|row|row.child(div().flex_shrink_0().text_xs().text_color(muted).child(stamp))))
+                                        .child(div().text_xs().text_color(muted).truncate().child(secondary))))
                                 .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Account(id),w,cx)))
                         })).test_support())))
                 .child(v_flex().gap_0().min_h_0().flex_shrink_0()
                     .when(group_count>0,|s|s.h(group_height).max_h(relative(0.4)))
-                    .child(h_flex().h(px(28.)).px_2().border_t_1().border_color(rgb(if self.dark{0x3d403a}else{LINE})).flex_shrink_0().items_center().justify_between()
-                        .child(div().text_xs().text_color(rgb(MUTED)).font_weight(FontWeight::MEDIUM).child("Group chats"))
+                    .child(h_flex().h(px(28.)).px_2().border_t_1().border_color(cx.theme().sidebar_border).flex_shrink_0().items_center().justify_between()
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).font_weight(FontWeight::MEDIUM).child("Group chats"))
                         .child(Button::new("new-room").ghost().small().icon(IconName::Plus)
                             .accessibility_label("New group").accessibility_id("conclave.sidebar.new-group").tooltip("New group")
                             .on_click(cx.listener(|this,_,w,cx|{
@@ -9444,12 +9438,12 @@ impl View {
                                 this.close_add_dialog(w,cx);
                                 this.stop_dot_watch();this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
                             }))))
-                    .when(group_count==0,|s|s.child(div().text_xs().text_color(rgb(MUTED)).child("No group chats")))
+                    .when(group_count==0,|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No group chats")))
                     .when(group_count>0,|s|s.child(v_flex().id("sidebar-group-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
                         .children(rooms.into_iter().map(|r|{
                             let id=r.id;
                             let selected=self.selection==Selection::Room(id);
-                            let muted=if selected{0xe0d9ce}else{MUTED};
+                            let muted=if selected{cx.theme().button_primary_foreground}else{cx.theme().muted_foreground};
                             let last=r.messages.last();
                             let stamp=last.map(|m|short_time(m.created_at_ms)).unwrap_or_default();
                             let secondary=last.map(|m|preview(&m.text)).filter(|s|!s.is_empty()).unwrap_or_else(||format!("{} member{}",r.members.len(),if r.members.len()==1{""}else{"s"}));
@@ -9468,11 +9462,11 @@ impl View {
                                     .child(v_flex().flex_1().min_w_0().gap_0()
                                         .child(h_flex().items_center().min_w_0().gap_1()
                                             .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(r.name))
-                                            .when(!stamp.is_empty(),|row|row.child(div().flex_shrink_0().text_xs().text_color(rgb(muted)).child(stamp))))
-                                        .child(div().text_xs().text_color(rgb(muted)).truncate().child(secondary))))
+                                            .when(!stamp.is_empty(),|row|row.child(div().flex_shrink_0().text_xs().text_color(muted).child(stamp))))
+                                        .child(div().text_xs().text_color(muted).truncate().child(secondary))))
                                 .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Room(id),w,cx)))
                         })).test_support()))))
-            .child(v_flex().flex_shrink_0().gap_1().px_2().py_2().border_t_1().border_color(rgb(if self.dark{0x3d403a}else{LINE}))
+            .child(v_flex().flex_shrink_0().gap_1().px_2().py_2().border_t_1().border_color(cx.theme().sidebar_border)
                 .when(self.advanced_navigation,|footer|footer
                     .child(h_flex().gap_1()
                         .child(Button::new("local-search").small().flex_1().min_w_0().label("Search transcripts")
@@ -9844,13 +9838,13 @@ impl View {
         v_flex().gap_2()
             .when(!active,|panel|panel.child(h_flex().justify_end().child(Button::new("artifact-final-export").small().label("Export this final (.md)")
                 .on_click(cx.listener(move|this,_,w,cx|this.begin_artifact_final_export(key.clone(),w,cx))))))
-            .when(active,|panel|panel.child(v_flex().id("artifact-final-export-review").test_support().gap_2().p_2().border_1().border_color(rgb(LINE)).rounded_md()
+            .when(active,|panel|panel.child(v_flex().id("artifact-final-export-review").test_support().gap_2().p_2().border_1().border_color(cx.theme().border).rounded_md()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Export only this group final"))
-                .child(div().text_xs().text_color(rgb(MUTED)).child("New local absolute .md path. No adjacent messages, private retained history, attachment content, or remote share."))
+                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("New local absolute .md path. No adjacent messages, private retained history, attachment content, or remote share."))
                 .child(div().id("artifact-final-export-path").test_support().child(Input::new(&self.artifact_final_path)))
                 .when_some(self.artifact_final_review.as_ref(),|panel,review|{
                     let summary=review.summary();
-                    panel.child(v_flex().gap_1().text_xs().text_color(rgb(MUTED))
+                    panel.child(v_flex().gap_1().text_xs().text_color(cx.theme().muted_foreground)
                         .child(format!("Group {} · Message {} · {} bytes",summary.group,summary.message,summary.bytes))
                         .child(format!("Group scope SHA-256: {}",summary.group_scope_sha256))
                         .child(format!("Message SHA-256: {}",summary.message_sha256))
@@ -9885,8 +9879,8 @@ impl View {
         let mut panel=v_flex().id("workspace-artifact-gallery").test_support().size_full().min_h_0().min_w_0().p_4().gap_3()
             .child(h_flex().items_center().gap_2()
                 .child(div().flex_1().min_w_0().text_xl().font_weight(FontWeight::BOLD).child("Artifacts"))
-                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{} of {} recent{}",rows.len(),results.items.len(),if results.partial{" · bounded/partial"}else{""}))))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Local visible bot messages only; reports/code are textual classifications, attachments are recorded metadata. No external content retrieval."));
+                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} of {} recent{}",rows.len(),results.items.len(),if results.partial{" · bounded/partial"}else{""}))))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Local visible bot messages only; reports/code are textual classifications, attachments are recorded metadata. No external content retrieval."));
         if let Some(key) = self.artifact_open.as_ref() {
             let key = key.clone();
             let message = gallery::resolve(&self.data, &key);
@@ -9946,15 +9940,15 @@ impl View {
                     })),
             );
         panel.child(v_flex().id("artifact-results").test_support().flex_1().min_h_0().overflow_y_scroll().gap_2()
-            .when(rows.is_empty(),|list|list.child(div().id("artifact-empty").test_support().text_sm().text_color(rgb(MUTED)).child(if results.items.is_empty(){"No artifacts yet"}else{"No matching artifacts"})))
+            .when(rows.is_empty(),|list|list.child(div().id("artifact-empty").test_support().text_sm().text_color(cx.theme().muted_foreground).child(if results.items.is_empty(){"No artifacts yet"}else{"No matching artifacts"})))
             .children(rows.into_iter().map(|row|{
                 let key=row.key.clone();
                 let button_id=SharedString::from(format!("artifact-source-{:?}-{}-{:?}",key.source,key.message,key.kind));
-                v_flex().gap_1().p_2().border_1().border_color(rgb(LINE)).rounded_md()
+                v_flex().gap_1().p_2().border_1().border_color(cx.theme().border).rounded_md()
                     .child(h_flex().items_center().gap_2()
                         .child(v_flex().flex_1().min_w_0()
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(row.title.clone()))
-                            .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(format!("{} · {} · {}",row.key.kind.label(),row.source_name,row.author))))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(format!("{} · {} · {}",row.key.kind.label(),row.source_name,row.author))))
                         .child(Button::new(button_id).small().label("Read exact source")
                             .on_click(cx.listener(move|this,_,_,cx|{
                                 if !this.artifact_route_ok()||!this.workspace_artifacts||gallery::resolve(&this.data,&key).is_none(){
@@ -10038,7 +10032,7 @@ impl View {
                 .gap_1()
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(cx.theme().border)
                 .child(
                     h_flex()
                         .gap_2()
@@ -10055,10 +10049,15 @@ impl View {
                                         .child(name),
                                 )
                                 .when(attention > 0, |p| {
-                                    p.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                        "{attention} review record{}",
-                                        if attention == 1 { "" } else { "s" }
-                                    )))
+                                    p.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{attention} review record{}",
+                                                if attention == 1 { "" } else { "s" }
+                                            )),
+                                    )
                                 }),
                         )
                         .when_some(selection, |row, selection| {
@@ -10110,15 +10109,20 @@ impl View {
                     )))
                 })
                 .when(!details.is_empty(), |row| {
-                    row.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "{}{}",
-                        if attention > 0 {
-                            "Also locally active: "
-                        } else {
-                            ""
-                        },
-                        details
-                    )))
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "{}{}",
+                                if attention > 0 {
+                                    "Also locally active: "
+                                } else {
+                                    ""
+                                },
+                                details
+                            )),
+                    )
                 });
             if attention > 0 {
                 attention_rows.push(row);
@@ -10154,7 +10158,7 @@ impl View {
                                     .font_weight(FontWeight::BOLD)
                                     .child("Workspace"),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
                                 "{} account{} · {} group{}",
                                 self.data.accounts.len(),
                                 if self.data.accounts.len() == 1 {
@@ -10189,8 +10193,8 @@ impl View {
                             .p_2()
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(LINE))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                            .border_color(cx.theme().border)
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(label))
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -10201,13 +10205,13 @@ impl View {
                                             .font_weight(FontWeight::BOLD)
                                             .child(n.to_string()),
                                     )
-                                    .child(div().text_xs().text_color(rgb(MUTED)).child(scope)),
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(scope)),
                             )
                     }),
                 ),
             )
             .child(
-                div().text_xs().text_color(rgb(MUTED)).child(
+                div().text_xs().text_color(cx.theme().muted_foreground).child(
                     "Local workers, queues and delivery records only — not remote bot status.",
                 ),
             )
@@ -10234,7 +10238,7 @@ impl View {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child("Needs review"),
                                             )
-                                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
                                                 format!(
                                                     "{attention_count} route{}",
                                                     if attention_count == 1 { "" } else { "s" }
@@ -10245,7 +10249,7 @@ impl View {
                                         p.child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(MUTED))
+                                                .text_color(cx.theme().muted_foreground)
                                                 .child("No unresolved local records."),
                                         )
                                     })
@@ -10269,7 +10273,7 @@ impl View {
                                                         "Local activity"
                                                     }),
                                             )
-                                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
                                                 format!(
                                                     "{activity_count} route{}",
                                                     if activity_count == 1 { "" } else { "s" }
@@ -10277,12 +10281,12 @@ impl View {
                                             )),
                                     )
                                     .when(has_overlap, |p| {
-                                        p.child(div().text_xs().text_color(rgb(MUTED)).child(
+                                        p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(
                                             "Active routes needing review are listed above.",
                                         ))
                                     })
                                     .when(activity_count == 0 && !has_overlap, |p| {
-                                        p.child(div().text_xs().text_color(rgb(MUTED)).child(
+                                        p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(
                                             "No local workers, queued turns or Native claims.",
                                         ))
                                     })
@@ -10304,7 +10308,7 @@ impl View {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(rgb(MUTED))
+                                                    .text_color(cx.theme().muted_foreground)
                                                     .child(format!("{finals_count} recent")),
                                             ),
                                     )
@@ -10312,7 +10316,7 @@ impl View {
                                         p.child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(MUTED))
+                                                .text_color(cx.theme().muted_foreground)
                                                 .child("No group final deliverables yet."),
                                         )
                                     })
@@ -10325,7 +10329,7 @@ impl View {
                                                 .p_2()
                                                 .border_1()
                                                 .rounded_md()
-                                                .border_color(rgb(LINE))
+                                                .border_color(cx.theme().border)
                                                 .child(
                                                     h_flex()
                                                         .gap_2()
@@ -10335,7 +10339,7 @@ impl View {
                                                                 .flex_1()
                                                                 .min_w_0()
                                                                 .text_xs()
-                                                                .text_color(rgb(MUTED))
+                                                                .text_color(cx.theme().muted_foreground)
                                                                 .child(name.to_string()),
                                                         )
                                                         .child(
@@ -10715,6 +10719,7 @@ impl View {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         use gpui_kit::{assets::IconName, component::ActiveTheme as _};
+        let colors = cx.theme().color_tokens();
         let target = if room {
             conclave::export_html::TranscriptTarget::Group(id)
         } else {
@@ -10872,16 +10877,16 @@ impl View {
             )
             .when_some(self.data.rooms.iter().find(|r|room&&r.id==id),|panel,r|panel.child(
                 h_flex().id("group-member-summary").flex_shrink_0().gap(px(8.)).px(px(32.)).h(px(24.)).items_center()
-                    .child(div().flex_shrink_0().text_size(px(11.)).text_color(rgb(MUTED)).child(format!("{} members · {} queued{}",r.members.len(),r.queue.len(),if r.paused.is_some(){" · paused"}else{""})))
+                    .child(div().flex_shrink_0().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(format!("{} members · {} queued{}",r.members.len(),r.queue.len(),if r.paused.is_some(){" · paused"}else{""})))
                     .child(div().id("group-member-summary-list").flex_1().min_w_0().overflow_x_scroll()
                         .child(h_flex().gap(px(10.)).children(r.members.iter().filter_map(|member|self.data.account(*member).ok().map(|a|(member,a))).map(|(member,a)|
-                            div().id(SharedString::from(format!("group-member-status-{member}"))).flex_shrink_0().text_size(px(11.)).text_color(rgb(MUTED))
+                            div().id(SharedString::from(format!("group-member-status-{member}"))).flex_shrink_0().text_size(px(11.)).text_color(cx.theme().muted_foreground)
                                 .child(format!("{} · {}",a.name,self.group_member_status(r,*member))).test_support()
                         ))))
                     .test_support()
             ))
             .when_some(search,|panel,pin|panel.child(
-                h_flex().id("direct-transcript-search").flex_shrink_0().gap_1().px_4().py_2().border_b_1().border_color(rgb(LINE))
+                h_flex().id("direct-transcript-search").flex_shrink_0().gap_1().px_4().py_2().border_b_1().border_color(cx.theme().border)
                     .child(div().flex_1().min_w_0().child(Input::new(&self.direct_search_query)))
                     .child(div().id("direct-search-count").text_xs().child(format!("{} / {}",current_index.map_or(0,|i|i+1),hits.len())).test_support())
                     .child(Button::new("direct-search-prev").small().label("Previous").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(-1,w,cx))))
@@ -10890,7 +10895,7 @@ impl View {
                     .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
                     .test_support()
             ))
-            .child(if let Some(timeline)=virtual_timeline {timeline.render(self.dark,reply_action.clone()).into_any_element()}else{
+            .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone()).into_any_element()}else{
                 v_flex()
                     .id("messages")
                     .gap(px(0.))
@@ -10911,11 +10916,11 @@ impl View {
                                 Some(v_flex().w_full().max_w(px(if room {780.} else {796.})).gap_1().py_1().px_2().rounded_md().mb_2()
                                     .child(h_flex().gap_2().items_center()
                                         .child(v_flex().flex_1().min_w_0().gap_1()
-                                            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).truncate().child(if limit==0{format!("{} · {total} retained messages · local only",account.name)}else{format!("{} · {shown} of {total} retained · local only",account.name)})))
+                                            .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).truncate().child(if limit==0{format!("{} · {total} retained messages · local only",account.name)}else{format!("{} · {shown} of {total} retained · local only",account.name)})))
                                         .when(total>shown && limit<200,|bar|bar.child(Button::new(SharedString::from(format!("expand-group-history-{member}"))).small().label(if limit==0{"Show history"}else{"Show 20 older"}).on_click(cx.listener(move|this,_,_,cx|this.expand_group_history(id,member,true,cx)))))
                                         .when(limit>0,|bar|bar.child(Button::new(SharedString::from(format!("collapse-group-history-{member}"))).small().label("Hide history").on_click(cx.listener(move|this,_,_,cx|this.expand_group_history(id,member,false,cx))))))
-                                    .when(limit>0,|p|p.child(div().text_xs().text_color(rgb(MUTED)).child("Never sent to other bots or used as group context.")))
-                                    .when(total>200&&limit==200,|p|p.child(div().text_xs().text_color(rgb(MUTED)).child("200-message display bound; full history is preserved locally.")))
+                                    .when(limit>0,|p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Never sent to other bots or used as group context.")))
+                                    .when(total>200&&limit==200,|p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("200-message display bound; full history is preserved locally.")))
                                     .children(rows.into_iter().map(|m|{
                                         v_flex().id(SharedString::from(format!("group-retained-row-{}",m.id))).gap_1()
                                             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{:?} · {:?}",m.role,m.delivery)))
@@ -10929,7 +10934,7 @@ impl View {
                             if !room {
                                 let author=m.member.and_then(|member|self.data.account(member).ok()).or_else(||self.data.account(id).ok()).map_or("Agent",|a|a.name.as_str());
                                 let first_in_run=index==0||filtering||messages.get(index.saturating_sub(1)).is_none_or(|prev|prev.role!=m.role||prev.member!=m.member);
-                                return virtual_direct::render_row(m,index,first_in_run,current,rich_start,author,self.dark,direct_replies.get(&m.id),reply_action.as_ref()).into_any_element();
+                                return virtual_direct::render_row(m,index,first_in_run,current,rich_start,author,colors,direct_replies.get(&m.id),reply_action.as_ref()).into_any_element();
                             }
                             let author = match m.role {
                                 Role::User => "You".into(),
@@ -10963,29 +10968,24 @@ impl View {
                                 .when(m.final_deliverable,|bubble|bubble.w_full())
                                 .px(px(if room {16.} else {14.})).py(px(if room && assistant {12.} else {8.}))
                                 .rounded(px(if room && user {20.} else {18.}))
-                                .border_1().border_color(rgb(LINE))
-                                .when(m.final_deliverable,|bubble|bubble.border_1().border_color(rgb(ACCENT)))
-                                .when(current==Some(m.id),|bubble|bubble.border_2().border_color(rgb(0xb27b14)).child(div().id("direct-search-current").text_xs().child("Current search match").test_support()))
-                                .bg(rgb(if self.dark {
-                                    0x30332e
-                                } else if user {
-                                    0xece7dd
-                                } else {
-                                    WHITE
-                                }))
+                                .border_1().border_color(cx.theme().border)
+                                .when(m.final_deliverable,|bubble|bubble.border_1().border_color(cx.theme().primary))
+                                .when(current==Some(m.id),|bubble|bubble.border_2().border_color(colors.ring).child(div().id("direct-search-current").text_xs().child("Current search match").test_support()))
+                                .bg(if user {colors.secondary}else{colors.surface})
+                                .text_color(if user {colors.secondary_foreground}else{colors.surface_foreground})
                                 .gap_1()
                                 .child(
                                     if !room && m.role == Role::Assistant && index >= rich_start {
-                                        conclave_markdown::render(&m.text, self.dark)
+                                        conclave_markdown::render(&m.text, colors, colors.surface_foreground)
                                     } else {
                                         {let body=conclave::artifact_gallery::group_reply_text(m).to_owned();div().text_size(px(14.)).line_height(px(if room {22.} else {24.})).child(body.clone().test_text(body))}
                                     },
                                 )
                                 .when_some(m.dot_observation.as_ref().filter(|_|!room),|p,metadata|
-                                    p.children(metadata.display_lines().into_iter().enumerate().map(|(line_id,line)|div().id(SharedString::from(format!("dot-observation-label-{}-{line_id}",m.id))).text_xs().text_color(rgb(MUTED)).child(line.clone().test_text(line)).test_support())))
-                                .when_some(m.dot_observation.as_ref().filter(|_|!room).and_then(|o|o.elicitation.as_ref()).filter(|e|!matches!(e,conclave::dot_elicitation::PassiveElicitation::Cleared)),|p,card|p.child(virtual_direct::render_elicitation(m.id,card)))
+                                    p.children(metadata.display_lines().into_iter().enumerate().map(|(line_id,line)|div().id(SharedString::from(format!("dot-observation-label-{}-{line_id}",m.id))).text_xs().text_color(cx.theme().muted_foreground).child(line.clone().test_text(line)).test_support())))
+                                .when_some(m.dot_observation.as_ref().filter(|_|!room).and_then(|o|o.elicitation.as_ref()).filter(|e|!matches!(e,conclave::dot_elicitation::PassiveElicitation::Cleared)),|p,card|p.child(virtual_direct::render_elicitation(m.id,card,colors)))
                                 .children(m.dot_attachments.iter().map(|att| {
-                                    div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                    div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
                                         "Remote attachment: {} • {} • {}",
                                         att.name.as_deref().unwrap_or("unnamed"),
                                         att.mime_type.as_deref().unwrap_or("unknown type"),
@@ -10996,10 +10996,10 @@ impl View {
                                     ))
                                 }))
                                 .when_some(m.dot_file_upload.as_ref(), |element, journal| {
-                                    element.when(m.text.is_empty(), |p|p.child(div().text_xs().text_color(rgb(MUTED)).child("Files only (no caption)"))).children(journal.files.iter().map(|file| div().text_xs().text_color(rgb(MUTED)).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))
+                                    element.when(m.text.is_empty(), |p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Files only (no caption)"))).children(journal.files.iter().map(|file| div().text_xs().text_color(cx.theme().muted_foreground).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))
                                 })
                                 .when_some(m.image.as_ref(), |element, image| {
-                                    element.when(m.text.is_empty(),|p|p.child(div().text_xs().text_color(rgb(MUTED)).child("Image only (no caption)"))).child(div().text_xs().text_color(rgb(MUTED)).child(
+                                    element.when(m.text.is_empty(),|p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Image only (no caption)"))).child(div().text_xs().text_color(cx.theme().muted_foreground).child(
                                         format!(
                                             "Image: {}×{} • {} bytes • stored only as metadata",
                                             image.width, image.height, image.bytes
@@ -11018,14 +11018,14 @@ impl View {
                                         Some(Button::new(SharedString::from(format!("forward-{source}-{target}"))).small().ghost().label(format!("Forward to {}",account.name)).disabled(busy||self.data.require_group_owner(id,target).is_err()).on_click(cx.listener(move|this,_,_,cx|this.prepare_group_forward(id,source,target,cx))))
                                     })))
                                 })
-                                .child(div().px(px(6.)).mt_1().min_h(px(20.)).text_size(px(11.)).line_height(px(16.)).text_color(rgb(MUTED)).child(format!("{:?}",m.delivery)))).into_any_element()
+                                .child(div().px(px(6.)).mt_1().min_h(px(20.)).text_size(px(11.)).line_height(px(16.)).text_color(cx.theme().muted_foreground).child(format!("{:?}",m.delivery)))).into_any_element()
                         },
                     )).into_any_element()})
             .when_some(self.group_forward.as_ref().filter(|d|room&&d.room()==id),|p,draft|{
-                p.child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(rgb(LINE))
+                p.child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review forwarding {} → {}",draft.author().name,draft.target().name)))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Text only. No private history, attachments or local identifiers sent."))
-                    .when_some(draft.target().remote_room.clone(),|p,remote_room|p.child(div().text_xs().text_color(rgb(MUTED)).child(format!("Pinned target room: {remote_room}"))))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Text only. No private history, attachments or local identifiers sent."))
+                    .when_some(draft.target().remote_room.clone(),|p,remote_room|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Pinned target room: {remote_room}"))))
                     .child(div().id("group-forward-review").max_h(px(96.)).overflow_y_scroll().child(div().text_sm().child(draft.prompt().to_string())).test_support())
                     .child(h_flex().gap_2()
                         .child(Button::new("group-forward-confirm").primary().label("Confirm exact forward").disabled(busy).on_click(cx.listener(move|this,_,_,cx|this.confirm_group_forward(id,cx))))
@@ -11043,7 +11043,7 @@ impl View {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(ACCENT))
+                                .text_color(cx.theme().muted_foreground)
                                 .child("STREAMING • not yet committed"),
                         )
                         .child(div().text_sm().child(text)),
@@ -11074,7 +11074,7 @@ impl View {
                         let explicit=group_text_has_explicit_recipient(&self.composer.read(cx).value());
                         let count=chosen.map_or(0,|selection|selection.selected.len());
                         let effective=composer_group_targets(&self.data,id,&self.composer.read(cx).value(),chosen);
-                        panel.child(v_flex().gap_1().child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(if explicit{
+                        panel.child(v_flex().gap_1().child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(if explicit{
                             match effective {Ok(ids)=>format!("Explicit @aliases address {} recipient(s); chips ignored",ids.len()),Err(_)=>"Invalid or ambiguous @recipient; send blocked".into()}
                         }else{format!("Recipients: {count} selected • @aliases override chips")}))
                         .child(h_flex().min_w_0().gap_1().child(div().id("group-recipient-chips").flex_1().min_w_0().max_h(px(32.)).overflow_x_scroll().child(h_flex().gap_1()
@@ -11096,8 +11096,8 @@ impl View {
                     .when_some(self.composer_slash_panel(cx), |panel,suggestions|panel.child(suggestions))
                     .child(
                         h_flex().id("conversation-composer-frame")
-                            .gap(px(4.)).p(px(7.)).rounded(px(22.)).border_1().border_color(rgb(LINE)).shadow_sm()
-                            .bg(rgb(if self.dark {0x30332e} else {WHITE})).items_end()
+                            .gap(px(4.)).p(px(7.)).rounded(px(22.)).border_1().border_color(cx.theme().border).shadow_sm()
+                            .bg(colors.surface).text_color(colors.surface_foreground).items_end()
                             .when_some(self.composer_drop_pin(id,cx), |frame,pin| {
                                 frame
                                     .drag_over::<ExternalPaths>(|style,_,_,cx|style.bg(cx.theme().tokens.drop_target))
@@ -11237,7 +11237,7 @@ impl View {
             let unknown=row.state==conclave::dot_outbox::OutboxState::Unknown;
             let reviewed=self.dot_outbox_review.as_ref().is_some_and(|(a,mid)|*mid==message&&self.data.account(id).ok()==Some(a));
             let snippet:String=if row.text.is_empty()&&row.image.is_some() {"Image only (no caption)".into()} else {row.text.chars().take(180).collect()};
-            v_flex().gap_1().border_1().border_color(rgb(LINE)).rounded_md().p_2()
+            v_flex().gap_1().border_1().border_color(cx.theme().border).rounded_md().p_2()
                 .child(div().id(SharedString::from(format!("outbox-state-{message}-{:?}",row.state))).text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{:?}",row.state)).test_support())
                 .child(div().text_xs().child(snippet))
                 .when_some(row.existing_reply_history,|p,observed|p.child(div().id(SharedString::from(format!("outbox-reply-history-{message}"))).text_xs().child(observed.label()).test_support()))
@@ -11974,9 +11974,9 @@ impl View {
                 self.prompt_fill_expanded(fill, cx)
                     .is_ok_and(|expanded| expanded == *reviewed)
             });
-            return v_flex().id("prompt-variable-form").track_focus(&fill.focus).gap_1().p_2().border_1().border_color(rgb(LINE))
+            return v_flex().id("prompt-variable-form").track_focus(&fill.focus).gap_1().p_2().border_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Fill template: {}",fill.template.draft.title)))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("All values are manually typed. date, bot and clipboard are plain explicit fields; no implicit context access."))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("All values are manually typed. date, bot and clipboard are plain explicit fields; no implicit context access."))
                     .child(div().id("prompt-variable-inputs").max_h(px(240.)).overflow_y_scroll().child(v_flex().gap_1().children(fill.fields.iter().enumerate().map(|(index,(name,field))|v_flex().gap_1()
                         .child(div().text_xs().child(name.clone())).child(div().id(SharedString::from(format!("prompt-variable-{index}"))).child(Input::new(field)).test_support())))))
                     .when_some(match &fill.target {PromptFillTarget::Slash(pin)=>Some(pin.target_label()),_=>None},|p,label|p
@@ -12016,7 +12016,7 @@ impl View {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(cx.theme().muted_foreground)
                                 .child("Template title"),
                         )
                         .child(
@@ -12032,7 +12032,7 @@ impl View {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(cx.theme().muted_foreground)
                                 .child("Description (optional)"),
                         )
                         .child(
@@ -12053,7 +12053,7 @@ impl View {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(cx.theme().muted_foreground)
                                         .child("Slash trigger (optional)"),
                                 )
                                 .child(
@@ -12068,7 +12068,12 @@ impl View {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1()
-                                .child(div().text_xs().text_color(rgb(MUTED)).child("Category"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Category"),
+                                )
                                 .child(
                                     div()
                                         .id("prompt-editor-category")
@@ -12080,7 +12085,12 @@ impl View {
                 .child(
                     v_flex()
                         .gap_1()
-                        .child(div().text_xs().text_color(rgb(MUTED)).child("Prompt text"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Prompt text"),
+                        )
                         .child(
                             div()
                                 .id("prompt-editor-body")
@@ -12108,12 +12118,17 @@ impl View {
                             }),
                     ),
                 )
-                .child(div().text_xs().text_color(rgb(MUTED)).child(variables))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(variables),
+                )
                 .child(
                     v_flex()
                         .gap_1()
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(cx.theme().border)
                         .rounded_lg()
                         .p_2()
                         .child(
@@ -12216,18 +12231,18 @@ impl View {
                 menu
             });
         v_flex().id("prompt-library-list").gap_2()
-            .child(div().text_xs().text_color(rgb(MUTED)).child(if self.app_settings_open {"Manage local templates. Return to a chat to insert into a draft. No provider connection is made."} else {"Local plain text. Direct chats can fill explicit {{name}} values; groups retain literal templates. No automatic clipboard or context access. Insert only into an empty draft."}))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(if self.app_settings_open {"Manage local templates. Return to a chat to insert into a draft. No provider connection is made."} else {"Local plain text. Direct chats can fill explicit {{name}} values; groups retain literal templates. No automatic clipboard or context access. Insert only into an empty draft."}))
             .child(h_flex().gap_2().items_center()
                 .child(div().flex_1().min_w_0().id("prompt-library-search").child(Input::new(&self.prompt_query)).test_support())
                 .child(category_button)
                 .child(Button::new("prompt-new-local").primary().small().label("New template").on_click(cx.listener(|this,_,w,cx|this.prompt_begin_new(w,cx)))))
-            .child(div().id("prompt-library-results").rounded_lg().border_1().border_color(rgb(LINE)).max_h(px(320.)).overflow_y_scroll().test_support().child(v_flex().when(rows.is_empty(),|p|p.child(div().p_3().text_sm().text_color(rgb(MUTED)).child("No matching templates"))).children(rows.into_iter().map(|t|{
+            .child(div().id("prompt-library-results").rounded_lg().border_1().border_color(cx.theme().border).max_h(px(320.)).overflow_y_scroll().test_support().child(v_flex().when(rows.is_empty(),|p|p.child(div().p_3().text_sm().text_color(cx.theme().muted_foreground).child("No matching templates"))).children(rows.into_iter().map(|t|{
                 let id=t.id;let pin=t.pinned;
                 let detail=[t.draft.trigger.as_ref().map(|s|format!("/{s}")),t.draft.category.clone(),t.draft.description.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                h_flex().id(SharedString::from(format!("prompt-row-{id}"))).items_center().gap_1().p_2().border_b_1().border_color(rgb(LINE)).flex_wrap()
+                h_flex().id(SharedString::from(format!("prompt-row-{id}"))).items_center().gap_1().p_2().border_b_1().border_color(cx.theme().border).flex_wrap()
                     .child(v_flex().flex_1().min_w(px(112.)).gap_1()
                         .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(t.draft.title.clone()))
-                        .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(if detail.is_empty(){t.draft.body.chars().take(120).collect::<String>()}else{detail})))
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(if detail.is_empty(){t.draft.body.chars().take(120).collect::<String>()}else{detail})))
                     .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).small().label(if matches!(self.selection,Selection::Account(_)) && prompt_variables::Template::parse(&t.draft.body).is_ok_and(|p|p.needs_review) {"Fill / review"}else{"Copy into draft"}).tooltip("Insert only into empty local draft; never send").disabled(self.app_settings_open || self.adding || self.room_creating || !matches!(self.selection,Selection::Account(_) | Selection::Room(_)) || self.group_management || self.dot_image.is_some() || self.generic_files_pending(cx) || self.native.has_draft(cx) || !self.composer.read(cx).value().is_empty() || self.prompt_fill.is_some()).on_click(cx.listener(move |this,_,w,cx|this.prompt_insert(id,w,cx))))
                     .child(Button::new(SharedString::from(format!("prompt-edit-{id}"))).small().label("Edit").on_click(cx.listener(move |this,_,w,cx|this.prompt_begin_edit(id,w,cx))))
                     .child(Button::new(SharedString::from(format!("prompt-pin-{id}"))).small().label(if pin{"Unpin"}else{"Pin"}).on_click(cx.listener(move |this,_,_,cx|this.prompt_pin_delete(id,Some(!pin),cx))))
@@ -12293,7 +12308,7 @@ impl View {
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {} messages · {} bytes",review.summary().title,review.summary().message_count,review.summary().bytes)))
                         .child(div().text_xs().child(format!("Path: {}", review.summary().destination.display())))
                         .child(div().text_xs().child(format!("Review SHA-256: {}",review.summary().approval_sha256)))
-                        .child(div().text_xs().text_color(rgb(MUTED)).child("JSON preview (first 4096 characters; full content includes all selected messages)"))
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child("JSON preview (first 4096 characters; full content includes all selected messages)"))
                         .child(div().id("transcript-json-preview").max_h(px(180.)).overflow_y_scroll().text_xs().child(review.json().chars().take(4096).collect::<String>()).test_support())
                         .child(Button::new("confirm-transcript-json").primary().label("Save reviewed JSON once").on_click(cx.listener(|this,_,_,cx|this.confirm_json_export(cx))))
                         .child(Button::new("discard-transcript-json").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.json_export_review=None;cx.notify();}))));
@@ -12625,14 +12640,14 @@ impl View {
             DotPane::Native => "Native App-Server",
         }
     }
-    fn inspector_card(&self, key: &'static str) -> Stateful<Div> {
+    fn inspector_card(&self, key: &'static str, cx: &App) -> Stateful<Div> {
         v_flex()
             .id(key)
             .gap_2()
             .p_2()
             .rounded_lg()
             .border_1()
-            .border_color(rgb(if self.dark { 0x3d403a } else { LINE }))
+            .border_color(cx.theme().border)
     }
     /// Quiet semantic trigger for the kit's controlled Collapsible. A pane
     /// retains one accessible button and one focus stop; the historical
@@ -12695,8 +12710,9 @@ impl View {
             .p_3()
             .gap_2()
             .border_l_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(if self.dark { 0x252725 } else { 0xf7f3eb }))
+            .border_color(cx.theme().sidebar_border)
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
             .child(
                 h_flex().justify_end().child(
                     Button::new("close-workbench")
@@ -12739,17 +12755,21 @@ impl View {
                                         .truncate()
                                         .child(a.name.clone()),
                                 )
-                                .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(
-                                    format!(
-                                        "{} · {}",
-                                        if self.credentials.contains(a.id) {
-                                            "Credential present"
-                                        } else {
-                                            "Not connected"
-                                        },
-                                        a.provider.label()
-                                    ),
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · {}",
+                                            if self.credentials.contains(a.id) {
+                                                "Credential present"
+                                            } else {
+                                                "Not connected"
+                                            },
+                                            a.provider.label()
+                                        )),
+                                ),
                         ),
                 )
             })
@@ -12788,7 +12808,7 @@ impl View {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(cx.theme().muted_foreground)
                                         .truncate()
                                         .child(format!("Group chat · {} members", r.members.len())),
                                 ),
@@ -12965,7 +12985,7 @@ impl View {
                     .child(trigger)
                     .content(self.workbench_aux_panel(
                         WorkbenchPage::Context,
-                        self.inspector_card("workbench-section"),
+                        self.inspector_card("workbench-section", cx),
                         cx,
                     )),
             );
@@ -13023,15 +13043,14 @@ impl View {
                 // Inactive panes do not even construct a protocol body.
                 // The selected body is pure presentation and Collapsible
                 // does not mount it when closed.
-                let section =
-                    if selected {
-                        section.content(self.inspector_contextual_panel(
-                            self.inspector_card("workbench-section"),
-                            cx,
-                        ))
-                    } else {
-                        section
-                    };
+                let section = if selected {
+                    section.content(self.inspector_contextual_panel(
+                        self.inspector_card("workbench-section", cx),
+                        cx,
+                    ))
+                } else {
+                    section
+                };
                 scroll = scroll.child(section);
             }
         } else if let Some(room) = room {
@@ -13069,7 +13088,7 @@ impl View {
                         )
                         .content(self.room_dispatch_panel(
                             room,
-                            self.inspector_card("room-dispatch-card"),
+                            self.inspector_card("room-dispatch-card", cx),
                             cx,
                         )),
                 )
@@ -13103,13 +13122,13 @@ impl View {
                         )
                         .content(self.room_members_panel(
                             room,
-                            self.inspector_card("room-members-card"),
+                            self.inspector_card("room-members-card", cx),
                             cx,
                         )),
                 );
         } else {
             scroll = scroll.child(
-                self.inspector_contextual_panel(self.inspector_card("workbench-section"), cx),
+                self.inspector_contextual_panel(self.inspector_card("workbench-section", cx), cx),
             );
         }
         panel.child(scroll.test_support())
@@ -13132,10 +13151,15 @@ impl View {
                 r.queue.len(),
                 r.members.len()
             )))
-            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                "Relay cap {} • revisits {} • max turns {}",
-                r.caps.max_hops, r.caps.max_revisits, r.caps.max_turns
-            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "Relay cap {} • revisits {} • max turns {}",
+                        r.caps.max_hops, r.caps.max_revisits, r.caps.max_turns
+                    )),
+            )
             .child(div().text_sm().child(format!("Pause: {:?}", r.paused)))
             .child(self.room_caps_edit_button(id, cx))
             .child(
@@ -13179,11 +13203,11 @@ impl View {
                         .children(r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|{
                             let member=a.id;
                             let exact=self.data.require_group_owner(id,member).is_ok();
-                            v_flex().gap_1().border_b_1().border_color(rgb(LINE)).py_2()
+                            v_flex().gap_1().border_b_1().border_color(cx.theme().border).py_2()
                                 .child(h_flex().gap_2().items_center().child(gpui_kit::component::avatar::Avatar::new().name(a.name.clone()).small()).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(a.name.clone())))
-                                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Alias: @{}",conclave::group_address::group_alias(&a.name))))
-                                .child(div().text_xs().text_color(rgb(MUTED)).child(self.group_member_status(r,member)))
-                                .when_some(self.group_history_gaps.get(&member),|p,gap|p.child(div().text_xs().text_color(rgb(MUTED)).child(gap.clone())))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Alias: @{}",conclave::group_address::group_alias(&a.name))))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(self.group_member_status(r,member)))
+                                .when_some(self.group_history_gaps.get(&member),|p,gap|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(gap.clone())))
                                 .when(!exact,|p|p.child(div().text_xs().child("Ownership conflict: remove from one group to resolve.")))
                                 .child(h_flex().flex_wrap().gap_1()
                                     .child(Button::new(SharedString::from(format!("manage-member-{member}"))).small().label("Settings").disabled(!exact||locked).on_click(cx.listener(move|this,_,w,cx|this.manage_group_account(id,member,w,cx))))
@@ -13216,7 +13240,7 @@ impl View {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(cx.theme().muted_foreground)
                                     .child(a.base_url.clone()),
                             )
                             .child(div().text_xs().child(format!(
@@ -13326,12 +13350,16 @@ impl View {
                     }
                     if a.provider == Provider::Dot {
                         if self.dot_pane == DotPane::Settings {
-                            panel =
-                                panel.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                    "Profile: {} · room: {}",
-                                    a.remote_profile.as_deref().unwrap_or("none"),
-                                    a.remote_room.as_deref().unwrap_or("none")
-                                )));
+                            panel = panel.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Profile: {} · room: {}",
+                                        a.remote_profile.as_deref().unwrap_or("none"),
+                                        a.remote_room.as_deref().unwrap_or("none")
+                                    )),
+                            );
                         }
                         if self.dot_pane == DotPane::Profiles {
                             panel = panel
@@ -13359,7 +13387,7 @@ impl View {
                                             .child(div().text_xs().child(rendered(format!("Thread: {thread} ({})",if *thread_echoed{"echoed by profile"}else{"selection only; not echoed"}))))
                                             .child(div().text_xs().child(rendered(format!("DM participants verified. Local subject hint: {} (not an auth proof).",if *subject_hint==conclave::dot_room_proof::SubjectHint::Consistent{"consistent"}else{"unavailable"})))),
                                     };
-                                    panel.child(card.id("dot-primary-observation").child(div().text_xs().text_color(rgb(MUTED)).child(rendered("Observation only. Existing roster and selected Dot are unchanged.".into()))).test_support())
+                                    panel.child(card.id("dot-primary-observation").child(div().text_xs().text_color(cx.theme().muted_foreground).child(rendered("Observation only. Existing roster and selected Dot are unchanged.".into()))).test_support())
                                 })
                                 .when(self.group_management,|p|p.child(div().text_xs().child("Remote profile selection is pinned while grouped; leave the group before changing it.")))
                                 .child(v_flex().gap_2().children(
@@ -13419,8 +13447,8 @@ impl View {
                                 .child(Button::new("dot-verified-history").small().label("Verify room & read recent history")
                                     .disabled(!self.verified_dot_read_allowed(id))
                                     .on_click(cx.listener(move|this,_,_,cx|this.read_verified_dot_history(id,cx))))
-                                .child(div().text_xs().text_color(rgb(MUTED)).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Refresh, watch and live require verified participants. Celsius accepts only acknowledged topics."))
-                                .child(div().text_xs().text_color(rgb(MUTED)).child("One observer at a time; observations do not confirm a completed reply."))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Refresh, watch and live require verified participants. Celsius accepts only acknowledged topics."))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("One observer at a time; observations do not confirm a completed reply."))
                                 .child(h_flex().gap_1()
                                     .children([DotLiveMode::Sse, DotLiveMode::Celsius].into_iter().map(|mode| {
                                         let active = self.dot_live.as_ref().is_some_and(|(target,_)|target.id==id && self.dot_live_mode==mode);
@@ -13444,7 +13472,7 @@ impl View {
                                         .disabled(self.dot_live.is_some() || (!self.dot_watch.as_ref().is_some_and(|w|w.account()==id) && self.proxy_locked(id)))
                                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_dot_watch(id,cx))),
                                 )
-                                .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
                                     "Selected profile: {} • room: {}",
                                     a.remote_profile.as_deref().unwrap_or("none"),
                                     a.remote_room.as_deref().unwrap_or("none")
@@ -13498,7 +13526,7 @@ impl View {
                                         let observed = |text: String| text.clone().test_text(text);
                                         panel=panel.child(div().text_xs().child(observed(format!("Credential present: {} · token format: {:?}",status.credential_present,status.token_format))))
                                             .child(div().text_xs().child(observed(format!("Expiry hint: {:?} · workspace hint: {:?}",status.expiry_hint,status.workspace_hint))))
-                                            .child(div().text_xs().text_color(rgb(MUTED)).child("Unverified local payload hints only; signature, remote identity and authorization were not checked.".test_text("Unverified local payload hints only; signature, remote identity and authorization were not checked.")))
+                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Unverified local payload hints only; signature, remote identity and authorization were not checked.".test_text("Unverified local payload hints only; signature, remote identity and authorization were not checked.")))
                                             .when_some(status.unverified_claims.display_name.as_ref(),|p,v|p.child(div().text_xs().child(observed(format!("Claimed name: {v}")))))
                                             .when_some(status.unverified_claims.email.as_ref(),|p,v|p.child(div().text_xs().child(observed(format!("Claimed email: {v}")))))
                                             .when_some(status.unverified_claims.plan_type.as_ref(),|p,v|p.child(div().text_xs().child(observed(format!("Claimed plan: {v}")))));
@@ -13584,7 +13612,7 @@ impl View {
                                         .when(saved.visible, |panel| match &saved.snapshot {
                                             SavedPreview::Text(text) => panel
                                                 .child(div().text_xs().child("Exact snapshot saved earlier; not a reread of the current disk file. Content is inert plain text."))
-                                                .child(div().id("dot-saved-preview-body").h(px(124.)).flex_shrink_0().overflow_y_scroll().p_2().border_1().border_color(rgb(LINE)).text_xs().child(text.text().to_owned())),
+                                                .child(div().id("dot-saved-preview-body").h(px(124.)).flex_shrink_0().overflow_y_scroll().p_2().border_1().border_color(cx.theme().border).text_xs().child(text.text().to_owned())),
                                             SavedPreview::Image(_) => panel
                                                 .child(div().text_xs().child("Local normalized PNG of the exact saved bytes; no disk reread, remote image fetch, or upload."))
                                                 .when_some(saved.image.as_ref(),|panel,image|panel.child(img(image.clone()).w_full().h(px(170.)).object_fit(ObjectFit::Contain))),
@@ -13604,7 +13632,7 @@ impl View {
                                 })
                             )))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("Choose 1–8 local files or one PNG/JPEG image separately; or manually set an approved absolute folder and rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Optional exact caption from the chat composer; leave it empty for files only."))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Choose 1–8 local files or one PNG/JPEG image separately; or manually set an approved absolute folder and rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Optional exact caption from the chat composer; leave it empty for files only."))
                             .child(Button::new("dot-files-choose").label(if self.dot_picker_request.is_some() {"Choosing files…"} else {"Choose files…"})
                                 .disabled(self.proxy_locked(id)||self.generic_files_pending(cx)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some())
                                 .on_click(cx.listener(move|this,_,w,cx|this.choose_dot_files(id,w,cx))))
@@ -13631,7 +13659,7 @@ impl View {
                                         checksum.clone().test_text(checksum)
                                     }))
                                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Exact caption to send"))
-                                    .child(div().id("dot-file-review-prompt").h(px(76.)).flex_shrink_0().overflow_y_scroll().border_1().border_color(rgb(LINE)).p_1().text_xs().child({
+                                    .child(div().id("dot-file-review-prompt").h(px(76.)).flex_shrink_0().overflow_y_scroll().border_1().border_color(cx.theme().border).p_1().text_xs().child({
                                         let display=if d.prompt.is_empty() {"No caption (files only)".to_owned()} else if d.prompt.trim().is_empty() {format!("Whitespace-only caption ({} bytes, kept verbatim)",d.prompt.len())} else {d.prompt.clone()};
                                         display.clone().test_text(display)
                                     }))
@@ -13889,7 +13917,7 @@ impl View {
                                 panel = panel.child(
                                     v_flex()
                                         .border_1()
-                                        .border_color(rgb(ACCENT))
+                                        .border_color(cx.theme().primary)
                                         .rounded_md()
                                         .p_3()
                                         .gap_2()
@@ -13939,60 +13967,64 @@ impl View {
                         }
                     }
                     if !self.group_management && a.provider == Provider::Hark {
-                        panel =
-                            panel
-                                .child(div().text_xs().text_color(rgb(MUTED)).child(
-                                    "Enter your own Hark Cookie header; no browser extraction.",
-                                ))
-                                .child(
-                                    Button::new("list-hark")
-                                        .label("List Hark projects")
-                                        .disabled(self.busy.contains_key(&id))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.hark_projects(id, false, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("create-hark")
-                                        .label("New project")
-                                        .disabled(self.busy.contains_key(&id))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.hark_projects(id, true, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("refresh-hark")
-                                        .label("Refresh project history")
-                                        .disabled(
-                                            self.busy.contains_key(&id) || a.hark_project.is_none(),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.refresh_history(id, cx)
-                                        })),
-                                )
-                                .child(
-                                    v_flex().gap_1().children(
-                                        self.hark_projects
-                                            .get(&id)
-                                            .into_iter()
-                                            .flatten()
-                                            .cloned()
-                                            .map(|project| {
-                                                let label = project.title.clone();
-                                                Button::new(SharedString::from(format!(
-                                                    "hark-project-{}",
-                                                    project.id
-                                                )))
-                                                .label(label)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select_hark(id, project.clone(), cx)
-                                                }))
-                                            }),
+                        panel = panel
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Enter your own Hark Cookie header; no browser extraction.",
                                     ),
-                                );
+                            )
+                            .child(
+                                Button::new("list-hark")
+                                    .label("List Hark projects")
+                                    .disabled(self.busy.contains_key(&id))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.hark_projects(id, false, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("create-hark")
+                                    .label("New project")
+                                    .disabled(self.busy.contains_key(&id))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.hark_projects(id, true, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("refresh-hark")
+                                    .label("Refresh project history")
+                                    .disabled(
+                                        self.busy.contains_key(&id) || a.hark_project.is_none(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.refresh_history(id, cx)
+                                    })),
+                            )
+                            .child(
+                                v_flex().gap_1().children(
+                                    self.hark_projects
+                                        .get(&id)
+                                        .into_iter()
+                                        .flatten()
+                                        .cloned()
+                                        .map(|project| {
+                                            let label = project.title.clone();
+                                            Button::new(SharedString::from(format!(
+                                                "hark-project-{}",
+                                                project.id
+                                            )))
+                                            .label(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_hark(id, project.clone(), cx)
+                                            }))
+                                        }),
+                                ),
+                            );
                     }
                     if !self.group_management && a.provider == Provider::GeminiWeb {
-                        panel=panel.child(div().text_xs().text_color(rgb(MUTED)).child("Experimental Gemini Web • own credential JSON {cookie, at, build_label, session_id, auth_user}; explicit values only"))
+                        panel=panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Experimental Gemini Web • own credential JSON {cookie, at, build_label, session_id, auth_user}; explicit values only"))
                             .child(Button::new("gemweb-list").label("Discover Gemini Web conversations").disabled(self.proxy_locked(id)).on_click(cx.listener(move |this,_,_,cx|this.discover_gemweb(id,cx))))
                             .child(Button::new("gemweb-history").label("Refresh selected conversation").disabled(self.proxy_locked(id)||a.gemini_web_conversation.is_none()).on_click(cx.listener(move |this,_,_,cx|this.refresh_history(id,cx))))
                             .child(v_flex().gap_1().children(self.gemweb_conversations.get(&id).into_iter().flatten().cloned().enumerate().map(|(i,row)|{
@@ -14000,7 +14032,7 @@ impl View {
                             })));
                     }
                     if !self.group_management && a.provider == Provider::Antigravity {
-                        panel=panel.child(div().text_xs().text_color(rgb(MUTED)).child("Experimental Antigravity • credential JSON {cookie, api_key, auth_user}; provide your own authorized key"))
+                        panel=panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Experimental Antigravity • credential JSON {cookie, api_key, auth_user}; provide your own authorized key"))
                             .child(Button::new("agy-list").label("Discover Antigravity conversations").disabled(self.proxy_locked(id)).on_click(cx.listener(move |this,_,_,cx|this.discover_agy(id,cx))))
                             .child(Button::new("agy-history").label("Refresh selected conversation").disabled(self.proxy_locked(id)||a.antigravity_conversation.is_none()).on_click(cx.listener(move |this,_,_,cx|this.refresh_history(id,cx))))
                             .child(v_flex().gap_1().children(self.agy_conversations.get(&id).into_iter().flatten().cloned().enumerate().map(|(i,row)|{
@@ -14012,7 +14044,7 @@ impl View {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(cx.theme().muted_foreground)
                                     .child("Orca local CLI • selected executable, no shell"),
                             )
                             .child(
@@ -14090,7 +14122,7 @@ impl View {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(cx.theme().muted_foreground)
                                     .child("Cue REST v2 • explicit Manus API key"),
                             )
                             .child(
@@ -14142,56 +14174,60 @@ impl View {
                             );
                     }
                     if !self.group_management && a.provider == Provider::DsBot {
-                        panel =
-                            panel
-                                .child(div().text_xs().text_color(rgb(MUTED)).child(
-                                    "DS Bot Channel • explicit Cookie for configured origin",
-                                ))
-                                .child(
-                                    Button::new("list-ds")
-                                        .label("Discover DS Bot targets")
-                                        .disabled(self.proxy_locked(id))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.discover_ds(id, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("refresh-ds")
-                                        .label("Refresh DS Bot history")
-                                        .disabled(self.proxy_locked(id) || a.ds_target.is_none())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.refresh_history(id, cx)
-                                        })),
-                                )
-                                .child(
-                                    v_flex().gap_1().children(
-                                        self.ds_targets
-                                            .get(&id)
-                                            .into_iter()
-                                            .flatten()
-                                            .cloned()
-                                            .enumerate()
-                                            .map(|(index, target)| {
-                                                let label =
-                                                    format!("{:?}: {}", target.kind, target.name);
-                                                Button::new(SharedString::from(format!(
-                                                    "ds-target-{index}"
-                                                )))
-                                                .label(label)
-                                                .disabled(self.proxy_locked(id))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select_ds(id, target.clone(), cx)
-                                                }))
-                                            }),
+                        panel = panel
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "DS Bot Channel • explicit Cookie for configured origin",
                                     ),
-                                );
+                            )
+                            .child(
+                                Button::new("list-ds")
+                                    .label("Discover DS Bot targets")
+                                    .disabled(self.proxy_locked(id))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.discover_ds(id, cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("refresh-ds")
+                                    .label("Refresh DS Bot history")
+                                    .disabled(self.proxy_locked(id) || a.ds_target.is_none())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.refresh_history(id, cx)
+                                    })),
+                            )
+                            .child(
+                                v_flex().gap_1().children(
+                                    self.ds_targets
+                                        .get(&id)
+                                        .into_iter()
+                                        .flatten()
+                                        .cloned()
+                                        .enumerate()
+                                        .map(|(index, target)| {
+                                            let label =
+                                                format!("{:?}: {}", target.kind, target.name);
+                                            Button::new(SharedString::from(format!(
+                                                "ds-target-{index}"
+                                            )))
+                                            .label(label)
+                                            .disabled(self.proxy_locked(id))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_ds(id, target.clone(), cx)
+                                            }))
+                                        }),
+                                ),
+                            );
                     }
                     if !self.group_management && a.provider == Provider::GrokBot {
                         panel = panel
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(cx.theme().muted_foreground)
                                     .child("Experimental ConnectRPC • explicit access token"),
                             )
                             .child(
@@ -14244,7 +14280,7 @@ impl View {
             | Selection::Search
             | Selection::Schedules
             | Selection::Slack => {
-                panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
+                panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(cx.theme().muted_foreground).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
             }
         }
         panel
@@ -14422,8 +14458,8 @@ impl Render for View {
                 cx.listener(|this, _: &OpenSearch, w, cx| this.navigate(Selection::Search, w, cx)),
             )
             .size_full()
-            .bg(rgb(if self.dark { 0x20221f } else { WHITE }))
-            .text_color(rgb(if self.dark { 0xe9e5db } else { INK }))
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .child(
                 h_flex()
                     .flex_1()
@@ -14445,7 +14481,8 @@ impl Render for View {
                                         .px_4()
                                         .py_2()
                                         .border_t_1()
-                                        .border_color(rgb(LINE))
+                                        .border_color(cx.theme().status_bar_border)
+                                        .bg(cx.theme().status_bar)
                                         .child(
                                             div()
                                                 .id("inline-status-text")
@@ -14454,11 +14491,7 @@ impl Render for View {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .text_xs()
-                                                .text_color(rgb(if self.dark {
-                                                    0xe9e5db
-                                                } else {
-                                                    INK
-                                                }))
+                                                .text_color(cx.theme().foreground)
                                                 .child(
                                                     self.status
                                                         .clone()

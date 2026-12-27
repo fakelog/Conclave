@@ -2,6 +2,7 @@
 //! and queue are fenced while this local intent is present.
 use super::*;
 use conclave::dot_reply_send::ReplyDraft;
+use gpui_kit::component::ActiveTheme as _;
 
 #[derive(Clone)]
 pub(super) struct ReplyRowAction {
@@ -162,7 +163,7 @@ impl View {
             .dot_reply_draft
             .as_ref()
             .filter(|d| d.account_id() == id && d.current(&self.data, &self.credentials));
-        v_flex().id("dot-reply-composer").w_full().min_w_0().gap_1().p_2().border_1().border_color(rgb(LINE)).rounded_md()
+        v_flex().id("dot-reply-composer").w_full().min_w_0().gap_1().p_2().border_1().border_color(cx.theme().color_tokens().border).rounded_md()
             .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Reply to a message (text-only extension)"))
             .child(div().text_xs().child("Uses the selected Dot room and exact message reference. No attachment, queue or ordinary-text fallback."))
             .when_some(current,|p,draft|{

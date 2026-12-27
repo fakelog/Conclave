@@ -301,7 +301,7 @@ impl View {
                 })))
             .child(div().id("dot-saved-document-scroll").max_h(height*0.48).min_h_0().min_w_0().overflow_y_scroll()
                 .child(if mode==Mode::Rendered{
-                    div().id("dot-saved-document-rendered-body").w_full().min_w_0().child(conclave_markdown::render(text.text(),self.dark)).test_support().into_any_element()
+                    div().id("dot-saved-document-rendered-body").w_full().min_w_0().child(conclave_markdown::render(text.text(),cx.theme().color_tokens(),cx.theme().color_tokens().foreground)).test_support().into_any_element()
                 }else{
                     div().id("dot-saved-document-source-body").w_full().min_w_0().text_sm().font_family("monospace")
                         .child(text.text().to_owned().test_text(text.text().to_owned())).test_support().into_any_element()

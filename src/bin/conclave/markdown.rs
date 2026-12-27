@@ -5,10 +5,11 @@
 use gpui_kit::{
     Div, FontStyle, FontWeight, HighlightStyle, Hsla, ParentElement, SharedString,
     StrikethroughStyle, Styled, StyledText,
+    base::ColorTokens,
     component::{h_flex, v_flex},
     div,
     prelude::FluentBuilder as _,
-    px, rgb,
+    px,
 };
 use markdown::{ParseOptions, mdast::Node};
 use std::ops::Range;
@@ -79,24 +80,21 @@ fn parse(source: &str) -> Option<Node> {
 }
 
 #[derive(Clone, Copy)]
-struct Palette {
-    fg: Hsla,
+struct MarkdownColors {
+    foreground: Hsla,
     muted: Hsla,
     panel: Hsla,
     border: Hsla,
 }
-impl Palette {
-    fn new(dark: bool) -> Self {
-        let [fg, muted, panel, border] = if dark {
-            [0xf0eee6, 0xb9bcb4, 0x202520, 0x4a5149]
-        } else {
-            [0x292b28, 0x615f58, 0xf0f2ed, 0xd8dbd4]
-        };
+impl MarkdownColors {
+    // The caller supplies the actual foreground of the surrounding surface,
+    // not an inferred light/dark palette. All other roles are stock tokens.
+    fn new(colors: ColorTokens, foreground: Hsla) -> Self {
         Self {
-            fg: rgb(fg).into(),
-            muted: rgb(muted).into(),
-            panel: rgb(panel).into(),
-            border: rgb(border).into(),
+            foreground,
+            muted: colors.muted_foreground,
+            panel: colors.muted,
+            border: colors.border,
         }
     }
 }
@@ -129,7 +127,7 @@ impl Inline {
             }
         }
     }
-    fn lower(&mut self, nodes: &[Node], style: HighlightStyle, source: &str, p: Palette) {
+    fn lower(&mut self, nodes: &[Node], style: HighlightStyle, source: &str, p: MarkdownColors) {
         for node in nodes {
             match node {
                 Node::Text(text) => self.push(&text.value, style, false),
@@ -180,7 +178,7 @@ impl Inline {
     }
 }
 
-fn inline(nodes: &[Node], source: &str, p: Palette) -> StyledText {
+fn inline(nodes: &[Node], source: &str, p: MarkdownColors) -> StyledText {
     let mut out = Inline::default();
     out.lower(nodes, HighlightStyle::default(), source, p);
     StyledText::new(out.text)
@@ -188,8 +186,8 @@ fn inline(nodes: &[Node], source: &str, p: Palette) -> StyledText {
         .with_font_family_overrides(out.mono)
 }
 
-fn block(node: &Node, source: &str, p: Palette) -> Div {
-    let base = div().w_full().min_w_0().text_color(p.fg);
+fn block(node: &Node, source: &str, p: MarkdownColors) -> Div {
+    let base = div().w_full().min_w_0().text_color(p.foreground);
     match node {
         Node::Root(n) => base.child(
             v_flex()
@@ -298,15 +296,15 @@ fn block(node: &Node, source: &str, p: Palette) -> Div {
     }
 }
 
-pub(super) fn render(source: &str, dark: bool) -> Div {
-    let palette = Palette::new(dark);
+pub(super) fn render(source: &str, colors: ColorTokens, foreground: Hsla) -> Div {
+    let palette = MarkdownColors::new(colors, foreground);
     match parse(source) {
         Some(tree) => block(&tree, source, palette),
         // Rendering budget exceeded or invalid input: retain exact plain text.
         // There is no HTML/browser fallback.
         None => div()
             .text_sm()
-            .text_color(palette.fg)
+            .text_color(palette.foreground)
             .child(source.to_owned()),
     }
 }
@@ -335,7 +333,7 @@ mod tests {
             tree.children().unwrap()[0].children().unwrap(),
             HighlightStyle::default(),
             source,
-            Palette::new(false),
+            MarkdownColors::new(ColorTokens::light(), ColorTokens::light().foreground),
         );
         assert_eq!(inline.text, "Привет мир 日本語 a");
         assert_eq!(&inline.text[inline.styles[1].0.clone()], "мир");
@@ -361,7 +359,7 @@ mod tests {
             tree.children().unwrap()[0].children().unwrap(),
             HighlightStyle::default(),
             source,
-            Palette::new(true),
+            MarkdownColors::new(ColorTokens::dark(), ColorTokens::dark().foreground),
         );
         assert_eq!(inline.text, source);
         assert!(inline.styles.is_empty());

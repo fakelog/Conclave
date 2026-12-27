@@ -393,3 +393,227 @@ fn exercise() {
         cx.capture_screenshot(handle).unwrap().save(path).unwrap();
     }
 }
+
+/// This test checks actual GPU output, not a hand-picked replacement palette.
+/// Switching the framework theme must repaint the existing retained rows.
+#[test]
+fn native_direct_semantic_colors_repaint_retained_timeline() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_semantic_colors)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_semantic_colors() {
+    use conclave::local_settings::{AppearancePreference, LocalSettings};
+    use gpui_kit::{Hsla, Pixels, Rgba};
+    const WIDTH: f32 = 1440.;
+    const HEIGHT: f32 = 900.;
+    fn assert_color(frame: &image::RgbaImage, bounds: Bounds<Pixels>, color: Hsla, role: &str) {
+        let rgba = Rgba::from(color);
+        let expected = [rgba.r, rgba.g, rgba.b].map(|v| (v * 255.).round() as u8);
+        let sx = frame.width() as f32 / WIDTH;
+        let sy = frame.height() as f32 / HEIGHT;
+        let x0 = (bounds.origin.x.as_f32() * sx).ceil() as u32 + 4;
+        let y0 = (bounds.origin.y.as_f32() * sy).ceil() as u32 + 4;
+        let x1 = ((bounds.origin.x + bounds.size.width).as_f32() * sx).floor() as u32 - 4;
+        let y1 = ((bounds.origin.y + bounds.size.height).as_f32() * sy).floor() as u32 - 4;
+        assert!(
+            x1 > x0 && y1 > y0 && x1 <= frame.width() && y1 <= frame.height(),
+            "{role} bounds must be visible"
+        );
+        let mut count = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let actual = frame.get_pixel(x, y).0;
+                if actual[..3]
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 2)
+                {
+                    count += 1;
+                }
+            }
+        }
+        assert!(
+            count > 30,
+            "{role} has no stock semantic fill {expected:?} in {bounds:?}, only {count} pixels"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let account = Account::new(
+        "Theme fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let aid = account.id;
+    data.add_account(account).unwrap();
+    let user = Message::new(
+        Role::User,
+        "Stock semantic user bubble fixture".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    let user_id = user.id;
+    data.append(aid, user).unwrap();
+    let assistant=Message::new(Role::Assistant,"# Theme fixture heading\n\nLiteral **Markdown** body and `inline code`.\n\n```text\nStock semantic code panel\n```".into(),None,Delivery::Accepted).unwrap();
+    let assistant_id = assistant.id;
+    data.append(aid, assistant).unwrap();
+    // Keep the first assistant in the rich budget and cross the virtualization threshold.
+    for n in 0..=super::virtual_direct::VIRTUAL_THRESHOLD {
+        data.append(
+            aid,
+            Message::new(Role::User, format!("Filler {n}"), None, Delivery::Accepted).unwrap(),
+        )
+        .unwrap();
+    }
+    store
+        .save_local_settings(
+            &mut data,
+            LocalSettings {
+                appearance: AppearancePreference::Light,
+                ..LocalSettings::default()
+            },
+        )
+        .unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(WIDTH), px(HEIGHT)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let (retained, original_messages) = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(button("account", aid), cx);
+            w.render_frame(cx);
+            let timeline = view.read(cx).virtual_direct.as_ref().unwrap();
+            (timeline.state().entity_id(), timeline.weak_messages())
+        })
+        .unwrap();
+    for (preference, mode, suffix) in [
+        (AppearancePreference::Light, ThemeMode::Light, "light"),
+        (AppearancePreference::Dark, ThemeMode::Dark, "dark"),
+        (
+            AppearancePreference::Light,
+            ThemeMode::Light,
+            "light-reread",
+        ),
+    ] {
+        let (colors, user_bounds, assistant_bounds) = cx
+            .update_window(handle, |_, w, cx| {
+                view.update(cx, |v, cx| v.set_appearance(preference, w, cx));
+                w.render_frame(cx);
+                assert_eq!(Theme::global(cx).mode, mode);
+                let timeline = view.read(cx).virtual_direct.as_ref().unwrap();
+                assert_eq!(timeline.state().entity_id(), retained);
+                assert!(std::sync::Weak::ptr_eq(
+                    &timeline.weak_messages(),
+                    &original_messages
+                ));
+                let user = w.find(button("chat-message", user_id));
+                let assistant = w.find(button("chat-message", assistant_id));
+                assert!(user.visible() && assistant.visible());
+                assert!(view.read(cx).credentials.is_empty() && view.read(cx).busy.is_empty());
+                (
+                    Theme::global(cx).color_tokens(),
+                    user.bounds(),
+                    assistant.bounds(),
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let frame = cx
+            .capture_screenshot(handle)
+            .expect("actual native stock-theme frame");
+        assert_color(&frame, user_bounds, colors.secondary, "user bubble");
+        assert_color(
+            &frame,
+            assistant_bounds,
+            colors.surface,
+            "assistant surface",
+        );
+        assert_color(
+            &frame,
+            assistant_bounds,
+            colors.muted,
+            "Markdown code panel",
+        );
+        if let Some(dir) = std::env::var_os("CONCLAVE_DIRECT_THEME_SCREENSHOTS") {
+            frame
+                .save(std::path::Path::new(&dir).join(format!("direct-{suffix}.png")))
+                .unwrap();
+        }
+    }
+    // Nonvirtual fallback uses the exact same semantic row renderer.
+    let (colors, user_bounds, assistant_bounds) = cx
+        .update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.virtual_direct_disabled = true;
+                v.set_appearance(AppearancePreference::Dark, w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).virtual_direct.is_none());
+            (
+                Theme::global(cx).color_tokens(),
+                w.find(button("chat-message", user_id)).bounds(),
+                w.find(button("chat-message", assistant_id)).bounds(),
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let frame = cx.capture_screenshot(handle).unwrap();
+    assert_color(
+        &frame,
+        user_bounds,
+        colors.secondary,
+        "fallback user bubble",
+    );
+    assert_color(
+        &frame,
+        assistant_bounds,
+        colors.surface,
+        "fallback assistant bubble",
+    );
+    assert_color(
+        &frame,
+        assistant_bounds,
+        colors.muted,
+        "fallback Markdown code panel",
+    );
+}

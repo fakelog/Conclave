@@ -2,7 +2,13 @@
 //! View-owned. Immutable render data is refreshed only when exact local
 //! message contents change; no provider, disk, or group route is invoked.
 use super::*;
-use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::{
+    base::ColorTokens,
+    component::{
+        ActiveTheme as _,
+        message_scroller::{MessageScroller, MessageScrollerState},
+    },
+};
 
 pub(super) const VIRTUAL_THRESHOLD: usize = 256;
 #[derive(Clone, Copy)]
@@ -336,7 +342,6 @@ impl DirectTimeline {
     }
     pub(super) fn render(
         &self,
-        dark: bool,
         reply_action: Option<super::reply_send::ReplyRowAction>,
     ) -> impl IntoElement {
         let messages = self.messages.clone();
@@ -359,7 +364,7 @@ impl DirectTimeline {
                 MessageScroller::new(
                     "direct-timeline",
                     self.state.clone(),
-                    move |visible_index, _, _| {
+                    move |visible_index, _, cx| {
                         let Some(&index) = indices.get(visible_index) else {
                             return div().into_any_element();
                         };
@@ -380,7 +385,7 @@ impl DirectTimeline {
                                 current,
                                 rich_start,
                                 name,
-                                dark,
+                                cx.theme().color_tokens(),
                                 replies.get(&message.id),
                                 reply_action.as_ref(),
                             ))
@@ -411,6 +416,7 @@ impl DirectTimeline {
 pub(super) fn render_elicitation(
     id: Id,
     card: &conclave::dot_elicitation::PassiveElicitation,
+    colors: ColorTokens,
 ) -> impl IntoElement {
     v_flex()
         .id(SharedString::from(format!("dot-elicitation-{id}")))
@@ -419,7 +425,7 @@ pub(super) fn render_elicitation(
         .gap_1()
         .p_2()
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(colors.border)
         .rounded(px(6.))
         .children(
             card.display_lines()
@@ -434,7 +440,11 @@ pub(super) fn render_elicitation(
         )
         .test_support()
 }
-fn render_reply(id: Id, reply: &conclave::dot_reply::ReplyDisplay) -> impl IntoElement {
+fn render_reply(
+    id: Id,
+    reply: &conclave::dot_reply::ReplyDisplay,
+    colors: ColorTokens,
+) -> impl IntoElement {
     v_flex()
         .id(SharedString::from(format!("dot-reply-{id}")))
         .min_w_0()
@@ -443,7 +453,7 @@ fn render_reply(id: Id, reply: &conclave::dot_reply::ReplyDisplay) -> impl IntoE
         .p_2()
         .rounded(px(6.))
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(colors.border)
         .child(
             div()
                 .text_xs()
@@ -463,7 +473,7 @@ pub(super) fn render_row(
     current: Option<Id>,
     rich_start: usize,
     author_name: &str,
-    dark: bool,
+    colors: ColorTokens,
     reply: Option<&conclave::dot_reply::ReplyDisplay>,
     reply_action: Option<&super::reply_send::ReplyRowAction>,
 ) -> impl IntoElement {
@@ -520,12 +530,12 @@ pub(super) fn render_row(
                         .py(px(8.))
                         .rounded(px(18.))
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(colors.border)
                         .when(m.final_deliverable, |bubble| {
-                            bubble.border_1().border_color(rgb(ACCENT))
+                            bubble.border_1().border_color(colors.primary)
                         })
                         .when(current == Some(m.id), |bubble| {
-                            bubble.border_2().border_color(rgb(0xb27b14)).child(
+                            bubble.border_2().border_color(colors.ring).child(
                                 div()
                                     .id("direct-search-current")
                                     .text_xs()
@@ -533,21 +543,28 @@ pub(super) fn render_row(
                                     .test_support(),
                             )
                         })
-                        .bg(rgb(if dark {
-                            0x30332e
-                        } else if user {
-                            0xece7dd
+                        .bg(if user {
+                            colors.secondary
                         } else {
-                            WHITE
-                        }))
+                            colors.surface
+                        })
+                        .text_color(if user {
+                            colors.secondary_foreground
+                        } else {
+                            colors.surface_foreground
+                        })
                         .gap_1()
-                        .when_some(reply, |p, reply| p.child(render_reply(m.id, reply)))
+                        .when_some(reply, |p, reply| p.child(render_reply(m.id, reply, colors)))
                         .child(
                             if assistant
                                 && index >= rich_start
                                 && m.text != conclave::export::REMOTE_DELETED_NOTICE
                             {
-                                conclave_markdown::render(&m.text, dark)
+                                conclave_markdown::render(
+                                    &m.text,
+                                    colors,
+                                    colors.surface_foreground,
+                                )
                             } else {
                                 div()
                                     .text_size(px(14.))
@@ -564,7 +581,7 @@ pub(super) fn render_row(
                                             m.id
                                         )))
                                         .text_xs()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(colors.muted_foreground)
                                         .child(line.clone().test_text(line))
                                         .test_support()
                                 },
@@ -580,33 +597,39 @@ pub(super) fn render_row(
                                         conclave::dot_elicitation::PassiveElicitation::Cleared
                                     )
                                 }),
-                            |p, card| p.child(render_elicitation(m.id, card)),
+                            |p, card| p.child(render_elicitation(m.id, card, colors)),
                         )
                         .children(m.dot_attachments.iter().map(|att| {
-                            div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                "Remote attachment: {} • {} • {}",
-                                att.name.as_deref().unwrap_or("unnamed"),
-                                att.mime_type.as_deref().unwrap_or("unknown type"),
-                                att.file_id
-                                    .as_deref()
-                                    .or(att.attachment_id.as_deref())
-                                    .unwrap_or("unidentified")
-                            ))
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(format!(
+                                    "Remote attachment: {} • {} • {}",
+                                    att.name.as_deref().unwrap_or("unnamed"),
+                                    att.mime_type.as_deref().unwrap_or("unknown type"),
+                                    att.file_id
+                                        .as_deref()
+                                        .or(att.attachment_id.as_deref())
+                                        .unwrap_or("unidentified")
+                                ))
                         }))
                         .when_some(m.dot_file_upload.as_ref(), |p, journal| {
                             p.when(m.text.is_empty(), |p| {
                                 p.child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(colors.muted_foreground)
                                         .child("Files only (no caption)"),
                                 )
                             })
                             .children(journal.files.iter().map(|file| {
-                                div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                    "File: {} • {} • {} bytes • SHA-256 {}",
-                                    file.name, file.mime_type, file.bytes, file.sha256
-                                ))
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!(
+                                        "File: {} • {} • {} bytes • SHA-256 {}",
+                                        file.name, file.mime_type, file.bytes, file.sha256
+                                    ))
                             }))
                         })
                         .when_some(m.image.as_ref(), |p, image| {
@@ -614,15 +637,18 @@ pub(super) fn render_row(
                                 p.child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(colors.muted_foreground)
                                         .child("Image only (no caption)"),
                                 )
                             })
                             .child(
-                                div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                    "Image: {}×{} • {} bytes • stored only as metadata",
-                                    image.width, image.height, image.bytes
-                                )),
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!(
+                                        "Image: {}×{} • {} bytes • stored only as metadata",
+                                        image.width, image.height, image.bytes
+                                    )),
                             )
                         })
                         .test_support(),
@@ -634,7 +660,7 @@ pub(super) fn render_row(
                         .min_h(px(20.))
                         .text_size(px(11.))
                         .line_height(px(16.))
-                        .text_color(rgb(MUTED))
+                        .text_color(colors.muted_foreground)
                         .child(format!("{:?}", m.delivery)),
                 )
                 .when_some(
