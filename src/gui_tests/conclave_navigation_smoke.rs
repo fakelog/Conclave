@@ -2630,3 +2630,256 @@ fn exercise_session_text_drafts() {
         .expect("actual retained draft WGPU frame");
     assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
 }
+
+// Native profile roster controls. All profiles and credential bytes below
+// are synthetic local fixtures; only the local review/cancel path is
+// activated. Actual reviewed POST is separately tested on loopback.
+#[test]
+fn native_other_profile_runtime_local_review_viewports() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("other-profile-runtime-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_other_profile_runtime(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn reveal_other_profile_runtime_control(
+    window: &mut gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+    cx: &mut gpui_kit::App,
+) {
+    use gpui_kit::{ScrollDelta, point};
+    let id = id.into();
+    for _ in 0..18 {
+        let target = window.find(id.clone()).bounds();
+        let scroll = window.find("workbench-scroll").bounds();
+        let center = target.center().y;
+        if center >= scroll.origin.y + px(2.)
+            && center <= scroll.origin.y + scroll.size.height - px(2.)
+        {
+            return;
+        }
+        let delta = if center < scroll.origin.y {
+            120.
+        } else {
+            -120.
+        };
+        window.scroll(
+            "workbench-scroll",
+            ScrollDelta::Pixels(point(px(0.), px(delta))),
+            cx,
+        );
+    }
+    panic!("inspector target center not reachable: {id:?}");
+}
+fn exercise_other_profile_runtime(width: f32, height: f32) {
+    use conclave::dot::parse_profile;
+    use gpui_kit::Role as AxRole;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let account = Account::new(
+        "Synthetic owner",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let id = account.id;
+    data.add_account(account).unwrap();
+    let alias = Account::new(
+        "Synthetic alias",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let alias_id = alias.id;
+    data.add_account(alias).unwrap();
+    let paused=parse_profile(&serde_json::json!({"id":"fixture-paused","display_name":"Paused Dot","messaging_room_id":"fixture-paused-room","is_paused":true})).unwrap();
+    let running=parse_profile(&serde_json::json!({"id":"fixture-running","display_name":"Running Dot","messaging_room_id":"fixture-running-room","is_paused":false})).unwrap();
+    let unknown=parse_profile(&serde_json::json!({"id":"fixture-unknown","display_name":"Unknown Dot","messaging_room_id":"fixture-unknown-room"})).unwrap();
+    let pinned=parse_profile(&serde_json::json!({"id":"fixture-pinned","display_name":"Pinned Dot","messaging_room_id":"fixture-pinned-room","is_paused":false})).unwrap();
+    data.choose_dot(alias_id, &pinned).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let action = |suffix: &str| SharedString::from(format!("review-runtime-profile-{suffix}"));
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            // Synthetic session credential only, no selected remote route for
+            // owner so no watcher/auto refresh; do not click any HTTP action.
+            v.credentials
+                .set(id, "synthetic-other-profile-token".into())
+                .unwrap();
+            v.dots.insert(
+                id,
+                vec![
+                    running.clone(),
+                    paused.clone(),
+                    unknown.clone(),
+                    pinned.clone(),
+                ],
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        if !view.read(cx).inspector {
+            w.click("toggle-inspector", cx);
+        }
+        crate::open_inspector_section(w, "dot-pane-Dots", cx);
+        assert!(view.read(cx).selection == Selection::Account(id));
+        assert!(
+            view.read(cx)
+                .data
+                .account(id)
+                .unwrap()
+                .remote_profile
+                .is_none()
+        );
+        assert_eq!(
+            w.find(action("fixture-running")).role(),
+            Some(AxRole::Button)
+        );
+        assert_eq!(
+            w.find(action("fixture-running")).label(),
+            Some("Running Dot: Review pause")
+        );
+        assert_eq!(
+            w.find(action("fixture-paused")).label(),
+            Some("Paused Dot: Review resume")
+        );
+        assert_eq!(w.find(action("fixture-unknown")).disabled(), Some(true));
+        assert_eq!(w.find(action("fixture-pinned")).disabled(), Some(true));
+        reveal_other_profile_runtime_control(w, action("fixture-running"), cx);
+        w.click(action("fixture-running"), cx);
+        let draft = view.read(cx).other_profile_runtime_draft.as_ref().unwrap();
+        assert_eq!(draft.before().id, "fixture-running");
+        assert_eq!(draft.before().room, "fixture-running-room");
+        assert!(draft.desired_paused());
+        reveal_other_profile_runtime_control(w, "other-profile-runtime-confirm", cx);
+        assert!(w.find("other-profile-runtime-review").visible());
+        assert_ne!(
+            w.find("other-profile-runtime-confirm").disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            w.find("other-profile-runtime-confirm").label(),
+            Some("Pause reviewed Dot")
+        );
+        // No press on confirm: fixed production endpoint is never called.
+        // Compact inspector wraps Cancel onto the next row; reveal its actual
+        // center in the independent inspector scroll region before clicking.
+        reveal_other_profile_runtime_control(w, "other-profile-runtime-cancel", cx);
+        w.click("other-profile-runtime-cancel", cx);
+        assert!(view.read(cx).other_profile_runtime_draft.is_none());
+        reveal_other_profile_runtime_control(w, action("fixture-paused"), cx);
+        w.click(action("fixture-paused"), cx);
+        let draft = view.read(cx).other_profile_runtime_draft.as_ref().unwrap();
+        assert_eq!(draft.before().id, "fixture-paused");
+        assert!(!draft.desired_paused());
+        reveal_other_profile_runtime_control(w, "other-profile-runtime-confirm", cx);
+        assert_eq!(
+            w.find("other-profile-runtime-confirm").label(),
+            Some("Resume reviewed Dot")
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    if let Some(path) = std::env::var_os(if width > 1300. {
+        "CONCLAVE_OTHER_PROFILE_STANDARD_SCREENSHOT"
+    } else {
+        "CONCLAVE_OTHER_PROFILE_COMPACT_SCREENSHOT"
+    }) {
+        cx.capture_screenshot(handle).unwrap().save(path).unwrap();
+    }
+    cx.update_window(handle, |_, w, cx| {
+        // Change away and back without an intermediate rendered frame: the
+        // credential generation, not just byte equality, invalidates review.
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(id, "synthetic-changed-token".into())
+                .unwrap();
+            v.credentials
+                .set(id, "synthetic-other-profile-token".into())
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).other_profile_runtime_draft.is_none());
+        assert!(w.try_find("other-profile-runtime-confirm").is_none());
+        reveal_other_profile_runtime_control(w, action("fixture-running"), cx);
+        w.click(action("fixture-running"), cx);
+        assert!(view.read(cx).other_profile_runtime_draft.is_some());
+        // A local roster state update similarly invalidates instead of
+        // reusing the opposite-direction review.
+        view.update(cx, |v, cx| {
+            v.dots
+                .get_mut(&id)
+                .unwrap()
+                .iter_mut()
+                .find(|row| row.id == "fixture-running")
+                .unwrap()
+                .paused = Some(true);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).other_profile_runtime_draft.is_none());
+        assert!(w.try_find("other-profile-runtime-confirm").is_none());
+        reveal_other_profile_runtime_control(w, action("fixture-paused"), cx);
+        w.click(action("fixture-paused"), cx);
+        assert!(view.read(cx).other_profile_runtime_draft.is_some());
+        w.click(SharedString::from(format!("account-{alias_id}")), cx);
+        assert!(view.read(cx).other_profile_runtime_draft.is_none());
+        assert!(w.try_find("other-profile-runtime-review").is_none());
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        assert!(
+            view.read(cx)
+                .data
+                .account(id)
+                .unwrap()
+                .remote_profile
+                .is_none()
+        );
+        assert!(view.read(cx).busy.is_empty());
+        assert!(!view.read(cx).other_profile_runtime_in_flight);
+    })
+    .unwrap();
+}

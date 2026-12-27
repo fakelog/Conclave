@@ -890,6 +890,9 @@ struct View {
     dot_page_draft: Option<conclave::dot::PageDraft>,
     dot_runtime_status: Option<(Account, conclave::dot::RuntimeObservation)>,
     dot_runtime_change: Option<conclave::dot::RuntimeChange>,
+    other_profile_runtime_draft: Option<conclave::dot::OtherProfileRuntimeDraft>,
+    other_profile_runtime_generation: Option<Id>,
+    other_profile_runtime_in_flight: bool,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
@@ -1367,6 +1370,9 @@ impl View {
             dot_page_draft: None,
             dot_runtime_status: None,
             dot_runtime_change: None,
+            other_profile_runtime_draft: None,
+            other_profile_runtime_generation: None,
+            other_profile_runtime_in_flight: false,
             hermes_sessions: BTreeMap::new(),
             hark_projects: BTreeMap::new(),
             grok_agents: BTreeMap::new(),
@@ -1581,7 +1587,8 @@ impl View {
         cx.notify();
     }
     fn proxy_locked(&self, id: Id) -> bool {
-        self.vault_busy
+        self.other_profile_runtime_in_flight
+            || self.vault_busy
             || self.unsent_alias_lease(id)
             || self.data.native_journal.active_account(id)
             || self.busy.contains_key(&id)
@@ -2035,10 +2042,11 @@ impl View {
         cx.notify();
     }
     fn refresh_dots(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.busy.contains_key(&id) {
+        if self.other_profile_runtime_in_flight || self.busy.contains_key(&id) {
             return;
         }
         self.dot_delete_draft = None;
+        self.other_profile_runtime_draft = None;
         let Ok(a) = self.data.account(id).cloned() else {
             return;
         };
@@ -2835,6 +2843,173 @@ impl View {
                 cx.notify();
             });
         }).detach();
+    }
+    fn other_profile_runtime_route(&self, id: Id) -> bool {
+        self.selection == Selection::Account(id)
+            && self.dot_pane == DotPane::Profiles
+            && self.inspector
+            && !self.group_management
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && self.command_palette.is_none()
+            && self.workbench_tool.is_none()
+            && self.rename_dialog.is_none()
+            && self.saved_document.is_none()
+            && self.data.require_direct_owner(id).is_ok()
+    }
+    fn other_profile_runtime_available(&self, id: Id, profile: &conclave::dot::Profile) -> bool {
+        self.other_profile_runtime_route(id)
+            && !self.proxy_locked(id)
+            && self.credentials.contains(id)
+            && self
+                .data
+                .account(id)
+                .is_ok_and(|a| self.data.check_unpinned_profile_runtime(a, profile).is_ok())
+            && self
+                .dots
+                .get(&id)
+                .is_some_and(|rows| rows.iter().any(|row| row == profile))
+    }
+    fn other_profile_runtime_review_current(&self) -> bool {
+        self.other_profile_runtime_draft
+            .as_ref()
+            .is_some_and(|draft| {
+                let id = draft.account_id();
+                self.other_profile_runtime_route(id)
+                    && self.other_profile_runtime_generation.is_some()
+                    && self.other_profile_runtime_generation == self.credentials.generation(id)
+                    && self
+                        .credentials
+                        .get(id)
+                        .is_some_and(|secret| draft.current(&self.data, secret.as_str()))
+                    && self
+                        .dots
+                        .get(&id)
+                        .is_some_and(|rows| rows.iter().any(|row| row == draft.before()))
+            })
+    }
+    fn preview_other_profile_runtime(
+        &mut self,
+        id: Id,
+        profile: conclave::dot::Profile,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.other_profile_runtime_available(id, &profile) {
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            return;
+        };
+        self.other_profile_runtime_draft = None;
+        self.dot_delete_draft = None;
+        self.dot_create_draft = None;
+        match conclave::dot::OtherProfileRuntimeDraft::new(
+            &self.data,
+            id,
+            &profile,
+            secret.as_str(),
+        ) {
+            Ok(draft) => {
+                self.other_profile_runtime_generation = self.credentials.generation(id);
+                self.other_profile_runtime_draft = Some(draft);
+                self.status =
+                    "Review this exact non-selected Dot runtime change; no request sent.".into();
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+        cx.notify();
+    }
+    fn apply_other_profile_runtime(&mut self, id: Id, cx: &mut Context<Self>) {
+        // A profile selection started through another local account must not
+        // race the unpinned-profile check. Freeze local account mutations
+        // through proxy_locked until this one reviewed operation completes.
+        if !self.other_profile_runtime_route(id)
+            || self.proxy_locked(id)
+            || !self.busy.is_empty()
+            || !self.other_profile_runtime_review_current()
+        {
+            return;
+        }
+        let Some(draft) = self
+            .other_profile_runtime_draft
+            .take()
+            .filter(|draft| draft.account_id() == id)
+        else {
+            return;
+        };
+        let Ok(account) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            return;
+        };
+        let state = self.data.clone();
+        let generation = self.credentials.generation(id);
+        let flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = flag.clone();
+        self.other_profile_runtime_in_flight = true;
+        self.busy.insert(id, flag);
+        self.status = "Rechecking exact profile, then applying one reviewed runtime change…".into();
+        cx.notify();
+        let expected = account.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&account)?.dot_change_other_profile_runtime(
+                &state,
+                secret.as_str(),
+                draft,
+                &worker_flag,
+            )
+        });
+        cx.spawn(async move|weak,cx|{
+            let result=task.await;
+            let _=weak.update(cx,|this,cx|{
+                this.other_profile_runtime_in_flight=false;
+                this.busy.remove(&id);
+                if !this.other_profile_runtime_route(id)||this.data.account(id).ok()!=Some(&expected)||this.credentials.generation(id)!=generation{
+                    this.dots.remove(&id);
+                    this.status="Profile runtime operation finished; refresh the original account roster.".into();
+                    cx.notify();return;
+                }
+                this.status=match result{
+                    Ok(observed)=>{
+                        // Only the exact read-back profile is updated. Other
+                        // cached roster entries are still prior observations.
+                        if let Some(row)=this.dots.get_mut(&id).and_then(|rows|rows.iter_mut().find(|row|row.id==observed.id)){
+                            *row=observed.clone();
+                        }
+                        format!("{} confirmed by exact profile readback: {}. Selected chat unchanged.",
+                            if observed.paused==Some(true){"Pause"}else{"Resume"},observed.name)
+                    }
+                    Err(error)=>{
+                        this.dots.remove(&id);
+                        format!("Profile runtime change not confirmed: {error}. Refresh roster; no automatic retry.")
+                    }
+                };
+                cx.notify();
+            });
+        }).detach();
+    }
+    fn other_profile_runtime_review_view(
+        &self,
+        id: Id,
+        draft: &conclave::dot::OtherProfileRuntimeDraft,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use gpui_kit::component::ActiveTheme as _;
+        let before = draft.before();
+        v_flex().id("other-profile-runtime-review").test_support().gap_2()
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} {}",if draft.desired_paused(){"Pause"}else{"Resume"},before.name)))
+            .child(div().text_xs().child(format!("Exact profile {} · room {} · {} → {}",
+                before.id,before.room,if before.paused==Some(true){"paused"}else{"not paused"},if draft.desired_paused(){"paused"}else{"not paused"})))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Changes that remote runtime once. Does not select it, cancel a turn, or change local schedules. Provider state will be rechecked."))
+            .child(h_flex().gap_1().flex_wrap()
+                .child(Button::new("other-profile-runtime-confirm").small().primary()
+                    .label(if draft.desired_paused(){"Pause reviewed Dot"}else{"Resume reviewed Dot"})
+                    .disabled(!self.other_profile_runtime_review_current()||self.proxy_locked(id)||!self.busy.is_empty())
+                    .on_click(cx.listener(move|this,_,_,cx|this.apply_other_profile_runtime(id,cx))))
+                .child(Button::new("other-profile-runtime-cancel").small().label("Cancel")
+                    .on_click(cx.listener(|this,_,_,cx|{this.other_profile_runtime_draft=None;cx.notify();}))))
     }
     fn read_dot_runtime(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
@@ -12072,7 +12247,7 @@ impl View {
                                 )
                                 .when(self.group_management,|p|p.child(div().text_xs().child("Remote profile selection is pinned while grouped; leave the group before changing it.")))
                                 .child(v_flex().gap_2().children(
-                                    self.dots.get(&id).into_iter().flatten().cloned().map(|d| {
+                                    self.dots.get(&id).into_iter().flatten().map(|d| {
                                         let label = format!(
                                             "{}{}{}{}",
                                             d.name,
@@ -12085,14 +12260,27 @@ impl View {
                                             }
                                         );
                                         let elem = d.id.clone();
-                                        Button::new(SharedString::from(format!("dot-{elem}")))
-                                            .label(label)
-                                            .disabled(self.group_management)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_dot(id, d.clone(), cx)
-                                            }))
+                                        let select=d.clone();
+                                        let runtime=d.clone();
+                                        let nonselected=a.remote_profile.as_deref()!=Some(d.id.as_str())&&a.remote_room.as_deref()!=Some(d.room.as_str());
+                                        v_flex().gap_1()
+                                            .child(Button::new(SharedString::from(format!("dot-{elem}")))
+                                                .label(label)
+                                                .disabled(self.group_management||self.proxy_locked(id))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_dot(id, select.clone(), cx)
+                                                })))
+                                            .when(nonselected && !self.group_management,|row|row.child(
+                                                Button::new(SharedString::from(format!("review-runtime-profile-{elem}"))).small().ghost().w_full()
+                                                    .label(match d.paused{Some(true)=>"Review resume",Some(false)=>"Review pause",None=>"Pause state unknown"})
+                                                    .accessibility_label(format!("{}: {}",d.name,match d.paused{Some(true)=>"Review resume",Some(false)=>"Review pause",None=>"Pause state unknown"}))
+                                                    .disabled(!self.other_profile_runtime_available(id,d))
+                                                    .when(d.paused.is_some()&&self.data.check_unpinned_profile_runtime(a,d).is_err(),|button|button.tooltip("Profile or room is locally pinned; use its selected runtime controls."))
+                                                    .on_click(cx.listener(move|this,_,_,cx|this.preview_other_profile_runtime(id,runtime.clone(),cx)))))
+
                                     }),
                                 ))
+                                .when_some(self.other_profile_runtime_draft.as_ref().filter(|draft|draft.account_id()==id&&self.other_profile_runtime_review_current()),|panel,draft|panel.child(self.other_profile_runtime_review_view(id,draft,cx)))
                                 .child(v_flex().gap_1().children(self.dots.get(&id).filter(|rows|rows.len()>1).into_iter().flatten().filter(|d|!d.primary&&a.remote_profile.as_deref()!=Some(d.id.as_str())).map(|d|{
                                     let target=d.id.clone();
                                     Button::new(SharedString::from(format!("review-delete-profile-{}",d.id))).label(format!("Review delete {}",d.name)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_delete(id,conclave::dot::DeleteKind::Profile,target.clone(),cx)))
@@ -12935,6 +13123,11 @@ impl Render for View {
         {
             self.artifact_final_target = None;
             self.artifact_final_review = None;
+        }
+        if self.other_profile_runtime_draft.is_some()
+            && !self.other_profile_runtime_review_current()
+        {
+            self.other_profile_runtime_draft = None;
         }
         let workbench_narrow = window.viewport_size().width < px(1200.);
         // The memory editor is intentionally ephemeral. Clear it whenever

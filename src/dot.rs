@@ -1038,6 +1038,80 @@ impl RuntimeChange {
         self.desired_paused
     }
 }
+/// Review one *non-selected* profile from the explicitly displayed roster,
+/// using BotArk DotInfoSections.tsx handlePauseResume and dotClient.ts
+/// pauseDotRuntime/resumeDotRuntime. No implicit profile switch, thread or
+/// room mutation, no cancellation pulse, no effect on local scheduling.
+pub struct OtherProfileRuntimeDraft {
+    account: Account,
+    before: Profile,
+    desired_paused: bool,
+    credential_digest: ring::digest::Digest,
+}
+impl OtherProfileRuntimeDraft {
+    pub fn new(state: &Snapshot, owner: Id, observed: &Profile, secret: &str) -> Result<Self> {
+        let account = state.account(owner)?;
+        state.check_unpinned_profile_runtime(account, observed)?;
+        let credential = Adapter::cred(account, Some(secret))?;
+        let paused = observed.paused.ok_or(Error::Protocol)?;
+        Ok(Self {
+            account: account.clone(),
+            before: observed.clone(),
+            desired_paused: !paused,
+            credential_digest: ring::digest::digest(&ring::digest::SHA256, credential.as_bytes()),
+        })
+    }
+    pub fn account_id(&self) -> Id {
+        self.account.id
+    }
+    pub fn before(&self) -> &Profile {
+        &self.before
+    }
+    pub fn desired_paused(&self) -> bool {
+        self.desired_paused
+    }
+    fn matches(&self, account: &Account, secret: Option<&str>) -> bool {
+        &self.account == account
+            && Adapter::cred(account, secret).is_ok_and(|credential| {
+                self.credential_digest.as_ref()
+                    == ring::digest::digest(&ring::digest::SHA256, credential.as_bytes()).as_ref()
+            })
+    }
+    pub fn current(&self, state: &Snapshot, secret: &str) -> bool {
+        state.account(self.account.id).is_ok_and(|account| {
+            self.matches(account, Some(secret))
+                && state
+                    .check_unpinned_profile_runtime(account, &self.before)
+                    .is_ok()
+        })
+    }
+}
+impl Snapshot {
+    /// Conservative local fence across every configured Dot account and
+    /// schedule, not merely the selected alias. A locally pinned profile is
+    /// managed from its exact selected account instead of this roster route.
+    pub fn check_unpinned_profile_runtime(&self, owner: &Account, profile: &Profile) -> Result<()> {
+        if owner.provider != Provider::Dot || self.account(owner.id)? != owner {
+            return Err(Error::Conflict);
+        }
+        self.require_direct_owner(owner.id)?;
+        profile.validate()?;
+        if profile.paused.is_none()
+            || self
+                .accounts
+                .iter()
+                .chain(self.schedules.iter().map(|s| &s.target))
+                .any(|a| {
+                    a.provider == Provider::Dot
+                        && (a.remote_profile.as_deref() == Some(profile.id.as_str())
+                            || a.remote_room.as_deref() == Some(profile.room.as_str()))
+                })
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
 /// Library is account/workspace-scoped, not a particular Dot room. Keep only
 /// display metadata and stable identities; never persist signed download URLs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1918,6 +1992,62 @@ impl<'a> DotHttp<'a> {
         }
         Ok(observed)
     }
+    fn change_other_profile_runtime(
+        &self,
+        draft: OtherProfileRuntimeDraft,
+        cancel: &AtomicBool,
+    ) -> Result<Profile> {
+        if !draft.matches(self.account, self.secret)
+            || self.account.remote_profile.as_deref() == Some(draft.before.id.as_str())
+            || self.account.remote_room.as_deref() == Some(draft.before.room.as_str())
+        {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        // Re-observe the exact reviewed row, not a first/default profile.
+        let current = self.profiles()?;
+        if current.iter().find(|p| p.id == draft.before.id) != Some(&draft.before) {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if self.profile(&draft.before.id)? != draft.before {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let route = if draft.desired_paused {
+            "pause"
+        } else {
+            "resume"
+        };
+        let url = path(&self.root, &["tbo", &draft.before.id, "runtime", route])?;
+        // One exact request. Never pause/resume a different profile, auto
+        // select, retry or run a cancellation pulse.
+        let _ = self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::POST,
+            Some(json!({})),
+        )?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let observed = self.profile(&draft.before.id)?;
+        if observed.room != draft.before.room
+            || observed.thread != draft.before.thread
+            || observed.primary != draft.before.primary
+            || observed.paused != Some(draft.desired_paused)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(observed)
+    }
     fn library(&self, limit: usize) -> Result<LibraryRoster> {
         if !(1..=25).contains(&limit) {
             return Err(Error::Invalid("library limit"));
@@ -2120,6 +2250,22 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<RuntimeObservation> {
         DotHttp::new(self, a, secret)?.change_runtime(change, cancel)
+    }
+    /// Consume a locally reviewed, non-selected and unpinned roster profile
+    /// under the exact account/credential scope. Re-read roster and profile
+    /// detail before one POST; confirm only through actual readback.
+    pub fn dot_change_other_profile_runtime(
+        &self,
+        state: &Snapshot,
+        secret: &str,
+        draft: OtherProfileRuntimeDraft,
+        cancel: &AtomicBool,
+    ) -> Result<Profile> {
+        if !draft.current(state, secret) {
+            return Err(Error::Conflict);
+        }
+        let account = state.account(draft.account_id())?;
+        DotHttp::new(self, account, Some(secret))?.change_other_profile_runtime(draft, cancel)
     }
     pub fn dot_library(
         &self,
@@ -3910,3 +4056,275 @@ mod tests {
 #[cfg(test)]
 #[path = "dot_group_http_tests.rs"]
 mod group_http_tests;
+
+#[cfg(test)]
+mod other_profile_runtime_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    fn raw(id: &str, room: &str, paused: bool) -> Value {
+        json!({"id":id,"display_name":id,"messaging_room_id":room,"active_root_thread_id":format!("thread-{id}"),"is_primary":id=="dot-a","status":"ready","is_paused":paused})
+    }
+    fn fixture() -> (Snapshot, Id) {
+        let mut state = Snapshot::default();
+        let a = Account::new(
+            "fixture account",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let id = a.id;
+        state.add_account(a).unwrap();
+        state
+            .choose_dot(id, &parse_profile(&raw("dot-a", "room-a", false)).unwrap())
+            .unwrap();
+        (state, id)
+    }
+    fn server(steps: Vec<(&'static str, Value)>) -> (url::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            for (expected, res) in steps {
+                let start = Instant::now();
+                let mut tcp = loop {
+                    match listener.accept() {
+                        Ok((tcp, _)) => break tcp,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(8) =>
+                        {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut tcp);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), expected);
+                let mut authorized = false;
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    authorized |= line.eq_ignore_ascii_case(
+                        "authorization: Bearer synthetic-other-profile-token\r\n",
+                    );
+                    if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = raw.trim().parse().unwrap();
+                    }
+                }
+                assert!(authorized);
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                if expected.starts_with("POST") {
+                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({}));
+                } else {
+                    assert!(body.is_empty());
+                }
+                let out = res.to_string();
+                write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",out.len(),out).unwrap();
+            }
+            assert!(
+                listener.accept().is_err(),
+                "unexpected extra request / retry"
+            );
+        });
+        (root, worker)
+    }
+    const TOKEN: &str = "synthetic-other-profile-token";
+    #[test]
+    fn exact_other_profile_pause_and_resume_real_loopback_no_selected_switch() {
+        let (mut state, id) = fixture();
+        state
+            .add_schedule(
+                crate::schedule::Schedule::new(
+                    state.account(id).unwrap().clone(),
+                    "Unrelated schedule",
+                    "local prompt",
+                    1,
+                    10,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let account = state.account(id).unwrap();
+        let baseline = serde_json::to_vec(&state).unwrap();
+        for (paused, post) in [
+            (false, "POST /backend-api/tbo/dot-b/runtime/pause HTTP/1.1"),
+            (true, "POST /backend-api/tbo/dot-b/runtime/resume HTTP/1.1"),
+        ] {
+            let before = raw("dot-b", "room-b", paused);
+            let after = raw("dot-b", "room-b", !paused);
+            let observed = parse_profile(&before).unwrap();
+            let draft = OtherProfileRuntimeDraft::new(&state, id, &observed, TOKEN).unwrap();
+            assert_eq!(draft.desired_paused(), !paused);
+            let (root, worker) = server(vec![
+                (
+                    "GET /backend-api/tbo?limit=25 HTTP/1.1",
+                    json!({"items":[raw("dot-a","room-a",false),before.clone()]}),
+                ),
+                ("GET /backend-api/tbo/dot-b HTTP/1.1", before),
+                (post, json!({})),
+                ("GET /backend-api/tbo/dot-b HTTP/1.1", after),
+            ]);
+            let adapter = Adapter::for_account(account).unwrap();
+            let client = DotHttp {
+                adapter: &adapter,
+                account,
+                secret: Some(TOKEN),
+                root,
+            };
+            let receipt = client
+                .change_other_profile_runtime(draft, &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(receipt.id, "dot-b");
+            assert_eq!(receipt.room, "room-b");
+            assert_eq!(receipt.paused, Some(!paused));
+            worker.join().unwrap();
+            assert_eq!(
+                state.account(id).unwrap().remote_profile.as_deref(),
+                Some("dot-a")
+            );
+            assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+        }
+    }
+    #[test]
+    fn stale_roster_or_detail_stops_before_post_and_unknown_readback_not_confirmed() {
+        let (state, id) = fixture();
+        let account = state.account(id).unwrap();
+        let before = raw("dot-b", "room-b", false);
+        let observed = parse_profile(&before).unwrap();
+        let adapter = Adapter::for_account(account).unwrap();
+        for steps in [
+            vec![(
+                "GET /backend-api/tbo?limit=25 HTTP/1.1",
+                json!({"items":[raw("dot-b","room-b",true)]}),
+            )],
+            vec![
+                (
+                    "GET /backend-api/tbo?limit=25 HTTP/1.1",
+                    json!({"items":[before.clone()]}),
+                ),
+                (
+                    "GET /backend-api/tbo/dot-b HTTP/1.1",
+                    raw("dot-b", "changed-room", false),
+                ),
+            ],
+            vec![
+                (
+                    "GET /backend-api/tbo?limit=25 HTTP/1.1",
+                    json!({"items":[before.clone()]}),
+                ),
+                ("GET /backend-api/tbo/dot-b HTTP/1.1", before.clone()),
+                (
+                    "POST /backend-api/tbo/dot-b/runtime/pause HTTP/1.1",
+                    json!({}),
+                ),
+                ("GET /backend-api/tbo/dot-b HTTP/1.1", before.clone()),
+            ],
+        ] {
+            let draft = OtherProfileRuntimeDraft::new(&state, id, &observed, TOKEN).unwrap();
+            let (root, worker) = server(steps);
+            let client = DotHttp {
+                adapter: &adapter,
+                account,
+                secret: Some(TOKEN),
+                root,
+            };
+            assert!(matches!(
+                client.change_other_profile_runtime(draft, &AtomicBool::new(false)),
+                Err(Error::Conflict)
+            ));
+            worker.join().unwrap();
+        }
+        let draft = OtherProfileRuntimeDraft::new(&state, id, &observed, TOKEN).unwrap();
+        let (root, worker) = server(vec![]);
+        let client = DotHttp {
+            adapter: &adapter,
+            account,
+            secret: Some("changed-fixture"),
+            root,
+        };
+        assert!(matches!(
+            client.change_other_profile_runtime(draft, &AtomicBool::new(false)),
+            Err(Error::Conflict)
+        ));
+        worker.join().unwrap();
+        let draft = OtherProfileRuntimeDraft::new(&state, id, &observed, TOKEN).unwrap();
+        let (root, worker) = server(vec![]);
+        let client = DotHttp {
+            adapter: &adapter,
+            account,
+            secret: Some(TOKEN),
+            root,
+        };
+        assert!(matches!(
+            client.change_other_profile_runtime(draft, &AtomicBool::new(true)),
+            Err(Error::Cancelled)
+        ));
+        worker.join().unwrap();
+    }
+    #[test]
+    fn locally_pinned_unknown_and_grouped_profile_reviews_are_refused() {
+        let (mut state, id) = fixture();
+        let active = parse_profile(&raw("dot-a", "room-a", false)).unwrap();
+        let other = parse_profile(&raw("dot-b", "room-b", false)).unwrap();
+        let mut unknown = other.clone();
+        unknown.paused = None;
+        assert!(OtherProfileRuntimeDraft::new(&state, id, &active, TOKEN).is_err());
+        assert!(OtherProfileRuntimeDraft::new(&state, id, &unknown, TOKEN).is_err());
+        let draft = OtherProfileRuntimeDraft::new(&state, id, &other, TOKEN).unwrap();
+        assert!(!draft.current(&state, "other-credential"));
+        let a = Account::new("alias", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let alias = a.id;
+        state.add_account(a).unwrap();
+        state.choose_dot(alias, &other).unwrap();
+        assert!(!draft.current(&state, TOKEN));
+        assert!(OtherProfileRuntimeDraft::new(&state, id, &other, TOKEN).is_err());
+        // A retained local schedule is still a pin even after its account
+        // changes to another profile.
+        state
+            .add_schedule(
+                crate::schedule::Schedule::new(
+                    state.account(alias).unwrap().clone(),
+                    "Pinned schedule",
+                    "local prompt",
+                    1,
+                    10,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state
+            .choose_dot(
+                alias,
+                &parse_profile(&raw("dot-alias", "room-alias", false)).unwrap(),
+            )
+            .unwrap();
+        assert!(!draft.current(&state, TOKEN));
+        assert!(OtherProfileRuntimeDraft::new(&state, id, &other, TOKEN).is_err());
+        state
+            .create_owned_room("group", vec![id], crate::RoomMode::Manual)
+            .unwrap();
+        let unpinned = parse_profile(&raw("dot-c", "room-c", false)).unwrap();
+        assert!(OtherProfileRuntimeDraft::new(&state, id, &unpinned, TOKEN).is_err());
+    }
+}
