@@ -478,7 +478,8 @@ fn settings_prompt_exercise() {
         w.render_frame(cx);
         assert!(w.find("prompt-library-list").visible());
         assert_eq!(w.find(insert.clone()).disabled(), Some(true));
-        view.update(cx, |v, cx| v.prompt_insert(template, w, cx));
+        let pin = view.read(cx).prompt_row_pin(template, cx).unwrap();
+        view.update(cx, |v, cx| v.prompt_insert(&pin, w, cx));
         assert!(view.read(cx).composer.read(cx).value().is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert_eq!(
@@ -561,12 +562,15 @@ fn settings_prompt_exercise() {
     })
     .unwrap();
     cx.run_until_parked();
+    let mut stale_settings_pin = None;
     cx.update_window(handle, |_, w, cx| {
         w.click("settings-prompt-library", cx);
         w.render_frame(cx);
         assert_eq!(w.find(insert.clone()).disabled(), Some(true));
         let saved = std::fs::read(&path).unwrap();
-        view.update(cx, |v, cx| v.prompt_insert(template, w, cx));
+        let pin = view.read(cx).prompt_row_pin(template, cx).unwrap();
+        view.update(cx, |v, cx| v.prompt_insert(&pin, w, cx));
+        stale_settings_pin = Some(pin);
         assert!(view.read(cx).composer.read(cx).value().is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         let settings = view.read(cx).app_settings_state.clone();
@@ -584,7 +588,9 @@ fn settings_prompt_exercise() {
         w.render_frame(cx);
         assert!(w.try_find("prompt-library-list").is_none());
         let before = std::fs::read(&path).unwrap();
-        view.update(cx, |v, cx| v.prompt_pin_delete(template, Some(true), cx));
+        view.update(cx, |v, cx| {
+            v.prompt_pin_row(stale_settings_pin.as_ref().unwrap(), true, cx)
+        });
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!view.read(cx).data.prompts.get(template).unwrap().pinned);
         w.click("workbench-tool-close", cx);
@@ -597,4 +603,269 @@ fn settings_prompt_exercise() {
         assert!(v.busy.is_empty() && v.dot_live.is_none() && v.dot_watch.is_none());
         assert!(v.data.messages(direct).is_empty() && v.data.messages(member).is_empty());
     });
+}
+
+#[test]
+fn native_prompt_library_exact_row_actions() {
+    std::thread::Builder::new()
+        .name("prompt-row-scope-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_prompt_row_actions)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_prompt_row_actions() {
+    use super::prompt_actions::RowPin;
+    use conclave::{Id, RoomMode};
+    use gpui_kit::{Context, Focusable as _, Window};
+    fn reject_stale(v: &mut View, pin: &Rc<RowPin>, w: &mut Window, cx: &mut Context<View>) {
+        let before = std::fs::read(v.store.path()).unwrap();
+        let templates = v.data.prompts.clone();
+        let composer = v.composer.read(cx).value().to_string();
+        let review = v.prompt_delete_review.as_ref().map(|r| r.id());
+        v.prompt_insert(pin, w, cx);
+        v.prompt_begin_edit(pin, w, cx);
+        v.prompt_pin_row(pin, true, cx);
+        v.begin_prompt_delete(pin, cx);
+        assert!(!v.prompt_editor_open && v.prompt_fill.is_none());
+        assert_eq!(v.prompt_delete_review.as_ref().map(|r| r.id()), review);
+        assert_eq!(v.data.prompts, templates);
+        assert_eq!(v.composer.read(cx).value().as_ref(), composer);
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for name in ["Direct fixture", "Group member A", "Group member B"] {
+        let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("fixture-profile-{}", a.id));
+        a.remote_room = Some(format!("fixture-room-{}", a.id));
+        ids.push(a.id);
+        data.add_account(a).unwrap();
+    }
+    let [direct, a, b]: [Id; 3] = ids.try_into().unwrap();
+    let group = data
+        .create_owned_room("Group fixture", vec![a, b], RoomMode::Manual)
+        .unwrap();
+    let draft = |title: &str, body: &str| PromptDraft::new(title, body, None, None, None).unwrap();
+    let first = data
+        .prompts
+        .create(draft("Alpha row", "Old alpha"), 1)
+        .unwrap();
+    let second = data
+        .prompts
+        .create(draft("Beta row", "Exact beta"), 1)
+        .unwrap();
+    store.save(&data).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(1000.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let button = |prefix: &str, id| SharedString::from(format!("{prefix}-{id}"));
+    let mut old_dialog = None;
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(button("account", direct), cx);
+        w.click("workbench-prompts", cx);
+        let old = view.read(cx).prompt_row_pin(first, cx).unwrap();
+        view.update(cx, |v, cx| {
+            v.data
+                .prompts
+                .update(
+                    first,
+                    draft("Alpha changed", "Current alpha"),
+                    conclave::now_ms(),
+                )
+                .unwrap();
+            v.store.save(&v.data).unwrap();
+            reject_stale(v, &old, w, cx);
+        });
+        w.render_frame(cx);
+        let before_pin = view.read(cx).prompt_row_pin(first, cx).unwrap();
+        w.click(button("prompt-pin", first), cx);
+        assert!(view.read(cx).data.prompts.get(first).unwrap().pinned);
+        view.update(cx, |v, cx| reject_stale(v, &before_pin, w, cx));
+        w.render_frame(cx);
+        w.click(button("prompt-delete", first), cx);
+        let r1 = view.read(cx).prompt_delete_review.as_ref().unwrap().id();
+        w.click(button("prompt-delete-cancel", first), cx);
+        w.click(button("prompt-delete", first), cx);
+        let r2 = view.read(cx).prompt_delete_review.as_ref().unwrap().id();
+        assert_ne!(r1, r2);
+        view.update(cx, |v, cx| {
+            let before = std::fs::read(v.store.path()).unwrap();
+            v.confirm_prompt_delete(r1, cx);
+            v.cancel_prompt_delete(r1, cx);
+            assert_eq!(v.prompt_delete_review.as_ref().unwrap().id(), r2);
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+        });
+        w.render_frame(cx);
+        w.click(button("prompt-delete", second), cx);
+        let r3 = view.read(cx).prompt_delete_review.as_ref().unwrap().id();
+        view.update(cx, |v, cx| {
+            let before = std::fs::read(v.store.path()).unwrap();
+            v.confirm_prompt_delete(r2, cx);
+            v.cancel_prompt_delete(r2, cx);
+            assert_eq!(v.prompt_delete_review.as_ref().unwrap().id(), r3);
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+        });
+        w.render_frame(cx);
+        w.click(button("prompt-delete-cancel", second), cx);
+        w.click(button("prompt-delete", first), cx);
+        let r4 = view.read(cx).prompt_delete_review.as_ref().unwrap().id();
+        view.update(cx, |v, cx| {
+            v.data
+                .prompts
+                .update(
+                    first,
+                    draft("Alpha newest", "Newest alpha"),
+                    conclave::now_ms(),
+                )
+                .unwrap();
+            v.store.save(&v.data).unwrap();
+            let before = std::fs::read(v.store.path()).unwrap();
+            v.confirm_prompt_delete(r4, cx);
+            assert_eq!(v.prompt_delete_review.as_ref().unwrap().id(), r4);
+            assert_eq!(
+                v.data.prompts.get(first).unwrap().draft.body,
+                "Newest alpha"
+            );
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+        });
+        w.render_frame(cx);
+        w.click(button("prompt-delete", first), cx);
+        let r5 = view.read(cx).prompt_delete_review.as_ref().unwrap().id();
+        assert_ne!(r4, r5);
+        // Real keyboard traversal and Enter on the exact current reviewed row.
+        let focus = view.read(cx).prompt_query.read(cx).focus_handle(cx);
+        focus.focus(w, cx);
+        w.render_frame(cx);
+        let confirm = button("prompt-delete-confirm", first);
+        for _ in 0..32 {
+            if w.find(confirm.clone()).focused() == Some(true) {
+                break;
+            }
+            w.press("tab", cx);
+        }
+        assert_eq!(w.find(confirm).focused(), Some(true));
+        w.press("enter", cx);
+        assert!(view.read(cx).data.prompts.get(first).is_err());
+        assert!(view.read(cx).data.prompts.get(second).is_ok());
+        assert!(view.read(cx).prompt_delete_review.is_none());
+        old_dialog = Some(view.read(cx).prompt_row_pin(second, cx).unwrap());
+        w.click("workbench-tool-close", cx);
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("workbench-prompts", cx);
+        view.update(cx, |v, cx| {
+            reject_stale(v, old_dialog.as_ref().unwrap(), w, cx)
+        });
+        let old_generation = view.read(cx).prompt_row_pin(second, cx).unwrap();
+        view.update(cx, |v, cx| {
+            // A synthetic credential exists only during this synchronous
+            // assertion; no worker, transport or actual account is started.
+            v.credentials
+                .set(direct, "local-fixture-only".into())
+                .unwrap();
+            reject_stale(v, &old_generation, w, cx);
+            v.credentials.remove(direct);
+            assert!(v.credentials.is_empty() && v.busy.is_empty());
+        });
+        w.render_frame(cx);
+        w.click(button("prompt-edit", second), cx);
+        assert!(view.read(cx).prompt_editor_open);
+        view.update(cx, |v, cx| {
+            v.data
+                .prompts
+                .update(
+                    second,
+                    draft("Beta newest", "Exact beta newest"),
+                    conclave::now_ms(),
+                )
+                .unwrap();
+            v.store.save(&v.data).unwrap();
+            let before = std::fs::read(v.store.path()).unwrap();
+            v.prompt_save(w, cx);
+            assert!(v.prompt_editor_open);
+            assert_eq!(
+                v.data.prompts.get(second).unwrap().draft.body,
+                "Exact beta newest"
+            );
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+        });
+        w.render_frame(cx);
+        reveal(w, "prompt-reset-local", cx);
+        w.click("prompt-reset-local", cx);
+        w.click("workbench-tool-close", cx);
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(button("room", group), cx);
+        view.update(cx, |v, cx| {
+            v.group_watch = None;
+            cx.notify();
+        });
+        w.click("workbench-prompts", cx);
+        let old_roster = view.read(cx).prompt_row_pin(second, cx).unwrap();
+        view.update(cx, |v, cx| {
+            v.data.add_owned_member(group, direct).unwrap();
+            v.store.save(&v.data).unwrap();
+            reject_stale(v, &old_roster, w, cx);
+        });
+        w.render_frame(cx);
+        let usage = view.read(cx).data.prompts.get(second).unwrap().usage_count;
+        w.click(button("prompt-insert", second), cx);
+        let v = view.read(cx);
+        assert_eq!(v.composer.read(cx).value().as_ref(), "Exact beta newest");
+        assert_eq!(v.data.prompts.get(second).unwrap().usage_count, usage + 1);
+        assert!(v.data.rooms[0].messages.is_empty() && v.data.rooms[0].queue.is_empty());
+        assert!(v.busy.is_empty() && v.credentials.is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let image = cx
+        .capture_screenshot(handle)
+        .expect("actual prompt row action frame");
+    assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+    println!(
+        "Prompt row witness: revision/dialog/generation/group roster stale actions rejected; exact delete review pointer and keyboard; local-only insertion."
+    );
 }

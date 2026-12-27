@@ -29,6 +29,8 @@ mod conclave_markdown;
 mod conclave_native;
 #[path = "conclave/older_history.rs"]
 mod older_history;
+#[path = "conclave/prompt_actions.rs"]
+mod prompt_actions;
 #[path = "conclave/prompt_slash.rs"]
 mod prompt_slash;
 #[path = "conclave/prompt_variables.rs"]
@@ -994,7 +996,10 @@ mod direct_transcript_search_tests {
 /// One explicit, in-memory fill form bound to the exact direct conversation
 /// and template revisions. It never writes values to the prompt library.
 enum PromptFillTarget {
-    Empty(Box<Account>),
+    Empty {
+        account: Box<Account>,
+        generation: Option<Id>,
+    },
     Slash(Box<prompt_slash::SlashPin>),
 }
 /// One exact reviewed expansion. Re-reviewing even identical values creates
@@ -1321,10 +1326,11 @@ struct View {
     prompt_category: Entity<InputState>,
     prompt_body: Entity<TextareaState>,
     prompt_edit: Option<Id>,
+    prompt_edit_pin: Option<std::rc::Rc<prompt_actions::RowPin>>,
     prompt_editor_open: bool,
     prompt_editor_error: Option<String>,
     prompt_category_filter: Option<String>,
-    prompt_delete_review: Option<Id>,
+    prompt_delete_review: Option<prompt_actions::DeleteReview>,
     prompt_fill: Option<PromptFill>,
     slash_dismissed: Option<prompt_slash::SlashPin>,
     prompt_transfer_path: Entity<InputState>,
@@ -1875,6 +1881,7 @@ impl View {
             prompt_category,
             prompt_body,
             prompt_edit: None,
+            prompt_edit_pin: None,
             prompt_editor_open: false,
             prompt_editor_error: None,
             prompt_category_filter: None,
@@ -11372,6 +11379,7 @@ impl View {
         self.prompt_transfer_path
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.prompt_edit = None;
+        self.prompt_edit_pin = None;
         self.prompt_editor_open = false;
         self.prompt_editor_error = None;
         self.prompt_delete_review = None;
@@ -11426,13 +11434,21 @@ impl View {
         });
         cx.notify();
     }
-    fn prompt_begin_edit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt_transfer.is_some() || !self.prompt_tool_scope_ok(cx) {
+    fn prompt_begin_edit(
+        &mut self,
+        pin: &std::rc::Rc<prompt_actions::RowPin>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.prompt_row_action_current(pin, cx) {
+            self.status = "Prompt row changed; select it again.".into();
+            cx.notify();
             return;
         }
-        if let Ok(t) = self.data.prompts.get(id) {
-            let d = t.draft.clone();
-            self.prompt_edit = Some(id);
+        {
+            let d = pin.template().draft.clone();
+            self.prompt_edit = Some(pin.template().id);
+            self.prompt_edit_pin = Some(pin.clone());
             self.prompt_editor_open = true;
             self.prompt_editor_error = None;
             self.prompt_delete_review = None;
@@ -11468,6 +11484,11 @@ impl View {
                 Some(self.prompt_alias.read(cx).value().to_string()),
             )?;
             if let Some(id) = self.prompt_edit {
+                if !self.prompt_edit_pin.as_ref().is_some_and(|pin| {
+                    pin.template().id == id && self.prompt_row_scope_current(pin, cx)
+                }) {
+                    return Err(Error::Conflict);
+                }
                 next.prompts.update(id, draft, conclave::now_ms())?;
             } else {
                 next.prompts.create(draft, conclave::now_ms())?;
@@ -11548,9 +11569,12 @@ impl View {
             return false;
         }
         match &fill.target {
-            PromptFillTarget::Empty(account) => self
-                .prompt_fill_target(cx)
-                .is_ok_and(|a| a == account.as_ref()),
+            PromptFillTarget::Empty {
+                account,
+                generation,
+            } => self.prompt_fill_target(cx).is_ok_and(|a| {
+                a == account.as_ref() && self.credentials.generation(a.id) == *generation
+            }),
             PromptFillTarget::Slash(pin) => self.slash_fill_matches(pin, fill.dialog, cx),
         }
     }
@@ -11570,7 +11594,7 @@ impl View {
         }
         let expanded = fill.parsed.expand(&Self::current_fill_values(fill, cx))?;
         match &fill.target {
-            PromptFillTarget::Empty(_) => Ok(expanded),
+            PromptFillTarget::Empty { .. } => Ok(expanded),
             PromptFillTarget::Slash(pin) => pin.replace_expanded(expanded),
         }
     }
@@ -11697,9 +11721,15 @@ impl View {
         }
         cx.notify();
     }
-    fn prompt_insert(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+    fn prompt_insert(
+        &mut self,
+        pin: &prompt_actions::RowPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let result = (|| -> conclave::Result<bool> {
-            if self.app_settings_open
+            if !self.prompt_row_action_current(pin, cx)
+                || self.app_settings_open
                 || self.adding
                 || self.room_creating
                 || !self.prompt_tool_scope_ok(cx)
@@ -11714,15 +11744,16 @@ impl View {
             match self.selection {
                 Selection::Account(_) => {
                     let account = self.prompt_fill_target(cx)?.clone();
-                    let template = self.data.prompts.get(id)?.clone();
+                    let template = pin.template().clone();
                     let parsed = prompt_variables::Template::parse(&template.draft.body)?;
                     if parsed.needs_review {
-                        let Some((dialog, _, WorkbenchPage::Prompts)) = self.workbench_tool else {
-                            return Err(Error::Conflict);
-                        };
+                        let generation = self.credentials.generation(account.id);
                         self.begin_prompt_fill(
-                            PromptFillTarget::Empty(Box::new(account)),
-                            dialog,
+                            PromptFillTarget::Empty {
+                                account: Box::new(account),
+                                generation,
+                            },
+                            pin.dialog(),
                             template,
                             parsed,
                             w,
@@ -11738,7 +11769,7 @@ impl View {
             let mut next = self.data.clone();
             let body = next
                 .prompts
-                .copy_into_empty_draft(id, &self.composer.read(cx).value())?;
+                .copy_into_empty_draft(pin.template().id, &self.composer.read(cx).value())?;
             self.store.save(&next)?;
             self.data = next;
             self.prompt_fill = None;
@@ -11748,30 +11779,6 @@ impl View {
         self.status = match result {
             Ok(true) => "Prompt inserted into current draft. Review before sending.".into(),
             Ok(false) => "Fill explicit prompt variables, then review the expanded draft.".into(),
-            Err(e) => e.to_string(),
-        };
-        cx.notify();
-    }
-    fn prompt_pin_delete(&mut self, id: Id, pin: Option<bool>, cx: &mut Context<Self>) {
-        if !self.prompt_tool_scope_ok(cx) {
-            return;
-        }
-        let result = (|| -> conclave::Result<()> {
-            let mut next = self.data.clone();
-            if let Some(pinned) = pin {
-                next.prompts.pin(id, pinned, conclave::now_ms())?;
-            } else {
-                if self.prompt_edit == Some(id) {
-                    return Err(Error::Conflict);
-                }
-                next.prompts.delete(id)?;
-            }
-            self.store.save(&next)?;
-            self.data = next;
-            Ok(())
-        })();
-        self.status = match result {
-            Ok(()) => "Local prompt library updated.".into(),
             Err(e) => e.to_string(),
         };
         cx.notify();
@@ -12364,6 +12371,7 @@ impl View {
                 }
                 menu
             });
+        let library_scope = self.prompt_library_scope(cx).map(std::rc::Rc::new);
         v_flex().id("prompt-library-list").gap_2()
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(if self.app_settings_open {"Manage local templates. Return to a chat to insert into a draft. No provider connection is made."} else {"Local plain text. Direct chats can fill explicit {{name}} values; groups retain literal templates. No automatic clipboard or context access. Insert only into an empty draft."}))
             .child(h_flex().gap_2().items_center()
@@ -12371,18 +12379,21 @@ impl View {
                 .child(category_button)
                 .child(Button::new("prompt-new-local").primary().small().label("New template").on_click(cx.listener(|this,_,w,cx|this.prompt_begin_new(w,cx)))))
             .child(div().id("prompt-library-results").rounded_lg().border_1().border_color(cx.theme().border).max_h(px(320.)).overflow_y_scroll().test_support().child(v_flex().when(rows.is_empty(),|p|p.child(div().p_3().text_sm().text_color(cx.theme().muted_foreground).child("No matching templates"))).children(rows.into_iter().map(|t|{
-                let id=t.id;let pin=t.pinned;
+                let id=t.id;let pinned=t.pinned;
+                let row_pin=library_scope.as_ref().map(|scope|std::rc::Rc::new(prompt_actions::RowPin::new(scope.clone(),t)));
+                let insert_pin=row_pin.clone();let edit_pin=row_pin.clone();let pin_pin=row_pin.clone();let delete_pin=row_pin.clone();
+                let delete_review=self.prompt_delete_review.as_ref().filter(|review|row_pin.as_ref().is_some_and(|row|review.matches_row(row))).map(|review|review.id());
                 let detail=[t.draft.trigger.as_ref().map(|s|format!("/{s}")),t.draft.category.clone(),t.draft.description.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                 h_flex().id(SharedString::from(format!("prompt-row-{id}"))).items_center().gap_1().p_2().border_b_1().border_color(cx.theme().border).flex_wrap()
                     .child(v_flex().flex_1().min_w(px(112.)).gap_1()
                         .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(t.draft.title.clone()))
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(if detail.is_empty(){t.draft.body.chars().take(120).collect::<String>()}else{detail})))
-                    .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).small().label(if matches!(self.selection,Selection::Account(_)) && prompt_variables::Template::parse(&t.draft.body).is_ok_and(|p|p.needs_review) {"Fill / review"}else{"Copy into draft"}).tooltip("Insert only into empty local draft; never send").disabled(self.app_settings_open || self.adding || self.room_creating || !matches!(self.selection,Selection::Account(_) | Selection::Room(_)) || self.group_management || self.dot_image.is_some() || self.generic_files_pending(cx) || self.native.has_draft(cx) || !self.composer.read(cx).value().is_empty() || self.prompt_fill.is_some()).on_click(cx.listener(move |this,_,w,cx|this.prompt_insert(id,w,cx))))
-                    .child(Button::new(SharedString::from(format!("prompt-edit-{id}"))).small().label("Edit").on_click(cx.listener(move |this,_,w,cx|this.prompt_begin_edit(id,w,cx))))
-                    .child(Button::new(SharedString::from(format!("prompt-pin-{id}"))).small().label(if pin{"Unpin"}else{"Pin"}).on_click(cx.listener(move |this,_,_,cx|this.prompt_pin_delete(id,Some(!pin),cx))))
-                    .when(self.prompt_delete_review!=Some(id),|row|row.child(Button::new(SharedString::from(format!("prompt-delete-{id}"))).small().label("Delete").on_click(cx.listener(move|this,_,_,cx|{this.prompt_delete_review=Some(id);cx.notify();}))))
-                    .when(self.prompt_delete_review==Some(id),|row|row.child(Button::new(SharedString::from(format!("prompt-delete-confirm-{id}"))).small().label("Confirm deletion").on_click(cx.listener(move|this,_,_,cx|{this.prompt_delete_review=None;this.prompt_pin_delete(id,None,cx);})))
-                        .child(Button::new(SharedString::from(format!("prompt-delete-cancel-{id}"))).small().label("Cancel").on_click(cx.listener(|this,_,_,cx|{this.prompt_delete_review=None;cx.notify();}))))
+                    .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).small().label(if matches!(self.selection,Selection::Account(_)) && prompt_variables::Template::parse(&t.draft.body).is_ok_and(|p|p.needs_review) {"Fill / review"}else{"Copy into draft"}).tooltip("Insert only into empty local draft; never send").disabled(self.app_settings_open || self.adding || self.room_creating || !matches!(self.selection,Selection::Account(_) | Selection::Room(_)) || self.group_management || self.dot_image.is_some() || self.generic_files_pending(cx) || self.native.has_draft(cx) || !self.composer.read(cx).value().is_empty() || self.prompt_fill.is_some() || insert_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=insert_pin.as_deref(){this.prompt_insert(pin,w,cx)})))
+                    .child(Button::new(SharedString::from(format!("prompt-edit-{id}"))).small().label("Edit").disabled(edit_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=edit_pin.as_ref(){this.prompt_begin_edit(pin,w,cx)})))
+                    .child(Button::new(SharedString::from(format!("prompt-pin-{id}"))).small().label(if pinned{"Unpin"}else{"Pin"}).disabled(pin_pin.is_none()).on_click(cx.listener(move |this,_,_,cx|if let Some(pin)=pin_pin.as_deref(){this.prompt_pin_row(pin,!pinned,cx)})))
+                    .when(delete_review.is_none(),|row|row.child(Button::new(SharedString::from(format!("prompt-delete-{id}"))).small().label("Delete").disabled(delete_pin.is_none()).on_click(cx.listener(move|this,_,_,cx|if let Some(pin)=delete_pin.as_ref(){this.begin_prompt_delete(pin,cx)}))))
+                    .when_some(delete_review,|row,review_id|row.child(Button::new(SharedString::from(format!("prompt-delete-confirm-{id}"))).small().label("Confirm deletion").accessibility_label(format!("Delete template {}",t.draft.title)).on_click(cx.listener(move|this,_,_,cx|this.confirm_prompt_delete(review_id,cx))))
+                        .child(Button::new(SharedString::from(format!("prompt-delete-cancel-{id}"))).small().label("Cancel").on_click(cx.listener(move|this,_,_,cx|this.cancel_prompt_delete(review_id,cx)))))
                     .test_support()
             }))))
             .child(h_flex().gap_1().flex_wrap()
