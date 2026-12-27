@@ -4,7 +4,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 
 | Area | Status / boundary |
 |---|---|
-| Rust project, gpui-kit + gpui-fast native shell | Implemented; Linux native binary linked repeatedly, virtual/physical window rendering and live provider acceptance pending |
+| Rust project, gpui-kit + gpui-fast native shell | Implemented; Linux native binary linked repeatedly, opt-in desktop-smoke real GPUI offscreen fixture added; result pending, physical/live acceptance remains separate |
 | Account list, direct conversation, workspace canvas, workbench | Implemented initial UI; Linux native cargo check and build passed at stage 4; runtime/other OS pending |
 | Atomic local metadata and transcript persistence | Locally verified atomic persistence; process-exclusive OS lock for GUI/CLI read-modify-write sessions, corrupted workspace fails closed; no encrypted transcript migration yet |
 | Per-account network routing | Explicit HTTP(S)/SOCKS5(H) URL, no credentials in config, no ambient proxy or direct fallback; CLI and native UI configuration implemented; actual loopback HTTP proxy fixture verified |

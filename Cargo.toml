@@ -10,6 +10,7 @@ repository = "https://github.com/fakelog/DotPool"
 [features]
 default = ["desktop"]
 desktop = ["dep:gpui-kit", "dep:async-channel"]
+desktop-smoke = ["desktop", "gpui-kit/test-support"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

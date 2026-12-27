@@ -5068,3 +5068,115 @@ fn main() {
             .detach_and_log_err(cx);
         });
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod desktop_smoke {
+    use super::*;
+    #[test]
+    fn native_dot_offscreen_window() {
+        let dir = tempfile::tempdir().expect("temporary synthetic workspace");
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut data = Snapshot::default();
+        let a = Account::new(
+            "Dot • Linux fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let id = a.id;
+        data.add_account(a).unwrap();
+        let profile=dotpool::dot::parse_profile(&serde_json::json!({"id":"fixture-dot","display_name":"Ada","messaging_room_id":"fixture-room","active_root_thread_id":"fixture-thread","is_primary":true})).unwrap();
+        data.choose_dot(id, &profile).unwrap();
+        let mut user = Message::new(
+            Role::User,
+            "Show the local Linux client".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        user.remote_id = Some("fixture-user".into());
+        data.append(id, user).unwrap();
+        let mut reply = Message::new(
+            Role::Assistant,
+            "This is synthetic local Dot history. No live account is connected.".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        reply.remote_id = Some("fixture-reply".into());
+        reply.dot_attachments.push(dotpool::dot::RemoteAttachment {
+            attachment_id: Some("attachment-a".into()),
+            file_id: Some("file-example".into()),
+            name: Some("report.pdf".into()),
+            mime_type: Some("application/pdf".into()),
+        });
+        data.append(id, reply).unwrap();
+        store.save(&data).unwrap();
+        let mut raw = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(120, 80, image::Rgb([49, 92, 81]))
+            .write_to(&mut raw, image::ImageFormat::Png)
+            .unwrap();
+        let image = dotpool::attachment::PreparedImage::decode(&raw.into_inner()).unwrap();
+        let preview = Arc::new(Image::from_bytes(ImageFormat::Png, image.png().to_vec()));
+        let target = data.account(id).unwrap().clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1400.), px(1000.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut view = View::new(store, data, window, cx);
+                        view.selection = Selection::Account(id);
+                        view.dots.insert(id, vec![profile]);
+                        view.dot_image = Some(DotImageDraft {
+                            target,
+                            image: Arc::new(image),
+                            preview,
+                        });
+                        view
+                    })
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx
+            .update(|app| app.windows().last().copied())
+            .expect("real GPUI window created");
+        drop(opening);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let output = cx
+            .capture_screenshot(handle)
+            .expect("real WGPU offscreen render");
+        assert_eq!(output.dimensions(), (1400, 1000));
+        assert!(
+            output.pixels().any(|p| p.0 != output.get_pixel(0, 0).0),
+            "window cannot be a blank frame"
+        );
+        if let Some(path) = std::env::var_os("DOTPOOL_SMOKE_SCREENSHOT") {
+            output.save(path).unwrap();
+        }
+        println!("DotPool real offscreen window 1400x1000; synthetic local history; no credential");
+    }
+}
