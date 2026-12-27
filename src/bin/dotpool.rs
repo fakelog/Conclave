@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 use dotpool::{
     Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role, Room,
     RoomMode, SendOutcome, Snapshot, Store,
+    grok::Agent as GrokAgent,
     hark::Project as HarkProject,
     hermes::{Approval, Event as HermesEvent, Session as HermesSession},
 };
@@ -62,6 +63,7 @@ struct View {
     dots: BTreeMap<Id, Vec<RemoteDot>>,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
+    grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
     hermes_runs: BTreeMap<Id, String>,
     approvals: BTreeMap<Id, BTreeMap<String, Approval>>,
     approving: BTreeSet<(Id, String)>,
@@ -125,6 +127,7 @@ impl View {
             dots: BTreeMap::new(),
             hermes_sessions: BTreeMap::new(),
             hark_projects: BTreeMap::new(),
+            grok_agents: BTreeMap::new(),
             hermes_runs: BTreeMap::new(),
             approvals: BTreeMap::new(),
             approving: BTreeSet::new(),
@@ -308,6 +311,8 @@ impl View {
                     c.hermes_history(&a, secret.as_ref().map(|s| s.as_str()))
                 } else if a.provider == Provider::Hark {
                     c.hark_history(&a, secret.as_ref().map(|s| s.as_str()))
+                } else if a.provider == Provider::GrokBot {
+                    c.grok_history(&a, secret.as_ref().map(|s| s.as_str()))
                 } else {
                     c.dot_history(&a, secret.as_ref().map(|s| s.as_str()))
                 }
@@ -530,6 +535,60 @@ impl View {
         }
         cx.notify();
     }
+    fn grok_agents(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        let stop = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, stop.clone());
+        self.status = "Loading Grok Bot agents…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::new()?.grok_agents(&a, secret.as_ref().map(|s| s.as_str()))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                match result {
+                    Ok(agents) => {
+                        if !stop.load(Ordering::Acquire) {
+                            this.status = format!("{} Grok Bot agents", agents.len());
+                            this.grok_agents.insert(id, agents);
+                        }
+                    }
+                    Err(e) => this.status = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn select_grok(&mut self, id: Id, agent: GrokAgent, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let old = self
+            .data
+            .account(id)
+            .ok()
+            .and_then(|a| a.grok_agent.clone());
+        if let Err(e) = self.data.switch_remote(id, old.as_deref(), &agent.id) {
+            self.status = e.to_string();
+            cx.notify();
+            return;
+        }
+        if let Ok(a) = self.data.account_mut(id) {
+            a.grok_agent = Some(agent.id);
+            self.status = format!("Selected Grok Bot: {}", agent.name);
+            self.save();
+        }
+        cx.notify();
+    }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.contains_key(&id) {
             return;
@@ -550,6 +609,11 @@ impl View {
         }
         if a.provider == Provider::Hark && a.hark_project.is_none() {
             self.status = "Select a Hark project before sending.".into();
+            cx.notify();
+            return;
+        }
+        if a.provider == Provider::GrokBot && a.grok_agent.is_none() {
+            self.status = "Select a Grok Bot agent first.".into();
             cx.notify();
             return;
         }
@@ -763,8 +827,10 @@ impl View {
         };
         // Native Dot delivery is asynchronous; never pretend an accepted POST is a
         // reply or autonomously relay an uncorrelated message.
-        if matches!(account.provider, Provider::Dot | Provider::Hark)
-            || !account.provider.supported()
+        if matches!(
+            account.provider,
+            Provider::Dot | Provider::Hark | Provider::GrokBot
+        ) || !account.provider.supported()
         {
             if let Some(r) = self.data.rooms.iter_mut().find(|r| r.id == id) {
                 let _ = r.fail(turn.id, false);
@@ -1107,8 +1173,10 @@ impl View {
                                 a.name.replace(' ', "_")
                             ))
                             .disabled(
-                                matches!(a.provider, Provider::Dot | Provider::Hark)
-                                    || !a.provider.supported(),
+                                matches!(
+                                    a.provider,
+                                    Provider::Dot | Provider::Hark | Provider::GrokBot
+                                ) || !a.provider.supported(),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.room_members.remove(&id) {
@@ -1583,6 +1651,51 @@ impl View {
                                             }),
                                     ),
                                 );
+                    }
+                    if a.provider == Provider::GrokBot {
+                        panel = panel
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Experimental ConnectRPC • explicit access token"),
+                            )
+                            .child(
+                                Button::new("list-grok")
+                                    .label("Discover Grok Bot agents")
+                                    .disabled(self.busy.contains_key(&id))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.grok_agents(id, cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("refresh-grok")
+                                    .label("Refresh transcript")
+                                    .disabled(self.busy.contains_key(&id) || a.grok_agent.is_none())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.refresh_history(id, cx)
+                                    })),
+                            )
+                            .child(
+                                v_flex().gap_1().children(
+                                    self.grok_agents
+                                        .get(&id)
+                                        .into_iter()
+                                        .flatten()
+                                        .cloned()
+                                        .map(|agent| {
+                                            let label = agent.name.clone();
+                                            Button::new(SharedString::from(format!(
+                                                "grok-agent-{}",
+                                                agent.id
+                                            )))
+                                            .label(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_grok(id, agent.clone(), cx)
+                                            }))
+                                        }),
+                                ),
+                            );
                     }
                 }
             }

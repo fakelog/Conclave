@@ -35,6 +35,9 @@ pub fn validate_endpoint(p: Provider, raw: &str) -> Result<Url> {
         Provider::Dot if u.as_str().trim_end_matches('/') != p.default_url() => {
             return Err(Error::Invalid("Dot origin fixed to chatgpt.com"));
         }
+        Provider::GrokBot if u.as_str().trim_end_matches('/') != p.default_url() => {
+            return Err(Error::Invalid("Grok Bot origin fixed to api2.cursor.sh"));
+        }
         Provider::Hark if u.as_str().trim_end_matches('/') != p.default_url() => {
             return Err(Error::Invalid("Hark origin fixed to app.hark.com"));
         }
@@ -241,7 +244,10 @@ impl Adapter {
         mut delta: impl FnMut(&str),
     ) -> Result<SendOutcome> {
         a.validate()?;
-        if matches!(a.provider, Provider::Dot | Provider::Hark) {
+        if matches!(
+            a.provider,
+            Provider::Dot | Provider::Hark | Provider::GrokBot
+        ) {
             return self.send(a, secret, history, request_id, cancel);
         }
         if !a.provider.supported() {
@@ -344,6 +350,9 @@ impl Adapter {
         }
         if a.provider == Provider::Hark {
             return self.hark_send(a, secret, &latest.text, request_id);
+        }
+        if a.provider == Provider::GrokBot {
+            return self.grok_send(a, secret, &latest.text, request_id);
         }
         let base = validate_endpoint(a.provider, &a.base_url)?;
         if a.provider == Provider::Dot {

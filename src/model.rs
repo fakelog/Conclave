@@ -25,6 +25,7 @@ pub enum Provider {
     GeminiApi,
     OpenAiCompatible,
     GrokApi,
+    GrokBot,
     Antigravity,
     GeminiWeb,
     MetaMuse,
@@ -36,12 +37,13 @@ pub enum Provider {
     DsBot,
 }
 impl Provider {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Dot,
         Self::Hermes,
         Self::GeminiApi,
         Self::OpenAiCompatible,
         Self::GrokApi,
+        Self::GrokBot,
         Self::Antigravity,
         Self::GeminiWeb,
         Self::MetaMuse,
@@ -59,6 +61,7 @@ impl Provider {
             Self::GeminiApi => "Gemini API",
             Self::OpenAiCompatible => "OpenAI-compatible",
             Self::GrokApi => "Grok API",
+            Self::GrokBot => "Grok Bot (native)",
             Self::Antigravity => "Antigravity",
             Self::GeminiWeb => "Gemini Web",
             Self::MetaMuse => "Meta Muse",
@@ -78,6 +81,7 @@ impl Provider {
                 | Self::GeminiApi
                 | Self::OpenAiCompatible
                 | Self::GrokApi
+                | Self::GrokBot
                 | Self::Hark
         )
     }
@@ -88,6 +92,7 @@ impl Provider {
             Self::GeminiApi => "https://generativelanguage.googleapis.com/v1beta",
             Self::OpenAiCompatible => "https://api.openai.com/v1",
             Self::GrokApi => "https://api.x.ai/v1",
+            Self::GrokBot => "https://api2.cursor.sh",
             Self::Hark => "https://app.hark.com/api",
             _ => "",
         }
@@ -119,6 +124,8 @@ pub struct Account {
     pub hermes_session: Option<String>,
     #[serde(default)]
     pub hark_project: Option<String>,
+    #[serde(default)]
+    pub grok_agent: Option<String>,
 }
 impl Account {
     pub fn new(name: &str, provider: Provider, base_url: &str, model: &str) -> Result<Self> {
@@ -132,6 +139,7 @@ impl Account {
             remote_profile: None,
             hermes_session: None,
             hark_project: None,
+            grok_agent: None,
         };
         account.validate()?;
         Ok(account)
@@ -145,7 +153,10 @@ impl Account {
             crate::provider::validate_endpoint(self.provider, &self.base_url)?;
         }
         if self.provider.supported()
-            && !matches!(self.provider, Provider::Dot | Provider::Hark)
+            && !matches!(
+                self.provider,
+                Provider::Dot | Provider::Hark | Provider::GrokBot
+            )
             && (self.model.is_empty()
                 || self.model.len() > 160
                 || self.model.chars().any(char::is_control))

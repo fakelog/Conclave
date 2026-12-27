@@ -11,7 +11,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Dot profile discovery, exact room selection, messages POST/history | Implemented experimental; no live credential testing, rich media/realtime/refresh/profiles/goal management planned |
 | Hermes | OpenAI-compatible chat and native session list/create/select/history, correlated SSE events, explicit once/deny approval and confirmed stop implemented; live Hermes acceptance, jobs and skills planned |
 | Gemini API | Text and SSE streaming implemented; model discovery, multimodal and usage planned |
-| Grok API | API-compatible text request implemented; native Grok Bot multi-bot protocol planned |
+| Grok API | API-compatible text and SSE plus native Grok Bot ConnectRPC explicit-token agent roster, selected agent send and transcript subset implemented; no live native compatibility, machine fingerprint emulation, advanced approvals, realtime watcher or multitab agent expansion verified |
 | Hark | Explicit session cookie, project list/create/select, async idempotent text send and bounded history snapshot/patch implemented; live provider, project deletion, live browser previews and tools pending |
 | Antigravity, Gemini Web, Meta Muse | Planned; never pretend a backend exists |
 | Cue, Doubao, Qwen, Orca, DS Bot | Planned |

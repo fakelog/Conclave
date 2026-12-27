@@ -8,7 +8,7 @@ This repository is under active migration. Commits may precede CI; see [migratio
 
 - Multi-account roster, local conversations, agent workbench and workspace dashboard.
 - Explicit API credentials held in memory, with an optional password-encrypted local vault (never in workspace JSON).
-- HTTP adapters: ChatGPT Dot (experimental native room API), Hermes native sessions and approval-gated streaming (plus API-compatible chat), Gemini API, Grok API, Hark native project/text delivery, and OpenAI-compatible API. Native Grok Bot protocol and other remaining proprietary adapters are not yet ported.
+- HTTP adapters: ChatGPT Dot (experimental native room API), Hermes native sessions and approval-gated streaming (plus API-compatible chat), Gemini API, Grok API, Hark native project/text delivery, and OpenAI-compatible API. Native Grok Bot ConnectRPC agent list / selected agent text delivery / transcript subset is implemented experimentally; other remaining proprietary adapters are not yet ported.
 - Manual and bounded autonomous collaboration rooms with exact @aliases, hop/revisit/turn limits, local stop, and final deliverables.
 - Atomic local snapshot, delivery states, no ambiguous-write retries, bounded HTTP result and incremental SSE streaming for direct Gemini / Hermes / Grok API / OpenAI-compatible chats.
 - Separate, approval-gated read-only local folder context primitive (not yet exposed in UI).

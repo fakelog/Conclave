@@ -282,22 +282,21 @@ impl History {
                             .is_none_or(|s| s == "message")
                     {
                         self.put(mid, p.get("value").cloned().ok_or(Error::Protocol)?)?;
-                    } else if op == "message_update" || op == "entry_update" {
-                        if let Some(row) = self.rows.get_mut(mid).and_then(Value::as_object_mut)
-                            && let Some(fields) = p.get("fields").and_then(Value::as_object)
-                        {
-                            for key in [
-                                "content",
-                                "text",
-                                "message",
-                                "isStreaming",
-                                "jobStatus",
-                                "role",
-                                "author",
-                            ] {
-                                if let Some(value) = fields.get(key) {
-                                    row.insert(key.into(), value.clone());
-                                }
+                    } else if (op == "message_update" || op == "entry_update")
+                        && let Some(row) = self.rows.get_mut(mid).and_then(Value::as_object_mut)
+                        && let Some(fields) = p.get("fields").and_then(Value::as_object)
+                    {
+                        for key in [
+                            "content",
+                            "text",
+                            "message",
+                            "isStreaming",
+                            "jobStatus",
+                            "role",
+                            "author",
+                        ] {
+                            if let Some(value) = fields.get(key) {
+                                row.insert(key.into(), value.clone());
                             }
                         }
                     }
