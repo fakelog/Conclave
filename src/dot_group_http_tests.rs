@@ -1122,3 +1122,65 @@ fn group_forward_watch_stop_and_unproven_continuation_actor_abort_without_merge(
             .all(|m| m.remote_id.as_deref() != Some("valid-first"))
     );
 }
+
+#[test]
+fn direct_watch_stop_during_first_page_prevents_continuation_and_preserves_pending() {
+    let a = make_account("cursor");
+    let mut credentials = crate::Credentials::default();
+    credentials
+        .set(a.id, "fixture-cursor-token".into())
+        .unwrap();
+    let generation = credentials.generation(a.id).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::Store::new(dir.path().join("state.json"))
+        .lock()
+        .unwrap();
+    let mut state = Snapshot::default();
+    state.add_account(a.clone()).unwrap();
+    let pending = Message::new(Role::User, "pending send".into(), None, Delivery::Sending).unwrap();
+    state.append(a.id, pending).unwrap();
+    store.save(&state).unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let root = url::Url::parse(&format!(
+        "http://{}/backend-api",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let worker = thread::spawn(move || {
+        serve_proof(&listener, "cursor");
+        let mut socket = accept_bounded(&listener);
+        let req = read_request(&mut socket);
+        assert_scope(&req, "cursor");
+        assert_eq!(
+            req.line,
+            "GET /backend-api/messaging/rooms/room-cursor/messages?limit=32 HTTP/1.1"
+        );
+        server_stop.store(true, Ordering::Release);
+        write_response(
+            &mut socket,
+            json!({"items":[cursor_row("observed","uncommitted","2026-01-01T00:00:01Z")],"next_cursor":"no-more-get"}),
+        );
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < deadline {
+            assert!(listener.accept().is_err(), "stopped direct watch continued");
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let adapter = Adapter::for_account(&a).unwrap();
+    let result = DotHttp {
+        adapter: &adapter,
+        account: &a,
+        secret: Some("fixture-cursor-token"),
+        root,
+    }
+    .history_catch_up(None, generation, &stop);
+    worker.join().unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(std::fs::read(store.path()).unwrap(), before);
+    assert_eq!(state.messages(a.id).len(), 1);
+    assert_eq!(state.messages(a.id)[0].delivery, Delivery::Sending);
+}

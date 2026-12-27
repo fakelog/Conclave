@@ -753,6 +753,173 @@ struct PromptTransfer {
     preview_index: usize,
     feedback: Option<(String, bool)>,
 }
+/// Direct auto-observation keeps its credential epoch even between polls.
+struct DirectWatch {
+    watch: conclave::dot::Watch,
+    credential_generation: Id,
+}
+impl DirectWatch {
+    fn account(&self) -> Id {
+        self.watch.account()
+    }
+    fn matches(&self, account: &Account) -> bool {
+        self.watch.matches(account)
+    }
+    fn claim(&mut self, now: u64) -> bool {
+        self.watch.claim(now)
+    }
+}
+/// Only automatic direct reads are cancelled here; their busy leases survive
+/// until exact worker completion. A manual history read has no watch lease.
+fn cancel_direct_watch_leases(leases: &BTreeMap<Id, Arc<AtomicBool>>) {
+    for flag in leases.values() {
+        flag.store(true, Ordering::Release);
+    }
+}
+#[cfg(test)]
+mod direct_watch_lease_tests {
+    use super::cancel_direct_watch_leases;
+    use conclave::Id;
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    #[test]
+    fn direct_watch_stop_preserves_busy_until_worker_and_never_cancels_manual() {
+        let auto = Id::new_v4();
+        let manual = Id::new_v4();
+        let automatic_flag = Arc::new(AtomicBool::new(false));
+        let manual_flag = Arc::new(AtomicBool::new(false));
+        let busy = BTreeMap::from([
+            (auto, automatic_flag.clone()),
+            (manual, manual_flag.clone()),
+        ]);
+        let leases = BTreeMap::from([(auto, automatic_flag.clone())]);
+        cancel_direct_watch_leases(&leases);
+        assert!(automatic_flag.load(Ordering::Acquire));
+        assert!(!manual_flag.load(Ordering::Acquire));
+        assert!(Arc::ptr_eq(&busy[&auto], &leases[&auto]));
+        assert_eq!(busy.len(), 2);
+        let restarted = Arc::new(AtomicBool::new(false));
+        assert!(!Arc::ptr_eq(&leases[&auto], &restarted));
+        assert!(!restarted.load(Ordering::Acquire));
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[test]
+    fn native_direct_watch_stop_and_navigation_keep_auto_and_manual_busy() {
+        use super::{Account, DirectWatch, DotPane, Provider, Selection, Snapshot, Store, View};
+        use gpui_kit::{
+            AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions, px, size,
+        };
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                use gpui_kit::test::TestWindowExt;
+                let dir = tempfile::tempdir().unwrap();
+                let store = Store::new(dir.path().join("state.json")).lock().unwrap();
+                let mut state = Snapshot::default();
+                let mut ids = Vec::new();
+                for name in ["automatic", "manual"] {
+                    let mut a =
+                        Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+                    a.remote_profile = Some(format!("fixture-{name}"));
+                    a.remote_room = Some(format!("fixture-room-{name}"));
+                    ids.push(a.id);
+                    state.add_account(a).unwrap();
+                }
+                store.save(&state).unwrap();
+                let (auto, manual) = (ids[0], ids[1]);
+                let view_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<Entity<View>>));
+                let capture = view_cell.clone();
+                let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+                    gpui_kit::platform::current_platform(true).text_system(),
+                    Arc::new(gpui_kit::assets::Assets),
+                    gpui_kit::platform::current_headless_renderer,
+                );
+                cx.update(gpui_kit::init);
+                let opening = cx.update(move |cx| {
+                    gpui_kit::open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                                origin: Default::default(),
+                                size: size(px(1440.), px(900.)),
+                            })),
+                            focus: false,
+                            show: false,
+                            ..Default::default()
+                        },
+                        cx,
+                        move |window, cx| {
+                            let view = cx.new(move |cx| {
+                                let mut v = View::new(store, state, window, cx);
+                                v.selection = Selection::Account(auto);
+                                v.dot_pane = DotPane::Chat;
+                                v.inspector = true;
+                                v
+                            });
+                            *capture.borrow_mut() = Some(view.clone());
+                            view
+                        },
+                    )
+                });
+                cx.run_until_parked();
+                let window = cx.update(|app| app.windows().last().copied()).unwrap();
+                drop(opening);
+                let view = view_cell.borrow_mut().take().unwrap();
+                cx.update_window(window, |_, window, cx| {
+                    let seed = |v: &mut View| {
+                        let flag = Arc::new(AtomicBool::new(false));
+                        v.dot_watch = Some(DirectWatch {
+                            watch: conclave::dot::Watch::new(
+                                v.data.account(auto).unwrap(),
+                                u64::MAX,
+                            )
+                            .unwrap(),
+                            credential_generation: Id::new_v4(),
+                        });
+                        v.busy.insert(auto, flag.clone());
+                        v.dot_watch_leases.insert(auto, flag.clone());
+                        flag
+                    };
+                    let manual_flag = Arc::new(AtomicBool::new(false));
+                    let first = view.update(cx, |v, cx| {
+                        v.busy.insert(manual, manual_flag.clone());
+                        let flag = seed(v);
+                        v.toggle_dot_watch(auto, cx);
+                        flag
+                    });
+                    assert!(first.load(Ordering::Acquire));
+                    assert!(view.read(cx).dot_watch.is_none());
+                    assert!(Arc::ptr_eq(&view.read(cx).busy[&auto], &first));
+                    assert!(!manual_flag.load(Ordering::Acquire));
+                    let second = view.update(cx, |v, _| {
+                        // Simulate exact worker completion only to seed another
+                        // entirely local synthetic lease; never start transport.
+                        v.busy.remove(&auto);
+                        v.dot_watch_leases.remove(&auto);
+                        seed(v)
+                    });
+                    window.render_frame(cx);
+                    window.click(SharedString::from(format!("account-{manual}")), cx);
+                    let v = view.read(cx);
+                    assert!(v.selection == Selection::Account(manual));
+                    assert!(v.dot_watch.is_none());
+                    assert!(second.load(Ordering::Acquire));
+                    assert!(Arc::ptr_eq(&v.busy[&auto], &second));
+                    assert!(Arc::ptr_eq(&v.busy[&manual], &manual_flag));
+                    assert!(!manual_flag.load(Ordering::Acquire));
+                    assert!(v.credentials.is_empty());
+                })
+                .unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
 /// A group read lease survives Stop/navigation until its actual worker
 /// completes. Changing the watch generation cancels further GET pages but
 /// never removes a busy worker or releases the member for another route.
@@ -948,7 +1115,8 @@ struct View {
     dot_files: Option<DotFilesDraft>,
     dot_saved_preview: Option<DotSavedPreview>,
     saved_document: Option<saved_document::SavedDocumentDialog>,
-    dot_watch: Option<conclave::dot::Watch>,
+    dot_watch: Option<DirectWatch>,
+    dot_watch_leases: BTreeMap<Id, Arc<AtomicBool>>,
     group_watch: Option<(Id, u64, usize, Id)>,
     group_observation_leases: BTreeMap<Id, GroupObservationLease>,
     group_overlap: BTreeSet<Id>,
@@ -1432,6 +1600,7 @@ impl View {
             dot_saved_preview: None,
             saved_document: None,
             dot_watch: None,
+            dot_watch_leases: BTreeMap::new(),
             group_watch: None,
             group_observation_leases: BTreeMap::new(),
             group_overlap: BTreeSet::new(),
@@ -1577,6 +1746,7 @@ impl View {
         }
         self.close_workbench_tool(w, cx);
         self.clean_add_dialog(w, cx);
+        self.stop_dot_watch();
         self.adding = true;
         self.add_origin = Some((
             self.selection,
@@ -1865,7 +2035,7 @@ impl View {
                 self.native.invalidate_all();
                 self.group_forward = None;
                 self.set_group_watch(None);
-                self.dot_watch = None;
+                self.stop_dot_watch();
                 self.dots.clear();
                 self.dot_threads_observed = None;
                 self.dot_goal_observed = None;
@@ -1913,7 +2083,7 @@ impl View {
             .as_ref()
             .is_some_and(|watch| watch.account() == id)
         {
-            self.dot_watch = None;
+            self.stop_dot_watch();
         }
         if let Some((target, flag)) = &self.dot_live
             && target.id == id
@@ -1963,7 +2133,7 @@ impl View {
         {
             return;
         }
-        self.dot_watch = None;
+        self.stop_dot_watch();
         if let Some((_, flag)) = &self.dot_live {
             flag.store(true, Ordering::Release);
         }
@@ -2207,7 +2377,7 @@ impl View {
                     this.dot_image = None;
                     this.dot_files = None;
                     this.dot_saved_preview = None;
-                    this.dot_watch = None;
+                    this.stop_dot_watch();
                     this.search_open = None;
                     this.search_results = Default::default();
                     Ok(p.name)
@@ -3628,7 +3798,7 @@ impl View {
         };
         // One observer at a time; all paths merge through the same scoped
         // history model. The manual history read remains available.
-        self.dot_watch = None;
+        self.stop_dot_watch();
         let flag = Arc::new(AtomicBool::new(false));
         self.dot_live = Some((a.clone(), flag.clone()));
         self.dot_live_mode = mode;
@@ -3777,6 +3947,10 @@ impl View {
         })
         .detach();
     }
+    fn stop_dot_watch(&mut self) {
+        self.dot_watch = None;
+        cancel_direct_watch_leases(&self.dot_watch_leases);
+    }
     fn toggle_dot_watch(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.data.require_direct_owner(id).is_err() {
             self.status = "This bot has no direct chat route while it belongs to a group.".into();
@@ -3787,12 +3961,22 @@ impl View {
             return;
         }
         if self.dot_watch.as_ref().is_some_and(|w| w.account() == id) {
-            self.dot_watch = None;
-            self.status = "Dot auto-refresh stopped".into();
+            self.stop_dot_watch();
+            self.status = if self.dot_watch_leases.contains_key(&id) {
+                "Dot auto-refresh stopped; waiting for the cancelled read to finish"
+            } else {
+                "Dot auto-refresh stopped"
+            }
+            .into();
             cx.notify();
             return;
         }
         if self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Chat
+            || self.app_settings_open
+            || self.group_management
+            || self.adding
+            || self.room_creating
             || self.proxy_locked(id)
             || self.vault_busy
             || self.credentials.get(id).is_none()
@@ -3804,9 +3988,15 @@ impl View {
         let Ok(a) = self.data.account(id) else {
             return;
         };
+        let Some(credential_generation) = self.credentials.generation(id) else {
+            return;
+        };
         match conclave::dot::Watch::new(a, conclave::now_ms()) {
-            Ok(w) => {
-                self.dot_watch = Some(w);
+            Ok(watch) => {
+                self.dot_watch = Some(DirectWatch {
+                    watch,
+                    credential_generation,
+                });
                 self.status = "Auto-refresh selected Dot every 10 seconds, read only".into();
             }
             Err(e) => self.status = e.to_string(),
@@ -3828,10 +4018,16 @@ impl View {
         };
         let id = watch.account();
         if self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Chat
+            || self.group_management
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.data.require_direct_owner(id).is_err()
             || !self.data.account(id).is_ok_and(|a| watch.matches(a))
-            || self.credentials.get(id).is_none()
+            || self.credentials.generation(id) != Some(watch.credential_generation)
         {
-            self.dot_watch = None;
+            self.stop_dot_watch();
             cx.notify();
             return;
         }
@@ -3877,7 +4073,7 @@ impl View {
         };
         // Explicit verified mode is independent of the legacy watcher. Do
         // not run a heuristic read alongside this exact participant read.
-        self.dot_watch = None;
+        self.stop_dot_watch();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         self.busy.insert(id, cancel.clone());
@@ -3958,13 +4154,24 @@ impl View {
                 Ok(credential) => credential,
                 Err(e) => {
                     self.status = format!("Dot history not read: {e}");
-                    self.dot_watch = None;
+                    self.stop_dot_watch();
                     cx.notify();
                     return;
                 }
             };
+        if auto
+            && !self.dot_watch.as_ref().is_some_and(|w| {
+                w.matches(&a) && self.credentials.generation(id) == Some(w.credential_generation)
+            })
+        {
+            self.stop_dot_watch();
+            return;
+        }
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
+        if auto {
+            self.dot_watch_leases.insert(id, flag.clone());
+        }
         if !auto {
             self.status =
                 "Reading selected Dot room (verified participants, bounded catch-up)…".into();
@@ -3991,12 +4198,21 @@ impl View {
                     return;
                 }
                 this.busy.remove(&id);
+                if auto {
+                    if !this.dot_watch_leases.get(&id)
+                        .is_some_and(|lease| Arc::ptr_eq(lease, &flag)) {
+                        cx.notify();
+                        return;
+                    }
+                    this.dot_watch_leases.remove(&id);
+                }
                 if flag.load(Ordering::Acquire)
                     || (auto
-                        && !this
-                            .dot_watch
-                            .as_ref()
-                            .is_some_and(|w| w.matches(&expected)))
+                        && (this.selection != Selection::Account(id)
+                            || this.dot_pane != DotPane::Chat
+                            || this.app_settings_open || this.group_management || this.adding || this.room_creating
+                            || !this.dot_watch.as_ref().is_some_and(|w| w.matches(&expected)
+                                && this.credentials.generation(id) == Some(w.credential_generation))))
                 {
                     cx.notify();
                     return;
@@ -4027,7 +4243,7 @@ impl View {
                         }
                     ),
                     Err(e) => {
-                        this.dot_watch = None;
+                        this.stop_dot_watch();
                         format!("Dot history unchanged; auto-refresh stopped: {e}")
                     }
                 };
@@ -4740,7 +4956,7 @@ impl View {
             self.reconcile_local_drafts();
             self.native.invalidate_accounts(&BTreeSet::from([id]));
             self.dots.remove(&id);
-            self.dot_watch = None;
+            self.stop_dot_watch();
             self.dot_image = None;
             self.dot_files = None;
             self.dot_saved_preview = None;
@@ -7598,7 +7814,7 @@ impl View {
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_runtime_change = None;
             self.mcp_preview = None;
-            self.dot_watch = None;
+            self.stop_dot_watch();
             if let Some((_, flag)) = &self.dot_live {
                 flag.store(true, Ordering::Release);
             }
@@ -8372,7 +8588,7 @@ impl View {
                                     this.status="Finish or copy the current draft before creating a group.".into();cx.notify();return;
                                 }
                                 this.close_add_dialog(w,cx);
-                                this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
+                                this.stop_dot_watch();this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
                             }))))
                     .when(group_count==0,|s|s.child(div().text_xs().text_color(rgb(MUTED)).child("No group chats")))
                     .when(group_count>0,|s|s.child(v_flex().id("sidebar-group-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
@@ -11244,6 +11460,7 @@ impl View {
         cx.notify();
     }
     fn open_app_settings(&mut self, cx: &mut Context<Self>) {
+        self.stop_dot_watch();
         self.artifact_open = None;
         if !self.app_settings_open {
             self.clear_quarantine_settings();
@@ -11594,7 +11811,7 @@ impl View {
                     .child(Button::new("app-settings-create-group").small().label("Create group").disabled(self.vault_busy).on_click(cx.listener(|this,_,w,cx|{
                         if this.app_settings_has_draft(cx) {this.status="Finish or copy the current draft before creating a group.".into();cx.notify();return;}
                         this.close_add_dialog(w,cx);
-                        this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
+                        this.stop_dot_watch();this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
                     })))
                 ))
                 .when(page != AppSettingsPage::Overview, |p| p.child(
@@ -11754,7 +11971,7 @@ impl View {
             if let Some((_, flag)) = &self.dot_live {
                 flag.store(true, Ordering::Release);
             }
-            self.dot_watch = None;
+            self.stop_dot_watch();
         }
         if self.dot_pane != pane {
             self.dot_delete_draft = None;
@@ -12575,7 +12792,7 @@ impl View {
                                 .child(
                                     Button::new("dot-watch")
                                         .label(if self.dot_watch.as_ref().is_some_and(|w|w.account()==id) {"Stop auto-refresh"} else {"Start auto-refresh (read only)"})
-                                        .disabled(self.dot_live.is_some())
+                                        .disabled(self.dot_live.is_some() || (!self.dot_watch.as_ref().is_some_and(|w|w.account()==id) && self.proxy_locked(id)))
                                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_dot_watch(id,cx))),
                                 )
                                 .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
