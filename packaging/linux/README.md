@@ -6,7 +6,7 @@ Only AppImage packaging is supported. Build the native binaries first:
 cargo build --locked --release --bin conclave --bin conclavectl
 python3 packaging/linux/build_appimage.py \
   --gui target/release/conclave --cli target/release/conclavectl \
-  --arch x86_64 --version 0.1.0 --appdir Conclave.AppDir
+  --arch x86_64 --version 0.1.1 --appdir Conclave.AppDir
 ```
 
 To build a Type 2 AppImage, obtain the reviewed, matching-architecture
@@ -18,7 +18,7 @@ review its new hash before using it.
 ```sh
 python3 packaging/linux/build_appimage.py \
   --gui target/release/conclave --cli target/release/conclavectl \
-  --arch x86_64 --version 0.1.0 \
+  --arch x86_64 --version 0.1.1 \
   --tool ./appimagetool-x86_64.AppImage \
   --tool-sha256 ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 \
   --runtime ./runtime-x86_64 \

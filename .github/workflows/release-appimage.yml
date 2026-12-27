@@ -6,7 +6,7 @@ on:
         description: 'New vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-prerelease tag (must match Cargo.toml)'
         required: true
         type: string
-        default: 'v0.1.0'
+        default: 'v0.1.1'
       prerelease:
         description: 'Mark release as prerelease (recommended until real-account validation)'
         type: boolean

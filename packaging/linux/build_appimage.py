@@ -226,7 +226,7 @@ def run():
     parser.add_argument("--arch", choices=ARCH, default=platform.machine())
     parser.add_argument("--gui", required=True, type=Path)
     parser.add_argument("--cli", required=True, type=Path)
-    parser.add_argument("--version", default="0.1.0")
+    parser.add_argument("--version", default="0.1.1")
     parser.add_argument("--library-dir", action="append", default=[], type=Path,
                         help="Explicit additional dependency lookup root (not copied recursively)")
     parser.add_argument("--bundle", action="append", nargs=3, default=[],
