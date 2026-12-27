@@ -69,6 +69,22 @@ pub(crate) fn pending_account(s: &Snapshot, id: Id) -> bool {
             .iter()
             .any(|job| job.target.id == id && job.pending())
 }
+/// Exact direct owner plus the durable outbound lock for its remote Dot
+/// aliases. Unknown/finished history is evidence, not an active claim.
+/// In-memory observer/worker leases are checked separately by the owner.
+pub fn require_direct_write_idle(s: &Snapshot, id: Id) -> Result<()> {
+    let account = s
+        .active_account(id, crate::active_route::RouteUse::Direct)?
+        .account();
+    if s.accounts
+        .iter()
+        .filter(|other| other.id == id || dot_alias(account, other))
+        .any(|other| pending_account(s, other.id))
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
 fn room_idle(s: &Snapshot, room: Id, busy: &BTreeSet<Id>) -> Result<()> {
     let r = s
         .rooms
@@ -196,6 +212,9 @@ pub fn pause_group_owned_schedules(s: &mut Snapshot) -> usize {
     pause_schedules(s, &blocked)
 }
 
+#[cfg(test)]
+#[path = "direct_write_alias_tests.rs"]
+mod direct_write_alias_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

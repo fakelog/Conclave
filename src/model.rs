@@ -1181,6 +1181,44 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
 }
 
 impl crate::Store {
+    /// Ordinary Dot text uses the same durable direct/alias claim fence
+    /// as reviewed image/files. Publish only after Store::save succeeds.
+    pub fn claim_dot_text_message(
+        &self,
+        state: &mut Snapshot,
+        id: Id,
+        message: Message,
+    ) -> Result<()> {
+        crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
+        let account = state
+            .active_account(id, crate::active_route::RouteUse::Direct)?
+            .account();
+        if account.provider != Provider::Dot
+            || account.remote_profile.is_none()
+            || account.remote_room.is_none()
+            || message.id.is_nil()
+            || message.role != Role::User
+            || message.delivery != Delivery::Sending
+            || message.member.is_some()
+            || message.remote_id.is_some()
+            || message.image.is_some()
+            || message.dot_image_approval.is_some()
+            || message.dot_file_upload.is_some()
+            || message.dot_reply_send.is_some()
+            || message.dot_observation.is_some()
+            || message.outbox_reviewed_at_ms.is_some()
+            || message.final_deliverable
+            || !message.dot_attachments.is_empty()
+            || message.text.trim().is_empty()
+        {
+            return Err(Error::Conflict);
+        }
+        let mut next = state.clone();
+        next.append(id, message)?;
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
     /// Exact one-shot local Dot image claim. The caller must separately hold
     /// the immutable reviewed PNG; only the receipt and approval persist.
     pub fn claim_dot_image_message(
@@ -1189,6 +1227,7 @@ impl crate::Store {
         id: Id,
         message: Message,
     ) -> Result<()> {
+        crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
         let account = state
             .active_account(id, crate::active_route::RouteUse::Direct)?
             .account();
@@ -1202,11 +1241,6 @@ impl crate::Store {
             || message.dot_reply_send.is_some()
             || !message.dot_attachments.is_empty()
             || !approval.matches(account, &message.text, receipt)?
-            || state.native_journal.active_account(id)
-            || state
-                .messages(id)
-                .iter()
-                .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
         {
             return Err(Error::Conflict);
         }
@@ -1286,22 +1320,16 @@ impl crate::Store {
         id: Id,
         message: Message,
     ) -> Result<()> {
+        crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
         let account = state
             .active_account(id, crate::active_route::RouteUse::Direct)?
             .account();
-        if state.native_journal.active_account(id) {
-            return Err(Error::Conflict);
-        }
         let journal = message.dot_file_upload.as_ref().ok_or(Error::Conflict)?;
         if message.delivery != Delivery::Sending
             || message.role != Role::User
             || message.remote_id.is_some()
             || !message.dot_attachments.is_empty()
             || !journal.matches(account, &message.text, &journal.files)?
-            || state
-                .messages(id)
-                .iter()
-                .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
         {
             return Err(Error::Conflict);
         }

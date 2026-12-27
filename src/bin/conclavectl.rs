@@ -1260,6 +1260,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
             let a = data.active_account(id, RouteUse::Direct)?.account().clone();
+            conclave::room_dispatch_fence::require_direct_write_idle(&data, id)?;
             let (prepared, journal) = prepare_dot_files(&a, root, prompt, files)?;
             if *sha != journal.approval_sha256 {
                 return Err(conclave::Error::Conflict);
@@ -1315,6 +1316,9 @@ fn run() -> conclave::Result<()> {
             let a = data.active_account(id, RouteUse::Direct)?.account().clone();
             if !conclave::attachment::supported(a.provider) {
                 return Err(conclave::Error::Unsupported);
+            }
+            if a.provider == Provider::Dot {
+                conclave::room_dispatch_fence::require_direct_write_idle(&data, id)?;
             }
             let secret = data
                 .active_account_for(&a, RouteUse::Direct)?
@@ -1391,10 +1395,18 @@ fn run() -> conclave::Result<()> {
             data.require_direct_owner(id)?;
             let a = data.active_account(id, RouteUse::Direct)?.account().clone();
             let adapter = data.adapter_for_active(&a, RouteUse::Direct)?;
-            let msg = Message::new(Role::User, (*text).into(), None, Delivery::Pending)?;
-            let mid = data.append(id, msg)?;
-            data.transition(id, mid, Delivery::Sending)?;
-            store.save(&data)?;
+            let mid = if a.provider == Provider::Dot {
+                let msg = Message::new(Role::User, (*text).into(), None, Delivery::Sending)?;
+                let mid = msg.id;
+                store.claim_dot_text_message(&mut data, id, msg)?;
+                mid
+            } else {
+                let msg = Message::new(Role::User, (*text).into(), None, Delivery::Pending)?;
+                let mid = data.append(id, msg)?;
+                data.transition(id, mid, Delivery::Sending)?;
+                store.save(&data)?;
+                mid
+            };
             let secret = data
                 .active_account_for(&a, RouteUse::Direct)?
                 .cli_credential();

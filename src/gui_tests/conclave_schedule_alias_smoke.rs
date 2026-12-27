@@ -74,3 +74,107 @@ fn schedule_alias_ui_respects_reply_observer_and_cancelled_worker_leases() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn reverse_direct_alias_gate_preserves_text_and_reviewed_media() {
+    use super::{DotFilesDraft, DotImageDraft};
+    std::thread::Builder::new()
+        .name("direct-alias-gui".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let mut cx = gpui_kit::TestAppContext::build(
+                gpui_kit::TestDispatcher::new(0),
+                Some("direct-alias-gui"),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::new(dir.path().join("workspace.json"))
+                .lock()
+                .unwrap();
+            let mut state = Snapshot::default();
+            let mut a = Account::new("A", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            let mut b = Account::new("B", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some("shared-profile".into());
+            b.remote_profile = a.remote_profile.clone();
+            a.remote_room = Some("room-a".into());
+            b.remote_room = Some("room-b".into());
+            state.add_account(a.clone()).unwrap();
+            state.add_account(b.clone()).unwrap();
+            store.save(&state).unwrap();
+            let before = std::fs::read(store.path()).unwrap();
+            std::fs::write(dir.path().join("fixture.txt"), "local fixture").unwrap();
+            cx.update(gpui_kit::init);
+            let window = cx.add_window(move |w, cx| View::new(store, state, w, cx));
+            window
+                .update(&mut cx, |v, w, cx| {
+                    v.selection = Selection::Account(b.id);
+                    // An exact same-account observer may coexist with ordinary text,
+                    // but never with media or a duplicate local route.
+                    let stopped = Arc::new(AtomicBool::new(true));
+                    v.dot_live = Some((b.clone(), stopped.clone()));
+                    assert!(!v.direct_dot_text_send_blocked(b.id));
+                    assert!(v.direct_dot_send_blocked(b.id));
+                    assert!(v.direct_dot_text_send_blocked(a.id));
+                    v.dot_live = Some((a.clone(), stopped.clone()));
+                    assert!(v.direct_dot_text_send_blocked(b.id));
+                    v.dot_live = None;
+                    v.busy.insert(a.id, stopped);
+                    v.composer
+                        .update(cx, |i, cx| i.set_value("ordinary local draft", w, cx));
+                    v.send_account(b.id, w, cx);
+                    assert!(v.status.contains("alias operation"), "{}", v.status);
+                    assert_eq!(v.composer.read(cx).value().as_ref(), "ordinary local draft");
+                    let mut raw = std::io::Cursor::new(Vec::new());
+                    image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]))
+                        .write_to(&mut raw, image::ImageFormat::Png)
+                        .unwrap();
+                    let image =
+                        conclave::attachment::PreparedImage::decode(&raw.into_inner()).unwrap();
+                    let preview = Arc::new(gpui_kit::Image::from_bytes(
+                        gpui_kit::ImageFormat::Png,
+                        image.png().to_vec(),
+                    ));
+                    v.dot_image = Some(DotImageDraft {
+                        target: b.clone(),
+                        image: Arc::new(image),
+                        preview,
+                    });
+                    v.send_dot_image(b.id, w, cx);
+                    assert!(v.status.contains("alias operation"), "{}", v.status);
+                    assert!(v.dot_image.is_some());
+                    assert_eq!(v.composer.read(cx).value().as_ref(), "ordinary local draft");
+                    v.dot_image = None;
+                    let root = dir.path().to_string_lossy().into_owned();
+                    let rows = format!(
+                        "{} | fixture.txt | text/plain",
+                        dir.path().join("fixture.txt").display()
+                    );
+                    v.workspace_root
+                        .update(cx, |i, cx| i.set_value(root.clone(), w, cx));
+                    v.dot_files_input
+                        .update(cx, |i, cx| i.set_value(rows.clone(), w, cx));
+                    let draft =
+                        DotFilesDraft::open(&b, root, rows, "ordinary local draft".into()).unwrap();
+                    let approval = draft.journal.approval_sha256.clone();
+                    v.dot_files = Some(draft);
+                    v.send_dot_files(b.id, w, cx);
+                    assert!(v.status.contains("alias operation"), "{}", v.status);
+                    assert_eq!(
+                        v.dot_files.as_ref().unwrap().journal.approval_sha256,
+                        approval
+                    );
+                    assert_eq!(v.composer.read(cx).value().as_ref(), "ordinary local draft");
+                    assert!(v.credentials.is_empty());
+                    assert!(v.data.messages(a.id).is_empty());
+                    assert!(v.data.messages(b.id).is_empty());
+                    assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+                    assert!(v.busy.contains_key(&a.id));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.quit();
+            cx.run_until_parked();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -5915,6 +5915,11 @@ impl View {
         let Ok(a) = self.data.account(id).cloned() else {
             return;
         };
+        if self.direct_dot_send_blocked(id) {
+            self.status = "Finish the current Dot route or alias operation before sending files. Review preserved.".into();
+            cx.notify();
+            return;
+        }
         if !self.dot_files.as_ref().is_some_and(|draft| {
             draft.matches(
                 &a,
@@ -5959,15 +5964,6 @@ impl View {
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.restored_draft = None;
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
-        // Prevent an old live subscriber from merging a racing echo into the
-        // exact Sending journal before this upload's receipt is finalized.
-        // Keep the live lease until its actual worker completes. Group
-        // acquisition and a new subscription cannot ignore a stopping socket.
-        if let Some((target, old_flag)) = &self.dot_live
-            && target.id == id
-        {
-            old_flag.store(true, Ordering::Release);
-        }
         let expected = msg.clone();
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
@@ -6134,14 +6130,9 @@ impl View {
             cx.notify();
             return;
         }
-        if self.dot_watch_leases.contains_key(&id)
-            || self
-                .dot_live
-                .as_ref()
-                .is_some_and(|(target, _)| target.id == id)
-        {
+        if self.direct_dot_send_blocked(id) {
             self.status =
-                "Wait for the stopped Dot observer before sending the reviewed image.".into();
+                "Finish the current Dot route or alias operation before sending the reviewed image. Review preserved.".into();
             cx.notify();
             return;
         }
@@ -6255,6 +6246,13 @@ impl View {
         let Ok(a) = self.data.account(id).cloned() else {
             return;
         };
+        if a.provider == Provider::Dot && self.direct_dot_text_send_blocked(id) {
+            self.status =
+                "Finish the current Dot route or alias operation before sending. Draft preserved."
+                    .into();
+            cx.notify();
+            return;
+        }
         if !a.provider.supported() {
             self.status = "Adapter not implemented".into();
             cx.notify();
@@ -6306,25 +6304,32 @@ impl View {
             return;
         }
         let secret = self.credentials.get(id);
-        let mid = match Message::new(Role::User, text, None, Delivery::Pending)
-            .and_then(|m| self.data.append(id, m))
-        {
-            Ok(m) => m,
+        let mid = match (|| -> conclave::Result<Id> {
+            if a.provider == Provider::Dot {
+                let message = Message::new(Role::User, text, None, Delivery::Sending)?;
+                let mid = message.id;
+                self.store
+                    .claim_dot_text_message(&mut self.data, id, message)?;
+                return Ok(mid);
+            }
+            // Deferred providers retain their established send path.
+            let mid = self
+                .data
+                .append(id, Message::new(Role::User, text, None, Delivery::Pending)?)?;
+            self.data.transition(id, mid, Delivery::Sending)?;
+            if let Err(e) = self.store.save(&self.data) {
+                let _ = self.data.transition(id, mid, Delivery::Failed);
+                return Err(e);
+            }
+            Ok(mid)
+        })() {
+            Ok(mid) => mid,
             Err(e) => {
-                self.status = e.to_string();
+                self.status = format!("Send blocked: {e}");
                 cx.notify();
                 return;
             }
         };
-        if self.data.transition(id, mid, Delivery::Sending).is_err() {
-            return;
-        }
-        if let Err(e) = self.store.save(&self.data) {
-            let _ = self.data.transition(id, mid, Delivery::Failed);
-            self.status = format!("Send blocked: {e}");
-            cx.notify();
-            return;
-        }
         let history = self.data.messages(id).to_vec();
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
@@ -7863,9 +7868,9 @@ impl View {
         }
         view
     }
-    /// A scheduled send may run in the background, but not beside a
-    /// worker or an explicit reply draft on the same remote Dot alias.
-    fn schedule_route_busy(&self, id: Id) -> bool {
+    /// Direct and scheduled sends share the current session lease fence:
+    /// no worker or explicit reply draft on another local Dot alias.
+    fn outbound_session_busy(&self, id: Id, allow_exact_live: bool) -> bool {
         let Ok(target) = self.data.account(id) else {
             return true;
         };
@@ -7881,7 +7886,9 @@ impl View {
                     || self.dot_watch_leases.contains_key(&other.id)
                     || self.group_observation_leases.contains_key(&other.id)
                     || self.dot_live.as_ref().is_some_and(|(a, _)| {
-                        a.id == other.id || conclave::room_dispatch_fence::dot_alias(a, other)
+                        !(allow_exact_live && a == target)
+                            && (a.id == other.id
+                                || conclave::room_dispatch_fence::dot_alias(a, other))
                     })
                     || (self.reply_intent_pending()
                         && self.selection == Selection::Account(other.id))
@@ -7890,6 +7897,19 @@ impl View {
                         .as_ref()
                         .is_some_and(|d| d.account_id() == other.id)
             })
+    }
+    fn schedule_route_busy(&self, id: Id) -> bool {
+        self.outbound_session_busy(id, false)
+    }
+    fn direct_dot_send_blocked(&self, id: Id) -> bool {
+        self.outbound_session_busy(id, false)
+            || conclave::room_dispatch_fence::require_direct_write_idle(&self.data, id).is_err()
+    }
+    /// Ordinary text historically coexists with its own exact live observer.
+    /// Do not extend this exception to another local alias or typed uploads.
+    fn direct_dot_text_send_blocked(&self, id: Id) -> bool {
+        self.outbound_session_busy(id, true)
+            || conclave::room_dispatch_fence::require_direct_write_idle(&self.data, id).is_err()
     }
     fn schedule_tick(&mut self, cx: &mut Context<Self>) {
         if self.vault_busy {
@@ -11086,7 +11106,7 @@ impl View {
                             .child(
                                 Button::new("send")
                                     .primary().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")
-                                    .disabled(self.reply_intent_pending()||busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some())) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
+                                    .disabled(self.reply_intent_pending()||busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()||self.direct_dot_text_send_blocked(id))) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)
@@ -13496,7 +13516,7 @@ impl View {
                                         display.clone().test_text(display)
                                     }))
                                     .when(!current,|p|p.child(div().text_xs().child("Inputs changed; review again before sending.".test_text("Inputs changed; review again before sending."))))
-                                    .child(Button::new("dot-files-send").label(if d.prompt.is_empty() {"Send files only"} else {"Send files + caption"}).primary().disabled(!current||self.proxy_locked(id)||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()||self.picked_image().is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx))))
+                                    .child(Button::new("dot-files-send").label(if d.prompt.is_empty() {"Send files only"} else {"Send files + caption"}).primary().disabled(!current||self.direct_dot_send_blocked(id)||self.dot_image.is_some()||self.picked_image().is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx))))
                             })
                             .child(div().text_sm().child("Attach a single local PNG/JPEG image"))
                             .when_some(self.picked_image(), |p,picked| {
@@ -13547,7 +13567,7 @@ impl View {
                                             Button::new("dot-send-image")
                                                 .label(if self.composer.read(cx).value().is_empty() {"Send reviewed image only"} else {"Send reviewed image + caption"})
                                                 .primary()
-                                                .disabled(self.proxy_locked(id)||!self.credentials.contains(id)||self.nonimage_generic_files_pending(cx)||self.composer.read(cx).value().len()>conclave::MAX_TEXT)
+                                                .disabled(self.direct_dot_send_blocked(id)||!self.credentials.contains(id)||self.nonimage_generic_files_pending(cx)||self.composer.read(cx).value().len()>conclave::MAX_TEXT)
                                                 .tooltip("Send the reviewed image and exact optional caption")
                                                 .on_click(cx.listener(move |this, _, w, cx| {
                                                     this.send_dot_image(id, w, cx)
