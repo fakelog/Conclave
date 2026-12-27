@@ -413,13 +413,11 @@ impl Adapter {
         a: &Account,
         secret: Option<&str>,
         history: &[Message],
-        image: &crate::attachment::PreparedImage,
-        approved_sha: &str,
+        image: crate::attachment::ApprovedImage<'_>,
         request_id: Id,
         cancel: &AtomicBool,
     ) -> Result<SendOutcome> {
         a.validate()?;
-        image.confirm(approved_sha)?;
         if !crate::attachment::supported(a.provider) {
             return Err(Error::Unsupported);
         }
@@ -440,7 +438,7 @@ impl Adapter {
         if bounded.last().map(|m| m.id) != Some(latest.id) {
             return Err(Error::Conflict);
         }
-        let body = image.body(a, &bounded, approved_sha)?;
+        let body = image.body(a, &bounded)?;
         let url = if a.provider == Provider::GeminiApi {
             path(&base, &["models", &format!("{}:generateContent", a.model)])?
         } else {

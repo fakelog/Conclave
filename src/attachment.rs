@@ -41,6 +41,18 @@ pub struct PreparedImage {
     receipt: ImageReceipt,
     png: Vec<u8>,
 }
+/// A content-specific approval cannot be constructed without matching the hash.
+pub struct ApprovedImage<'a> {
+    image: &'a PreparedImage,
+}
+impl ApprovedImage<'_> {
+    pub fn receipt(&self) -> &ImageReceipt {
+        self.image.receipt()
+    }
+    pub(crate) fn body(&self, a: &Account, history: &[&Message]) -> Result<Value> {
+        self.image.body(a, history, &self.image.receipt.sha256)
+    }
+}
 fn valid_dimensions(w: u32, h: u32) -> bool {
     w > 0
         && h > 0
@@ -115,6 +127,10 @@ impl PreparedImage {
             return Err(Error::Conflict);
         }
         Ok(())
+    }
+    pub fn approve(&self, digest: &str) -> Result<ApprovedImage<'_>> {
+        self.confirm(digest)?;
+        Ok(ApprovedImage { image: self })
     }
     /// Encodes one image into the last user turn only. Earlier turns are text
     /// context and never contain old image bytes or arbitrary URL references.

@@ -453,7 +453,7 @@ fn run() -> dotpool::Result<()> {
             let scope = dotpool::workspace::Scope::new(&[std::path::PathBuf::from(root)])?;
             let image =
                 dotpool::attachment::PreparedImage::open(&scope, std::path::Path::new(file), true)?;
-            image.confirm(sha)?;
+            let approval = image.approve(sha)?;
             let adapter = Adapter::for_account(&a)?;
             let mut msg = Message::new(Role::User, (*prompt).into(), None, Delivery::Sending)?;
             msg.image = Some(image.receipt().clone());
@@ -463,8 +463,7 @@ fn run() -> dotpool::Result<()> {
                 &a,
                 Some(secret.as_str()),
                 data.messages(id),
-                &image,
-                sha,
+                approval,
                 mid,
                 &AtomicBool::new(false),
             ) {
