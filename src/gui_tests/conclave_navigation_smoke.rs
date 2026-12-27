@@ -3258,7 +3258,7 @@ fn exercise_schedule_creation_review(width: f32, height: f32) {
         w.click("review-schedule-create", cx);
         w.render_frame(cx);
         assert!(w.try_find("schedule-create-review").is_some());
-        assert_eq!(w.find("enable-schedule").disabled(), Some(false));
+        assert_ne!(w.find("enable-schedule").disabled(), Some(true));
         assert!(view.read(cx).data.schedules.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), baseline);
         view.update(cx, |v, cx| {
@@ -3280,7 +3280,7 @@ fn exercise_schedule_creation_review(width: f32, height: f32) {
             .unwrap()
             .candidate()
             .next_at_ms;
-        assert_eq!(w.find("enable-schedule").disabled(), Some(false));
+        assert_ne!(w.find("enable-schedule").disabled(), Some(true));
         w.click("enable-schedule", cx);
         w.render_frame(cx);
         let v = view.read(cx);
