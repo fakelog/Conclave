@@ -1,0 +1,350 @@
+//! Synthetic 1k direct transcript with variable-height rows and two exact
+//! search hits, compared against the same native full-tree renderer.
+use super::{Selection, View};
+use conclave::{Account, Delivery, Id, Message, Provider, Role, Snapshot, Store};
+use gpui_kit::{
+    AppContext as _, Bounds, Entity, Focusable as _, SharedString, WindowBounds, WindowOptions,
+    component::{Theme, ThemeMode},
+    px, size,
+    test::TestWindowExt,
+};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
+
+#[test]
+fn native_virtual_direct_long_transcript() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn button(prefix: &str, id: Id) -> SharedString {
+    SharedString::from(format!("{prefix}-{id}"))
+}
+fn exercise() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let a = Account::new(
+        "Long fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let b = Account::new(
+        "Other fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let (aid, bid) = (a.id, b.id);
+    data.add_account(a).unwrap();
+    data.add_account(b).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..1000 {
+        let mut body = format!("Fixture row {i} ");
+        if i == 17 || i == 941 {
+            body.push_str(" exact-needle ");
+        }
+        if i % 211 == 0 {
+            body.push_str(&"long variable-height line across viewport ".repeat(400));
+        }
+        if i % 3 == 0 {
+            body.push_str(&"variable-width text across multiple lines\n".repeat(8 + i % 31));
+        } else {
+            body.push_str(&"short text ".repeat(i % 11));
+        }
+        let mut m = Message::new(
+            if i % 2 == 0 {
+                Role::Assistant
+            } else {
+                Role::User
+            },
+            body,
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        m.created_at_ms = i as u64 + 1;
+        ids.push(m.id);
+        data.append(aid, m).unwrap();
+    }
+    let other = Message::new(
+        Role::Assistant,
+        "other private account fixture".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    let other_id = other.id;
+    data.append(bid, other).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(button("account", aid), cx);
+        assert!(view.read(cx).virtual_direct.is_some());
+        assert!(w.find(button("chat-message", ids[0])).visible());
+        assert!(w.try_find(button("chat-message", ids[500])).is_none());
+    })
+    .unwrap();
+    // Same history, same width, same forced owner render. Measure wall time,
+    // not a claimed GPU throughput; this fixture deliberately no I/O.
+    let mut timings = [Vec::new(), Vec::new()];
+    let prepended = Message::new(
+        Role::System,
+        "Late inserted start fixture".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    let prepended_id = prepended.id;
+    cx.update_window(handle, |_, w, cx| {
+        for (mode, disable) in [false, true].into_iter().enumerate() {
+            view.update(cx, |v, cx| {
+                v.virtual_direct_disabled = disable;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            for _ in 0..3 {
+                let start = Instant::now();
+                view.update(cx, |_, cx| cx.notify());
+                w.render_frame(cx);
+                timings[mode].push(start.elapsed());
+            }
+        }
+        view.update(cx, |v, cx| {
+            v.virtual_direct_disabled = false;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).virtual_direct.is_some());
+        w.click("direct-search-toggle", cx);
+        // Projection changes before the input observer's pending UUID scroll
+        // is applied. The search must use the revised model coordinates.
+        view.update(cx, |v, cx| {
+            v.data
+                .conversations
+                .get_mut(&aid)
+                .unwrap()
+                .messages
+                .insert(0, prepended);
+            v.direct_search_query
+                .update(cx, |input, cx| input.set_value("exact-needle", w, cx));
+            cx.notify();
+        });
+    })
+    .unwrap();
+    timings.iter_mut().for_each(|samples| samples.sort());
+    println!(
+        "1000 rows fixture bytes={} median virtual={:?}, full={:?}, samples={timings:?}",
+        baseline.len(),
+        timings[0][1],
+        timings[1][1]
+    );
+    assert!(
+        timings[0][1] < timings[1][1],
+        "virtual native render must improve the same fixture"
+    );
+    cx.run_until_parked();
+    let mut removed_cache = None;
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx).direct_search.as_ref().unwrap().selected,
+            Some(ids[17])
+        );
+        assert_eq!(
+            view.read(cx).virtual_direct.as_ref().unwrap().ids()[0],
+            prepended_id
+        );
+        assert!(w.find(button("chat-message", ids[17])).visible());
+        w.click("direct-search-next", cx);
+        assert_eq!(
+            view.read(cx).direct_search.as_ref().unwrap().selected,
+            Some(ids[941])
+        );
+        assert!(w.find(button("chat-message", ids[941])).visible());
+        assert!(
+            view.read(cx)
+                .direct_search_query
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(w)
+        );
+        w.click("direct-search-filter", cx);
+        assert_eq!(
+            view.read(cx).virtual_direct.as_ref().unwrap().ids(),
+            vec![ids[17], ids[941]]
+        );
+        assert!(w.find(button("chat-message", ids[941])).visible());
+        w.click("direct-search-prev", cx);
+        assert!(w.find(button("chat-message", ids[17])).visible());
+        let before_height = w.find(button("chat-message", ids[17])).bounds().size.height;
+        // Same ID with replaced variable-height content; exact snapshot must
+        // invalidate geometry and retain only the active UUID projection.
+        view.update(cx, |v, cx| {
+            let target = v
+                .data
+                .conversations
+                .get_mut(&aid)
+                .unwrap()
+                .messages
+                .iter_mut()
+                .find(|m| m.id == ids[17])
+                .unwrap();
+            target.text.push_str(&" extra geometry\n".repeat(35));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find(button("chat-message", ids[17])).visible());
+        assert!(w.find(button("chat-message", ids[17])).bounds().size.height > before_height);
+        w.click("direct-search-toggle", cx);
+        assert_eq!(
+            view.read(cx).virtual_direct.as_ref().unwrap().ids().len(),
+            1001
+        );
+        view.update(cx, |v, cx| {
+            v.virtual_direct
+                .as_ref()
+                .unwrap()
+                .state()
+                .update(cx, |state, cx| state.scroll_to_end(cx));
+        });
+        w.render_frame(cx);
+        assert!(w.find(button("chat-message", ids[999])).visible());
+        let appended = Message::new(
+            Role::Assistant,
+            "Tail append fixture".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        let appended_id = appended.id;
+        view.update(cx, |v, cx| {
+            v.data.append(aid, appended).unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find(button("chat-message", appended_id)).visible());
+        assert!(
+            view.read(cx)
+                .virtual_direct
+                .as_ref()
+                .unwrap()
+                .state()
+                .read(cx)
+                .is_following_tail()
+        );
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |input, cx| input.set_value("existing draft", w, cx))
+        });
+        w.click(button("account", bid), cx);
+        assert!(view.read(cx).selection == Selection::Account(aid));
+        assert!(view.read(cx).virtual_direct.is_some());
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |input, cx| input.set_value("", w, cx))
+        });
+        removed_cache = Some(
+            view.read(cx)
+                .virtual_direct
+                .as_ref()
+                .unwrap()
+                .weak_messages(),
+        );
+        w.click(button("account", bid), cx);
+        assert!(view.read(cx).selection == Selection::Account(bid));
+        assert!(view.read(cx).virtual_direct.is_none());
+        assert!(w.find(button("chat-message", other_id)).visible());
+        assert!(w.try_find(button("chat-message", ids[999])).is_none());
+        assert!(w.try_find(button("chat-message", appended_id)).is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            removed_cache.as_ref().unwrap().upgrade().is_none(),
+            "old private immutable render snapshot must be released after route transition"
+        );
+        w.click(button("account", aid), cx);
+        assert!(view.read(cx).virtual_direct.is_some());
+        assert!(w.find(button("chat-message", prepended_id)).visible());
+        assert!(w.try_find(button("chat-message", other_id)).is_none());
+        let old_state = view
+            .read(cx)
+            .virtual_direct
+            .as_ref()
+            .unwrap()
+            .state()
+            .clone();
+        view.update(cx, |v, cx| {
+            v.data
+                .account_mut(aid)
+                .unwrap()
+                .set_proxy("http://127.0.0.1:1")
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let new_state = view
+            .read(cx)
+            .virtual_direct
+            .as_ref()
+            .unwrap()
+            .state()
+            .clone();
+        assert_ne!(
+            old_state.entity_id(),
+            new_state.entity_id(),
+            "exact account route change rekeys viewport"
+        );
+        assert!(w.find(button("chat-message", prepended_id)).visible());
+        assert!(view.read(cx).composer.read(cx).value().is_empty());
+        assert!(view.read(cx).credentials.is_empty() && view.read(cx).busy.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+    })
+    .unwrap();
+    if let Some(path) = std::env::var_os("CONCLAVE_VIRTUAL_DIRECT_SCREENSHOT") {
+        cx.run_until_parked();
+        cx.capture_screenshot(handle).unwrap().save(path).unwrap();
+    }
+}

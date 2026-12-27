@@ -6,6 +6,8 @@ mod conclave_markdown;
 mod conclave_native;
 #[path = "conclave/prompt_variables.rs"]
 mod prompt_variables;
+#[path = "conclave/virtual_direct.rs"]
+mod virtual_direct;
 use conclave::{
     Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role,
     RoomMode, SendOutcome, Snapshot, Store,
@@ -636,6 +638,10 @@ struct View {
     direct_search_query: Entity<InputState>,
     direct_search: Option<DirectTranscriptSearch>,
     direct_search_scroll: ScrollHandle,
+    virtual_direct: Option<virtual_direct::DirectTimeline>,
+    virtual_direct_request: Option<virtual_direct::ScrollRequest>,
+    #[cfg(test)]
+    virtual_direct_disabled: bool,
     search_results: conclave::search::Results,
     search_open: Option<(conclave::search::Source, Id)>,
     search_busy: bool,
@@ -1013,6 +1019,10 @@ impl View {
             direct_search_query,
             direct_search: None,
             direct_search_scroll: ScrollHandle::new(),
+            virtual_direct: None,
+            virtual_direct_request: None,
+            #[cfg(test)]
+            virtual_direct_disabled: false,
             search_results: Default::default(),
             search_open: None,
             search_busy: false,
@@ -6028,6 +6038,8 @@ impl View {
             self.direct_search_query
                 .update(cx, |input, cx| input.set_value("", w, cx));
             self.direct_search_scroll = ScrollHandle::new();
+            self.virtual_direct = None;
+            self.virtual_direct_request = None;
 
             self.native.reset(w, cx);
             self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
@@ -7665,10 +7677,18 @@ impl View {
                 .filter(|m| !filter || matched.contains(&m.id))
                 .position(|m| m.id == id)
             {
-                self.direct_search_scroll.scroll_to_item(index);
+                if messages.len() > virtual_direct::VIRTUAL_THRESHOLD {
+                    self.virtual_direct_request = Some(virtual_direct::ScrollRequest::Message(id));
+                } else {
+                    self.direct_search_scroll.scroll_to_item(index);
+                }
             }
         } else if pin.filter {
-            self.direct_search_scroll.scroll_to_item(0);
+            if messages.len() > virtual_direct::VIRTUAL_THRESHOLD {
+                self.virtual_direct_request = Some(virtual_direct::ScrollRequest::Start);
+            } else {
+                self.direct_search_scroll.scroll_to_item(0);
+            }
         }
         if let Some(pin) = self.direct_search.as_mut() {
             pin.selected = selected;
@@ -7711,6 +7731,66 @@ impl View {
             pin.filter = !pin.filter;
         }
         self.scroll_direct_search(cx);
+    }
+    fn sync_virtual_direct(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.virtual_direct_disabled {
+            self.virtual_direct = None;
+            self.virtual_direct_request = None;
+            return;
+        }
+        let route = self
+            .direct_search_account()
+            .filter(|a| {
+                !self.app_settings_open
+                    && !self.room_creating
+                    && !(a.provider == Provider::Dot && self.dot_pane == DotPane::Native)
+                    && self.data.messages(a.id).len() > virtual_direct::VIRTUAL_THRESHOLD
+            })
+            .cloned();
+        let Some(account) = route else {
+            if self.virtual_direct.take().is_some() {
+                self.direct_search_scroll = ScrollHandle::new();
+            }
+            self.virtual_direct_request = None;
+            return;
+        };
+        let messages = self.data.messages(account.id);
+        let search = self
+            .direct_search
+            .as_ref()
+            .filter(|pin| pin.account == account);
+        let query = search.map_or(String::new(), |_| {
+            self.direct_search_query.read(cx).value().to_string()
+        });
+        let hits = direct_message_hits(messages, &query);
+        let current = search
+            .and_then(|pin| pin.selected.filter(|id| hits.contains(id)))
+            .or_else(|| hits.first().copied());
+        let filter = search.is_some_and(|pin| pin.filter) && !query.trim().is_empty();
+        let authors = messages
+            .iter()
+            .filter_map(|m| m.member)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|id| self.data.account(id).ok().map(|a| (id, a.name.clone())))
+            .collect();
+        let request = self
+            .virtual_direct_request
+            .take()
+            .filter(|_| search.is_some());
+        if let Some(timeline) = self
+            .virtual_direct
+            .as_mut()
+            .filter(|timeline| timeline.matches(&account))
+        {
+            timeline.sync(messages, authors, query, filter, current, request, cx);
+        } else {
+            self.direct_search_scroll = ScrollHandle::new();
+            self.virtual_direct = Some(virtual_direct::DirectTimeline::new(
+                account, messages, authors, query, filter, current, request, cx,
+            ));
+        }
     }
     fn toggle_conversation_details(&mut self, cx: &mut Context<Self>) {
         // Same owner command for capsule and icon. A modal/settings route
@@ -7896,7 +7976,7 @@ impl View {
                     .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
                     .test_support()
             ))
-            .child(
+            .child(if let Some(timeline)=self.virtual_direct.as_ref().filter(|timeline|!room&&self.data.account(id).is_ok_and(|a|timeline.matches(a))) {timeline.render(self.dark).into_any_element()}else{
                 v_flex()
                     .id("messages")
                     .gap(px(0.))
@@ -7932,6 +8012,11 @@ impl View {
                         })
                         .children(messages.iter().enumerate().filter(|(_,m)|!filtering||matched.contains(&m.id)).map(
                         |(index, m)| {
+                            if !room {
+                                let author=m.member.and_then(|member|self.data.account(member).ok()).or_else(||self.data.account(id).ok()).map_or("Agent",|a|a.name.as_str());
+                                let first_in_run=index==0||filtering||messages.get(index.saturating_sub(1)).is_none_or(|prev|prev.role!=m.role||prev.member!=m.member);
+                                return virtual_direct::render_row(m,index,first_in_run,current,rich_start,author,self.dark).into_any_element();
+                            }
                             let author = match m.role {
                                 Role::User => "You".into(),
                                 Role::System => "System".into(),
@@ -8016,10 +8101,9 @@ impl View {
                                         Some(Button::new(SharedString::from(format!("forward-{source}-{target}"))).small().ghost().label(format!("Forward to {}",account.name)).disabled(busy||self.data.require_group_owner(id,target).is_err()).on_click(cx.listener(move|this,_,_,cx|this.prepare_group_forward(id,source,target,cx))))
                                     })))
                                 })
-                                .child(div().px(px(6.)).mt_1().min_h(px(20.)).text_size(px(11.)).line_height(px(16.)).text_color(rgb(MUTED)).child(format!("{:?}",m.delivery))))
+                                .child(div().px(px(6.)).mt_1().min_h(px(20.)).text_size(px(11.)).line_height(px(16.)).text_color(rgb(MUTED)).child(format!("{:?}",m.delivery)))).into_any_element()
                         },
-                    )),
-            )
+                    )).into_any_element()})
             .when_some(self.group_forward.as_ref().filter(|d|room&&d.room()==id),|p,draft|{
                 p.child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(rgb(LINE))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review forwarding {} → {}",draft.author().name,draft.target().name)))
@@ -11034,6 +11118,7 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workbench_narrow = window.viewport_size().width < px(1200.);
+        self.sync_virtual_direct(cx);
         if self.prompt_fill.as_ref().is_some_and(|fill| {
             self.prompt_fill_target(cx).ok() != Some(&fill.account)
                 || self.data.prompts.get(fill.template.id).ok() != Some(&fill.template)
@@ -11483,3 +11568,7 @@ mod desktop_room_form_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_add_form_accessibility_smoke.rs"]
 mod desktop_add_form_accessibility_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_virtual_direct_smoke.rs"]
+mod desktop_virtual_direct_smoke;

@@ -1,0 +1,434 @@
+//! One active direct transcript's retained viewport. The snapshot remains
+//! View-owned. Immutable render data is refreshed only when exact local
+//! message contents change; no provider, disk, or group route is invoked.
+use super::*;
+use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+
+pub(super) const VIRTUAL_THRESHOLD: usize = 256;
+#[derive(Clone, Copy)]
+pub(super) enum ScrollRequest {
+    Message(Id),
+    Start,
+}
+
+pub(super) struct DirectTimeline {
+    account: Account,
+    state: Entity<MessageScrollerState>,
+    messages: Arc<[Message]>,
+    indices: Arc<[usize]>,
+    authors: Arc<BTreeMap<Id, String>>,
+    filter: bool,
+    query: String,
+    current: Option<Id>,
+    rich_start: usize,
+}
+
+fn index_of(messages: &[Message], indices: &[usize], id: Id) -> Option<usize> {
+    indices
+        .iter()
+        .position(|&index| messages.get(index).is_some_and(|message| message.id == id))
+}
+fn indices_for(messages: &[Message], filter: bool, hits: &[Id]) -> Arc<[usize]> {
+    if !filter {
+        return (0..messages.len()).collect::<Vec<_>>().into();
+    }
+    let hits: BTreeSet<_> = hits.iter().copied().collect();
+    messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| hits.contains(&m.id).then_some(i))
+        .collect::<Vec<_>>()
+        .into()
+}
+fn first_in_run(messages: &[Message], index: usize, filter: bool) -> bool {
+    let m = &messages[index];
+    index == 0
+        || filter
+        || messages
+            .get(index.saturating_sub(1))
+            .is_none_or(|prev| prev.role != m.role || prev.member != m.member)
+}
+impl DirectTimeline {
+    pub(super) fn matches(&self, account: &Account) -> bool {
+        &self.account == account
+    }
+    pub(super) fn new(
+        account: Account,
+        messages: &[Message],
+        authors: BTreeMap<Id, String>,
+        query: String,
+        filter: bool,
+        current: Option<Id>,
+        request: Option<ScrollRequest>,
+        cx: &mut Context<View>,
+    ) -> Self {
+        let hits = direct_message_hits(messages, &query);
+        let indices = indices_for(messages, filter, &hits);
+        let state = cx.new(|cx| MessageScrollerState::new(indices.len(), cx));
+        let rich_start = conclave_markdown::rich_start(messages);
+        let result = Self {
+            account,
+            state,
+            messages: Arc::from(messages),
+            indices,
+            authors: Arc::new(authors),
+            filter,
+            query,
+            current,
+            rich_start,
+        };
+        // Preserve the former direct transcript's initial top position; the
+        // component provides an explicit jump to latest and then follows tail.
+        result.apply_scroll(
+            request
+                .or(current.map(ScrollRequest::Message))
+                .or(Some(ScrollRequest::Start)),
+            cx,
+        );
+        result
+    }
+    fn apply_scroll(&self, request: Option<ScrollRequest>, cx: &mut Context<View>) {
+        let index = match request {
+            Some(ScrollRequest::Message(id)) => index_of(&self.messages, &self.indices, id),
+            Some(ScrollRequest::Start) => Some(0),
+            None => None,
+        };
+        if let Some(index) = index.filter(|&i| i < self.indices.len()) {
+            self.state.update(cx, |state, cx| {
+                state.scroll_to_item(index, cx);
+            });
+        }
+    }
+    pub(super) fn sync(
+        &mut self,
+        messages: &[Message],
+        authors: BTreeMap<Id, String>,
+        query: String,
+        filter: bool,
+        current: Option<Id>,
+        request: Option<ScrollRequest>,
+        cx: &mut Context<View>,
+    ) {
+        let source_changed = self.messages.as_ref() != messages;
+        let filter_changed = self.filter != filter || (filter && self.query != query);
+        let authors_changed = self.authors.as_ref() != &authors;
+        if !source_changed && !filter_changed && !authors_changed && self.current == current {
+            if self.query != query {
+                self.query = query;
+            }
+            self.apply_scroll(request, cx);
+            return;
+        }
+        let next_messages = if source_changed {
+            Arc::from(messages)
+        } else {
+            self.messages.clone()
+        };
+        let next_indices = if source_changed || filter_changed {
+            indices_for(messages, filter, &direct_message_hits(messages, &query))
+        } else {
+            self.indices.clone()
+        };
+        let next_rich = conclave_markdown::rich_start(messages);
+        let old_len = self.indices.len();
+        let next_len = next_indices.len();
+        let old_current = self.current;
+        let (following, offset) = {
+            let state = self.state.read(cx);
+            (state.is_following_tail(), state.logical_scroll_top())
+        };
+        let anchor = self
+            .indices
+            .get(offset.item_ix)
+            .and_then(|&i| self.messages.get(i))
+            .map(|m| m.id);
+        // Exact row equality includes content, previous-run grouping, rich/plain
+        // threshold and presentation author map. Never diff just count or IDs.
+        let equal = |old_ix: usize, new_ix: usize| {
+            let old = self.indices[old_ix];
+            let new = next_indices[new_ix];
+            !authors_changed
+                && self.messages[old] == next_messages[new]
+                && first_in_run(&self.messages, old, self.filter)
+                    == first_in_run(&next_messages, new, filter)
+                && (old == 0) == (new == 0)
+                && (old >= self.rich_start) == (new >= next_rich)
+        };
+        let prefix = (0..old_len.min(next_len))
+            .take_while(|&i| equal(i, i))
+            .count();
+        let suffix = (0..(old_len - prefix).min(next_len - prefix))
+            .take_while(|&i| equal(old_len - 1 - i, next_len - 1 - i))
+            .count();
+        let changed = prefix != old_len || prefix != next_len;
+        let keep_anchor = anchor
+            .and_then(|id| index_of(&next_messages, &next_indices, id))
+            .map(|i| {
+                let unchanged = offset.item_ix < old_len && equal(offset.item_ix, i);
+                (i, unchanged)
+            });
+        self.messages = next_messages;
+        self.indices = next_indices;
+        self.authors = if authors_changed {
+            Arc::new(authors)
+        } else {
+            self.authors.clone()
+        };
+        self.filter = filter;
+        self.query = query;
+        self.current = current;
+        self.rich_start = next_rich;
+        if changed || filter_changed {
+            self.state.update(cx, |state, cx| {
+                // One contiguous splice preserves unmodified measured rows.
+                if filter_changed
+                    || !state.splice(prefix..old_len - suffix, next_len - prefix - suffix, cx)
+                {
+                    state.reset(next_len, cx);
+                }
+                if request.is_none() {
+                    if following {
+                        state.scroll_to_end(cx);
+                    } else if let Some((index, unchanged)) = keep_anchor {
+                        if unchanged {
+                            state.scroll_to_offset(
+                                ListOffset {
+                                    item_ix: index,
+                                    offset_in_item: offset.offset_in_item,
+                                },
+                                cx,
+                            );
+                        } else {
+                            state.scroll_to_item(index, cx);
+                        }
+                    } else if next_len > 0 {
+                        state.scroll_to_item(prefix.min(next_len - 1), cx);
+                    }
+                }
+            });
+        }
+        if old_current != current {
+            let repaint = [old_current, current]
+                .into_iter()
+                .flatten()
+                .filter_map(|id| index_of(&self.messages, &self.indices, id))
+                .collect::<BTreeSet<_>>();
+            self.state.update(cx, |state, cx| {
+                for index in repaint {
+                    state.remeasure_items(index..index + 1, cx);
+                }
+            });
+        }
+        self.apply_scroll(request, cx);
+    }
+    pub(super) fn render(&self, dark: bool) -> impl IntoElement {
+        let messages = self.messages.clone();
+        let indices = self.indices.clone();
+        let authors = self.authors.clone();
+        let fallback = self.account.name.clone();
+        let filter = self.filter;
+        let current = self.current;
+        let rich_start = self.rich_start;
+        let list_style = div().px(px(32.)).py(px(24.)).style().clone();
+        let row_style = div().pb_0().style().clone();
+        v_flex()
+            .id("messages")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .test_support()
+            .child(
+                MessageScroller::new(
+                    "direct-timeline",
+                    self.state.clone(),
+                    move |visible_index, _, _| {
+                        let Some(&index) = indices.get(visible_index) else {
+                            return div().into_any_element();
+                        };
+                        let Some(message) = messages.get(index) else {
+                            return div().into_any_element();
+                        };
+                        let name = message
+                            .member
+                            .and_then(|id| authors.get(&id))
+                            .unwrap_or(&fallback);
+                        v_flex()
+                            .w_full()
+                            .items_center()
+                            .child(render_row(
+                                message,
+                                index,
+                                first_in_run(&messages, index, filter),
+                                current,
+                                rich_start,
+                                name,
+                                dark,
+                            ))
+                            .into_any_element()
+                    },
+                )
+                .with_list_style(list_style)
+                .with_row_style(row_style)
+                .with_jump_button_transition(std::time::Duration::ZERO)
+                .size_full(),
+            )
+    }
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &Entity<MessageScrollerState> {
+        &self.state
+    }
+    #[cfg(test)]
+    pub(super) fn ids(&self) -> Vec<Id> {
+        self.indices.iter().map(|&i| self.messages[i].id).collect()
+    }
+    #[cfg(test)]
+    pub(super) fn weak_messages(&self) -> std::sync::Weak<[Message]> {
+        Arc::downgrade(&self.messages)
+    }
+}
+
+pub(super) fn render_row(
+    m: &Message,
+    index: usize,
+    first_in_run: bool,
+    current: Option<Id>,
+    rich_start: usize,
+    author_name: &str,
+    dark: bool,
+) -> impl IntoElement {
+    let author = match m.role {
+        Role::User => "You",
+        Role::System => "System",
+        Role::Assistant => author_name,
+    }
+    .to_owned();
+    let assistant = m.role == Role::Assistant;
+    let user = m.role == Role::User;
+    h_flex()
+        .w_full()
+        .max_w(px(796.))
+        .min_w_0()
+        .gap(px(10.))
+        .items_start()
+        .mt(px(if first_in_run && index > 0 {
+            12.
+        } else if index > 0 {
+            4.
+        } else {
+            0.
+        }))
+        .when(assistant && !m.final_deliverable, |row| {
+            row.child(
+                div()
+                    .w(px(28.))
+                    .flex_shrink_0()
+                    .mt(px(2.))
+                    .when(first_in_run, |avatar| {
+                        avatar.child(
+                            gpui_kit::component::avatar::Avatar::new()
+                                .name(author.clone())
+                                .with_size(px(28.)),
+                        )
+                    }),
+            )
+        })
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .when(user, |column| column.items_end())
+                .when(m.role == Role::System, |column| column.items_center())
+                .child(
+                    v_flex()
+                        .id(SharedString::from(format!("chat-message-{}", m.id)))
+                        .min_w_0()
+                        .max_w(relative(if m.final_deliverable { 1.0 } else { 0.78 }))
+                        .when(m.final_deliverable, |bubble| bubble.w_full())
+                        .px(px(14.))
+                        .py(px(8.))
+                        .rounded(px(18.))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .when(m.final_deliverable, |bubble| {
+                            bubble.border_1().border_color(rgb(ACCENT))
+                        })
+                        .when(current == Some(m.id), |bubble| {
+                            bubble.border_2().border_color(rgb(0xb27b14)).child(
+                                div()
+                                    .id("direct-search-current")
+                                    .text_xs()
+                                    .child("Current search match")
+                                    .test_support(),
+                            )
+                        })
+                        .bg(rgb(if dark {
+                            0x30332e
+                        } else if user {
+                            0xece7dd
+                        } else {
+                            WHITE
+                        }))
+                        .gap_1()
+                        .child(if assistant && index >= rich_start {
+                            conclave_markdown::render(&m.text, dark)
+                        } else {
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(24.))
+                                .child(m.text.clone().test_text(m.text.clone()))
+                        })
+                        .when_some(m.dot_observation.as_ref(), |p, metadata| {
+                            p.children(metadata.display_lines().into_iter().enumerate().map(
+                                |(line_id, line)| {
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "dot-observation-label-{}-{line_id}",
+                                            m.id
+                                        )))
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(line.clone().test_text(line))
+                                        .test_support()
+                                },
+                            ))
+                        })
+                        .children(m.dot_attachments.iter().map(|att| {
+                            div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                "Remote attachment: {} • {} • {}",
+                                att.name.as_deref().unwrap_or("unnamed"),
+                                att.mime_type.as_deref().unwrap_or("unknown type"),
+                                att.file_id
+                                    .as_deref()
+                                    .or(att.attachment_id.as_deref())
+                                    .unwrap_or("unidentified")
+                            ))
+                        }))
+                        .when_some(m.dot_file_upload.as_ref(), |p, journal| {
+                            p.children(journal.files.iter().map(|file| {
+                                div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                    "File: {} • {} • {} bytes • SHA-256 {}",
+                                    file.name, file.mime_type, file.bytes, file.sha256
+                                ))
+                            }))
+                        })
+                        .when_some(m.image.as_ref(), |p, image| {
+                            p.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                "Image: {}×{} • {} bytes • stored only as metadata",
+                                image.width, image.height, image.bytes
+                            )))
+                        })
+                        .test_support(),
+                )
+                .child(
+                    div()
+                        .px(px(6.))
+                        .mt_1()
+                        .min_h(px(20.))
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(rgb(MUTED))
+                        .child(format!("{:?}", m.delivery)),
+                ),
+        )
+}
