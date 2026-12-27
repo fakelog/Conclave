@@ -1,0 +1,278 @@
+//! Actual native responsive conversation fixture, no credentials or network.
+//! Screenshot native WGPU frames at standard logical window sizes and keep
+//! both device-pixel originals and normal-size viewing copies.
+use super::{DotPane, Selection, View};
+use conclave::{
+    Account, Delivery, Id, Message, Provider, Role, Snapshot, Store,
+    dot_celsius::{CelsiusEvent, CelsiusObservation},
+    room::RoomMode,
+    room_async_projection::RoomProjection,
+};
+use gpui_kit::{
+    AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions,
+    component::{Theme, ThemeMode},
+    px, size,
+    test::TestWindowExt,
+};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+#[test]
+fn native_responsive_chat_layout() {
+    std::thread::Builder::new()
+        .name("conclave-layout-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            for (w, h) in [(1440, 900), (1024, 768)] {
+                exercise(w, h);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn account(name: &str, suffix: &str) -> Account {
+    let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    a.remote_profile = Some(format!("fixture-dot-{suffix}"));
+    a.remote_room = Some(format!("fixture-room-{suffix}"));
+    a
+}
+fn button(prefix: &str, id: Id) -> SharedString {
+    SharedString::from(format!("{prefix}-{id}"))
+}
+fn message(role: Role, text: &str, remote: &str) -> Message {
+    let mut m = Message::new(role, text.into(), None, Delivery::Accepted).unwrap();
+    m.remote_id = Some(remote.into());
+    m
+}
+fn save_screenshot(
+    cx: &mut gpui_kit::HeadlessAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    kind: &str,
+    w: u32,
+    h: u32,
+) {
+    let output = cx
+        .capture_screenshot(handle)
+        .expect("actual native WGPU frame");
+    assert!(output.pixels().any(|p| p.0 != output.get_pixel(0, 0).0));
+    if let Some(dir) = std::env::var_os("CONCLAVE_CHAT_LAYOUT_SCREENSHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = format!("{kind}-{w}x{h}");
+        output.save(dir.join(format!("{stem}-native.png"))).unwrap();
+        // Logical-resolution viewing copy of this exact rendered frame.
+        image::imageops::resize(&output, w, h, image::imageops::FilterType::Lanczos3)
+            .save(dir.join(format!("{stem}.png")))
+            .unwrap();
+    }
+    println!(
+        "Rendered {kind} {w}x{h} logical / {:?} physical",
+        output.dimensions()
+    );
+}
+fn exercise(w: u32, h: u32) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let direct = account("Engineering assistant", "direct");
+    let research = account("Research", "research");
+    let builder = account("Builder", "builder");
+    let (aid, rid, bid) = (direct.id, research.id, builder.id);
+    data.add_account(direct).unwrap();
+    data.add_account(research.clone()).unwrap();
+    data.add_account(builder.clone()).unwrap();
+    let u = message(
+        Role::User,
+        "Can you outline a reliable rollout for the Linux agents?",
+        "direct-user-1",
+    );
+    let first_user = u.id;
+    data.append(aid, u).unwrap();
+    let r = message(
+        Role::Assistant,
+        "Start with a small, monitored group.\n\n1. Validate agent inventory.\n2. Publish a canary release.\n3. Review health before expanding.",
+        "direct-answer-1",
+    );
+    let first_assistant = r.id;
+    data.append(aid, r).unwrap();
+    data.append(
+        aid,
+        message(
+            Role::User,
+            "Keep the rollout reversible, and make the status visible.",
+            "direct-user-2",
+        ),
+    )
+    .unwrap();
+    data.append(aid,message(Role::Assistant,"Agreed. The dashboard should clearly show what was deployed, what was verified, and what is still pending.","direct-answer-2")).unwrap();
+    let mut old = message(
+        Role::Assistant,
+        "Retained private conversation: an old local research note.",
+        "old-private",
+    );
+    old.created_at_ms = 1;
+    let old_id = old.id;
+    data.append(rid, old).unwrap();
+    let owner = data
+        .create_owned_room("Release planning", vec![rid, bid], RoomMode::Manual)
+        .unwrap();
+    data.rooms[0].messages.push(
+        Message::new(
+            Role::User,
+            "Prepare a concise release checklist for the next milestone.".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap(),
+    );
+    for (a, text, remote) in [
+        (
+            &research,
+            "The requirements are documented. We should verify the update inventory, package integrity and rollback path.",
+            "group-research",
+        ),
+        (
+            &builder,
+            "The implementation can be split into independent work items, with each result reviewed before release.",
+            "group-builder",
+        ),
+    ] {
+        let joined = data.rooms[0].member_epoch(a.id).unwrap().joined_at_ms;
+        let pin = RoomProjection::capture(&data, a.id, owner, joined).unwrap();
+        let mut m = message(Role::Assistant, text, remote);
+        m.created_at_ms = joined + 1;
+        let obs = CelsiusObservation {
+            account: a.id,
+            profile: a.remote_profile.clone().unwrap(),
+            room: a.remote_room.clone().unwrap(),
+            event: CelsiusEvent::Message {
+                message: Box::new(m),
+                update: false,
+            },
+        };
+        assert_eq!(pin.merge_celsius(&mut data, obs).unwrap().group.added, 1);
+    }
+    let group_first = data.rooms[0].messages[0].id;
+    let group_reply = data.rooms[0].messages[1].id;
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let view_cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = view_cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(w as f32), px(h as f32)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = view_cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(button("account", aid), cx);
+        window.click("dot-pane-Chat", cx);
+        assert!(view.read(cx).selection == Selection::Account(aid));
+        assert!(view.read(cx).dot_pane == DotPane::Chat);
+        let header = window.find("conversation-header").bounds();
+        let composer = window.find("conversation-composer").bounds();
+        assert_eq!(header.size.height, px(52.));
+        assert!(composer.origin.y > header.origin.y + header.size.height);
+        let user = window.find(button("chat-message", first_user)).bounds();
+        let assistant = window
+            .find(button("chat-message", first_assistant))
+            .bounds();
+        assert!(
+            user.origin.x > assistant.origin.x,
+            "user right and assistant left at {w}: {user:?} {assistant:?}"
+        );
+        assert!(
+            user.size.width < header.size.width * 0.78
+                && assistant.size.width < header.size.width * 0.87,
+            "readable width at {w}: {user:?} {assistant:?}"
+        );
+        assert!(window.find("chat-attach-image").visible());
+        assert!(window.find("send").visible());
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |i, cx| {
+                i.set_value("Draft: summarize the validation steps.", window, cx)
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).credentials.is_empty());
+        assert!(view.read(cx).busy.is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    save_screenshot(&mut cx, handle, "direct", w, h);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |i, cx| i.set_value("", window, cx));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click(button("room", owner), cx);
+        assert!(view.read(cx).selection == Selection::Room(owner));
+        assert!(
+            window
+                .try_find(button("group-retained-row", old_id))
+                .is_none()
+        );
+        assert!(window.find(button("expand-group-history", rid)).visible());
+        window.click(button("expand-group-history", rid), cx);
+        assert!(
+            window
+                .try_find(button("group-retained-row", old_id))
+                .is_some()
+        );
+        window.click(button("collapse-group-history", rid), cx);
+        assert!(
+            window
+                .try_find(button("group-retained-row", old_id))
+                .is_none()
+        );
+        assert!(window.find(button("chat-message", group_first)).visible());
+        assert!(window.find(button("chat-message", group_reply)).visible());
+        assert!(window.find(button("group-recipient", rid)).visible());
+        assert!(window.find("group-recipient-all").visible());
+        window.click(button("group-recipient", rid), cx);
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |i, cx| {
+                i.set_value("Draft: review the checklist.", window, cx)
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("send").visible());
+        assert!(window.find("group-recipient-clear").visible());
+        assert!(view.read(cx).data.rooms[0].queue.is_empty());
+        assert!(view.read(cx).credentials.is_empty());
+        assert!(view.read(cx).busy.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    save_screenshot(&mut cx, handle, "group", w, h);
+}

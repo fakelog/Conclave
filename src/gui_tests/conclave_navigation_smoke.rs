@@ -102,7 +102,9 @@ fn exercise_navigation() {
         );
         assert!(view.read(cx).status.contains("draft"));
 
-        // Palette, workspace and schedule navigation share the same guard.
+        // Palette, workspace and schedule navigation share the same guard,
+        // behind the collapsed footer tools just like the production sidebar.
+        window.click("advanced-navigation", cx);
         for button in ["command-palette", "workspace", "prompt-schedules"] {
             window.click(button, cx);
             assert!(view.read(cx).selection == Selection::Account(first));
@@ -111,6 +113,7 @@ fn exercise_navigation() {
                 "draft stays on first"
             );
         }
+        window.click("advanced-navigation", cx);
         view.update(cx, |v, cx| {
             v.composer
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -286,8 +289,16 @@ fn exercise_group_membership() {
         assert!(
             window
                 .try_find(button("group-retained-row", old_id))
+                .is_none(),
+            "retained private history starts collapsed"
+        );
+        window.click(button("expand-group-history", joining), cx);
+        assert_eq!(view.read(cx).room_history_limits.get(&joining), Some(&20));
+        assert!(
+            window
+                .try_find(button("group-retained-row", old_id))
                 .is_some(),
-            "private history is visible locally in group"
+            "private history is available locally after explicit expansion"
         );
         assert!(
             view.read(cx).data.rooms[0].messages.is_empty(),
@@ -1361,4 +1372,221 @@ fn exercise_local_auth_hints() {
     println!(
         "Conclave native local auth hints: explicitly inspected synthetic claims labeled unverified, missing/opaque/expired states, account switch clears, no credential painted or persisted, no network."
     );
+}
+
+// Actual native sidebar layout with enough synthetic direct/group chats to
+// overflow each independent list. No credential, discover, send or network.
+#[test]
+fn native_sidebar_layout_viewports() {
+    for (width, height, env) in [
+        (1440., 900., "CONCLAVE_SIDEBAR_1440_SCREENSHOT"),
+        (1024., 768., "CONCLAVE_SIDEBAR_1024_SCREENSHOT"),
+    ] {
+        std::thread::Builder::new()
+            .name(format!("sidebar-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_sidebar_layout(width, height, env))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_sidebar_layout(width: f32, height: f32, env: &str) {
+    use conclave::{Delivery, Message, Role, RoomMode};
+    use gpui_kit::{ScrollDelta, point};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut directs = Vec::new();
+    let mut groups = Vec::new();
+    for n in 1..=18 {
+        let account = Account::new(
+            format!("Direct assistant {n:02}").as_str(),
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let id = account.id;
+        data.add_account(account).unwrap();
+        directs.push(id);
+        if n <= 4 {
+            data.append(
+                id,
+                Message::new(
+                    Role::Assistant,
+                    format!("Local preview for assistant {n}: implementation complete"),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    for n in 1..=12 {
+        let account = Account::new(
+            format!("Group member {n:02}").as_str(),
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let id = account.id;
+        data.add_account(account).unwrap();
+        let group = data
+            .create_owned_room(
+                format!("Team {n:02} · project").as_str(),
+                vec![id],
+                RoomMode::Manual,
+            )
+            .unwrap();
+        groups.push(group);
+    }
+    data.append(directs[0],Message::new(Role::Assistant,"Synthetic offline conversation. The two sidebar lists scroll independently while navigation and creation remain available.".into(),None,Delivery::Accepted).unwrap()).unwrap();
+    store.save(&data).unwrap();
+    let view_cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = view_cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = view_cell.borrow_mut().take().unwrap();
+    let button = |prefix: &str, id| SharedString::from(format!("{prefix}-{id}"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for stable in [
+            "add",
+            "new-room",
+            "local-search",
+            "app-settings-open",
+            "advanced-navigation",
+            "sidebar-direct-list",
+            "sidebar-group-list",
+        ] {
+            assert!(
+                window.find(stable).visible(),
+                "hidden sidebar control {stable} at {width}x{height}"
+            );
+        }
+        for id in [
+            "workspace",
+            "command-palette",
+            "prompt-schedules",
+            "slack-workspace",
+            "mcp-workspace",
+        ] {
+            assert!(window.try_find(id).is_none());
+        }
+        assert!(window.find(button("account", directs[0])).visible());
+        assert!(window.find(button("room", groups[0])).visible());
+        window.click(button("account", directs[0]), cx);
+        assert!(view.read(cx).selection == Selection::Account(directs[0]));
+        window.click("dot-pane-Chat", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let image = cx.capture_screenshot(handle).expect("native sidebar frame");
+    assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+    if let Some(path) = std::env::var_os(env) {
+        image.save(path).unwrap();
+    }
+    println!(
+        "Native sidebar logical {width}x{height}, physical {:?}",
+        image.dimensions()
+    );
+    cx.update_window(handle, |_, window, cx| {
+        let group_first = window.find(button("room", groups[0])).bounds();
+        for _ in 0..5 {
+            if window
+                .find(button("account", *directs.last().unwrap()))
+                .visible()
+            {
+                break;
+            }
+            window.scroll(
+                "sidebar-direct-list",
+                ScrollDelta::Pixels(point(px(0.), px(-250.))),
+                cx,
+            );
+        }
+        assert!(
+            window
+                .find(button("account", *directs.last().unwrap()))
+                .visible(),
+            "last DM unreachable"
+        );
+        assert_eq!(
+            window.find(button("room", groups[0])).bounds(),
+            group_first,
+            "direct scroll moved group list"
+        );
+        window.click(button("account", *directs.last().unwrap()), cx);
+        assert!(view.read(cx).selection == Selection::Account(*directs.last().unwrap()));
+        let direct_last = window
+            .find(button("account", *directs.last().unwrap()))
+            .bounds();
+        for _ in 0..5 {
+            if window
+                .find(button("room", *groups.last().unwrap()))
+                .visible()
+            {
+                break;
+            }
+            window.scroll(
+                "sidebar-group-list",
+                ScrollDelta::Pixels(point(px(0.), px(-250.))),
+                cx,
+            );
+        }
+        assert!(
+            window
+                .find(button("room", *groups.last().unwrap()))
+                .visible(),
+            "last group unreachable"
+        );
+        assert_eq!(
+            window
+                .find(button("account", *directs.last().unwrap()))
+                .bounds(),
+            direct_last,
+            "group scroll moved direct list"
+        );
+        window.click(button("room", *groups.last().unwrap()), cx);
+        assert!(view.read(cx).selection == Selection::Room(*groups.last().unwrap()));
+        window.click("advanced-navigation", cx);
+        assert!(window.find("slack-workspace").visible() && window.find("mcp-workspace").visible());
+        window.click("advanced-navigation", cx);
+        assert!(window.try_find("slack-workspace").is_none());
+        assert!(window.find("add").visible() && window.find("new-room").visible());
+        assert!(view.read(cx).credentials.is_empty() && view.read(cx).busy.is_empty());
+    })
+    .unwrap();
 }

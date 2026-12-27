@@ -6946,7 +6946,7 @@ impl View {
             return;
         }
         if more {
-            let limit = self.room_history_limits.entry(member).or_insert(20);
+            let limit = self.room_history_limits.entry(member).or_insert(0);
             *limit = (*limit + 20).min(200);
         } else {
             self.room_history_limits.remove(&member);
@@ -7136,34 +7136,34 @@ impl View {
         v_flex()
             .size_full()
             .min_h_0()
-            .gap_2()
             .child(
                 h_flex()
-                    .h(px(56.))
-                    .px_5()
+                    .id("conversation-header")
+                    .h(px(52.))
+                    .flex_shrink_0()
+                    .gap_2()
+                    .px_4()
                     .border_b_1()
                     .border_color(rgb(LINE))
-                    .justify_between()
                     .items_center()
+                    .child(div().flex_1().min_w_0())
                     .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
-                            )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(if room {
-                                "GROUP CHAT"
-                            } else {
-                                "DIRECT CHAT"
-                            })),
+                        div()
+                            .w(relative(0.42))
+                            .min_w_0()
+                            .text_center()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(title),
                     )
-                    .when(!room,|bar|bar.child(Button::new("direct-search-toggle").small().label(if search.is_some(){"Close find"}else{"Find in chat"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
+                    .child(h_flex().flex_1().min_w_0().justify_end().gap_1()
+                    .when(!room,|bar|bar.child(Button::new("direct-search-toggle").small().label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
                     .when(room, |bar| {
                         bar.child(
                             Button::new("group-members-workbench")
-                                .label("Members / settings")
+                                .small()
+                                .label("Members")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.inspector = true;
                                     this.workbench_page = WorkbenchPage::Chat;
@@ -7173,17 +7173,20 @@ impl View {
                     })
                     .child(if busy && !room && self.native.has_job_for(id) {
                         Button::new("native-open-from-chat")
-                            .label("Open Native controls")
+                            .small()
+                            .label("Native")
                             .on_click(cx.listener(move|this,_,_,cx|{
                                 if this.allow_dot_pane(id,DotPane::Native,cx){this.dot_pane=DotPane::Native;this.workbench_page=WorkbenchPage::Chat;this.inspector=true;cx.notify();}
                             }))
                     } else if busy {
                         Button::new("stop")
+                            .small()
                             .label("Stop locally")
                             .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
                     } else if dot_unready {
                         Button::new("dot-chat-connect")
-                            .label("Connection settings")
+                            .small()
+                            .label("Connect")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dot_pane = DotPane::Settings;
                                 this.workbench_page = WorkbenchPage::Chat;
@@ -7191,21 +7194,23 @@ impl View {
                                 cx.notify();
                             }))
                     } else {
-                        Button::new("ready").label("Ready").disabled(true)
-                    }),
+                        Button::new("ready").small().label("Ready").disabled(true)
+                    })
+                    )
+                    .test_support(),
             )
             .when_some(self.data.rooms.iter().find(|r|room&&r.id==id),|panel,r|panel.child(
-                v_flex().id("group-member-summary").gap_1().px_5().pb_2().border_b_1().border_color(rgb(LINE))
+                v_flex().id("group-member-summary").flex_shrink_0().gap_1().px_4().py_2().border_b_1().border_color(rgb(LINE))
                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{} members • {} queued • {:?}",r.members.len(),r.queue.len(),r.paused)))
-                    .child(div().id("group-member-summary-list").max_h(px(84.)).overflow_y_scroll()
-                        .child(div().flex().flex_wrap().gap_1().children(r.members.iter().filter_map(|member|self.data.account(*member).ok().map(|a|(member,a))).map(|(member,a)|
-                            div().id(SharedString::from(format!("group-member-status-{member}"))).px_2().py_1().border_1().border_color(rgb(LINE)).rounded_md().text_xs()
+                    .child(div().id("group-member-summary-list").w_full().max_h(px(30.)).overflow_x_scroll()
+                        .child(h_flex().gap_1().children(r.members.iter().filter_map(|member|self.data.account(*member).ok().map(|a|(member,a))).map(|(member,a)|
+                            div().id(SharedString::from(format!("group-member-status-{member}"))).flex_shrink_0().px_2().py_1().border_1().border_color(rgb(LINE)).rounded_md().text_xs()
                                 .child(format!("{} · {}",a.name,self.group_member_status(r,*member))).test_support()
                         ))))
                     .test_support()
             ))
             .when_some(search,|panel,pin|panel.child(
-                h_flex().id("direct-transcript-search").gap_1().px_4().py_2().border_b_1().border_color(rgb(LINE))
+                h_flex().id("direct-transcript-search").flex_shrink_0().gap_1().px_4().py_2().border_b_1().border_color(rgb(LINE))
                     .child(div().flex_1().min_w_0().child(Input::new(&self.direct_search_query)))
                     .child(div().id("direct-search-count").text_xs().child(format!("{} / {}",current_index.map_or(0,|i|i+1),hits.len())).test_support())
                     .child(Button::new("direct-search-prev").small().label("Previous").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(-1,w,cx))))
@@ -7217,26 +7222,30 @@ impl View {
             .child(
                 v_flex()
                     .id("messages")
-                    .gap_4()
+                    .gap_3()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_5()
+                    .items_center()
+                    .px_4()
+                    .py_5()
                     .when(!room,|list|list.track_scroll(&self.direct_search_scroll))
                         .when(room,|list|{
                             let room_data=self.data.rooms.iter().find(|r|r.id==id);
                             list.children(room_data.into_iter().flat_map(|r|r.members.iter().map(move|member|(r,*member))).filter_map(|(r,member)|{
                                 let account=self.data.account(member).ok()?;
-                                let limit=self.room_history_limits.get(&member).copied().unwrap_or(20);
+                                let limit=self.room_history_limits.get(&member).copied().unwrap_or(0);
                                 let (total,rows)=self.retained_member_rows(r,member,limit);
-                                if rows.is_empty(){return None;}
+                                if total==0{return None;}
                                 let shown=rows.len();
-                                Some(v_flex().gap_2().p_3().border_1().border_color(rgb(LINE)).rounded_lg()
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} · retained private conversation",account.name)))
-                                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!("LOCAL ONLY • {} of {} messages • never sent to other bots or used as group context.",shown,total)))
-                                    .child(h_flex().gap_1()
-                                        .when(total>shown && limit<200,|bar|bar.child(Button::new(SharedString::from(format!("expand-group-history-{member}"))).small().label("Show 20 older").on_click(cx.listener(move|this,_,_,cx|this.expand_group_history(id,member,true,cx)))))
-                                        .when(limit>20,|bar|bar.child(Button::new(SharedString::from(format!("collapse-group-history-{member}"))).small().label("Show latest 20").on_click(cx.listener(move|this,_,_,cx|this.expand_group_history(id,member,false,cx))))))
+                                Some(v_flex().w_full().max_w(px(860.)).gap_2().p_3().border_1().border_color(rgb(LINE)).rounded_lg()
+                                    .child(h_flex().gap_2().items_center()
+                                        .child(v_flex().flex_1().min_w_0().gap_1()
+                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(format!("{} · local history",account.name)))
+                                            .child(div().text_xs().text_color(rgb(MUTED)).child(if limit==0{format!("{total} retained messages • local only")}else{format!("{shown} of {total} retained messages • local only")})))
+                                        .when(total>shown && limit<200,|bar|bar.child(Button::new(SharedString::from(format!("expand-group-history-{member}"))).small().label(if limit==0{"Show history"}else{"Show 20 older"}).on_click(cx.listener(move|this,_,_,cx|this.expand_group_history(id,member,true,cx)))))
+                                        .when(limit>0,|bar|bar.child(Button::new(SharedString::from(format!("collapse-group-history-{member}"))).small().label("Hide history").on_click(cx.listener(move|this,_,_,cx|this.expand_group_history(id,member,false,cx))))))
+                                    .when(limit>0,|p|p.child(div().text_xs().text_color(rgb(MUTED)).child("Never sent to other bots or used as group context.")))
                                     .when(total>200&&limit==200,|p|p.child(div().text_xs().text_color(rgb(MUTED)).child("200-message display bound; full history is preserved locally.")))
                                     .children(rows.into_iter().map(|m|{
                                         v_flex().id(SharedString::from(format!("group-retained-row-{}",m.id))).gap_1()
@@ -7260,12 +7269,24 @@ impl View {
                                             .find(|a| a.id == id)
                                             .map(|a| a.name.clone())
                                     })
+                                    .or_else(|| (!room).then(||self.data.account(id).ok().map(|a|a.name.clone())).flatten())
                                     .unwrap_or_else(|| "Agent".into()),
                             };
-                            v_flex()
+                            h_flex().w_full().max_w(px(860.)).min_w_0().gap_2().items_start()
+                                .when(m.role==Role::User,|row|row.justify_end())
+                                .when(m.role==Role::System,|row|row.justify_center())
+                                .when(m.role==Role::Assistant,|row|row.child(gpui_kit::component::avatar::Avatar::new().name(author.clone()).small()))
+                                .child(v_flex().min_w_0()
+                                .max_w(relative(if m.role==Role::User {0.78} else {0.87}))
+                                .gap_1()
+                                .when(m.role==Role::User,|column|column.items_end())
+                                .child(h_flex().gap_2().items_center().max_w_full()
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).truncate().child(author))
+                                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{:?}",m.delivery))))
+                                .child(v_flex()
                                 .id(SharedString::from(format!("chat-message-{}",m.id)))
-                                .p_4()
-                                .max_w(px(800.))
+                                .min_w_0()
+                                .px_3().py_2()
                                 .rounded_lg()
                                 .border_1()
                                 .border_color(rgb(if current==Some(m.id) {0xb27b14} else if m.final_deliverable { ACCENT } else { LINE }))
@@ -7277,23 +7298,7 @@ impl View {
                                 } else {
                                     WHITE
                                 }))
-                                .gap_2()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(author),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(MUTED))
-                                                .child(format!("{:?}", m.delivery)),
-                                        ),
-                                )
+                                .gap_1()
                                 .child(
                                     if !room && m.role == Role::Assistant && index >= rich_start {
                                         conclave_markdown::render(&m.text, self.dark)
@@ -7335,16 +7340,16 @@ impl View {
                                         ),
                                     ))
                                 })
-                                .test_support()
+                                .test_support()))
                         },
                     )),
             )
             .when_some(self.group_forward.as_ref().filter(|d|room&&d.room()==id),|p,draft|{
-                p.child(v_flex().gap_2().p_3().border_t_1().border_color(rgb(LINE))
+                p.child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(rgb(LINE))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review forwarding {} → {}",draft.author().name,draft.target().name)))
                     .child(div().text_xs().text_color(rgb(MUTED)).child("Text only. No private history, attachments or local identifiers sent."))
                     .when_some(draft.target().remote_room.clone(),|p,remote_room|p.child(div().text_xs().text_color(rgb(MUTED)).child(format!("Pinned target room: {remote_room}"))))
-                    .child(div().id("group-forward-review").max_h(px(130.)).overflow_y_scroll().child(div().text_sm().child(draft.prompt().to_string())).test_support())
+                    .child(div().id("group-forward-review").max_h(px(96.)).overflow_y_scroll().child(div().text_sm().child(draft.prompt().to_string())).test_support())
                     .child(h_flex().gap_2()
                         .child(Button::new("group-forward-confirm").primary().label("Confirm exact forward").disabled(busy).on_click(cx.listener(move|this,_,_,cx|this.confirm_group_forward(id,cx))))
                         .child(Button::new("group-forward-discard").label("Discard").on_click(cx.listener(|this,_,_,cx|{this.group_forward=None;cx.notify();}))))
@@ -7355,7 +7360,7 @@ impl View {
                     v_flex()
                         .px_5()
                         .py_2()
-                        .max_h(px(190.))
+                        .max_h(px(120.))
                         .id("stream-preview")
                         .overflow_y_scroll()
                         .child(
@@ -7369,10 +7374,15 @@ impl View {
             })
             .child(
                 v_flex()
-                    .p_4()
-                    .gap_2()
+                    .id("conversation-composer")
+                    .flex_shrink_0()
+                    .w_full()
+                    .items_center()
+                    .px_4()
+                    .py_3()
                     .border_t_1()
                     .border_color(rgb(LINE))
+                    .child(v_flex().w_full().max_w(px(860.)).gap_2()
                     .when_some(self.data.rooms.iter().find(|r|room&&r.id==id),|panel,r|{
                         let chosen=self.group_recipients.as_ref().filter(|selection|selection.matches(&self.data,id));
                         let explicit=group_text_has_explicit_recipient(&self.composer.read(cx).value());
@@ -7380,8 +7390,8 @@ impl View {
                         let effective=composer_group_targets(&self.data,id,&self.composer.read(cx).value(),chosen);
                         panel.child(v_flex().gap_1().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if explicit{
                             match effective {Ok(ids)=>format!("Explicit @aliases address {} recipient(s); chips ignored",ids.len()),Err(_)=>"Invalid or ambiguous @recipient; send blocked".into()}
-                        }else{format!("Recipients: {count} selected • select by name or type exact @aliases")}))
-                        .child(div().id("group-recipient-chips").max_h(px(84.)).overflow_y_scroll().child(h_flex().flex_wrap().gap_1()
+                        }else{format!("Recipients: {count} selected • @aliases override chips")}))
+                        .child(h_flex().min_w_0().gap_1().child(div().id("group-recipient-chips").flex_1().min_w_0().max_h(px(32.)).overflow_x_scroll().child(h_flex().gap_1()
                             .children(r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|{
                                 let member=a.id;
                                 let selected=chosen.is_some_and(|selection|selection.selected.contains(&member));
@@ -7390,26 +7400,20 @@ impl View {
                                     .when(selected,|button|button.primary())
                                     .disabled(busy||self.data.require_group_owner(id,member).is_err())
                                     .on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,Some(member),false,cx)))
-                            }))
+                            }))))
                             .child(Button::new("group-recipient-all").small().label("Select all members").disabled(busy||group_unready).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,true,cx))))
-                            .child(Button::new("group-recipient-clear").small().label("Clear").disabled(busy||count==0).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,false,cx)))))))
+                            .child(Button::new("group-recipient-clear").small().label("Clear").disabled(busy||count==0).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,false,cx))))))
                     })
-                    .child(Textarea::new(&self.composer).max_h(px(150.)))
+                    .when(is_dot && self.generic_files_pending(cx),|panel|panel.child(div().text_xs().text_color(rgb(MUTED)).child("Files selected • send or discard in Media")))
                     .child(
                         h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(if room {
-                                "Explicit group recipient selection • no implicit destination"
-                            } else if is_dot && self.generic_files_pending(cx) {
-                                "Generic files selected • send or discard in Media"
-                            } else {
-                                "Text chat • explicit send"
-                            }))
+                            .gap_2()
+                            .items_end()
                             .when(is_dot, |bar| {
                                 bar.child(
                                     Button::new("chat-attach-image")
-                                        .label("Attach image or files")
+                                        .small()
+                                        .label("Attach")
                                         .disabled(dot_unready || busy)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dot_pane = DotPane::Media;
@@ -7419,9 +7423,10 @@ impl View {
                                         })),
                                 )
                             })
+                            .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer).h(px(58.))))
                             .child(
                                 Button::new("send")
-                                    .primary()
+                                    .primary().small()
                                     .label("Send")
                                     .disabled(busy || dot_unready || group_unready || (is_dot && self.generic_files_pending(cx)) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
@@ -7432,7 +7437,8 @@ impl View {
                                         }
                                     })),
                             ),
-                    ),
+                    ))
+                    .test_support()
             )
     }
     fn confirm_outbox_review(&mut self, id: Id, cx: &mut Context<Self>) {
@@ -9556,3 +9562,7 @@ mod desktop_workspace_dashboard_layout_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_layout_smoke.rs"]
 mod desktop_layout_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_chat_layout_smoke.rs"]
+mod desktop_chat_layout_smoke;
