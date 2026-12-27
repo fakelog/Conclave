@@ -1,4 +1,7 @@
 /target/
+/.dev/
+/dist/
+/docs/internal/
 *.db
 *.db-wal
 *.db-shm

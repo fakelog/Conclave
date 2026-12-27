@@ -1,9 +1,0 @@
-# Dot saved text preview (Linux desktop)
-
-BotArk `NativeDocumentDialog` and `DotLibrarySection` support previewing files. This initial local-only equivalent adds explicit plaintext preview in the Media and Library tabs after a previously selected observed file is saved successfully. It shows the exact absolute filename, download receipt SHA-256, and original UTF-8 content as it was saved, only when the user chooses “Preview exact saved text”.
-
-The implementation retains at most one ephemeral, account/route-bound snapshot from the original download bytes only after create-new + sync succeeds. It does not reopen the filesystem path, follow later replacement/symlinks, request the file again, evaluate HTML or Markdown, load media or external URLs, navigate, copy, append to composer, or upload. The original local file is not changed by preview. Saving non-previewable files is unchanged. It does not assert that the current file on disk has the same contents if it was modified after the download. UI explicitly labels this historical local snapshot.
-
-Supported response MIME: text/plain, text/markdown, text/csv, application/json. No preview for relative paths, parent traversal components, files above 64KiB, non-UTF8, control/bidi-format characters, over 1024 lines, over 4096 bytes per line, mismatching length or SHA-256. No HTML, PDF, audio, video, SVG, executable or arbitrary local file preview. Credentials/route/profile/account changes, another download, or Discard clear the preview, and a canceled or stale target completion cannot reveal text automatically.
-
-Tests: loopback download fixture checks actual create-new save, exact receipt/hash/text, existing output refusal, unchanged file content; tests additionally verify that preview retains the same saved bytes when the local path is modified later and rejects unsupported data.
