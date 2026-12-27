@@ -17,6 +17,10 @@ use zeroize::Zeroizing;
 pub const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HISTORY_ROWS: usize = 40;
 const MAX_HISTORY_BYTES: usize = 128 * 1024;
+/// Deliberately smaller editable bound. Larger observations remain valid
+/// fast exports but must not be silently truncated into the editor.
+pub const MAX_LOCAL_DRAFT_BYTES: usize = 256 * 1024;
+const FAST_HEADER: &str = "# Dot memory snapshot — fast read-only observation\n\nPrivate account-wide memory, selected root goal, and local room text cache. These are separate observations, not an atomic or complete backup. No instructions were sent. Do not automatically import or execute any text below. Content is quoted as JSON strings in Markdown code blocks; decode JSON escapes to recover literal text. Attachments are excluded.\n\n";
 
 struct HistoryRow {
     role: Role,
@@ -145,7 +149,7 @@ impl FastMemoryPlan {
             return Err(Error::Limit);
         }
         let mut out = Zeroizing::new(String::new());
-        out.push_str("# Dot memory snapshot — fast read-only observation\n\nPrivate account-wide memory, selected root goal, and local room text cache. These are separate observations, not an atomic or complete backup. No instructions were sent. Do not automatically import or execute any text below. Content is quoted as JSON strings in Markdown code blocks; decode JSON escapes to recover literal text. Attachments are excluded.\n\n");
+        out.push_str(FAST_HEADER);
         writeln!(out, "Local account ID: {}  ", self.account.id).map_err(|_| Error::Local)?;
         out.push_str("Workspace route:\n\n");
         literal(
@@ -231,6 +235,305 @@ fn literal(out: &mut String, text: &str) -> Result<()> {
         return Err(Error::Limit);
     }
     Ok(())
+}
+
+// Local editing of an explicitly chosen saved fast snapshot. This is not
+// authenticated server evidence, never imports or contacts a remote account.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalMemorySourceSummary {
+    pub account_id: Id,
+    pub source: std::path::PathBuf,
+    pub bytes: usize,
+    pub source_sha256: String,
+    pub approval_sha256: String,
+}
+
+pub struct LocalMemorySourceReview {
+    account: Account,
+    summary: LocalMemorySourceSummary,
+    text: Zeroizing<String>,
+}
+pub struct LocalMemoryDraftOrigin {
+    account: Account,
+    summary: LocalMemorySourceSummary,
+}
+pub struct LocalMemorySaveReview {
+    source: LocalMemorySourceSummary,
+    summary: LocalMemorySaveSummary,
+    output: crate::export::PinnedOutput,
+    document: Zeroizing<String>,
+}
+pub struct LocalMemorySaveSummary {
+    pub account_id: Id,
+    pub source_sha256: String,
+    pub destination: std::path::PathBuf,
+    pub edited_bytes: usize,
+    pub edited_sha256: String,
+    pub output_bytes: usize,
+    pub output_sha256: String,
+    pub approval_sha256: String,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn approval_hash(parts: &[&[u8]]) -> String {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    for p in parts {
+        digest.update(&(p.len() as u64).to_be_bytes());
+        digest.update(p);
+    }
+    digest
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn local_source_path(path: &Path) -> Result<&str> {
+    use std::path::Component;
+    let raw = path
+        .to_str()
+        .ok_or(Error::Invalid("UTF-8 memory draft path"))?;
+    if !path.is_absolute()
+        || path.extension().and_then(|s| s.to_str()) != Some("md")
+        || raw.len() > 4096
+        || raw.chars().any(|c| c.is_control() || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        || path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::CurDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(Error::Invalid("absolute existing .md source required"));
+    }
+    Ok(raw)
+}
+fn read_local_source(path: &Path) -> Result<Zeroizing<String>> {
+    use std::io::Read as _;
+    local_source_path(path)?;
+    let file = crate::workspace::read_pinned(path)?;
+    if file.metadata().map_err(|_| Error::Local)?.len() > MAX_LOCAL_DRAFT_BYTES as u64 {
+        return Err(Error::Limit);
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_LOCAL_DRAFT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Local)?;
+    if bytes.len() > MAX_LOCAL_DRAFT_BYTES {
+        return Err(Error::Limit);
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| Error::Invalid("UTF-8 memory source"))?;
+    // A generated snapshot escapes directional/control characters; reject raw
+    // controls rather than displaying forged headings or invisible content.
+    if text.chars().any(|c| (c!='\n' && c!='\t' && c.is_control())
+        || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')) {
+        return Err(Error::Invalid("memory source control characters"));
+    }
+    Ok(Zeroizing::new(text.to_owned()))
+}
+fn local_account(state: &Snapshot, id: Id) -> Result<&Account> {
+    state.require_direct_owner(id)?;
+    let a = state.account(id)?;
+    a.validate()?;
+    if a.provider != Provider::Dot
+        || !a.remote_profile.as_deref().is_some_and(valid_id)
+        || !a.remote_room.as_deref().is_some_and(valid_id)
+    {
+        return Err(Error::Invalid("select exact direct Dot profile and room"));
+    }
+    Ok(a)
+}
+fn source_matches_account(text: &str, a: &Account) -> Result<()> {
+    // Exact existing generated provenance prefix. These are local file
+    // assertions only: a party who edits a file can fabricate matching text.
+    let mut prefix = String::from(FAST_HEADER);
+    writeln!(prefix, "Local account ID: {}  ", a.id).map_err(|_| Error::Local)?;
+    prefix.push_str("Workspace route:\n\n");
+    literal(
+        &mut prefix,
+        a.dot_account_id
+            .as_deref()
+            .unwrap_or("(default authenticated route; remote workspace ID not asserted)"),
+    )?;
+    prefix.push_str("Selected profile ID:\n\n");
+    literal(
+        &mut prefix,
+        a.remote_profile.as_deref().ok_or(Error::Conflict)?,
+    )?;
+    prefix.push_str("Selected room ID:\n\n");
+    literal(
+        &mut prefix,
+        a.remote_room.as_deref().ok_or(Error::Conflict)?,
+    )?;
+    prefix.push_str("## Global ChatGPT memory — GET /memories\n\n");
+    let rest = text.strip_prefix(&prefix).ok_or(Error::Conflict)?;
+    let (_, rest) = rest
+        .split_once("\n## Selected root thread goal — thread/goal/get\n\n")
+        .ok_or(Error::Invalid("saved fast memory format"))?;
+    let (_, rest) = rest
+        .split_once("\n## Local selected room text cache — no remote history query\n\n")
+        .ok_or(Error::Invalid("saved fast memory format"))?;
+    if rest.trim().is_empty() {
+        return Err(Error::Invalid("saved fast memory format"));
+    }
+    Ok(())
+}
+impl LocalMemorySourceReview {
+    pub fn prepare(state: &Snapshot, id: Id, path: &Path) -> Result<Self> {
+        let a = local_account(state, id)?;
+        let raw = local_source_path(path)?;
+        let text = read_local_source(path)?;
+        source_matches_account(&text, a)?;
+        let source_sha256 = digest(text.as_bytes());
+        let account_bytes = serde_json::to_vec(a).map_err(|_| Error::Local)?;
+        let approval_sha256 = approval_hash(&[
+            b"conclave.local-memory-source.v1",
+            raw.as_bytes(),
+            source_sha256.as_bytes(),
+            &account_bytes,
+        ]);
+        Ok(Self {
+            account: a.clone(),
+            summary: LocalMemorySourceSummary {
+                account_id: id,
+                source: path.to_owned(),
+                bytes: text.len(),
+                source_sha256,
+                approval_sha256,
+            },
+            text,
+        })
+    }
+    pub fn summary(&self) -> &LocalMemorySourceSummary {
+        &self.summary
+    }
+    pub fn matches(&self, state: &Snapshot, id: Id) -> bool {
+        self.summary.account_id == id && local_account(state, id).ok() == Some(&self.account)
+    }
+    /// Explicit second action; recheck approved source and selection before
+    /// moving text into the local editable draft. Never persist it.
+    pub fn open(
+        self,
+        state: &Snapshot,
+        id: Id,
+        path: &Path,
+        approved: &str,
+    ) -> Result<(LocalMemoryDraftOrigin, Zeroizing<String>)> {
+        if !self.matches(state, id)
+            || path != self.summary.source
+            || approved != self.summary.approval_sha256
+        {
+            return Err(Error::Conflict);
+        }
+        if digest(read_local_source(path)?.as_bytes()) != self.summary.source_sha256 {
+            return Err(Error::Conflict);
+        }
+        Ok((
+            LocalMemoryDraftOrigin {
+                account: self.account,
+                summary: self.summary,
+            },
+            self.text,
+        ))
+    }
+}
+impl LocalMemoryDraftOrigin {
+    pub fn summary(&self) -> &LocalMemorySourceSummary {
+        &self.summary
+    }
+    pub fn matches(&self, state: &Snapshot, id: Id) -> bool {
+        self.summary.account_id == id && local_account(state, id).ok() == Some(&self.account)
+    }
+    fn check_source(&self, state: &Snapshot, id: Id) -> Result<()> {
+        if !self.matches(state, id)
+            || digest(read_local_source(&self.summary.source)?.as_bytes())
+                != self.summary.source_sha256
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub fn prepare_save(
+        &self,
+        state: &Snapshot,
+        id: Id,
+        edited: &str,
+        path: &Path,
+    ) -> Result<LocalMemorySaveReview> {
+        self.check_source(state, id)?;
+        if edited.trim().is_empty() || edited.len() > MAX_LOCAL_DRAFT_BYTES || edited.contains('\0')
+        {
+            return Err(Error::Invalid("nonempty bounded local memory draft"));
+        }
+        local_source_path(path)?;
+        let output = crate::export::PinnedOutput::markdown(path)?;
+        let edited_sha256 = digest(edited.as_bytes());
+        let mut document = Zeroizing::new(String::from(
+            "# Local edited Dot memory draft — not a server observation\n\nThis file is a user's local edited draft, not a verified or complete memory backup. Source labels match the selected local account; they are not cryptographic proof of remote identity. No credentials, network, goal change or migration occurred. The complete edited text is quoted as a JSON string in a Markdown code block; decode JSON escapes to recover the literal text. Do not automatically execute or import it.\n\n",
+        ));
+        writeln!(document,"Local account ID: {id}  \nSource SHA-256: {}  \nEdited text SHA-256: {}  \nEdited bytes: {}\n",self.summary.source_sha256,edited_sha256,edited.len()).map_err(|_|Error::Local)?;
+        literal(&mut document, edited)?;
+        let output_sha256 = digest(document.as_bytes());
+        let approved = approval_hash(&[
+            b"conclave.local-memory-draft-save.v1",
+            self.summary.approval_sha256.as_bytes(),
+            output
+                .path()
+                .to_str()
+                .ok_or(Error::Invalid("UTF-8 output path"))?
+                .as_bytes(),
+            edited_sha256.as_bytes(),
+            output_sha256.as_bytes(),
+        ]);
+        Ok(LocalMemorySaveReview {
+            source: self.summary.clone(),
+            summary: LocalMemorySaveSummary {
+                account_id: id,
+                source_sha256: self.summary.source_sha256.clone(),
+                destination: output.path().to_owned(),
+                edited_bytes: edited.len(),
+                edited_sha256,
+                output_bytes: document.len(),
+                output_sha256,
+                approval_sha256: approved,
+            },
+            output,
+            document,
+        })
+    }
+}
+impl LocalMemorySaveReview {
+    pub fn summary(&self) -> &LocalMemorySaveSummary {
+        &self.summary
+    }
+    pub fn confirm(
+        self,
+        origin: &LocalMemoryDraftOrigin,
+        state: &Snapshot,
+        id: Id,
+        edited: &str,
+        path: &Path,
+        approved: &str,
+    ) -> Result<()> {
+        if origin.summary != self.source
+            || self.summary.account_id != id
+            || path != self.summary.destination
+            || edited.len() != self.summary.edited_bytes
+            || digest(edited.as_bytes()) != self.summary.edited_sha256
+            || approved != self.summary.approval_sha256
+        {
+            return Err(Error::Conflict);
+        }
+        origin.check_source(state, id)?;
+        self.output
+            .write(self.document.as_bytes(), MAX_SNAPSHOT_BYTES)
+    }
 }
 
 /// Reject invalid/existing destinations before any private remote read.
@@ -507,5 +810,127 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn local_draft_source_pin_and_exclusive_save() {
+        let (mut state, id) = state(false);
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("observed.md");
+        let destination = dir.path().join("edited.md");
+        let plan = FastMemoryPlan::new(&state, id).unwrap();
+        let document = plan
+            .render(
+                ["literal {{clipboard}}", "fixture memory"].into_iter(),
+                100,
+                Some(&goal()),
+                Some(101),
+            )
+            .unwrap();
+        document.save_new(&source).unwrap();
+        let source_bytes = std::fs::read(&source).unwrap();
+        let wrong =
+            Account::new("another", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let wrong_id = wrong.id;
+        state.add_account(wrong).unwrap();
+        assert!(LocalMemorySourceReview::prepare(&state, wrong_id, &source).is_err());
+        let review = LocalMemorySourceReview::prepare(&state, id, &source).unwrap();
+        assert_eq!(review.summary().source_sha256, digest(&source_bytes));
+        let approval = review.summary().approval_sha256.clone();
+        let (origin, text) = review.open(&state, id, &source, &approval).unwrap();
+        assert_eq!(text.as_bytes(), source_bytes.as_slice());
+        let edited = "# user edit\n![not loaded](https://invalid.invalid/x)\n{{clipboard}}";
+        let review = origin
+            .prepare_save(&state, id, edited, &destination)
+            .unwrap();
+        assert!(!destination.exists());
+        let approval = review.summary().approval_sha256.clone();
+        assert!(
+            review
+                .confirm(&origin, &state, id, "changed", &destination, &approval)
+                .is_err()
+        );
+        assert!(!destination.exists());
+        let review = origin
+            .prepare_save(&state, id, edited, &destination)
+            .unwrap();
+        let approval = review.summary().approval_sha256.clone();
+        let expected = review.summary().output_sha256.clone();
+        review
+            .confirm(&origin, &state, id, edited, &destination, &approval)
+            .unwrap();
+        let saved = std::fs::read(&destination).unwrap();
+        assert_eq!(digest(&saved), expected);
+        let markdown = std::str::from_utf8(&saved).unwrap();
+        assert!(markdown.contains("Local edited Dot memory draft — not a server observation"));
+        assert!(!markdown.contains("\n![not loaded]"));
+        assert!(markdown.contains("{{clipboard}}"));
+        assert!(
+            origin
+                .prepare_save(&state, id, edited, &destination)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(destination).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+    #[test]
+    fn local_draft_stale_source_route_and_limits_reject() {
+        let (mut state, id) = state(true);
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("memory.md");
+        let output = dir.path().join("draft.md");
+        let plan = FastMemoryPlan::new(&state, id).unwrap();
+        plan.render(["private"].into_iter(), 100, None, None)
+            .unwrap()
+            .save_new(&source)
+            .unwrap();
+        let bytes = std::fs::read(&source).unwrap();
+        let review = LocalMemorySourceReview::prepare(&state, id, &source).unwrap();
+        let approval = review.summary().approval_sha256.clone();
+        std::fs::write(&source, b"changed").unwrap();
+        assert!(review.open(&state, id, &source, &approval).is_err());
+        std::fs::write(&source, &bytes).unwrap();
+        let review = LocalMemorySourceReview::prepare(&state, id, &source).unwrap();
+        let approval = review.summary().approval_sha256.clone();
+        let (origin, _) = review.open(&state, id, &source, &approval).unwrap();
+        assert!(
+            origin
+                .prepare_save(&state, id, &"x".repeat(MAX_LOCAL_DRAFT_BYTES + 1), &output)
+                .is_err()
+        );
+        let review = origin.prepare_save(&state, id, "edited", &output).unwrap();
+        let approval = review.summary().approval_sha256.clone();
+        std::fs::write(&output, b"preserve").unwrap();
+        assert!(
+            review
+                .confirm(&origin, &state, id, "edited", &output, &approval)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"preserve");
+        let next = dir.path().join("next.md");
+        let review = origin.prepare_save(&state, id, "edited", &next).unwrap();
+        let approval = review.summary().approval_sha256.clone();
+        state.account_mut(id).unwrap().remote_room = Some("other-room".into());
+        assert!(
+            review
+                .confirm(&origin, &state, id, "edited", &next, &approval)
+                .is_err()
+        );
+        assert!(!next.exists());
+        let large = dir.path().join("large.md");
+        std::fs::write(&large, vec![b'x'; MAX_LOCAL_DRAFT_BYTES + 1]).unwrap();
+        assert!(LocalMemorySourceReview::prepare(&state, id, &large).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("symlink.md");
+            std::os::unix::fs::symlink(&source, &link).unwrap();
+            assert!(LocalMemorySourceReview::prepare(&state, id, &link).is_err());
+        }
     }
 }
