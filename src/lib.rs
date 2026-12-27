@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 pub mod account_rename;
 pub mod antigravity;
+pub mod artifact_gallery;
 pub mod attachment;
 pub mod credential_fence;
 pub mod cue;

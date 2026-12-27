@@ -745,6 +745,10 @@ struct View {
     api_temperature: Entity<InputState>,
     api_system: Entity<TextareaState>,
     search_query: Entity<InputState>,
+    workspace_artifacts: bool,
+    artifact_query: Entity<InputState>,
+    artifact_kind: Option<conclave::artifact_gallery::Kind>,
+    artifact_open: Option<conclave::artifact_gallery::Key>,
     direct_search_query: Entity<InputState>,
     direct_search: Option<DirectTranscriptSearch>,
     direct_search_scroll: ScrollHandle,
@@ -1048,6 +1052,9 @@ impl View {
 
         let search_query = cx
             .new(|cx| InputState::new(window, cx).placeholder("Find text, sender or conversation"));
+        let artifact_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search artifact summaries"));
+        cx.observe(&artifact_query, |_, _, cx| cx.notify()).detach();
         let app_settings_query = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search bots, names or account IDs"));
         cx.observe(&app_settings_query, |_, _, cx| cx.notify())
@@ -1155,6 +1162,10 @@ impl View {
             api_temperature,
             api_system,
             search_query,
+            workspace_artifacts: false,
+            artifact_query,
+            artifact_kind: None,
+            artifact_open: None,
             direct_search_query,
             direct_search: None,
             direct_search_scroll: ScrollHandle::new(),
@@ -6667,6 +6678,11 @@ impl View {
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.
             self.prompt_fill = None;
+            self.workspace_artifacts = false;
+            self.artifact_open = None;
+            self.artifact_kind = None;
+            self.artifact_query
+                .update(cx, |input, cx| input.set_value("", w, cx));
             self.workbench_page = WorkbenchPage::Chat;
             self.dot_pane = DotPane::Chat;
             self.direct_search = None;
@@ -7734,7 +7750,145 @@ impl View {
                 .test_support())
             .test_support()
     }
+    fn artifact_route_ok(&self) -> bool {
+        self.selection == Selection::Workspace
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && !self.group_management
+            && self.workbench_tool.is_none()
+            && self.command_palette.is_none()
+            && self.saved_document.is_none()
+            && self.rename_dialog.is_none()
+            && self.saved_document.is_none()
+    }
     fn dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::tab::{Tab, TabBar};
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                div().px_4().pt_2().child(
+                    TabBar::new("workspace-lens-tabs")
+                        .segmented()
+                        .small()
+                        .selected_index(usize::from(self.workspace_artifacts))
+                        .children([Tab::new().label("Overview"), Tab::new().label("Artifacts")])
+                        .on_click(cx.listener(|this, index: &usize, _, cx| {
+                            if !this.artifact_route_ok() || *index > 1 {
+                                return;
+                            }
+                            this.workspace_artifacts = *index == 1;
+                            this.artifact_open = None;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(if self.workspace_artifacts {
+                        self.artifact_gallery(cx).into_any_element()
+                    } else {
+                        self.dashboard_overview(cx).into_any_element()
+                    }),
+            )
+    }
+    fn artifact_gallery(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use conclave::artifact_gallery::{self as gallery, Kind, Source};
+        use gpui_kit::component::tab::{Tab, TabBar};
+        let results = gallery::collect(&self.data);
+        let query = self.artifact_query.read(cx).value();
+        let selected_kind = self
+            .artifact_kind
+            .and_then(|kind| Kind::ALL.iter().position(|k| *k == kind))
+            .map_or(0, |n| n + 1);
+        let rows: Vec<_> = results
+            .items
+            .iter()
+            .filter(|item| item.matches(self.artifact_kind, &query))
+            .collect();
+        let mut panel=v_flex().id("workspace-artifact-gallery").test_support().size_full().min_h_0().min_w_0().p_4().gap_3()
+            .child(h_flex().items_center().gap_2()
+                .child(div().flex_1().min_w_0().text_xl().font_weight(FontWeight::BOLD).child("Artifacts"))
+                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{} of {} recent{}",rows.len(),results.items.len(),if results.partial{" · bounded/partial"}else{""}))))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Local visible bot messages only; reports/code are textual classifications, attachments are recorded metadata. No external content retrieval."));
+        if let Some(key) = self.artifact_open.as_ref() {
+            let key = key.clone();
+            let message = gallery::resolve(&self.data, &key);
+            return panel
+                .child(h_flex().items_center().gap_2()
+                    .child(Button::new("artifact-back").small().label("Back to artifacts")
+                        .on_click(cx.listener(|this,_,_,cx|{this.artifact_open=None;cx.notify();})))
+                    .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child("Exact source message · read-only"))
+                    .when(message.is_some(),|bar|bar.child(Button::new("artifact-open-conversation").small().label("Open conversation")
+                        .on_click(cx.listener(move|this,_,w,cx|{
+                            if !this.artifact_route_ok() || this.artifact_open.as_ref()!=Some(&key) || gallery::resolve(&this.data,&key).is_none(){
+                                this.artifact_open=None;
+                                this.status="Artifact source changed; return to the gallery.".into();cx.notify();return;
+                            }
+                            let selection=match key.source{Source::Direct(id)=>Selection::Account(id),Source::Group(id)=>Selection::Room(id)};
+                            this.navigate(selection,w,cx);
+                        })))))
+                .child(v_flex().id("artifact-exact-source").test_support().flex_1().min_h_0().overflow_y_scroll().gap_2()
+                    .child(message.map(|m|m.text.clone()).unwrap_or_else(||"Artifact source changed or is no longer visible. Return to the gallery.".into())))
+                .into_any_element();
+        }
+        panel = panel
+            .child(
+                div()
+                    .id("artifact-query")
+                    .child(Input::new(&self.artifact_query))
+                    .test_support(),
+            )
+            .child(
+                TabBar::new("artifact-kind-tabs")
+                    .segmented()
+                    .small()
+                    .selected_index(selected_kind)
+                    .children(
+                        std::iter::once(Tab::new().label("All")).chain(
+                            Kind::ALL
+                                .into_iter()
+                                .map(|kind| Tab::new().label(kind.label())),
+                        ),
+                    )
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        if !this.artifact_route_ok()
+                            || !this.workspace_artifacts
+                            || *index > Kind::ALL.len()
+                        {
+                            return;
+                        }
+                        this.artifact_kind =
+                            index.checked_sub(1).and_then(|i| Kind::ALL.get(i).copied());
+                        cx.notify();
+                    })),
+            );
+        panel.child(v_flex().id("artifact-results").test_support().flex_1().min_h_0().overflow_y_scroll().gap_2()
+            .when(rows.is_empty(),|list|list.child(div().id("artifact-empty").test_support().text_sm().text_color(rgb(MUTED)).child(if results.items.is_empty(){"No artifacts yet"}else{"No matching artifacts"})))
+            .children(rows.into_iter().map(|row|{
+                let key=row.key.clone();
+                let button_id=SharedString::from(format!("artifact-source-{:?}-{}-{:?}",key.source,key.message,key.kind));
+                v_flex().gap_1().p_2().border_1().border_color(rgb(LINE)).rounded_md()
+                    .child(h_flex().items_center().gap_2()
+                        .child(v_flex().flex_1().min_w_0()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(row.title.clone()))
+                            .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(format!("{} · {} · {}",row.key.kind.label(),row.source_name,row.author))))
+                        .child(Button::new(button_id).small().label("Read exact source")
+                            .on_click(cx.listener(move|this,_,_,cx|{
+                                if !this.artifact_route_ok()||!this.workspace_artifacts||gallery::resolve(&this.data,&key).is_none(){
+                                    this.artifact_open=None;this.status="Artifact source changed; review the gallery again.".into();cx.notify();return;
+                                }
+                                this.artifact_open=Some(key.clone());cx.notify();
+                            }))))
+                    .child(div().text_sm().child(row.preview.clone()))
+            }))).into_any_element()
+    }
+    fn dashboard_overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use conclave::workspace_status::{Target, summarize};
         let summary = summarize(&self.data, self.busy.keys().copied());
         let mut finals: Vec<_> = self
@@ -10067,6 +10221,7 @@ impl View {
         cx.notify();
     }
     fn open_app_settings(&mut self, cx: &mut Context<Self>) {
+        self.artifact_open = None;
         if !self.app_settings_open {
             self.app_settings_page = AppSettingsPage::Overview;
         }
@@ -12145,6 +12300,16 @@ impl View {
 }
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.workspace_artifacts || !self.artifact_route_ok() {
+            self.artifact_open = None;
+        } else if self
+            .artifact_open
+            .as_ref()
+            .is_some_and(|key| conclave::artifact_gallery::resolve(&self.data, key).is_none())
+        {
+            self.artifact_open = None;
+            self.status = "Artifact source changed; review the gallery again.".into();
+        }
         let workbench_narrow = window.viewport_size().width < px(1200.);
         self.invalidate_saved_document(window, cx);
         self.sync_virtual_direct(cx);

@@ -286,3 +286,212 @@ fn exercise_dashboard(width: f32, height: f32, screenshot: &str) {
         "Workspace dashboard: actual local group/direct Open and final-card pointer clicks; one group owner route for three worker markers, active native claim, queued/paused group, only unresolved unknown + pause need review, archived unknown excluded, private final card absent; physical {dimensions:?}; no credentials/network/remote status or persisted mutation"
     );
 }
+
+#[test]
+fn workspace_artifact_lens_native_viewports() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("artifact-gallery-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_artifact_lens(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_artifact_lens(width: f32, height: f32) {
+    use conclave::artifact_gallery::{Kind, Source};
+    use gpui_kit::Role as AxRole;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let make =
+        |name: &str| Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    let a = make("Direct project");
+    let direct = a.id;
+    data.add_account(a).unwrap();
+    let a = make("Grouped member");
+    let member = a.id;
+    data.add_account(a).unwrap();
+    let private = Message::new(
+        Role::Assistant,
+        "[FINAL] PRIVATE RETAINED".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    let private_id = private.id;
+    data.append(member, private).unwrap();
+    let room = data
+        .create_owned_room("Project group", vec![member], RoomMode::Manual)
+        .unwrap();
+    let group_message = Message::new(
+        Role::Assistant,
+        "[FINAL] Shared project deliverable".into(),
+        Some(member),
+        Delivery::Accepted,
+    )
+    .unwrap();
+    let group_id = group_message.id;
+    data.rooms[0].messages.push(group_message);
+    let direct_message = Message::new(
+        Role::Assistant,
+        "Example implementation\n```rust\nfn example() {}\n```".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    let direct_id = direct_message.id;
+    data.append(direct, direct_message).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let artifact_id = |source: Source, id, kind: Kind| {
+        SharedString::from(format!("artifact-source-{source:?}-{id}-{kind:?}"))
+    };
+    let direct_card = artifact_id(Source::Direct(direct), direct_id, Kind::Code);
+    let group_card = artifact_id(Source::Group(room), group_id, Kind::Final);
+    let private_card = artifact_id(Source::Direct(member), private_id, Kind::Final);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.within("workspace-lens-tabs")
+                .find_all_by_role(AxRole::Tab)
+                .len(),
+            2
+        );
+        assert_eq!(
+            w.within("workspace-lens-tabs").find(0usize).label(),
+            Some("Overview")
+        );
+        w.within("workspace-lens-tabs").click(1usize, cx);
+        assert_eq!(
+            w.within("workspace-lens-tabs").find(1usize).selected(),
+            Some(true)
+        );
+        assert!(w.find("workspace-artifact-gallery").visible());
+        assert!(w.find(direct_card.clone()).visible());
+        assert!(w.find(group_card.clone()).visible());
+        assert!(w.try_find(private_card.clone()).is_none());
+        w.within("artifact-kind-tabs").click(1usize, cx); // Final
+        assert!(w.find(group_card.clone()).visible());
+        assert!(w.try_find(direct_card.clone()).is_none());
+        w.within("artifact-kind-tabs").click(3usize, cx); // Code
+        assert!(w.find(direct_card.clone()).visible());
+        assert!(w.try_find(group_card.clone()).is_none());
+        w.within("artifact-kind-tabs").click(0usize, cx);
+        w.click("artifact-query", cx);
+        w.input("not a matching artifact", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("artifact-empty").visible());
+        w.press("ctrl-a", cx);
+        w.input("project deliverable", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        assert!(w.find(group_card.clone()).visible());
+        assert!(w.try_find(direct_card.clone()).is_none());
+        w.click(group_card.clone(), cx);
+        assert!(w.find("artifact-exact-source").visible());
+        assert_eq!(
+            view.read(cx).artifact_open.as_ref().unwrap().message,
+            group_id
+        );
+        assert_eq!(
+            view.read(cx).artifact_open.as_ref().unwrap().source,
+            Source::Group(room)
+        );
+        w.click("artifact-back", cx);
+        assert!(w.find(group_card.clone()).visible());
+        w.click(group_card.clone(), cx);
+        w.click("artifact-open-conversation", cx);
+        assert!(view.read(cx).selection == Selection::Room(room));
+        assert!(view.read(cx).artifact_open.is_none());
+        assert!(w.try_find("artifact-exact-source").is_none());
+        assert!(
+            w.find(SharedString::from(format!("chat-message-{group_id}")))
+                .visible()
+        );
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        w.click("workspace", cx);
+        w.within("workspace-lens-tabs").click(1usize, cx);
+        w.click(direct_card.clone(), cx);
+        assert!(w.find("artifact-exact-source").visible());
+        // Synthetic ownership change invalidates the exact source before
+        // it can be used. The private DM never becomes a group artifact.
+        view.update(cx, |v, cx| {
+            v.data.add_owned_member(room, direct).unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).artifact_open.is_none());
+        assert!(w.try_find("artifact-exact-source").is_none());
+        assert!(w.try_find(direct_card.clone()).is_none());
+        assert!(w.try_find(private_card.clone()).is_none());
+        view.update(cx, |v, cx| {
+            v.data.remove_owned_member(room, direct).unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find(direct_card.clone()).visible());
+        w.click(group_card.clone(), cx);
+        assert!(w.find("artifact-exact-source").visible());
+        view.update(cx, |v, cx| {
+            v.data.rooms[0].messages[0].text.push_str(" changed");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).artifact_open.is_none());
+        assert!(w.try_find("artifact-exact-source").is_none());
+        assert!(w.find(group_card.clone()).visible());
+        assert!(view.read(cx).credentials.is_empty());
+        assert!(view.read(cx).busy.is_empty());
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    if let Some(path) = std::env::var_os(if width > 1300. {
+        "CONCLAVE_ARTIFACTS_STANDARD_SCREENSHOT"
+    } else {
+        "CONCLAVE_ARTIFACTS_COMPACT_SCREENSHOT"
+    }) {
+        cx.capture_screenshot(handle).unwrap().save(path).unwrap();
+    }
+}
