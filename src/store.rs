@@ -42,7 +42,11 @@ impl Store {
         let mut s: Snapshot = serde_json::from_slice(&b).map_err(|_| Error::Local)?;
         s.validate()?;
         // A crash cannot prove a remote POST failed. Never auto-resend.
-        for c in s.conversations.values_mut() {
+        for c in s
+            .conversations
+            .values_mut()
+            .chain(s.saved_sessions.values_mut())
+        {
             for m in &mut c.messages {
                 if m.delivery == Delivery::Sending {
                     m.delivery = Delivery::Unknown

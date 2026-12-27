@@ -45,7 +45,7 @@ pub fn validate_endpoint(p: Provider, raw: &str) -> Result<Url> {
     }
     Ok(u)
 }
-fn path(base: &Url, segments: &[&str]) -> Result<Url> {
+pub(crate) fn path(base: &Url, segments: &[&str]) -> Result<Url> {
     let mut u = base.clone();
     {
         let mut p = u
@@ -80,7 +80,7 @@ pub enum SendOutcome {
 /// One client per operation, no ambient browser cookies, no cross-account reuse.
 /// Proxy environment is not inherited. Explicit proxy policy is a future mode.
 pub struct Adapter {
-    client: Client,
+    pub(crate) client: Client,
 }
 impl Adapter {
     pub fn new() -> Result<Self> {
@@ -94,7 +94,7 @@ impl Adapter {
             .map_err(|_| Error::Transport)?;
         Ok(Self { client })
     }
-    fn checked(r: std::result::Result<Response, reqwest::Error>) -> Result<Response> {
+    pub(crate) fn checked(r: std::result::Result<Response, reqwest::Error>) -> Result<Response> {
         let res = r.map_err(|_| Error::Transport)?;
         if !res.status().is_success() {
             return Err(Error::Http(res.status().as_u16()));
@@ -104,7 +104,7 @@ impl Adapter {
         }
         Ok(res)
     }
-    fn json(r: Response) -> Result<Value> {
+    pub(crate) fn json(r: Response) -> Result<Value> {
         let mut b = Vec::new();
         r.take(MAX_BODY + 1)
             .read_to_end(&mut b)
@@ -114,7 +114,7 @@ impl Adapter {
         }
         serde_json::from_slice(&b).map_err(|_| Error::Protocol)
     }
-    fn cred<'a>(a: &Account, secret: Option<&'a str>) -> Result<&'a str> {
+    pub(crate) fn cred<'a>(a: &Account, secret: Option<&'a str>) -> Result<&'a str> {
         if let Some(s) = secret.filter(|s| !s.trim().is_empty()) {
             if s.len() > 16384 || s.chars().any(char::is_control) {
                 return Err(Error::Invalid("credential"));
@@ -126,7 +126,7 @@ impl Adapter {
             Err(Error::MissingCredential)
         }
     }
-    fn request(
+    pub(crate) fn request(
         &self,
         a: &Account,
         secret: Option<&str>,

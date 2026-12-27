@@ -2,15 +2,18 @@ extern crate gpui_kit as gpui;
 use dotpool::{
     Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role, Room,
     RoomMode, SendOutcome, Snapshot, Store,
+    hermes::{Approval, Event as HermesEvent, Session as HermesSession},
 };
 use gpui_kit::{
+    base::Disableable as _,
     component::{
         Sizable, Theme, ThemeMode,
-        button::Button,
+        button::{Button, ButtonVariants},
         h_flex,
         input::{Input, InputState},
         v_flex,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 use std::{
@@ -56,6 +59,10 @@ struct View {
     busy: BTreeMap<Id, Arc<AtomicBool>>,
     streaming: BTreeMap<Id, String>,
     dots: BTreeMap<Id, Vec<RemoteDot>>,
+    hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
+    hermes_runs: BTreeMap<Id, String>,
+    approvals: BTreeMap<Id, BTreeMap<String, Approval>>,
+    approving: BTreeSet<(Id, String)>,
     dark: bool,
     inspector: bool,
 }
@@ -114,6 +121,10 @@ impl View {
             busy: BTreeMap::new(),
             streaming: BTreeMap::new(),
             dots: BTreeMap::new(),
+            hermes_sessions: BTreeMap::new(),
+            hermes_runs: BTreeMap::new(),
+            approvals: BTreeMap::new(),
+            approving: BTreeSet::new(),
             dark: false,
             inspector: true,
         }
@@ -199,7 +210,7 @@ impl View {
             }
         });
         cx.spawn(async move |weak, cx| {
-            let result = task.await;
+            let result: dotpool::Result<Credentials> = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.vault_busy = false;
                 match result {
@@ -258,16 +269,21 @@ impl View {
         if self.busy.contains_key(&id) {
             return;
         }
+        let old = self
+            .data
+            .account(id)
+            .ok()
+            .and_then(|a| a.remote_room.clone());
+        if let Err(e) = self.data.switch_remote(id, old.as_deref(), &d.room) {
+            self.status = e.to_string();
+            cx.notify();
+            return;
+        }
         if let Ok(a) = self.data.account_mut(id) {
-            if a.remote_room.as_ref() != Some(&d.room) {
-                self.data.conversations.remove(&id);
-            }
-            if let Ok(a) = self.data.account_mut(id) {
-                a.remote_profile = Some(d.id);
-                a.remote_room = Some(d.room);
-                self.status = format!("Selected {}", d.name);
-                self.save();
-            }
+            a.remote_profile = Some(d.id);
+            a.remote_room = Some(d.room);
+            self.status = format!("Selected {}", d.name);
+            self.save();
         }
         cx.notify();
     }
@@ -284,7 +300,13 @@ impl View {
         self.status = "Refreshing remote room history…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            Adapter::new().and_then(|c| c.dot_history(&a, secret.as_ref().map(|s| s.as_str())))
+            Adapter::new().and_then(|c| {
+                if a.provider == Provider::Hermes {
+                    c.hermes_history(&a, secret.as_ref().map(|s| s.as_str()))
+                } else {
+                    c.dot_history(&a, secret.as_ref().map(|s| s.as_str()))
+                }
+            })
         });
         cx.spawn(async move |weak, cx| {
             let res = task.await;
@@ -314,6 +336,121 @@ impl View {
                         }
                         Err(e) => this.status = e.to_string(),
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn hermes_sessions(&mut self, id: Id, create: bool, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Reading Hermes sessions…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let c = Adapter::new()?;
+            if create {
+                let session =
+                    c.hermes_create_session(&a, secret.as_ref().map(|s| s.as_str()), "DotPool")?;
+                Ok::<_, Error>(vec![session])
+            } else {
+                c.hermes_sessions(&a, secret.as_ref().map(|s| s.as_str()))
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                match result {
+                    Ok(s) => {
+                        if !flag.load(Ordering::Acquire) {
+                            if create {
+                                if let Some(session) = s.first() {
+                                    this.select_hermes(id, session.clone(), cx);
+                                }
+                            }
+                            this.hermes_sessions.insert(id, s);
+                            this.status = "Hermes sessions updated".into();
+                        }
+                    }
+                    Err(e) => this.status = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn select_hermes(&mut self, id: Id, session: HermesSession, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let old = self
+            .data
+            .account(id)
+            .ok()
+            .and_then(|a| a.hermes_session.clone());
+        if let Err(e) = self.data.switch_remote(id, old.as_deref(), &session.id) {
+            self.status = e.to_string();
+            cx.notify();
+            return;
+        }
+        if let Ok(a) = self.data.account_mut(id) {
+            a.hermes_session = Some(session.id);
+            self.status = format!("Selected Hermes session: {}", session.title);
+            self.save();
+        }
+        cx.notify();
+    }
+    fn decide_hermes(&mut self, id: Id, request: String, allow: bool, cx: &mut Context<Self>) {
+        let Some(approval) = self
+            .approvals
+            .get(&id)
+            .and_then(|a| a.get(&request))
+            .cloned()
+        else {
+            return;
+        };
+        if self.hermes_runs.get(&id) != Some(&approval.run_id)
+            || !self.busy.contains_key(&id)
+            || !self.approving.insert((id, request.clone()))
+        {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        let task = cx.background_executor().spawn(async move {
+            Adapter::new()?.hermes_approval(
+                &a,
+                secret.as_ref().map(|s| s.as_str()),
+                &approval,
+                allow,
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.approving.remove(&(id, request.clone()));
+                match result {
+                    Ok(()) => {
+                        if let Some(m) = this.approvals.get_mut(&id) {
+                            m.remove(&request);
+                        }
+                        this.status = if allow {
+                            "Hermes approval sent: once".into()
+                        } else {
+                            "Hermes denial sent".into()
+                        };
+                    }
+                    Err(e) => this.status = e.to_string(),
                 }
                 cx.notify();
             });
@@ -365,27 +502,60 @@ impl View {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.status = "Sending • no automatic retries".into();
         cx.notify();
-        let (tx, rx) = async_channel::bounded::<String>(64);
+        let (tx, rx) = async_channel::bounded::<HermesEvent>(64);
         let task = cx.background_executor().spawn(async move {
-            Adapter::new().and_then(|c| {
-                c.send_stream(
+            let adapter = Adapter::new()?;
+            if a.provider == Provider::Hermes && a.hermes_session.is_some() {
+                let text = history
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::User)
+                    .ok_or(Error::Invalid("message"))?;
+                adapter
+                    .hermes_native_stream(
+                        &a,
+                        secret.as_ref().map(|s| s.as_str()),
+                        &text.text,
+                        &flag,
+                        |event| {
+                            let _ = tx.send_blocking(event);
+                        },
+                    )
+                    .map(SendOutcome::Reply)
+            } else {
+                adapter.send_stream(
                     &a,
                     secret.as_ref().map(|s| s.as_str()),
                     &history,
                     mid,
                     &flag,
                     |text| {
-                        let _ = tx.send_blocking(text.to_owned());
+                        let _ = tx.send_blocking(HermesEvent::Delta(text.to_owned()));
                     },
                 )
-            })
+            }
         });
         cx.spawn(async move |weak, cx| {
-            while let Ok(delta) = rx.recv().await {
+            while let Ok(event) = rx.recv().await {
                 if weak
                     .update(cx, |this, cx| {
-                        this.streaming.entry(id).or_default().push_str(&delta);
-                        this.status = "Streaming reply…".into();
+                        match event {
+                            HermesEvent::Delta(delta) => {
+                                this.streaming.entry(id).or_default().push_str(&delta);
+                                this.status = "Streaming reply…".into();
+                            }
+                            HermesEvent::Activity(text) => this.status = text,
+                            HermesEvent::Started(run) => {
+                                this.hermes_runs.insert(id, run);
+                            }
+                            HermesEvent::Approval(approval) => {
+                                this.approvals
+                                    .entry(id)
+                                    .or_default()
+                                    .insert(approval.request_id.clone(), approval);
+                                this.status = "Hermes requires your explicit approval".into();
+                            }
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -397,6 +567,9 @@ impl View {
             let _ = weak.update(cx, |this, cx| {
                 this.busy.remove(&id);
                 this.streaming.remove(&id);
+                this.hermes_runs.remove(&id);
+                this.approvals.remove(&id);
+                this.approving.retain(|(a, _)| *a != id);
                 match result {
                     Ok(SendOutcome::Reply(text)) => {
                         let _ = this.data.transition(id, mid, Delivery::Accepted);
@@ -594,6 +767,25 @@ impl View {
         if let Some(flag) = self.busy.get(&id) {
             flag.store(true, Ordering::Release);
         }
+        if let Some(run) = self.hermes_runs.get(&id).cloned()
+            && let Ok(a) = self.data.account(id).cloned()
+        {
+            let secret = self.credentials.get(id);
+            let task = cx.background_executor().spawn(async move {
+                Adapter::new()?.hermes_stop(&a, secret.as_ref().map(|s| s.as_str()), &run)
+            });
+            cx.spawn(async move |weak, cx| {
+                let result = task.await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.status = match result {
+                        Ok(()) => "Hermes confirmed remote stop".into(),
+                        Err(e) => format!("Remote stop not confirmed: {e}"),
+                    };
+                    cx.notify()
+                });
+            })
+            .detach();
+        }
         if let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) {
             room.stop();
             self.save();
@@ -670,7 +862,7 @@ impl View {
                     },
                     a.name
                 );
-                Button::new(("account", id.to_string()))
+                Button::new(SharedString::from(format!("account-{id}")))
                     .label(text)
                     .when(selected, |b| b.primary())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -705,7 +897,7 @@ impl View {
             .child(v_flex().gap_1().children(rooms.into_iter().map(|r| {
                 let id = r.id;
                 let selected = self.selection == Selection::Room(id);
-                Button::new(("room", id.to_string()))
+                Button::new(SharedString::from(format!("room-{id}")))
                     .label(format!("# {}", r.name))
                     .when(selected, |b| b.primary())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -827,7 +1019,7 @@ impl View {
                     .children(self.data.accounts.iter().map(|a| {
                         let id = a.id;
                         let selected = self.room_members.contains(&id);
-                        Button::new(("pick-room", id.to_string()))
+                        Button::new(SharedString::from(format!("pick-room-{id}")))
                             .label(format!(
                                 "{} {} (@{})",
                                 if selected { "✓" } else { "+" },
@@ -1143,13 +1335,118 @@ impl View {
                                     self.dots.get(&id).into_iter().flatten().cloned().map(|d| {
                                         let label = d.name.clone();
                                         let elem = d.id.clone();
-                                        Button::new(("dot", elem)).label(label).on_click(
-                                            cx.listener(move |this, _, _, cx| {
+                                        Button::new(SharedString::from(format!("dot-{elem}")))
+                                            .label(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.set_dot(id, d.clone(), cx)
-                                            }),
-                                        )
+                                            }))
                                     }),
                                 ));
+                    }
+                    if a.provider == Provider::Hermes {
+                        panel = panel
+                            .child(
+                                Button::new("list-hermes")
+                                    .label("List native sessions")
+                                    .disabled(self.busy.contains_key(&id))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.hermes_sessions(id, false, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("create-hermes")
+                                    .label("New native session")
+                                    .disabled(self.busy.contains_key(&id))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.hermes_sessions(id, true, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("refresh-hermes")
+                                    .label("Refresh selected session")
+                                    .disabled(
+                                        self.busy.contains_key(&id) || a.hermes_session.is_none(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.refresh_history(id, cx)
+                                    })),
+                            )
+                            .child(
+                                v_flex().gap_1().children(
+                                    self.hermes_sessions
+                                        .get(&id)
+                                        .into_iter()
+                                        .flatten()
+                                        .cloned()
+                                        .map(|session| {
+                                            let label = session.title.clone();
+                                            Button::new(SharedString::from(format!(
+                                                "hermes-session-{}",
+                                                session.id
+                                            )))
+                                            .label(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_hermes(id, session.clone(), cx)
+                                            }))
+                                        }),
+                                ),
+                            );
+                        if let Some(approvals) = self.approvals.get(&id) {
+                            for approval in approvals.values() {
+                                let request = approval.request_id.clone();
+                                let deny_request = request.clone();
+                                let pending = self.approving.contains(&(id, request.clone()));
+                                panel = panel.child(
+                                    v_flex()
+                                        .border_1()
+                                        .border_color(rgb(ACCENT))
+                                        .rounded_md()
+                                        .p_3()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child("Approval required"),
+                                        )
+                                        .child(div().text_sm().child(approval.detail.clone()))
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "allow-{request}"
+                                                    )))
+                                                    .primary()
+                                                    .label("Allow once")
+                                                    .disabled(pending)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.decide_hermes(
+                                                            id,
+                                                            request.clone(),
+                                                            true,
+                                                            cx,
+                                                        )
+                                                    })),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "deny-{deny_request}"
+                                                    )))
+                                                    .label("Deny")
+                                                    .disabled(pending)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.decide_hermes(
+                                                            id,
+                                                            deny_request.clone(),
+                                                            false,
+                                                            cx,
+                                                        )
+                                                    })),
+                                                ),
+                                        ),
+                                );
+                            }
+                        }
                     }
                 }
             }

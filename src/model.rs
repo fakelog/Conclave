@@ -109,6 +109,8 @@ pub struct Account {
     pub remote_room: Option<String>,
     #[serde(default)]
     pub remote_profile: Option<String>,
+    #[serde(default)]
+    pub hermes_session: Option<String>,
 }
 impl Account {
     pub fn new(name: &str, provider: Provider, base_url: &str, model: &str) -> Result<Self> {
@@ -120,6 +122,7 @@ impl Account {
             model: model.trim().into(),
             remote_room: None,
             remote_profile: None,
+            hermes_session: None,
         };
         account.validate()?;
         Ok(account)
@@ -248,6 +251,8 @@ pub struct Snapshot {
     pub schema: u32,
     pub accounts: Vec<Account>,
     pub conversations: BTreeMap<Id, Conversation>,
+    #[serde(default)]
+    pub saved_sessions: BTreeMap<String, Conversation>,
     pub rooms: Vec<crate::room::Room>,
 }
 impl Default for Snapshot {
@@ -256,6 +261,7 @@ impl Default for Snapshot {
             schema: SCHEMA,
             accounts: vec![],
             conversations: BTreeMap::new(),
+            saved_sessions: BTreeMap::new(),
             rooms: vec![],
         }
     }
@@ -266,6 +272,7 @@ impl Snapshot {
             || self.accounts.len() > 512
             || self.rooms.len() > 512
             || self.conversations.len() > 512
+            || self.saved_sessions.len() > 2048
         {
             return Err(Error::Limit);
         }
@@ -278,6 +285,16 @@ impl Snapshot {
         }
         for (id, c) in &self.conversations {
             if id != &c.account || !ids.contains(id) || c.messages.len() > 10000 {
+                return Err(Error::Conflict);
+            }
+            validate_messages(&c.messages, &ids)?;
+        }
+        for (key, c) in &self.saved_sessions {
+            if !key.starts_with(&format!("{}:", c.account))
+                || key.len() > 600
+                || !ids.contains(&c.account)
+                || c.messages.len() > 10000
+            {
                 return Err(Error::Conflict);
             }
             validate_messages(&c.messages, &ids)?;
@@ -310,6 +327,26 @@ impl Snapshot {
             .iter_mut()
             .find(|a| a.id == id)
             .ok_or(Error::NotFound)
+    }
+    /// Preserve a local conversation when selecting a different remote session.
+    /// The old and new session identifiers are scoped to one account.
+    pub fn switch_remote(&mut self, id: Id, old: Option<&str>, new: &str) -> Result<()> {
+        self.account(id)?;
+        if old == Some(new) {
+            return Ok(());
+        }
+        if new.is_empty() || new.len() > 256 || self.saved_sessions.len() >= 2048 {
+            return Err(Error::Limit);
+        }
+        let key = |s: &str| format!("{id}:remote:{s}");
+        if let Some(previous) = self.conversations.remove(&id) {
+            let prior = old.map_or_else(|| format!("{id}:local"), key);
+            self.saved_sessions.insert(prior, previous);
+        }
+        if let Some(saved) = self.saved_sessions.remove(&key(new)) {
+            self.conversations.insert(id, saved);
+        }
+        Ok(())
     }
     pub fn messages(&self, id: Id) -> &[Message] {
         self.conversations.get(&id).map_or(&[], |c| &c.messages)
