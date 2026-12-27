@@ -1,8 +1,13 @@
 //! Synthetic structural preview with actual GPUI offscreen pointer events.
 use super::{DotPane, Selection, View};
-use conclave::{Account, Delivery, Message, Provider, Role, RoomMode, Snapshot, Store};
+use conclave::{
+    Account, Delivery, Message, Provider, Role, RoomMode, Snapshot, Store,
+    local_settings::AppearancePreference,
+};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions, px, size,
+    AppContext as _, Background, Bounds, Entity, SharedString, WindowBounds, WindowOptions,
+    component::{ActiveTheme as _, ThemeMode},
+    px, size,
     test::TestWindowExt,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -12,8 +17,10 @@ fn source_inspector_hierarchy_offscreen() {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
-            for (width, height) in [(1440., 900.), (1024., 768.)] {
-                exercise(width, height);
+            for dark in [false, true] {
+                for (width, height) in [(1440., 900.), (1024., 768.)] {
+                    exercise(width, height, dark);
+                }
             }
         })
         .unwrap()
@@ -21,12 +28,17 @@ fn source_inspector_hierarchy_offscreen() {
         .unwrap()
 }
 
-fn exercise(width: f32, height: f32) {
+fn exercise(width: f32, height: f32, dark: bool) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("workspace.json"))
         .lock()
         .unwrap();
     let mut data = Snapshot::default();
+    data.local_settings.appearance = if dark {
+        AppearancePreference::Dark
+    } else {
+        AppearancePreference::Light
+    };
     let mut ids = Vec::new();
     for (name, suffix) in [
         ("Research assistant", "research"),
@@ -102,13 +114,49 @@ fn exercise(width: f32, height: f32) {
     let view = cell.borrow_mut().take().unwrap();
     let capture_frame = |cx: &mut gpui_kit::HeadlessAppContext, suffix: &str| {
         cx.run_until_parked();
+        // Settle the native indicator animation before reading the actual
+        // painted frame; selection changes in state alone are not enough.
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        if let Some(selected) = match suffix {
+            "overview" => Some(0usize),
+            "memory" => Some(1usize),
+            _ => None,
+        } {
+            cx.update_window(handle, |_, w, app| {
+                w.render_frame(app);
+                let expected_mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+                assert_eq!(app.theme().mode, expected_mode);
+                let tabs = w.within("workbench-tabs");
+                let tab = tabs.find(selected);
+                assert_eq!(tab.selected(), Some(true));
+                let bounds = tab.bounds();
+                let scale = w.scale_factor();
+                let primary: Background = app.theme().tokens.primary.into();
+                // This is the same painted-quad witness used by the vendored
+                // TabBar's own underline test. Require a full selected-tab
+                // line, not a text glyph, hover, border or focus ring.
+                let indicators: Vec<_> = w.painted_quads().into_iter()
+                    .filter(|quad| quad.background == primary)
+                    .map(|quad| quad.bounds.map(|value| px(value.0 / scale)))
+                    .filter(|line| line.size.height == px(2.) &&
+                        (line.bottom() - bounds.bottom()).abs() <= px(2.) &&
+                        line.left() >= bounds.left() - px(2.) &&
+                        line.right() <= bounds.right() + px(2.) &&
+                        line.size.width >= bounds.size.width * 0.8)
+                    .collect();
+                assert_eq!(indicators.len(), 1, "missing native underline for {suffix} {width}x{height}: {bounds:?} {indicators:?}");
+            }).unwrap();
+        }
         let image = cx.capture_screenshot(handle).expect("actual GPUI frame");
         assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
         if let Ok(root) = std::env::var("CONCLAVE_INSPECTOR_HIERARCHY_SCREENSHOT_DIR") {
             image
                 .save(format!(
-                    "{root}/inspector-{}x{}-{suffix}.png",
-                    width as u32, height as u32
+                    "{root}/inspector-{}x{}-{}-{suffix}.png",
+                    width as u32,
+                    height as u32,
+                    if dark { "dark" } else { "light" }
                 ))
                 .unwrap();
         }
