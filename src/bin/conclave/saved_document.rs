@@ -68,6 +68,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         if self.saved_document.is_some()
+            || self.rename_dialog.is_some()
             || self.workbench_tool.is_some()
             || self.command_palette.is_some()
         {

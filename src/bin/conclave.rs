@@ -1,5 +1,8 @@
 extern crate gpui_kit as gpui;
 
+#[path = "conclave/account_rename.rs"]
+mod account_rename;
+
 #[path = "conclave/markdown.rs"]
 mod conclave_markdown;
 #[path = "conclave/native.rs"]
@@ -882,6 +885,7 @@ struct View {
     app_settings_open: bool,
     app_settings_page: AppSettingsPage,
     app_settings_query: Entity<InputState>,
+    rename_dialog: Option<account_rename::RenameDialog>,
 }
 fn appearance_dark(preference: AppearancePreference, actual: WindowAppearance) -> bool {
     preference.is_dark(ThemeMode::from(actual).is_dark())
@@ -990,16 +994,15 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute .json file path"));
         cx.observe(&prompt_transfer_path, |this, _, cx| {
             let current = this.prompt_transfer_path.read(cx).value().to_string();
-            if let Some(transfer) = this.prompt_transfer.as_mut() {
-                if transfer
+            if let Some(transfer) = this.prompt_transfer.as_mut()
+                && transfer
                     .reviewed
                     .as_ref()
                     .is_some_and(|(path, _)| path != &current)
-                {
-                    transfer.reviewed = None;
-                    transfer.preview_index = 0;
-                    transfer.feedback = Some(("File path changed. Review again.".into(), true));
-                }
+            {
+                transfer.reviewed = None;
+                transfer.preview_index = 0;
+                transfer.feedback = Some(("File path changed. Review again.".into(), true));
             }
             cx.notify();
         })
@@ -1285,6 +1288,7 @@ impl View {
             app_settings_open: false,
             app_settings_page: AppSettingsPage::Overview,
             app_settings_query,
+            rename_dialog: None,
         }
     }
     /// Match application surfaces and the GPUI component theme to the same
@@ -1354,6 +1358,7 @@ impl View {
         if self.add_dialog.is_some()
             || self.command_palette.is_some()
             || self.saved_document.is_some()
+            || self.rename_dialog.is_some()
             || self.vault_busy
         {
             return;
@@ -6796,6 +6801,7 @@ impl View {
         };
         // Do not bury a modal decision or discard any pending chat draft.
         if self.command_palette.is_some()
+            || self.rename_dialog.is_some()
             || self.adding
             || self.room_creating
             || self.workbench_tool.is_some()
@@ -9958,6 +9964,9 @@ impl View {
     // These local-only surfaces keep their existing reviewed operation handlers.
     fn open_workbench_tool(&mut self, page: WorkbenchPage, w: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
+        if self.rename_dialog.is_some() {
+            return;
+        }
         if self.saved_document.is_some() {
             return;
         }
@@ -10520,6 +10529,12 @@ impl View {
                                             .on_click(cx.listener(move |this, _, w, cx| {
                                                 this.app_settings_account_route(id, true, w, cx)
                                             })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("app-account-rename-{id}")))
+                                                .small().ghost().label("Rename locally")
+                                                .disabled(conflict || self.proxy_locked(id))
+                                                .on_click(cx.listener(move |this, _, w, cx| this.open_account_rename(id,w,cx))),
                                         ),
                                 )
                                 .test_support()
