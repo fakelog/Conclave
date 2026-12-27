@@ -298,8 +298,11 @@ impl View {
             let busy = self.room_caps_busy_ids();
             self.store
                 .save_room_rename(&mut self.data, &current.change, &busy)?;
+            let count = self
+                .kept_drafts
+                .quarantine_target(DraftTarget::Group(current.change.room()));
             self.reconcile_local_drafts();
-            Ok(current.affected_drafts.len())
+            Ok(count)
         })();
         match result {
             Ok(count) => {

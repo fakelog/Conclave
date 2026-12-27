@@ -180,6 +180,19 @@ impl DraftStore {
             }
         }
     }
+    /// Explicitly reviewed local route edit: irreversibly quarantine every
+    /// retained draft for that exact target, even a stale pin that happens
+    /// to match the new route. No text is removed or reattached.
+    pub fn quarantine_target(&mut self, target: DraftTarget) -> usize {
+        let mut changed = 0;
+        for draft in &mut self.entries {
+            if !draft.quarantined && draft.pin.target() == target {
+                draft.quarantined = true;
+                changed += 1;
+            }
+        }
+        changed
+    }
     pub fn restore(
         &mut self,
         id: Id,
@@ -232,6 +245,28 @@ mod tests {
             state.add_account(a).unwrap();
         }
         (state, credentials, ids[0], ids[1])
+    }
+    #[test]
+    fn explicit_quarantine_marks_matching_pin_only_for_reviewed_target() {
+        let (state, credentials, a, b) = fixture();
+        let pa = RoutePin::capture(&state, &credentials, DraftTarget::Direct(a)).unwrap();
+        let pb = RoutePin::capture(&state, &credentials, DraftTarget::Direct(b)).unwrap();
+        let mut drafts = DraftStore::default();
+        let one = drafts.keep(pa.clone(), "retained A".into()).unwrap();
+        let two = drafts.keep(pb.clone(), "retained B".into()).unwrap();
+        assert_eq!(drafts.quarantine_target(DraftTarget::Direct(a)), 1);
+        assert_eq!(drafts.quarantine_target(DraftTarget::Direct(a)), 0);
+        assert!(pa.matches(&state, &credentials));
+        assert!(drafts.restore(one, &pa, &state, &credentials).is_err());
+        assert_eq!(drafts.entries()[0].text(), "retained A");
+        assert_eq!(
+            drafts
+                .restore(two, &pb, &state, &credentials)
+                .unwrap()
+                .1
+                .as_str(),
+            "retained B"
+        );
     }
     #[test]
     fn exact_restore_and_limits_never_evict() {

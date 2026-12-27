@@ -2,6 +2,7 @@
 //! mode, restart a paused room or dispatch anything.
 use super::*;
 use conclave::{
+    local_drafts::DraftTarget,
     room::RelayCaps,
     room_caps_edit::{RoomCapsReview, RoomCapsScope},
 };
@@ -9,6 +10,11 @@ use gpui_kit::component::{
     ActiveTheme, WindowExt as _, dialog::DialogId, input::NumberInput, switch::Switch,
 };
 
+#[derive(Clone, PartialEq, Eq)]
+struct ReviewedCaps {
+    change: RoomCapsReview,
+    affected_drafts: Vec<Id>,
+}
 pub(super) struct RoomCapsDialog {
     handle: DialogId,
     scope: RoomCapsScope,
@@ -16,7 +22,7 @@ pub(super) struct RoomCapsDialog {
     revisits: Entity<InputState>,
     turns: Entity<InputState>,
     allow_return: bool,
-    review: Option<RoomCapsReview>,
+    review: Option<ReviewedCaps>,
     error: Option<String>,
 }
 fn parse_cap(raw: &str) -> conclave::Result<u16> {
@@ -42,7 +48,7 @@ impl RoomCapsDialog {
     fn reviewed(&self, cx: &App) -> bool {
         self.review
             .as_ref()
-            .is_some_and(|r| self.candidate(cx).ok() == Some(r.candidate()))
+            .is_some_and(|r| self.candidate(cx).ok() == Some(r.change.candidate()))
     }
 }
 impl View {
@@ -73,14 +79,41 @@ impl View {
         busy.extend(self.unsent_dispatches.keys().copied());
         busy
     }
-    fn room_caps_scope(&self, id: Id) -> conclave::Result<RoomCapsScope> {
-        if !self.room_caps_route_ok(id) {
+    fn room_caps_draft_edit_ok(&self, cx: &App) -> bool {
+        // Limits are part of the draft RoutePin. Do not alter the route of
+        // a composer still being edited, or remap a kept/restored text.
+        !self.app_settings_has_draft(cx)
+            && self.restored_draft.is_none()
+            && self
+                .group_recipients
+                .as_ref()
+                .is_none_or(|r| r.selected.is_empty())
+    }
+    fn room_caps_draft_ids(&self, room: Id) -> Vec<Id> {
+        let mut ids = self
+            .kept_drafts
+            .entries()
+            .iter()
+            .filter(|d| !d.quarantined() && d.pin().target() == DraftTarget::Group(room))
+            .map(|d| d.id())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+    fn room_caps_reviewed(&self, d: &RoomCapsDialog, cx: &App) -> bool {
+        d.reviewed(cx)
+            && d.review.as_ref().is_some_and(|review| {
+                review.affected_drafts == self.room_caps_draft_ids(d.scope.room())
+            })
+    }
+    fn room_caps_scope(&self, id: Id, cx: &App) -> conclave::Result<RoomCapsScope> {
+        if !self.room_caps_route_ok(id) || !self.room_caps_draft_edit_ok(cx) {
             return Err(Error::Conflict);
         }
         RoomCapsScope::capture(&self.data, id, &self.room_caps_busy_ids())
     }
     pub(super) fn room_caps_edit_button(&self, id: Id, cx: &mut Context<Self>) -> Button {
-        let available = self.room_caps_scope(id).is_ok();
+        let available = self.room_caps_scope(id, cx).is_ok();
         Button::new("edit-room-caps")
             .small()
             .label("Edit relay limits")
@@ -88,7 +121,7 @@ impl View {
             .tooltip(if available {
                 "Review local limits for future explicit submissions"
             } else {
-                "Stop group observation, finish active or queued work, and pause enabled schedules before editing"
+                "Stop observation, finish active or queued work, clear/copy the current draft, and pause enabled schedules before editing"
             })
             .on_click(cx.listener(move |v, _, w, cx| v.open_room_caps(id, w, cx)))
     }
@@ -97,8 +130,9 @@ impl View {
             .as_ref()
             .is_some_and(|d| d.handle == handle)
     }
-    fn room_caps_scope_ok(&self, d: &RoomCapsDialog) -> bool {
+    fn room_caps_scope_ok(&self, d: &RoomCapsDialog, cx: &App) -> bool {
         self.room_caps_route_ok(d.scope.room())
+            && self.room_caps_draft_edit_ok(cx)
             && d.scope.matches(&self.data, &self.room_caps_busy_ids())
     }
     pub(super) fn close_room_caps(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -111,7 +145,7 @@ impl View {
         if self.room_caps_dialog.is_some() || w.has_active_dialog(cx) || w.has_active_sheet(cx) {
             return;
         }
-        let scope = match self.room_caps_scope(id) {
+        let scope = match self.room_caps_scope(id, cx) {
             Ok(scope) => scope,
             Err(e) => {
                 self.status = format!("Coordination limits unavailable: {e}");
@@ -190,9 +224,9 @@ impl View {
                         return div().into_any_element();
                     }
                     let d = v.room_caps_dialog.as_ref().unwrap();
-                    let available = v.room_caps_scope_ok(d);
+                    let available = v.room_caps_scope_ok(d, cx);
                     let valid = d.candidate(cx).is_ok_and(|c| c != d.scope.caps());
-                    let reviewed = available && d.reviewed(cx);
+                    let reviewed = available && v.room_caps_reviewed(d, cx);
                     h_flex()
                         .gap_2()
                         .flex_wrap()
@@ -257,7 +291,7 @@ impl View {
         let Some(d) = self.room_caps_dialog.as_ref() else {
             return p;
         };
-        let available = self.room_caps_scope_ok(d);
+        let available = self.room_caps_scope_ok(d, cx);
         p=p.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} • {:?} mode (unchanged)",d.scope.name(),d.scope.mode())))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Applies to future explicit submissions. Does not change coordination mode, resume a pause, or send any messages."))
             .child(div().text_xs().child(format!("Current pause preserved: {:?}",d.scope.paused())));
@@ -320,7 +354,7 @@ impl View {
                 })),
         );
         if !available {
-            return p.child(div().text_sm().text_color(cx.theme().danger).child("Group ownership, limits, or work changed. Close this dialog and finish work before reviewing again."));
+            return p.child(div().text_sm().text_color(cx.theme().danger).child("Group ownership, limits, work, or active draft changed. Close this dialog and finish work before reviewing again."));
         }
         if let Err(e) = d.candidate(cx) {
             p = p.child(
@@ -331,8 +365,8 @@ impl View {
             );
         }
         if let Some(review) = &d.review {
-            let old = review.previous();
-            let new = review.candidate();
+            let old = review.change.previous();
+            let new = review.change.candidate();
             p = p.child(
                 v_flex()
                     .id("room-caps-reviewed")
@@ -364,7 +398,21 @@ impl View {
                     .child(div().text_sm().child(format!(
                         "Allow return: {} → {}",
                         old.allow_return, new.allow_return
+                    )))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
+                        "{} retained group draft(s) will become copy/discard only; their text remains private and is never automatically reattached.",
+                        review.affected_drafts.len()
                     ))),
+            );
+        }
+        if d.review.as_ref().is_some_and(|review| {
+            review.affected_drafts != self.room_caps_draft_ids(d.scope.room())
+        }) {
+            p = p.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child("The retained draft set changed. Review the current impact again."),
             );
         }
         if let Some(error) = &d.error {
@@ -382,9 +430,14 @@ impl View {
             return;
         }
         let d = self.room_caps_dialog.as_ref().unwrap();
-        let result = if self.room_caps_scope_ok(d) {
+        let result = if self.room_caps_scope_ok(d, cx) {
             d.candidate(cx).and_then(|c| {
-                RoomCapsReview::prepare(&self.data, &d.scope, c, &self.room_caps_busy_ids())
+                let change =
+                    RoomCapsReview::prepare(&self.data, &d.scope, c, &self.room_caps_busy_ids())?;
+                Ok(ReviewedCaps {
+                    change,
+                    affected_drafts: self.room_caps_draft_ids(d.scope.room()),
+                })
             })
         } else {
             Err(Error::Conflict)
@@ -406,20 +459,30 @@ impl View {
         if !self.room_caps_matches(handle) {
             return;
         }
-        let result = (|| -> conclave::Result<()> {
+        let result = (|| -> conclave::Result<usize> {
             let d = self.room_caps_dialog.as_ref().ok_or(Error::Conflict)?;
-            if !self.room_caps_scope_ok(d) || !d.reviewed(cx) {
+            if !self.room_caps_scope_ok(d, cx) || !self.room_caps_reviewed(d, cx) {
                 return Err(Error::Conflict);
             }
+            let group = d.scope.room();
             let review = d.review.as_ref().ok_or(Error::Conflict)?.clone();
             let busy = self.room_caps_busy_ids();
-            self.store.save_room_caps(&mut self.data, &review, &busy)
+            self.store
+                .save_room_caps(&mut self.data, &review.change, &busy)?;
+            // Only after durable exact change. Explicitly quarantine all
+            // reviewed target drafts, including an old stale pin that happens
+            // to match the newly restored caps (preexisting legacy bug).
+            let count = self
+                .kept_drafts
+                .quarantine_target(DraftTarget::Group(group));
+            self.reconcile_local_drafts();
+            Ok(count)
         })();
         match result {
-            Ok(()) => {
-                self.status =
-                    "Coordination limits saved locally • mode and pause unchanged; nothing sent"
-                        .into();
+            Ok(count) => {
+                self.status = format!(
+                    "Coordination limits saved locally • {count} retained draft(s) quarantined; mode and pause unchanged; nothing sent"
+                );
                 self.close_room_caps(w, cx);
             }
             Err(e) => {
@@ -436,7 +499,7 @@ impl View {
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 mod tests {
     use super::*;
-    use conclave::room::PauseReason;
+    use conclave::{local_drafts::RoutePin, room::PauseReason};
     use gpui_kit::{
         component::{Theme, ThemeMode},
         test::TestWindowExt,
@@ -546,7 +609,41 @@ mod tests {
                 // Only the actual-worker completion retires a cancelled lease;
                 // simulate local retirement after proving it blocks the dialog.
                 v.group_observation_leases.remove(&member);
+                // A synthetic local text pin only; watcher is already stopped.
+                v.credentials
+                    .set(member, "synthetic-cap-draft-token".into())
+                    .unwrap();
+                let pin =
+                    RoutePin::capture(&v.data, &v.credentials, DraftTarget::Group(room)).unwrap();
+                v.kept_drafts.keep(pin, "kept group text".into()).unwrap();
+                // Simulate a stale, not-yet-quarantined legacy pin that
+                // would match the upcoming cap values after change-back.
+                let mut future = v.data.clone();
+                future.rooms[0].caps = RelayCaps {
+                    max_hops: 7,
+                    max_revisits: 2,
+                    max_turns: 13,
+                    allow_return: false,
+                };
+                let future_pin =
+                    RoutePin::capture(&future, &v.credentials, DraftTarget::Group(room)).unwrap();
+                assert!(!future_pin.matches(&v.data, &v.credentials));
+                v.kept_drafts
+                    .keep(future_pin, "legacy future-matching text".into())
+                    .unwrap();
+                v.composer
+                    .update(cx, |input, cx| input.set_value("active group draft", w, cx));
                 cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("edit-room-caps").disabled(),
+                Some(true),
+                "active composer pin must not change"
+            );
+            v.update(cx, |v, cx| {
+                v.composer
+                    .update(cx, |input, cx| input.set_value("", w, cx))
             });
             w.render_frame(cx);
             assert_ne!(w.find("edit-room-caps").disabled(), Some(true));
@@ -579,6 +676,7 @@ mod tests {
             w.render_frame(cx);
             assert!(v.read(cx).room_caps_dialog.is_none());
             assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert!(!v.read(cx).kept_drafts.entries()[0].quarantined());
             w.click("edit-room-caps", cx);
         })
         .unwrap();
@@ -610,7 +708,36 @@ mod tests {
             assert_eq!(w.find("room-caps-confirm").disabled(), Some(true));
             w.click("room-caps-review", cx);
             assert!(w.find("room-caps-reviewed").visible());
+            assert_eq!(
+                v.read(cx)
+                    .room_caps_dialog
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .as_ref()
+                    .unwrap()
+                    .affected_drafts
+                    .len(),
+                2
+            );
             assert_eq!(std::fs::read(&path).unwrap(), original);
+            // Exact affected draft IDs must still match. Replacing a kept
+            // text in this synthetic fixture invalidates the old review,
+            // despite the same count and limits.
+            v.update(cx, |v, cx| {
+                let old = &v.kept_drafts.entries()[0];
+                let id = old.id();
+                let pin = old.pin().clone();
+                v.kept_drafts.discard(id).unwrap();
+                v.kept_drafts
+                    .keep(pin, "replacement kept text".into())
+                    .unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("room-caps-confirm").disabled(), Some(true));
+            w.click("room-caps-review", cx);
+            assert_ne!(w.find("room-caps-confirm").disabled(), Some(true));
             // A worker starts between review and confirm: UI and manual stale
             // callback both require the new idle proof, and cannot mutate.
             v.update(cx, |v, cx| {
@@ -645,7 +772,7 @@ mod tests {
             let v = v.read(cx);
             assert!(v.room_caps_dialog.is_none());
             assert!(v.selection == Selection::Room(room));
-            assert!(v.busy.is_empty() && v.credentials.is_empty());
+            assert!(v.busy.is_empty() && v.credentials.contains(member));
             assert!(v.group_watch.is_none() && v.dot_watch.is_none() && v.dot_live.is_none());
             assert_eq!(v.data.rooms[0].caps, expected);
             let mut before: serde_json::Value = serde_json::from_slice(&original).unwrap();
@@ -654,6 +781,95 @@ mod tests {
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(before, after, "exact caps-only persisted change");
             assert_eq!(serde_json::to_value(&v.data).unwrap(), after);
+            assert_eq!(v.kept_drafts.entries().len(), 2);
+            assert!(v.kept_drafts.entries().iter().all(|d| d.quarantined()));
+            let legacy = v
+                .kept_drafts
+                .entries()
+                .iter()
+                .find(|d| d.text() == "legacy future-matching text")
+                .unwrap();
+            assert!(
+                legacy.pin().matches(&v.data, &v.credentials),
+                "legacy stale pin now matches new caps but must be quarantined"
+            );
+            assert!(
+                v.kept_drafts
+                    .entries()
+                    .iter()
+                    .any(|d| d.text() == "replacement kept text")
+            );
+        })
+        .unwrap();
+        // Change caps back through the actual reviewed UI before a restore
+        // attempt. The originally exact route returns, but its text must
+        // stay quarantined forever instead of silently becoming sendable.
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("edit-room-caps", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.press("down", cx);
+            w.within("room-caps-hops").click("decrement", cx);
+            w.within("room-caps-revisits").click("increment", cx);
+            w.click("room-caps-return", cx);
+            assert_eq!(
+                v.read(cx)
+                    .room_caps_dialog
+                    .as_ref()
+                    .unwrap()
+                    .candidate(cx)
+                    .unwrap(),
+                RelayCaps::default()
+            );
+            w.click("room-caps-review", cx);
+            assert_eq!(
+                v.read(cx)
+                    .room_caps_dialog
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .as_ref()
+                    .unwrap()
+                    .affected_drafts
+                    .len(),
+                0
+            );
+            w.click("room-caps-confirm", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(v.read(cx).room_caps_dialog.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            v.update(cx, |v, _| {
+                let d = v
+                    .kept_drafts
+                    .entries()
+                    .iter()
+                    .find(|d| d.text() == "replacement kept text")
+                    .unwrap();
+                let pin = d.pin().clone();
+                let id = d.id();
+                assert!(pin.matches(&v.data, &v.credentials));
+                assert!(d.quarantined());
+                assert!(
+                    v.kept_drafts
+                        .restore(id, &pin, &v.data, &v.credentials)
+                        .is_err()
+                );
+                assert!(
+                    v.kept_drafts
+                        .entries()
+                        .iter()
+                        .any(|d| d.text() == "replacement kept text")
+                );
+                assert!(v.kept_drafts.entries().iter().all(|d| d.quarantined()));
+            });
         })
         .unwrap();
         cx.run_until_parked();
