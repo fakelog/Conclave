@@ -184,6 +184,17 @@ impl RoomWatchCursor {
     /// Atomically apply the exact page through RoomProjection and update scan
     /// evidence. A failed page/ownership/merge does not advance the tracker or
     /// mutate source/group history. Persist the caller's new state only once.
+    /// Validate and record only page identity/gap evidence. Caller may use
+    /// the durable pending-observation ledger for actual source/group merge
+    /// in the same scratch snapshot; do not publish this tracker by itself.
+    pub fn inspect_page(&mut self, state: &Snapshot, page: &HistoryPage) -> Result<PageReport> {
+        self.validate(state)?;
+        if page.after() != self.after() || Some(page.room()) != self.account.remote_room.as_deref()
+        {
+            return Err(Error::Conflict);
+        }
+        self.record(Summary::from_page(page)?)
+    }
     pub fn apply_page(
         &mut self,
         state: &mut Snapshot,

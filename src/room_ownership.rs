@@ -217,7 +217,11 @@ impl Snapshot {
         next.members.push(account);
         next.reconcile_member_epochs(crate::now_ms());
         next.validate(&self.known_accounts())?;
-        self.rooms[i] = next;
+        let mut staged = self.clone();
+        staged.rooms[i] = next;
+        staged.reconcile_group_observations()?;
+        staged.validate()?;
+        *self = staged;
         Ok(())
     }
 
@@ -247,7 +251,11 @@ impl Snapshot {
             next.paused = Some(crate::room::PauseReason::Stopped);
         }
         next.validate(&self.known_accounts())?;
-        self.rooms[i] = next;
+        let mut staged = self.clone();
+        staged.rooms[i] = next;
+        staged.reconcile_group_observations()?;
+        staged.validate()?;
+        *self = staged;
         Ok(())
     }
 }

@@ -39,9 +39,10 @@ pub fn require_group_member(s: &Snapshot, room: Id, member: Id) -> Result<()> {
 }
 
 fn pending_account(s: &Snapshot, id: Id) -> bool {
-    s.messages(id)
-        .iter()
-        .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
+    s.native_journal.active_account(id)
+        || s.messages(id)
+            .iter()
+            .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
         || s.saved_sessions
             .values()
             .filter(|c| c.account == id)

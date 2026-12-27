@@ -35,6 +35,7 @@ pub mod room_async_projection;
 pub mod room_dispatch_fence;
 pub mod room_dot_dispatch;
 pub mod room_ownership;
+pub mod room_pending_observation;
 pub mod room_sync_dispatch;
 pub mod room_watch_cursor;
 pub mod schedule;

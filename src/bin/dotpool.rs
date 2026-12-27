@@ -315,6 +315,7 @@ struct View {
     selection: Selection,
     group_management: bool,
     room_history_member: Option<Id>,
+    room_history_limits: BTreeMap<Id, usize>,
     dot_pane: DotPane,
     advanced_navigation: bool,
     adding: bool,
@@ -574,6 +575,7 @@ impl View {
             selection: Selection::Workspace,
             group_management: false,
             room_history_member: None,
+            room_history_limits: BTreeMap::new(),
             dot_pane: DotPane::Chat,
             advanced_navigation: false,
             adding: false,
@@ -728,6 +730,7 @@ impl View {
                 self.selection = Selection::Account(id);
                 self.group_management = false;
                 self.room_history_member = None;
+                self.room_history_limits.clear();
                 self.dot_pane = if self.credentials.contains(id) {
                     DotPane::Profiles
                 } else {
@@ -3907,6 +3910,7 @@ impl View {
             self.store.save(&next)?;
             self.data = next;
             self.room_history_member = None;
+            self.room_history_limits.clear();
             Ok(())
         })();
         self.status=match result{
@@ -4095,12 +4099,15 @@ impl View {
                 let merged=(||->dotpool::Result<_>{
                     let mut next=this.data.clone();
                     let page=result?;
-                    let (changed,report)=scan.apply_page(&mut next,page)?;
-                    if changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0{this.store.save(&next)?;this.data=next;}
-                    Ok((changed,report))
+                    let report=scan.inspect_page(&next,&page)?;
+                    let pending=next.merge_group_observation_page(member,room,page,dotpool::now_ms())?;
+                    let changed=pending.merged;
+                    if changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0||pending.newly_pending>0||pending.promoted>0||pending.retired>0{this.store.save(&next)?;this.data=next;}
+                    Ok((changed,report,pending.pending_in_epoch))
                 })();
                 match merged{
-                    Ok((count,report))=>{
+                    Ok((count,report,pending))=>{
+                        if pending>0{this.group_history_gaps.insert(member,format!("{} source observations await reliable ordering",pending));}
                         if !report.gaps.is_empty(){
                             this.group_history_gaps.insert(member,format!("History incomplete: {:?}",report.gaps));
                             if report.has_more && scan.after().is_some(){this.group_overlap.insert(member);}
@@ -5236,6 +5243,7 @@ impl View {
         self.selection = selection;
         self.group_management = management;
         if changed {
+            self.room_history_limits.clear();
             self.group_overlap.clear();
             self.group_history_gaps.clear();
             self.group_watch = match selection {
@@ -5940,6 +5948,82 @@ impl View {
                     .child(div().text_sm().child(t))
             })))
     }
+    fn retained_member_rows<'a>(
+        &'a self,
+        room: &dotpool::Room,
+        member: Id,
+        limit: usize,
+    ) -> (usize, Vec<&'a Message>) {
+        let Ok(history) = self.data.group_private_history(room.id, member) else {
+            return (0, vec![]);
+        };
+        let projected: BTreeSet<&str> = room
+            .messages
+            .iter()
+            .filter(|m| m.member == Some(member))
+            .filter_map(|m| m.remote_id.as_deref())
+            .collect();
+        let mut visible = history
+            .iter()
+            .filter(|m| {
+                !(m.role == Role::User && m.member == Some(member))
+                    && !m
+                        .remote_id
+                        .as_deref()
+                        .is_some_and(|remote| projected.contains(remote))
+            })
+            .collect::<Vec<_>>();
+        let total = visible.len();
+        visible.drain(..total.saturating_sub(limit.min(200)));
+        (total, visible)
+    }
+    fn group_member_status(&self, room: &dotpool::Room, member: Id) -> String {
+        if self.data.require_group_owner(room.id, member).is_err() {
+            return "ownership conflict".into();
+        }
+        if room.active.as_ref().is_some_and(|t| t.member == member) {
+            return "sending / working".into();
+        }
+        if room.queue.iter().any(|t| t.member == member) {
+            return "queued".into();
+        }
+        let accepted = room
+            .member_epoch(member)
+            .ok()
+            .and_then(|epoch| {
+                room.member_deliveries
+                    .get(&member)
+                    .filter(|d| d.epoch == epoch.id)
+            })
+            .is_some_and(|d| {
+                self.data.messages(member).iter().any(|m| {
+                    m.id == d.turn
+                        && m.role == Role::User
+                        && m.member == Some(member)
+                        && m.delivery == Delivery::Accepted
+                        && m.remote_id.as_deref() == Some(d.remote_id.as_str())
+                })
+            });
+        if accepted {
+            "last confirmed: accepted (not a reply)".into()
+        } else {
+            "no confirmed group delivery".into()
+        }
+    }
+    fn expand_group_history(&mut self, room: Id, member: Id, more: bool, cx: &mut Context<Self>) {
+        if self.selection != Selection::Room(room)
+            || self.data.require_group_owner(room, member).is_err()
+        {
+            return;
+        }
+        if more {
+            let limit = self.room_history_limits.entry(member).or_insert(20);
+            *limit = (*limit + 20).min(200);
+        } else {
+            self.room_history_limits.remove(&member);
+        }
+        cx.notify();
+    }
     fn chat(
         &self,
         title: String,
@@ -6020,6 +6104,16 @@ impl View {
                         Button::new("ready").label("Ready").disabled(true)
                     }),
             )
+            .when_some(self.data.rooms.iter().find(|r|room&&r.id==id),|panel,r|panel.child(
+                v_flex().id("group-member-summary").gap_1().px_5().pb_2().border_b_1().border_color(rgb(LINE))
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{} members • {} queued • {:?}",r.members.len(),r.queue.len(),r.paused)))
+                    .child(div().id("group-member-summary-list").max_h(px(84.)).overflow_y_scroll()
+                        .child(div().flex().flex_wrap().gap_1().children(r.members.iter().filter_map(|member|self.data.account(*member).ok().map(|a|(member,a))).map(|(member,a)|
+                            div().id(SharedString::from(format!("group-member-status-{member}"))).px_2().py_1().border_1().border_color(rgb(LINE)).rounded_md().text_xs()
+                                .child(format!("{} · {}",a.name,self.group_member_status(r,*member))).test_support()
+                        ))))
+                    .test_support()
+            ))
             .child(
                 div()
                     .id("messages")
@@ -6030,18 +6124,19 @@ impl View {
                     .child(v_flex().gap_4()
                         .when(room,|list|{
                             let room_data=self.data.rooms.iter().find(|r|r.id==id);
-                            list.children(room_data.into_iter().flat_map(|r|r.members.iter()).filter_map(|member|{
-                                let account=self.data.account(*member).ok()?;
-                                let history=self.data.group_private_history(id,*member).ok()?;
-                                let mut rows:Vec<_>=history.iter().filter(|m|{
-                                    !(m.role==Role::User && m.member==Some(*member))
-                                    && !m.remote_id.as_ref().is_some_and(|remote|messages.iter().any(|projected|projected.member==Some(*member)&&projected.remote_id.as_ref()==Some(remote)))
-                                }).rev().take(20).collect();
-                                rows.reverse();
+                            list.children(room_data.into_iter().flat_map(|r|r.members.iter().map(move|member|(r,*member))).filter_map(|(r,member)|{
+                                let account=self.data.account(member).ok()?;
+                                let limit=self.room_history_limits.get(&member).copied().unwrap_or(20);
+                                let (total,rows)=self.retained_member_rows(r,member,limit);
                                 if rows.is_empty(){return None;}
+                                let shown=rows.len();
                                 Some(v_flex().gap_2().p_3().border_1().border_color(rgb(LINE)).rounded_lg()
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} · retained conversation",account.name)))
-                                    .child(div().text_xs().text_color(rgb(MUTED)).child("Local-only history (last 20); not sent to other bots. More in Members / settings."))
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} · retained private conversation",account.name)))
+                                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!("LOCAL ONLY • {} of {} messages • never sent to other bots or used as group context.",shown,total)))
+                                    .child(h_flex().gap_1()
+                                        .when(total>shown && limit<200,|bar|bar.child(Button::new(SharedString::from(format!("expand-group-history-{member}"))).small().label("Show 20 older").on_click(cx.listener(move|this,_,_,cx|this.expand_group_history(id,member,true,cx)))))
+                                        .when(limit>20,|bar|bar.child(Button::new(SharedString::from(format!("collapse-group-history-{member}"))).small().label("Show latest 20").on_click(cx.listener(move|this,_,_,cx|this.expand_group_history(id,member,false,cx))))))
+                                    .when(total>200&&limit==200,|p|p.child(div().text_xs().text_color(rgb(MUTED)).child("200-message display bound; full history is preserved locally.")))
                                     .children(rows.into_iter().map(|m|{
                                         v_flex().id(SharedString::from(format!("group-retained-row-{}",m.id))).gap_1()
                                             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{:?} · {:?}",m.role,m.delivery)))
@@ -7340,21 +7435,20 @@ impl View {
                             let member=a.id;
                             let exact=self.data.require_group_owner(id,member).is_ok();
                             v_flex().gap_1().border_1().border_color(rgb(LINE)).p_1()
-                                .child(div().text_sm().child(a.name.clone()))
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(a.name.clone()))
+                                .child(div().text_xs().text_color(rgb(MUTED)).child(self.group_member_status(r,member)))
                                 .when_some(self.group_history_gaps.get(&member),|p,gap|p.child(div().text_xs().text_color(rgb(MUTED)).child(gap.clone())))
-                                .when_some(self.data.messages(member).iter().rev().find(|m|m.role==Role::User&&m.member==Some(member)),|p,m|p.child(div().text_xs().text_color(rgb(MUTED)).child(format!("Latest member delivery: {:?} (not a reply)",m.delivery))))
                                 .when(!exact,|p|p.child(div().text_xs().child("Ownership conflict: remove from one group to resolve.")))
-                                .child(Button::new(SharedString::from(format!("manage-member-{member}"))).label("Manage bot settings").disabled(!exact||locked).on_click(cx.listener(move|this,_,w,cx|this.manage_group_account(id,member,w,cx))))
-                                .child(Button::new(SharedString::from(format!("history-member-{member}"))).label("View retained direct history (local)").disabled(!exact).on_click(cx.listener(move|this,_,_,cx|{this.room_history_member=if this.room_history_member==Some(member){None}else{Some(member)};cx.notify();})))
-                                .child(Button::new(SharedString::from(format!("leave-member-{member}"))).label("Remove from group / restore DM").disabled(locked||self.busy.contains_key(&member)).on_click(cx.listener(move|this,_,_,cx|this.change_group_member(id,member,false,cx))))
+                                .child(h_flex().flex_wrap().gap_1()
+                                    .child(Button::new(SharedString::from(format!("manage-member-{member}"))).small().label("Settings").disabled(!exact||locked).on_click(cx.listener(move|this,_,w,cx|this.manage_group_account(id,member,w,cx))))
+                                    .child(Button::new(SharedString::from(format!("history-member-{member}"))).small().label("Local history").disabled(!exact).on_click(cx.listener(move|this,_,_,cx|{this.room_history_member=if this.room_history_member==Some(member){None}else{Some(member)};cx.notify();})))
+                                    .child(Button::new(SharedString::from(format!("leave-member-{member}"))).small().label("Leave / DM").disabled(locked||self.busy.contains_key(&member)).on_click(cx.listener(move|this,_,_,cx|this.change_group_member(id,member,false,cx)))))
                         }))
-                        .when_some(self.room_history_member.and_then(|member|self.data.group_private_history(id,member).ok()),|p,rows|p
-                            .child(div().text_xs().child("Retained private history • display only, not group context"))
-                            .child(div().id("group-private-history").max_h(px(220.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.iter().filter(|m|{
-                                let Some(member)=self.room_history_member else{return false;};
-                                if m.role==Role::User && m.member==Some(member){return false;}
-                                !m.remote_id.as_ref().is_some_and(|remote|r.messages.iter().any(|projected|projected.member==Some(member)&&projected.remote_id.as_ref()==Some(remote)))
-                            }).rev().take(50).collect::<Vec<_>>().into_iter().rev().map(|m|div().id(SharedString::from(format!("group-private-row-{}",m.id))).text_xs().child(format!("{:?}: {}",m.role,m.text)).test_support()))).test_support()))
+                        .when_some(self.room_history_member.filter(|member|self.data.require_group_owner(id,*member).is_ok()),|p,member|{
+                            let (total,rows)=self.retained_member_rows(r,member,50);
+                            p.child(div().text_xs().child(format!("LOCAL ONLY · retained private history ({}/{total}) • display only, not group context",rows.len())))
+                                .child(div().id("group-private-history").max_h(px(220.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.into_iter().map(|m|div().id(SharedString::from(format!("group-private-row-{}",m.id))).text_xs().child(format!("{:?}: {}",m.role,m.text)).test_support()))).test_support())
+                        })
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("ADD UNOWNED BOT"))
                         .children(self.data.accounts.iter().filter(|a|self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                             let member=a.id;

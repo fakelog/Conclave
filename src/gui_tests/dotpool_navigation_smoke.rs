@@ -355,6 +355,73 @@ fn exercise_group_membership() {
             1,
             "one rendered canonical group observation"
         );
+        // Synthetic older local history makes the real group expansion control
+        // appear, while keeping the existing pre-join DM visibility assertion.
+        let mut oldest = None;
+        view.update(cx, |v, cx| {
+            let mut earlier = Vec::new();
+            for n in 0..20 {
+                let mut m = Message::new(
+                    Role::Assistant,
+                    format!("Older local fixture {n}"),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap();
+                m.remote_id = Some(format!("fixture-earlier-{n}"));
+                m.created_at_ms = 1;
+                if n == 0 {
+                    oldest = Some(m.id);
+                }
+                earlier.push(m);
+            }
+            let history = &mut v.data.conversations.get_mut(&joining).unwrap().messages;
+            earlier.append(history);
+            *history = earlier;
+            v.store.save(&v.data).unwrap();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(button("group-member-status", joining))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(button("group-retained-row", oldest.unwrap()))
+                .is_none()
+        );
+        window.click(button("expand-group-history", joining), cx);
+        assert!(
+            window
+                .try_find(button("group-retained-row", oldest.unwrap()))
+                .is_some()
+        );
+        assert_eq!(view.read(cx).room_history_limits.get(&joining), Some(&40));
+        window.click(button("collapse-group-history", joining), cx);
+        assert!(
+            window
+                .try_find(button("group-retained-row", oldest.unwrap()))
+                .is_none()
+        );
+        assert!(!view.read(cx).room_history_limits.contains_key(&joining));
+        // Restore baseline fixture size for management and DM screenshot.
+        view.update(cx, |v, cx| {
+            v.data
+                .conversations
+                .get_mut(&joining)
+                .unwrap()
+                .messages
+                .retain(|m| {
+                    !m.remote_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("fixture-earlier-"))
+                });
+            v.store.save(&v.data).unwrap();
+            cx.notify();
+        });
+        window.render_frame(cx);
         window.click(button("history-member", joining), cx);
         assert!(window.try_find("group-private-history").is_some());
         assert!(

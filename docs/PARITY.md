@@ -49,3 +49,13 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Mobile sync, encrypted bundles, peer sync | Planned |
 | Linux AppImage distribution | AppImage only per user. Explicit verified tool/runtime and exact ELF inputs; AppDir, desktop entry and launcher, host dependency audit, actual Type 2 image build/extract and isolated CLI status smoke. Host compatibility not universally established. Other formats deferred. |
 | Full OS-native app behavior on macOS / Windows / Linux | Runtime acceptance pending |
+
+### Stage 81 evidence update
+
+See [strict audit delta](DOT-PARITY-DELTA.ru.md) and [Group ownership](GROUP-OWNERSHIP.md).
+Stage81: 192/192 local core/subprocess tests, strict Clippy, Linux GUI linked;
+actual GPUI offscreen 3/3, seven localhost HTTP requests for two synthetic Dot
+members, no live accounts. Native AppServer CLI and separate durable journal,
+direct generic file GUI, explicit reviewed deletes, fast private memory
+snapshot. Group ownership has one route, no implicit private-history sharing,
+and no claim that Calpico ACK/observation is a correlated reply.

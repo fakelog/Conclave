@@ -532,6 +532,11 @@ pub struct Snapshot {
         skip_serializing_if = "crate::dot_native_journal::NativeJournal::is_empty"
     )]
     pub native_journal: crate::dot_native_journal::NativeJournal,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::room_pending_observation::PendingObservationLedger::is_empty"
+    )]
+    pub group_pending: crate::room_pending_observation::PendingObservationLedger,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -547,6 +552,7 @@ impl Default for Snapshot {
             slack: Default::default(),
             prompts: Default::default(),
             native_journal: Default::default(),
+            group_pending: Default::default(),
         }
     }
 }
@@ -655,6 +661,7 @@ impl Snapshot {
         self.slack.validate(&room_ids)?;
         self.prompts.validate()?;
         self.native_journal.validate()?;
+        self.group_pending.validate_for_snapshot(self)?;
         if self
             .native_journal
             .records()
@@ -664,6 +671,27 @@ impl Snapshot {
             return Err(Error::Conflict);
         }
         Ok(())
+    }
+    pub fn merge_group_observation_page(
+        &mut self,
+        member: Id,
+        owner: Id,
+        page: crate::dot::HistoryPage,
+        observed_ms: u64,
+    ) -> Result<crate::room_pending_observation::PendingMerge> {
+        let mut next = self.clone();
+        let mut pending = std::mem::take(&mut next.group_pending);
+        let result = pending.merge_page(&mut next, member, owner, page, observed_ms)?;
+        next.group_pending = pending;
+        next.validate()?;
+        *self = next;
+        Ok(result)
+    }
+    pub fn reconcile_group_observations(&mut self) -> Result<usize> {
+        let mut pending = std::mem::take(&mut self.group_pending);
+        let result = pending.reconcile_membership(self);
+        self.group_pending = pending;
+        result
     }
     pub fn add_account(&mut self, a: Account) -> Result<()> {
         a.validate()?;
