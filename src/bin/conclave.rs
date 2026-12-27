@@ -3890,7 +3890,8 @@ impl View {
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         if !auto {
-            self.status = "Reading selected Dot room (legacy participant attribution, unverified bounded catch-up)…".into();
+            self.status =
+                "Reading selected Dot room (verified participants, bounded catch-up)…".into();
         }
         cx.notify();
         let expected = a.clone();
@@ -3937,7 +3938,7 @@ impl View {
                 })();
                 this.status = match merged {
                     Ok((count, report)) => format!(
-                        "Legacy Dot history (participants unverified): {} pages, {} new, {} updated, {} skipped, {} repeated; {}",
+                        "Verified Dot history: {} pages, {} new, {} updated, {} skipped, {} repeated; {}",
                         report.pages,
                         count.added,
                         count.updated,
@@ -12418,7 +12419,7 @@ impl View {
                                 .child(Button::new("dot-verified-history").small().label("Verify room & read recent history")
                                     .disabled(!self.verified_dot_read_allowed(id))
                                     .on_click(cx.listener(move|this,_,_,cx|this.read_verified_dot_history(id,cx))))
-                                .child(div().text_xs().text_color(rgb(MUTED)).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Legacy refresh/watch/live use unverified attribution."))
+                                .child(div().text_xs().text_color(rgb(MUTED)).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Refresh and watch use verified participants; legacy live still uses unverified attribution."))
                                 .child(div().text_xs().text_color(rgb(MUTED)).child("One observer at a time; observations do not confirm a completed reply."))
                                 .child(h_flex().gap_1()
                                     .children([DotLiveMode::Sse, DotLiveMode::Celsius].into_iter().map(|mode| {

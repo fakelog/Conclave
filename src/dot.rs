@@ -578,6 +578,7 @@ impl VerifiedHistoryPage {
         (self.proof, self.page)
     }
 }
+#[cfg(test)]
 fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Result<HistoryPage> {
     parse_page_with_proof(a, after, limit, v, None)
 }
@@ -674,6 +675,20 @@ pub(crate) fn accepted_message(v: &Value, room: &str, request: Id) -> Result<Str
         }
     }
     Ok(id)
+}
+/// The existing strict request echo remains mandatory. If a receipt also
+/// supplies an actor, it must be the proven human member; absence alone
+/// does not negate the exact request echo.
+pub(crate) fn accepted_verified_message(
+    v: &Value,
+    proof: &crate::dot_room_proof::DotRoomProof,
+    request: Id,
+) -> Result<String> {
+    let remote = accepted_message(v, proof.room(), request)?;
+    if v.get("account_user_id").is_some() && proof.role_for_message(v).ok() != Some(Role::User) {
+        return Err(Error::Protocol);
+    }
+    Ok(remote)
 }
 fn send_body(text: &str, id: Id, attachments: Vec<Value>) -> Result<Value> {
     if text.trim().is_empty() || text.len() > MAX_TEXT || attachments.len() > 1 {
@@ -1647,7 +1662,8 @@ impl<'a> DotHttp<'a> {
         {
             return Err(Error::Conflict);
         }
-        let (_, room) = target(self.account)?;
+        let proof = self.verify_room(cancel)?;
+        let room = proof.room();
         let root = &self.root;
         let upload = path(root, &["messaging", "rooms", room, "files"])?;
         let send = path(root, &["messaging", "rooms", room, "messages"])?;
@@ -1685,7 +1701,7 @@ impl<'a> DotHttp<'a> {
             reqwest::Method::POST,
             Some(body),
         )?)?;
-        let remote_id = accepted_message(&v, room, latest.id)?;
+        let remote_id = accepted_verified_message(&v, &proof, latest.id)?;
         Ok(crate::SendOutcome::Accepted {
             remote_id: Some(remote_id),
         })
@@ -1704,8 +1720,9 @@ impl<'a> DotHttp<'a> {
         {
             return Err(Error::Conflict);
         }
-        let (_, room) = target(self.account)?;
         let body = send_body(&latest.text, request, vec![])?;
+        let proof = self.verify_room(cancel)?;
+        let room = proof.room();
         let url = path(&self.root, &["messaging", "rooms", room, "messages"])?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
@@ -1719,7 +1736,7 @@ impl<'a> DotHttp<'a> {
         )?)?;
         // A successful HTTP response without an exact remote ID is ambiguous,
         // not a delivered message. No retry, even if the response is malformed.
-        let remote_id = accepted_message(&v, room, request)?;
+        let remote_id = accepted_verified_message(&v, &proof, request)?;
         Ok(crate::SendOutcome::Accepted {
             remote_id: Some(remote_id),
         })
@@ -2269,34 +2286,22 @@ impl<'a> DotHttp<'a> {
         Ok(VerifiedHistoryPage { proof, page })
     }
     fn history_page(&self, after: Option<&str>, limit: usize) -> Result<HistoryPage> {
-        let (_, room) = target(self.account)?;
-        if !(1..=MAX_PAGE).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
-            return Err(Error::Invalid("history page"));
-        }
-        let mut u = path(&self.root, &["messaging", "rooms", room, "messages"])?;
-        u.query_pairs_mut().append_pair("limit", &limit.to_string());
-        if let Some(after) = after {
-            u.query_pairs_mut().append_pair("after", after);
-        }
-        parse_page(
-            self.account,
-            after,
-            limit,
-            &Adapter::json(self.adapter.request(
-                self.account,
-                self.secret,
-                u,
-                reqwest::Method::GET,
-                None,
-            )?)?,
-        )
+        Ok(self
+            .verified_history_page(after, limit, &AtomicBool::new(false))?
+            .into_parts()
+            .1)
     }
     fn history_forward_page(
         &self,
         token: &crate::dot_history_cursor::ForwardToken,
         generation: Id,
+        proof: &crate::dot_room_proof::DotRoomProof,
     ) -> Result<HistoryPage> {
-        let (_, room) = target(self.account)?;
+        let secret = Adapter::cred(self.account, self.secret)?;
+        if !proof.matches(self.account, secret) {
+            return Err(Error::Conflict);
+        }
+        let room = proof.room();
         let cursor = token.value(self.account, generation)?;
         let mut u = path(&self.root, &["messaging", "rooms", room, "messages"])?;
         u.query_pairs_mut()
@@ -2304,7 +2309,7 @@ impl<'a> DotHttp<'a> {
             .append_pair("after", cursor);
         // Do not hand an opaque continuation to the legacy message-anchor
         // parser or group projection. It is only valid within this GET chain.
-        let mut page = parse_page(
+        let mut page = parse_page_with_proof(
             self.account,
             None,
             MAX_PAGE,
@@ -2315,6 +2320,7 @@ impl<'a> DotHttp<'a> {
                 reqwest::Method::GET,
                 None,
             )?)?,
+            Some(proof),
         )?;
         page.cursors.attach_request(token);
         Ok(page)
@@ -2330,14 +2336,16 @@ impl<'a> DotHttp<'a> {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let mut page = self.history_page(after, MAX_PAGE)?;
+        let (proof, mut page) = self
+            .verified_history_page(after, MAX_PAGE, cancel)?
+            .into_parts();
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
             match scan.accept(page)? {
                 Some(token) => {
-                    page = self.history_forward_page(&token, generation)?;
+                    page = self.history_forward_page(&token, generation, &proof)?;
                 }
                 None => return scan.finish(),
             }
@@ -3269,13 +3277,46 @@ mod tests {
         let text_id = text.id;
         let image_id = picture.id;
         let worker = thread::spawn(move || {
-            let profile = json!({"id":"dot-a","display_name":"Fixture","messaging_room_id":"room-a","active_root_thread_id":"thread-a"});
-            let sent_text = json!({"id":"sent-text","room_id":"room-a","role":"user","request_id":text_id.to_string(),"text":"one explicit text","created_at":"2026-01-01T00:00:01Z"});
-            let sent_image = json!({"id":"sent-image","room_id":"room-a","role":"user","request_id":image_id.to_string(),"text":"one explicit image","created_at":"2026-01-01T00:00:03Z"});
-            let reply = json!({"id":"reply-text","room_id":"room-a","role":"assistant","text":"fixture reply","created_at":"2026-01-01T00:00:02Z"});
-            let image_reply = json!({"id":"reply-image","room_id":"room-a","role":"assistant","text":"fixture image reply","created_at":"2026-01-01T00:00:04Z"});
+            let profile = json!({"id":"dot-a","display_name":"Fixture","messaging_room_id":"room-a","active_root_thread_id":"thread-a","status":"active"});
+            let room_proof = json!({"type":"DM","app_source":"chatgpt:messaging","id":"room-a","aeon_id":"dot-a","members":[{"account_user_id":"fixture-dot","aeon_id":"dot-a"},{"account_user_id":"fixture-human"}]});
+            let sent_text = json!({"id":"sent-text","room_id":"room-a","role":"user","account_user_id":"fixture-human","request_id":text_id.to_string(),"text":"one explicit text","created_at":"2026-01-01T00:00:01Z"});
+            let sent_image = json!({"id":"sent-image","room_id":"room-a","role":"user","account_user_id":"fixture-human","request_id":image_id.to_string(),"text":"one explicit image","created_at":"2026-01-01T00:00:03Z"});
+            let reply = json!({"id":"reply-text","room_id":"room-a","role":"assistant","account_user_id":"fixture-dot","text":"fixture reply","created_at":"2026-01-01T00:00:02Z"});
+            let image_reply = json!({"id":"reply-image","room_id":"room-a","role":"assistant","account_user_id":"fixture-dot","text":"fixture image reply","created_at":"2026-01-01T00:00:04Z"});
             let all = json!({"items":[image_reply,sent_image,reply,sent_text],"has_more":false});
-            for step in 0..12 {
+            // Exactly one profile+room proof before each send/read, except
+            // initial roster/detail and final message after each image upload.
+            let plan = [
+                (0, 0),
+                (1, 0),
+                (2, 1),
+                (2, 2),
+                (2, 0),
+                (3, 1),
+                (3, 2),
+                (3, 0),
+                (4, 1),
+                (4, 2),
+                (4, 0),
+                (5, 1),
+                (5, 2),
+                (5, 0),
+                (6, 0),
+                (7, 1),
+                (7, 2),
+                (7, 0),
+                (8, 1),
+                (8, 2),
+                (8, 0),
+                (9, 1),
+                (9, 2),
+                (9, 0),
+                (10, 1),
+                (10, 2),
+                (10, 0),
+                (11, 0),
+            ];
+            for (step, verify) in plan {
                 let start = Instant::now();
                 let mut socket = loop {
                     match listener.accept() {
@@ -3326,100 +3367,108 @@ mod tests {
                 assert!(authorization && workspace);
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
-                let res = match step {
-                    0 => {
-                        assert_eq!(request, "GET /backend-api/tbo?limit=25 HTTP/1.1");
-                        json!({"items":[profile]})
-                    }
-                    1 => {
-                        assert_eq!(request, "GET /backend-api/tbo/dot-a HTTP/1.1");
-                        profile.clone()
-                    }
-                    2 => {
-                        assert_eq!(
-                            request,
-                            "GET /backend-api/messaging/rooms/room-a/messages?limit=32 HTTP/1.1"
-                        );
-                        json!({"items":[]})
-                    }
-                    3 | 6 => {
-                        assert_eq!(
-                            request,
-                            "POST /backend-api/messaging/rooms/room-a/messages HTTP/1.1"
-                        );
-                        let b: Value = serde_json::from_slice(&bytes).unwrap();
-                        let id = if step == 3 { text_id } else { image_id };
-                        assert_eq!(b["request_id"], id.to_string());
-                        assert_eq!(b["idempotency_token"], id.to_string());
-                        if step == 3 {
-                            assert_eq!(
-                                b["content"],
-                                json!({"text":"one explicit text","attachments":[]})
-                            );
-                            sent_text.clone()
-                        } else {
-                            assert_eq!(
-                                b["content"],
-                                json!({"text":"one explicit image","attachments":[{"type":"file","file_id":"file-1"}]})
-                            );
-                            sent_image.clone()
+                let res = if verify == 1 {
+                    assert_eq!(request, "GET /backend-api/tbo/dot-a HTTP/1.1");
+                    profile.clone()
+                } else if verify == 2 {
+                    assert_eq!(request, "GET /backend-api/messaging/rooms/room-a HTTP/1.1");
+                    room_proof.clone()
+                } else {
+                    match step {
+                        0 => {
+                            assert_eq!(request, "GET /backend-api/tbo?limit=25 HTTP/1.1");
+                            json!({"items":[profile]})
                         }
-                    }
-                    4 => {
-                        assert_eq!(
-                            request,
-                            "GET /backend-api/messaging/rooms/room-a/messages?limit=32&after=sent-text HTTP/1.1"
-                        );
-                        json!({"items":[reply]})
-                    }
-                    5 | 10 => {
-                        assert_eq!(
-                            request,
-                            "POST /backend-api/messaging/rooms/room-a/files HTTP/1.1"
-                        );
-                        assert!(multipart);
-                        assert!(bytes.windows(png.len()).any(|w| w == png));
-                        assert!(
-                            bytes
-                                .windows(br#"filename="image.png""#.len())
-                                .any(|w| w == br#"filename="image.png""#)
-                        );
-                        json!({"id":"file-1","room_id":"room-a"})
-                    }
-                    7 | 8 => {
-                        assert_eq!(
-                            request,
-                            "GET /backend-api/messaging/rooms/room-a/messages?limit=32 HTTP/1.1"
-                        );
-                        all.clone()
-                    }
-                    9 | 11 => {
-                        assert_eq!(
-                            request,
-                            "POST /backend-api/messaging/rooms/room-a/messages HTTP/1.1"
-                        );
-                        let b: Value = serde_json::from_slice(&bytes).unwrap();
-                        let (id, content) = if step == 9 {
-                            (
-                                bad_text_id,
-                                json!({"text":"ambiguous text","attachments":[]}),
-                            )
-                        } else {
-                            (
-                                bad_image_id,
-                                json!({"text":"ambiguous image","attachments":[{"type":"file","file_id":"file-1"}]}),
-                            )
-                        };
-                        assert_eq!(b["request_id"], id.to_string());
-                        assert_eq!(b["idempotency_token"], id.to_string());
-                        assert_eq!(b["content"], content);
-                        let mut ack = json!({"id":"ambiguous-receipt","room_id":"room-a","role":"user","idempotency_token":id.to_string()});
-                        if step == 11 {
-                            ack["request_id"] = json!("unrelated-request");
+                        1 => {
+                            assert_eq!(request, "GET /backend-api/tbo/dot-a HTTP/1.1");
+                            profile.clone()
                         }
-                        ack
+                        2 => {
+                            assert_eq!(
+                                request,
+                                "GET /backend-api/messaging/rooms/room-a/messages?limit=32 HTTP/1.1"
+                            );
+                            json!({"items":[]})
+                        }
+                        3 | 6 => {
+                            assert_eq!(
+                                request,
+                                "POST /backend-api/messaging/rooms/room-a/messages HTTP/1.1"
+                            );
+                            let b: Value = serde_json::from_slice(&bytes).unwrap();
+                            let id = if step == 3 { text_id } else { image_id };
+                            assert_eq!(b["request_id"], id.to_string());
+                            assert_eq!(b["idempotency_token"], id.to_string());
+                            if step == 3 {
+                                assert_eq!(
+                                    b["content"],
+                                    json!({"text":"one explicit text","attachments":[]})
+                                );
+                                sent_text.clone()
+                            } else {
+                                assert_eq!(
+                                    b["content"],
+                                    json!({"text":"one explicit image","attachments":[{"type":"file","file_id":"file-1"}]})
+                                );
+                                sent_image.clone()
+                            }
+                        }
+                        4 => {
+                            assert_eq!(
+                                request,
+                                "GET /backend-api/messaging/rooms/room-a/messages?limit=32&after=sent-text HTTP/1.1"
+                            );
+                            json!({"items":[reply]})
+                        }
+                        5 | 10 => {
+                            assert_eq!(
+                                request,
+                                "POST /backend-api/messaging/rooms/room-a/files HTTP/1.1"
+                            );
+                            assert!(multipart);
+                            assert!(bytes.windows(png.len()).any(|w| w == png));
+                            assert!(
+                                bytes
+                                    .windows(br#"filename="image.png""#.len())
+                                    .any(|w| w == br#"filename="image.png""#)
+                            );
+                            json!({"id":"file-1","room_id":"room-a"})
+                        }
+                        7 | 8 => {
+                            assert_eq!(
+                                request,
+                                "GET /backend-api/messaging/rooms/room-a/messages?limit=32 HTTP/1.1"
+                            );
+                            all.clone()
+                        }
+                        9 | 11 => {
+                            assert_eq!(
+                                request,
+                                "POST /backend-api/messaging/rooms/room-a/messages HTTP/1.1"
+                            );
+                            let b: Value = serde_json::from_slice(&bytes).unwrap();
+                            let (id, content) = if step == 9 {
+                                (
+                                    bad_text_id,
+                                    json!({"text":"ambiguous text","attachments":[]}),
+                                )
+                            } else {
+                                (
+                                    bad_image_id,
+                                    json!({"text":"ambiguous image","attachments":[{"type":"file","file_id":"file-1"}]}),
+                                )
+                            };
+                            assert_eq!(b["request_id"], id.to_string());
+                            assert_eq!(b["idempotency_token"], id.to_string());
+                            assert_eq!(b["content"], content);
+                            let mut ack = json!({"id":"ambiguous-receipt","room_id":"room-a","role":"user","idempotency_token":id.to_string()});
+                            if step == 11 {
+                                ack["request_id"] = json!("unrelated-request");
+                            }
+                            ack
+                        }
+                        _ => unreachable!(),
                     }
-                    _ => unreachable!(),
                 };
                 let out = res.to_string();
                 write!(
@@ -5010,6 +5059,83 @@ mod verified_history_tests {
             Role::User
         );
     }
+    #[test]
+    fn default_send_stale_or_foreign_room_stops_before_post() {
+        let (a, p, r) = fixture();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let msg = Message::new(Role::User, "explicit".into(), None, Delivery::Sending).unwrap();
+        let mut wrong = r.clone();
+        wrong["members"][1]["aeon_id"] = json!("another-bot");
+        let (root, h) = server(vec![(PROFILE, p.clone()), (ROOM, wrong)]);
+        let client = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        assert!(
+            client
+                .send_text(&msg, msg.id, &AtomicBool::new(false))
+                .is_err()
+        );
+        h.join().unwrap();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        for (actor, accepted) in [
+            (None, true),
+            (Some("human-member"), true),
+            (Some("opaque-dot-member"), false),
+            (Some("alien"), false),
+        ] {
+            let mut ack =
+                json!({"id":"remote","request_id":msg.id.to_string(),"room_id":"fixture-room"});
+            if let Some(actor) = actor {
+                ack["account_user_id"] = json!(actor);
+            }
+            assert_eq!(
+                accepted_verified_message(&ack, &proof, msg.id).is_ok(),
+                accepted
+            );
+            ack.as_object_mut().unwrap().remove("request_id");
+            assert!(accepted_verified_message(&ack, &proof, msg.id).is_err());
+        }
+    }
+
+    #[test]
+    fn default_catch_up_unknown_member_on_second_page_fails_entire_scan() {
+        let (a, p, r) = fixture();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let (root, h) = server(vec![
+            (PROFILE, p),
+            (ROOM, r),
+            (
+                HISTORY,
+                json!({"items":[{"id":"first","account_user_id":"opaque-dot-member","text":"first"}],"next_cursor":"explicit-token"}),
+            ),
+            (
+                "GET /backend-api/messaging/rooms/fixture-room/messages?limit=32&after=explicit-token HTTP/1.1",
+                json!({"items":[{"id":"second","account_user_id":"unknown","text":"second","role":"assistant"}]}),
+            ),
+        ]);
+        let client = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        assert!(
+            client
+                .history_catch_up(None, Id::new_v4(), &AtomicBool::new(false))
+                .is_err()
+        );
+        h.join().unwrap();
+    }
+
     #[test]
     fn verified_tombstone_only_page_retains_explicit_cursor_metadata() {
         let (a, p, r) = fixture();

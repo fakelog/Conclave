@@ -146,6 +146,32 @@ fn assert_scope(req: &Request, suffix: &str) {
     assert_eq!(req.headers["referer"], "https://chatgpt.com/dots");
     assert!(!req.headers.contains_key("cookie"));
 }
+fn serve_proof(listener: &TcpListener, suffix: &str) {
+    let mut socket = accept_bounded(listener);
+    let req = read_request(&mut socket);
+    assert_scope(&req, suffix);
+    assert_eq!(
+        req.line,
+        format!("GET /backend-api/tbo/profile-{suffix} HTTP/1.1")
+    );
+    assert!(req.body.is_empty());
+    write_response(
+        &mut socket,
+        json!({"id":format!("profile-{suffix}"),"display_name":suffix,"messaging_room_id":format!("room-{suffix}"),"status":"active"}),
+    );
+    let mut socket = accept_bounded(listener);
+    let req = read_request(&mut socket);
+    assert_scope(&req, suffix);
+    assert_eq!(
+        req.line,
+        format!("GET /backend-api/messaging/rooms/room-{suffix} HTTP/1.1")
+    );
+    assert!(req.body.is_empty());
+    write_response(
+        &mut socket,
+        json!({"type":"DM","app_source":"chatgpt:messaging","id":format!("room-{suffix}"),"aeon_id":format!("profile-{suffix}"),"members":[{"account_user_id":"fixture-dot","aeon_id":format!("profile-{suffix}")},{"account_user_id":"fixture-human"}]}),
+    );
+}
 fn accept_body(req: &Request, suffix: &str, text: &str, remote_id: &str) -> Value {
     assert_scope(req, suffix);
     assert_eq!(
@@ -234,6 +260,7 @@ fn group_native_http_ack_observe_explicit_next_and_epoch_fences() {
     let worker = thread::spawn(move || {
         let mut requests = Vec::new();
         for step in 0..7 {
+            serve_proof(&listener, if matches!(step, 3 | 4) { "b" } else { "a" });
             let mut socket = accept_bounded(&listener);
             let req = read_request(&mut socket);
             let body = match step {
@@ -241,18 +268,18 @@ fn group_native_http_ack_observe_explicit_next_and_epoch_fences() {
                 1 | 2 => {
                     history_req(&req, "a", "ack-a");
                     json!({"room_id":"room-a","has_more":false,"items":[
-                        {"id":"same-id-across-members","role":"assistant","room_id":"room-a","created_at":timestamp,"text":A_REPLY},
-                        {"id":"private-a","role":"assistant","room_id":"room-a","created_at":"1970-01-01T00:00:01Z","text":"PRIVATE-a-prior"}
+                        {"id":"same-id-across-members","role":"assistant","account_user_id":"fixture-dot","room_id":"room-a","created_at":timestamp,"text":A_REPLY},
+                        {"id":"private-a","role":"assistant","account_user_id":"fixture-dot","room_id":"room-a","created_at":"1970-01-01T00:00:01Z","text":"PRIVATE-a-prior"}
                     ]})
                 }
                 3 => accept_body(&req, "b", B_PROMPT, "ack-b"),
                 4 => {
                     history_req(&req, "b", "ack-b");
-                    json!({"room_id":"room-b","items":[{"id":"same-id-across-members","role":"assistant","room_id":"room-b","created_at":timestamp,"text":B_REPLY}]})
+                    json!({"room_id":"room-b","items":[{"id":"same-id-across-members","role":"assistant","account_user_id":"fixture-dot","room_id":"room-b","created_at":timestamp,"text":B_REPLY}]})
                 }
                 5 => {
                     history_req(&req, "a", "ack-a");
-                    json!({"room_id":"room-a","items":[{"id":"stale-a","role":"assistant","room_id":"room-a","created_at":timestamp,"text":"From previous membership"}]})
+                    json!({"room_id":"room-a","items":[{"id":"stale-a","role":"assistant","account_user_id":"fixture-dot","room_id":"room-a","created_at":timestamp,"text":"From previous membership"}]})
                 }
                 _ => accept_body(&req, "a", LATE_PROMPT, "ack-after-restart"),
             };
@@ -468,6 +495,7 @@ fn reviewed_unsent_queue_exact_http_once_and_ambiguous_ack() {
             (first, "first queue text", "queue-remote"),
             (second, "second queue text", "ambiguous-remote"),
         ] {
+            serve_proof(&listener, "queue");
             let mut stream = accept_bounded(&listener);
             let req = read_request(&mut stream);
             let body: Value = serde_json::from_slice(&req.body).unwrap();
@@ -542,6 +570,7 @@ fn forward_fixture(
     ))
     .unwrap();
     let worker = thread::spawn(move || {
+        serve_proof(&listener, "cursor");
         for (expected, body) in steps {
             let mut stream = accept_bounded(&listener);
             let req = read_request(&mut stream);
@@ -581,7 +610,7 @@ fn forward_fixture(
     result
 }
 fn cursor_row(id: &str, text: &str, time: &str) -> Value {
-    json!({"id":id,"room_id":"room-cursor","role":"assistant","text":text,"created_at":time})
+    json!({"id":id,"room_id":"room-cursor","role":"assistant","account_user_id":"fixture-dot","text":text,"created_at":time})
 }
 #[test]
 fn opaque_next_only_empty_page_overlap_and_tombstone_forward_merge() {
