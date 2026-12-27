@@ -569,6 +569,104 @@ impl Snapshot {
         self.schedules.push(schedule);
         Ok(id)
     }
+    /// Edit only presentation and prompt. The pinned routing and calendar
+    /// rule cannot be changed here, and completed run history is retained.
+    /// Every successful edit leaves the schedule paused for explicit review.
+    /// Never edit a pending claim, because its completion belongs to the
+    /// original dispatch. A consumed one-time job is immutable.
+    pub fn edit_schedule(&mut self, id: Id, name: &str, prompt: &str) -> Result<()> {
+        let i = self
+            .schedules
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(Error::NotFound)?;
+        let original = &self.schedules[i];
+        if original.pending()
+            || (!original.is_recurring() && !original.history.is_empty())
+            || self.account(original.target.id)? != &original.target
+        {
+            return Err(Error::Conflict);
+        }
+        let mut candidate = original.clone();
+        candidate.name = name.trim().into();
+        candidate.prompt = prompt.trim().into();
+        candidate.pause();
+        candidate.validate()?;
+        self.schedules[i] = candidate;
+        Ok(())
+    }
+    /// Explicit pause can stop future slots even during a pending claim.
+    /// It cannot cancel or alter a dispatch that is already in flight.
+    pub fn pause_schedule(&mut self, id: Id) -> Result<()> {
+        self.schedules
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(Error::NotFound)?
+            .pause();
+        Ok(())
+    }
+    /// Reauthorize the exact pinned target and seek a fresh future slot;
+    /// no elapsed calendar/interval slot will be replayed.
+    pub fn resume_schedule(&mut self, id: Id, now: u64) -> Result<()> {
+        let i = self
+            .schedules
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(Error::NotFound)?;
+        let original = &self.schedules[i];
+        if self.account(original.target.id)? != &original.target {
+            return Err(Error::Conflict);
+        }
+        let mut candidate = original.clone();
+        candidate.resume(now)?;
+        candidate.validate()?;
+        self.schedules[i] = candidate;
+        Ok(())
+    }
+    /// Explicitly assign a new future delay to an unconsumed, paused
+    /// one-time schedule. Even an Unknown run is consumed and is never
+    /// eligible for this operation.
+    pub fn rearm_once_schedule(&mut self, id: Id, now: u64, delay: u32) -> Result<()> {
+        if !(1..=MAX_MINUTES).contains(&delay) {
+            return Err(Error::Invalid("schedule delay"));
+        }
+        let i = self
+            .schedules
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(Error::NotFound)?;
+        let original = &self.schedules[i];
+        if original.is_recurring()
+            || original.next_at_ms.is_some()
+            || !original.history.is_empty()
+            || self.account(original.target.id)? != &original.target
+        {
+            return Err(Error::Conflict);
+        }
+        let mut candidate = original.clone();
+        candidate.next_at_ms = Some(
+            now.checked_add(u64::from(delay) * MINUTE)
+                .ok_or(Error::Limit)?,
+        );
+        candidate.validate()?;
+        self.schedules[i] = candidate;
+        Ok(())
+    }
+    /// Delete only explicitly paused/consumed schedules without an active
+    /// claim. Local conversation messages remain untouched.
+    pub fn delete_schedule(&mut self, id: Id) -> Result<()> {
+        let i = self
+            .schedules
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(Error::NotFound)?;
+        let schedule = &self.schedules[i];
+        if schedule.next_at_ms.is_some() || schedule.pending() {
+            return Err(Error::Conflict);
+        }
+        self.schedules.remove(i);
+        Ok(())
+    }
     /// Returns a fully prepared message and claimed slot. The caller must
     /// atomically persist this snapshot before any network dispatch.
     pub fn claim_schedule(

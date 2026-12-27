@@ -117,6 +117,7 @@ struct View {
     schedule_repeat: Entity<InputState>,
     schedule_prompt: Entity<TextareaState>,
     schedule_target: Option<Id>,
+    schedule_edit: Option<Id>,
     slack_app: Entity<InputState>,
     slack_bot: Entity<InputState>,
     slack_channel: Entity<InputState>,
@@ -340,6 +341,7 @@ impl View {
             schedule_repeat,
             schedule_prompt,
             schedule_target: None,
+            schedule_edit: None,
             slack_app,
             slack_bot,
             slack_channel,
@@ -3971,15 +3973,17 @@ impl View {
     fn toggle_schedule(&mut self, id: Id, cx: &mut Context<Self>) {
         let result = (|| -> dotpool::Result<()> {
             let mut next = self.data.clone();
-            let s = next
+            if next
                 .schedules
-                .iter_mut()
+                .iter()
                 .find(|s| s.id == id)
-                .ok_or(Error::NotFound)?;
-            if s.next_at_ms.is_some() {
-                s.pause();
+                .ok_or(Error::NotFound)?
+                .next_at_ms
+                .is_some()
+            {
+                next.pause_schedule(id)?;
             } else {
-                s.resume(dotpool::now_ms())?;
+                next.resume_schedule(id, dotpool::now_ms())?;
             }
             self.store.save(&next)?;
             self.data = next;
@@ -3987,6 +3991,87 @@ impl View {
         })();
         self.status = match result {
             Ok(()) => "Schedule updated".into(),
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn begin_schedule_edit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = self.data.schedules.iter().find(|s| s.id == id) {
+            if s.pending() || (!s.is_recurring() && !s.history.is_empty()) {
+                return;
+            }
+            let name = s.name.clone();
+            let prompt = s.prompt.clone();
+            self.schedule_name
+                .update(cx, |i, cx| i.set_value(name, w, cx));
+            self.schedule_prompt
+                .update(cx, |i, cx| i.set_value(prompt, w, cx));
+            self.schedule_edit = Some(id);
+            self.status = "Editing pinned local schedule: saving will pause future sends.".into();
+            cx.notify();
+        }
+    }
+    fn cancel_schedule_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.schedule_edit = None;
+        self.schedule_name
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        self.schedule_prompt
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        cx.notify();
+    }
+    fn save_schedule_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| -> dotpool::Result<()> {
+            let id = self.schedule_edit.ok_or(Error::Conflict)?;
+            let mut next = self.data.clone();
+            next.edit_schedule(
+                id,
+                &self.schedule_name.read(cx).value(),
+                &self.schedule_prompt.read(cx).value(),
+            )?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => {
+                self.cancel_schedule_edit(w, cx);
+                "Edited and paused. Review the new prompt, then explicitly resume.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn remove_schedule(&mut self, id: Id, cx: &mut Context<Self>) {
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            next.delete_schedule(id)?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => "Local schedule and run history deleted; chat preserved.".into(),
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn rearm_schedule_once(&mut self, id: Id, cx: &mut Context<Self>) {
+        let result = (|| -> dotpool::Result<()> {
+            let delay = self
+                .schedule_delay
+                .read(cx)
+                .value()
+                .trim()
+                .parse()
+                .map_err(|_| Error::Invalid("delay minutes"))?;
+            let mut next = self.data.clone();
+            next.rearm_once_schedule(id, dotpool::now_ms(), delay)?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => "One-time schedule reauthorized for a new future slot.".into(),
             Err(e) => e.to_string(),
         };
         cx.notify();
@@ -4003,7 +4088,8 @@ impl View {
             .child(Input::new(&self.schedule_name))
             .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.schedule_delay))).child(div().flex_1().child(Input::new(&self.schedule_repeat))))
             .child(Textarea::new(&self.schedule_prompt).max_h(px(100.)))
-            .child(Button::new("enable-schedule").label("Enable automatic scheduled prompt").primary().disabled(self.schedule_target.is_none()).on_click(cx.listener(|this,_,w,cx|this.create_schedule(w,cx))))
+            .child(Button::new("enable-schedule").label("Enable automatic scheduled prompt").primary().disabled(self.schedule_target.is_none()||self.schedule_edit.is_some()).on_click(cx.listener(|this,_,w,cx|this.create_schedule(w,cx))))
+            .when_some(self.schedule_edit, |v, id| v.child(div().text_xs().child(format!("Editing local schedule {id}; target and recurrence remain pinned"))).child(h_flex().gap_2().child(Button::new("save-schedule-edit").label("Save edit and pause").primary().on_click(cx.listener(|this,_,w,cx|this.save_schedule_edit(w,cx)))).child(Button::new("cancel-schedule-edit").label("Cancel edit").on_click(cx.listener(|this,_,w,cx|this.cancel_schedule_edit(w,cx))))))
             .child(div().id("schedule-list").flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2().children(self.data.schedules.iter().map(|s|{
                 let id=s.id;
                 let enabled=s.next_at_ms.is_some();
@@ -4012,6 +4098,11 @@ impl View {
                     .child(div().text_xs().child(format!("{} • {}",s.recurrence_label(),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
                     .child(div().text_sm().child(s.prompt.clone()))
                     .child(div().text_xs().child(s.history.last().map_or("No history".into(),|r|format!("Last: {:?} • slot {}",r.outcome,r.slot_ms))))
+                    .child(h_flex().gap_1()
+                        .child(Button::new(SharedString::from(format!("edit-local-schedule-{id}"))).label("Edit name/prompt").disabled(self.schedule_edit.is_some()||s.pending()||(!s.is_recurring()&&!s.history.is_empty())).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_edit(id,w,cx))))
+                        .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_edit.is_some()||enabled||s.pending()).on_click(cx.listener(move |this,_,_,cx|this.remove_schedule(id,cx))))
+                        .when(!enabled&&!s.is_recurring()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
+                    .child(div().text_xs().children(s.history.iter().map(|r|div().child(format!("{:?} • slot {}",r.outcome,r.slot_ms)))))
                     .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.pending()||self.proxy_locked(s.target.id)).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
                     .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(!s.is_recurring()||s.pending())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
             }))))
@@ -6198,3 +6289,7 @@ mod desktop_smoke {
         );
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/dotpool_navigation_smoke.rs"]
+mod desktop_navigation_smoke;
