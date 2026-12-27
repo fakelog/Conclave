@@ -12847,7 +12847,7 @@ impl View {
             vec![InspectorCategory::Overview]
         };
         // The native kit tab list owns roving focus, keyboard activation,
-        // selected styling and the segmented indicator. The application owns
+        // selected styling and the underline indicator. The application owns
         // the exact category mapping and guarded route transition.
         use gpui_kit::component::tab::{Tab, TabBar};
         let selected_index = categories
@@ -12859,7 +12859,7 @@ impl View {
         let dot_id = dot_account.map(|a| a.id);
         let is_room = room.is_some();
         let bar = TabBar::new("workbench-tabs")
-            .segmented()
+            .underline()
             .small()
             .w_full()
             .selected_index(selected_index)
