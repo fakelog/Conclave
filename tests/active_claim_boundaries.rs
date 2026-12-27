@@ -29,27 +29,19 @@ fn account(s: &mut Snapshot, name: &str, provider: Provider) -> Account {
     a
 }
 fn file_message(a: &Account) -> Message {
-    let mut m = Message::new(
-        Role::User,
-        "synthetic file fixture".into(),
-        None,
-        Delivery::Sending,
+    let text = "synthetic file fixture".to_owned();
+    let journal = DotFileJournal::new(
+        a,
+        &text,
+        &[FileReceipt {
+            name: "fixture.txt".into(),
+            mime_type: "text/plain".into(),
+            bytes: 1,
+            sha256: "a".repeat(64),
+        }],
     )
     .unwrap();
-    m.dot_file_upload = Some(
-        DotFileJournal::new(
-            a,
-            &m.text,
-            &[FileReceipt {
-                name: "fixture.txt".into(),
-                mime_type: "text/plain".into(),
-                bytes: 1,
-                sha256: "a".repeat(64),
-            }],
-        )
-        .unwrap(),
-    );
-    m
+    Message::new_dot_file(a, text, journal).unwrap()
 }
 fn bytes(store: &Store) -> Vec<u8> {
     std::fs::read(store.path()).unwrap()
@@ -196,8 +188,13 @@ fn stale_file_receipt_cannot_promote_remote_id_and_native_unknown_cleanup_remain
         .unwrap();
     // Same route identity fields, changed full Account pin: old approval
     // must not admit an ACK for a different current label/settings.
+    let exact_claim = bytes(&store);
     s.account_mut(a.id).unwrap().name = "renamed".into();
-    store.save(&s).unwrap();
+    // The stricter I171 journal invariant prevents this invalid Sending
+    // snapshot from persisting. Retain a scratch-only stale mutation to
+    // exercise the callback's independent defensive retirement.
+    assert!(matches!(store.save(&s), Err(Error::Conflict)));
+    assert_eq!(bytes(&store), exact_claim);
     assert!(matches!(
         store.finish_dot_file_message(
             &mut s,
@@ -211,6 +208,9 @@ fn stale_file_receipt_cannot_promote_remote_id_and_native_unknown_cleanup_remain
     ));
     assert_eq!(s.messages(a.id)[0].delivery, Delivery::Unknown);
     assert!(s.messages(a.id)[0].remote_id.is_none());
+    let recovered = store.load().unwrap();
+    assert_eq!(recovered.messages(a.id), s.messages(a.id));
+    assert_eq!(recovered.account(a.id).unwrap().name, "renamed");
     let now = conclave::now_ms();
     let claim = store
         .claim_native_turn(
