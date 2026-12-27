@@ -1,0 +1,421 @@
+//! Pure, transactional projection of exact Dot DM observations into the
+//! exclusive owning local group. Calpico/Celsius provide message identity,
+//! not a causal reply-to-local-turn relationship. No transport, send,
+//! Room::finish, queue/counter advancement, or automatic relay occurs here.
+use crate::{
+    Account, Delivery, Error, Id, Message, Provider, Result, Role, Snapshot,
+    dot::{HistoryPage, Merge, valid_id},
+    dot_celsius::CelsiusObservation,
+};
+use std::collections::BTreeMap;
+
+/// Pin the same account/profile/remote room and exclusive local group owner as
+/// the observer. Cutoff must be recorded when the member joined; never infer
+/// it from the earliest response or from the current time after a page loads.
+#[derive(Debug, Clone)]
+pub struct RoomProjection {
+    account: Account,
+    owner: Id,
+    ownership_start_ms: u64,
+    epoch: crate::MemberEpoch,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectionMerge {
+    pub history: Merge,
+    pub group: Merge,
+}
+impl RoomProjection {
+    pub fn capture(
+        state: &Snapshot,
+        member: Id,
+        owner: Id,
+        ownership_start_ms: u64,
+    ) -> Result<Self> {
+        let account = state.account(member)?.clone();
+        if ownership_start_ms == 0
+            || account.provider != Provider::Dot
+            || !account.remote_profile.as_deref().is_some_and(valid_id)
+            || !account.remote_room.as_deref().is_some_and(valid_id)
+        {
+            return Err(Error::Invalid(
+                "exact group member and ownership cutoff required",
+            ));
+        }
+        state.require_group_owner(owner, member)?;
+        let epoch = state
+            .rooms
+            .iter()
+            .find(|room| room.id == owner)
+            .ok_or(Error::Conflict)?
+            .member_epoch(member)?;
+        if epoch.joined_at_ms != ownership_start_ms {
+            return Err(Error::Conflict);
+        }
+        let pin = Self {
+            account,
+            owner,
+            ownership_start_ms,
+            epoch,
+        };
+        pin.owner_index(state)?;
+        Ok(pin)
+    }
+    pub fn member(&self) -> Id {
+        self.account.id
+    }
+    pub fn owner(&self) -> Id {
+        self.owner
+    }
+    fn owner_index(&self, state: &Snapshot) -> Result<usize> {
+        state.require_group_owner(self.owner, self.member())?;
+        if state.account(self.member())? != &self.account {
+            return Err(Error::Conflict);
+        }
+        let mut owners = state
+            .rooms
+            .iter()
+            .enumerate()
+            .filter(|(_, room)| room.members.contains(&self.member()));
+        let Some((index, room)) = owners.next() else {
+            return Err(Error::Conflict);
+        };
+        if room.id != self.owner
+            || owners.next().is_some()
+            || room.member_epoch(self.member())? != self.epoch
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(index)
+    }
+
+    /// Atomic source history merge + group projection by provider remote ID.
+    /// Caller persists the resulting snapshot only once, then replaces its UI
+    /// state. A failed validation leaves the caller's state untouched.
+    pub fn merge_page(&self, state: &mut Snapshot, page: HistoryPage) -> Result<ProjectionMerge> {
+        self.transaction(state, |next| next.merge_dot_page(self.member(), page))
+    }
+    /// Same transaction for a scoped Celsius observation. Activity never
+    /// changes a transcript or the active/queued turn state.
+    pub fn merge_celsius(
+        &self,
+        state: &mut Snapshot,
+        observation: CelsiusObservation,
+    ) -> Result<ProjectionMerge> {
+        self.transaction(state, |next| {
+            next.merge_celsius_observation(self.member(), observation)
+        })
+    }
+    fn transaction(
+        &self,
+        state: &mut Snapshot,
+        merge: impl FnOnce(&mut Snapshot) -> Result<Merge>,
+    ) -> Result<ProjectionMerge> {
+        self.owner_index(state)?;
+        let mut next = state.clone();
+        let history = merge(&mut next)?;
+        let group = self.project_verified_merge(state, &mut next)?;
+        next.validate()?;
+        *state = next;
+        Ok(ProjectionMerge { history, group })
+    }
+
+    fn project_verified_merge(&self, before: &Snapshot, after: &mut Snapshot) -> Result<Merge> {
+        self.owner_index(before)?;
+        let index = self.owner_index(after)?;
+        let prior = remote_map(before.messages(self.member()))?;
+        // Copy only changed/new candidates; room update then does not borrow DM.
+        let observed = remote_map(after.messages(self.member()))?;
+        let mut candidates = Vec::new();
+        for (remote, current) in observed {
+            let old = prior.get(remote).copied();
+            if old != Some(current) {
+                candidates.push((old, current.clone()));
+            }
+        }
+        // Keep the source ordering for newly observed messages (same ordering
+        // as the normal history merge, not sorted by random local/remote IDs).
+        let order: BTreeMap<_, _> = after
+            .messages(self.member())
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id, i))
+            .collect();
+        candidates.sort_by_key(|(_, m)| order.get(&m.id).copied().unwrap_or(usize::MAX));
+        let room = &mut after.rooms[index];
+        let mut known = BTreeMap::new();
+        for (i, msg) in room.messages.iter().enumerate() {
+            if msg.member == Some(self.member())
+                && let Some(remote) = &msg.remote_id
+                && known.insert(remote.clone(), i).is_some()
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        let mut group = Merge::default();
+        for (old, current) in candidates {
+            let remote = current.remote_id.as_ref().ok_or(Error::Protocol)?.clone();
+            if current.role != Role::Assistant
+                || current.delivery != Delivery::Accepted
+                || current.member.is_some()
+            {
+                continue;
+            }
+            if let Some(&i) = known.get(&remote) {
+                let prev = &room.messages[i];
+                // If the local source wasn't previously observed under this
+                // account, identical IDs in another profile/rejoin cannot
+                // establish the provenance of an existing group row.
+                let source = old.ok_or(Error::Conflict)?;
+                if !matches_source(prev, source, self.member()) {
+                    return Err(Error::Conflict);
+                }
+                let replacement = projected(&current, self.member(), prev.id);
+                if replacement != *prev {
+                    room.messages[i] = replacement;
+                    group.updated += 1;
+                }
+                continue;
+            }
+            // Known-before-merge rows are private prior history unless they
+            // were already projected. Unknown or exactly-equal timestamps
+            // don't prove that an unobserved old remote row is post-join.
+            if old.is_some() || current.created_at_ms <= self.ownership_start_ms {
+                continue;
+            }
+            if room.messages.len() >= 10_000 {
+                return Err(Error::Limit);
+            }
+            let entry = projected(&current, self.member(), Id::new_v4());
+            known.insert(remote, room.messages.len());
+            room.messages.push(entry);
+            group.added += 1;
+        }
+        Ok(group)
+    }
+}
+fn remote_map(messages: &[Message]) -> Result<BTreeMap<&str, &Message>> {
+    let mut map = BTreeMap::new();
+    for m in messages {
+        if let Some(remote) = m.remote_id.as_deref()
+            && (!valid_id(remote) || map.insert(remote, m).is_some())
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(map)
+}
+fn projected(source: &Message, member: Id, local_id: Id) -> Message {
+    let mut result = source.clone();
+    result.id = local_id;
+    result.member = Some(member);
+    // Even an explicit [FINAL] prefix or upstream "thinking/ack" message
+    // belongs to an uncorrelated remote observation, not this group's turn.
+    result.final_deliverable = false;
+    result.image = None;
+    result.dot_file_upload = None;
+    result
+}
+fn matches_source(projected_row: &Message, old: &Message, member: Id) -> bool {
+    old.role == Role::Assistant
+        && old.delivery == Delivery::Accepted
+        && old.member.is_none()
+        && *projected_row == projected(old, member, projected_row.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Room, RoomMode, dot_celsius::CelsiusEvent};
+    fn fixture() -> (Snapshot, Id, Id, Id) {
+        let mut s = Snapshot::default();
+        let make = |name| {
+            let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("dot-{}", a.id));
+            a.remote_room = Some(format!("room-{}", a.id));
+            a
+        };
+        let a = make("fixture A");
+        let b = make("fixture B");
+        let (first, second) = (a.id, b.id);
+        s.add_account(a).unwrap();
+        s.add_account(b).unwrap();
+        let room = Room::new(
+            "exclusive fixture",
+            vec![first, second],
+            RoomMode::Autonomous,
+        )
+        .unwrap();
+        let owner = room.id;
+        s.rooms.push(room);
+        (s, first, second, owner)
+    }
+    fn capture_at(s: &mut Snapshot, member: Id, owner: Id, cutoff: u64) -> RoomProjection {
+        s.rooms
+            .iter_mut()
+            .find(|room| room.id == owner)
+            .unwrap()
+            .member_epochs
+            .get_mut(&member)
+            .unwrap()
+            .joined_at_ms = cutoff;
+        RoomProjection::capture(s, member, owner, cutoff).unwrap()
+    }
+    fn message(id: &str, text: &str, stamp: u64) -> Message {
+        let mut m = Message::new(Role::Assistant, text.into(), None, Delivery::Accepted).unwrap();
+        m.remote_id = Some(id.into());
+        m.created_at_ms = stamp;
+        m
+    }
+    fn incoming(member: Id, m: Message) -> CelsiusObservation {
+        CelsiusObservation {
+            account: member,
+            profile: format!("dot-{member}"),
+            room: format!("room-{member}"),
+            event: CelsiusEvent::Message {
+                message: Box::new(m),
+                update: false,
+            },
+        }
+    }
+    #[test]
+    fn new_group_messages_and_private_history_without_causal_claim() {
+        let (mut s, a, b, owner) = fixture();
+        s.append(a, message("private", "private before join", 200))
+            .unwrap();
+        let private_user =
+            Message::new(Role::User, "private user".into(), None, Delivery::Accepted).unwrap();
+        s.append(a, private_user.clone()).unwrap();
+        let pin = capture_at(&mut s, a, owner, 100);
+        // Late update to known private content does not project, even with a
+        // post-cutoff timestamp; unseen pre-join history is equally private.
+        for m in [
+            message("private", "private updated", 300),
+            message("historical", "old", 99),
+            message("boundary", "ambiguous", 100),
+            message("unknown", "no timestamp", 0),
+        ] {
+            assert_eq!(
+                pin.merge_celsius(&mut s, incoming(a, m)).unwrap().group,
+                Merge::default()
+            );
+        }
+        assert!(s.rooms[0].messages.is_empty());
+        // A real active group turn remains untouched. An unsolicited ack or
+        // even [FINAL] observation is not the answer to it.
+        s.rooms[0].submit("group prompt".into(), &[a]).unwrap();
+        let turn = s.rooms[0].next_turn().unwrap().unwrap();
+        let ack = message("shared", "I will work on it", 101);
+        let r = pin.merge_celsius(&mut s, incoming(a, ack.clone())).unwrap();
+        assert_eq!((r.history.added, r.group.added), (1, 1));
+        assert_eq!(
+            pin.merge_celsius(&mut s, incoming(a, ack)).unwrap(),
+            ProjectionMerge::default()
+        );
+        let local_id = s.rooms[0].messages[1].id;
+        let r = pin
+            .merge_celsius(
+                &mut s,
+                incoming(a, message("shared", "[FINAL] updated text", 102)),
+            )
+            .unwrap();
+        assert_eq!((r.history.updated, r.group.updated), (1, 1));
+        assert_eq!(s.rooms[0].messages[1].id, local_id);
+        assert!(!s.rooms[0].messages[1].final_deliverable);
+        let pin_b = capture_at(&mut s, b, owner, 100);
+        assert_eq!(
+            pin_b
+                .merge_celsius(
+                    &mut s,
+                    incoming(
+                        b,
+                        message("shared", "same remote ID different account", 103)
+                    )
+                )
+                .unwrap()
+                .group
+                .added,
+            1
+        );
+        assert_eq!(s.rooms[0].messages.len(), 3);
+        assert_eq!(s.rooms[0].messages[1].member, Some(a));
+        assert_eq!(s.rooms[0].messages[2].member, Some(b));
+        assert_eq!(s.rooms[0].active.as_ref().unwrap().id, turn.id);
+        assert_eq!(s.rooms[0].turns, 0);
+        assert!(s.rooms[0].queue.is_empty());
+        assert!(s.messages(a).iter().any(|m| m == &private_user));
+        assert!(s.messages(a).iter().any(|m| m.text == "private updated"));
+        s.validate().unwrap();
+    }
+    #[test]
+    fn rejects_cross_account_and_owner_change_atomically() {
+        let (mut s, a, b, owner) = fixture();
+        let pin = capture_at(&mut s, a, owner, 10);
+        let before = serde_json::to_vec(&s).unwrap();
+        assert!(matches!(
+            pin.merge_celsius(&mut s, incoming(b, message("m", "wrong account", 11))),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(serde_json::to_vec(&s).unwrap(), before);
+        let mut mismatch = incoming(a, message("m", "wrong room", 11));
+        mismatch.room = "other".into();
+        assert!(pin.merge_celsius(&mut s, mismatch).is_err());
+        assert_eq!(serde_json::to_vec(&s).unwrap(), before);
+        s.rooms
+            .push(Room::new("conflicting owner", vec![a], RoomMode::Manual).unwrap());
+        assert!(
+            pin.merge_celsius(&mut s, incoming(a, message("m", "duplicate owner", 11)))
+                .is_err()
+        );
+        s.rooms.pop();
+        s.account_mut(a).unwrap().remote_room = Some("different".into());
+        assert!(
+            pin.merge_celsius(&mut s, incoming(a, message("m", "stale pin", 11)))
+                .is_err()
+        );
+        assert!(s.rooms[0].messages.is_empty());
+    }
+    #[test]
+    fn prior_membership_callback_cannot_reenter_same_group() {
+        let (mut s, a, _, owner) = fixture();
+        let pin = capture_at(&mut s, a, owner, 10);
+        s.remove_owned_member(owner, a).unwrap();
+        s.add_owned_member(owner, a).unwrap();
+        // Even same timestamp is not the same membership.
+        s.rooms[0].member_epochs.get_mut(&a).unwrap().joined_at_ms = 10;
+        let before = serde_json::to_vec(&s).unwrap();
+        assert!(
+            pin.merge_celsius(&mut s, incoming(a, message("late", "old membership", 11)))
+                .is_err()
+        );
+        assert_eq!(serde_json::to_vec(&s).unwrap(), before);
+    }
+    #[test]
+    fn activity_and_unaccepted_rows_never_finish_or_project() {
+        let (mut s, a, _, owner) = fixture();
+        let pin = capture_at(&mut s, a, owner, 10);
+        let activity = CelsiusObservation {
+            account: a,
+            profile: format!("dot-{a}"),
+            room: format!("room-{a}"),
+            event: CelsiusEvent::Activity {
+                busy: false,
+                label: None,
+            },
+        };
+        let before = serde_json::to_vec(&s).unwrap();
+        assert_eq!(
+            pin.merge_celsius(&mut s, activity).unwrap(),
+            ProjectionMerge::default()
+        );
+        assert_eq!(serde_json::to_vec(&s).unwrap(), before);
+        let mut not_accepted = message("ack", "not accepted", 11);
+        not_accepted.delivery = Delivery::Pending;
+        assert_eq!(
+            pin.merge_celsius(&mut s, incoming(a, not_accepted))
+                .unwrap()
+                .group,
+            Merge::default()
+        );
+        assert!(s.rooms[0].messages.is_empty());
+    }
+}

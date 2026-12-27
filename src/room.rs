@@ -60,12 +60,22 @@ pub struct RoomTurn {
     pub depth: u8,
     pub invoked_by: Option<Id>,
 }
+/// Durable identity of one continuous membership. A later rejoin gets
+/// a new identity even when it happens in the same millisecond.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberEpoch {
+    pub id: Id,
+    pub joined_at_ms: u64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Room {
     pub id: Id,
     pub name: String,
     pub members: Vec<Id>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_epochs: BTreeMap<Id, MemberEpoch>,
     pub mode: RoomMode,
     pub caps: RelayCaps,
     pub messages: Vec<Message>,
@@ -79,10 +89,14 @@ pub struct Room {
 impl Room {
     pub fn new(name: &str, members: Vec<Id>, mode: RoomMode) -> Result<Self> {
         let ids = members.iter().copied().collect::<BTreeSet<_>>();
-        let r = Self {
+        if members.is_empty() {
+            return Err(Error::Invalid("room members"));
+        }
+        let mut r = Self {
             id: Uuid::new_v4(),
             name: name.trim().into(),
             members,
+            member_epochs: BTreeMap::new(),
             mode,
             caps: RelayCaps::default(),
             messages: vec![],
@@ -93,15 +107,48 @@ impl Room {
             max_depth: 0,
             paused: None,
         };
+        r.reconcile_member_epochs(crate::now_ms());
         r.validate(&ids)?;
         Ok(r)
+    }
+    /// Legacy snapshots have no epochs. Initialize only present members,
+    /// using the current observation boundary rather than invented join times.
+    /// Never promote archived or removed memberships.
+    pub fn reconcile_member_epochs(&mut self, now: u64) {
+        self.member_epochs.retain(|id, _| self.members.contains(id));
+        for id in &self.members {
+            self.member_epochs
+                .entry(*id)
+                .or_insert_with(|| MemberEpoch {
+                    id: Uuid::new_v4(),
+                    joined_at_ms: now.max(1),
+                });
+        }
+    }
+    pub fn member_epoch(&self, member: Id) -> Result<MemberEpoch> {
+        self.member_epochs
+            .get(&member)
+            .copied()
+            .filter(|_| self.members.contains(&member))
+            .ok_or(Error::Conflict)
     }
     pub fn validate(&self, known: &BTreeSet<Id>) -> Result<()> {
         self.caps.validate()?;
         let members = self.members.iter().copied().collect::<BTreeSet<_>>();
         if self.name.is_empty()
             || self.name.len() > 100
-            || self.members.is_empty()
+            || (self.members.is_empty()
+                && (self.active.is_some() || !self.queue.is_empty() || !self.visits.is_empty()))
+            || self.member_epochs.iter().any(|(id, epoch)| {
+                !members.contains(id) || epoch.id.is_nil() || epoch.joined_at_ms == 0
+            })
+            || self
+                .member_epochs
+                .values()
+                .map(|epoch| epoch.id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != self.member_epochs.len()
             || self.members.len() > 32
             || members.len() != self.members.len()
             || !members.is_subset(known)
@@ -265,6 +312,7 @@ impl Room {
         self.paused = Some(PauseReason::Stopped)
     }
     pub fn recover_after_restart(&mut self) {
+        self.reconcile_member_epochs(crate::now_ms());
         if self.active.take().is_some() || !self.queue.is_empty() {
             self.queue.clear();
             self.paused = Some(PauseReason::DeliveryUnknown)
@@ -287,6 +335,39 @@ pub fn mentions(text: &str, names: &BTreeMap<String, Id>) -> Vec<Id> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn membership_epochs_survive_roundtrip_and_change_on_rejoin() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut room = Room::new("x", vec![a, b], RoomMode::Manual).unwrap();
+        let old = room.member_epoch(a).unwrap();
+        let encoded = serde_json::to_string(&room).unwrap();
+        room = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(room.member_epoch(a).unwrap(), old);
+        room.members.retain(|id| *id != a);
+        room.reconcile_member_epochs(old.joined_at_ms);
+        assert!(room.member_epoch(a).is_err());
+        room.members.push(a);
+        room.reconcile_member_epochs(old.joined_at_ms);
+        assert_ne!(room.member_epoch(a).unwrap().id, old.id);
+        assert_eq!(room.member_epoch(a).unwrap().joined_at_ms, old.joined_at_ms);
+        room.members.clear();
+        room.reconcile_member_epochs(old.joined_at_ms);
+        assert!(room.validate(&BTreeSet::from([a, b])).is_ok());
+        assert!(Room::new("empty", vec![], RoomMode::Manual).is_err());
+    }
+    #[test]
+    fn legacy_membership_never_invents_past_join_date() {
+        let a = Uuid::new_v4();
+        let room = Room::new("legacy", vec![a], RoomMode::Manual).unwrap();
+        let mut json = serde_json::to_value(room).unwrap();
+        json.as_object_mut().unwrap().remove("member_epochs");
+        let mut decoded: Room = serde_json::from_value(json).unwrap();
+        decoded.validate(&BTreeSet::from([a])).unwrap();
+        assert!(decoded.member_epoch(a).is_err());
+        decoded.reconcile_member_epochs(500);
+        assert_eq!(decoded.member_epoch(a).unwrap().joined_at_ms, 500);
+    }
     #[test]
     fn bounded_hops_and_final() {
         let a = Uuid::new_v4();

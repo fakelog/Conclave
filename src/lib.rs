@@ -29,6 +29,8 @@ pub mod prompts;
 pub mod provider;
 pub mod regional;
 pub mod room;
+pub mod room_async_projection;
+pub mod room_ownership;
 pub mod schedule;
 pub mod search;
 pub mod sessions;
