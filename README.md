@@ -11,6 +11,7 @@ This repository is under active migration. Commits may precede CI; see [migratio
 - HTTP adapters: ChatGPT Dot (experimental native room API), Hermes native sessions and approval-gated streaming (plus API-compatible chat), Gemini API, Grok API, Hark native project/text delivery, and OpenAI-compatible API. Native Grok Bot ConnectRPC agent list / selected agent text delivery / transcript subset is implemented experimentally; other remaining proprietary adapters are not yet ported.
 - Manual and bounded autonomous collaboration rooms with exact @aliases, hop/revisit/turn limits, local stop, and final deliverables.
 - Atomic local snapshot, delivery states, no ambiguous-write retries, bounded HTTP result and incremental SSE streaming for direct Gemini / Hermes / Grok API / OpenAI-compatible chats.
+- Per-account explicit HTTP(S)/SOCKS5(H) network routes (credential-free, no direct fallback), local transcript search across current and archived sessions, and native navigation palette.
 - Approval-gated local folder context in the workbench (text read into the editable composer, never auto-sent) and Markdown transcript export and native MCP Workspace with loopback Streamable HTTP server registration, read-only tool discovery, exact preview and explicit one-time tool execution.
 
 ## Build

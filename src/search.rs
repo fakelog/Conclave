@@ -43,7 +43,7 @@ fn snippet(text: &str, needle: &str) -> String {
     let folded = lower(&flat);
     let match_at = folded.find(needle).unwrap_or(0);
     let mut folded_bytes = 0;
-    let mut match_char = 0;
+    let mut match_char: usize = 0;
     for c in flat.chars() {
         let len = c.to_lowercase().map(char::len_utf8).sum::<usize>();
         if folded_bytes + len > match_at {

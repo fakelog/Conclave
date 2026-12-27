@@ -27,6 +27,8 @@ use std::{
     },
 };
 
+gpui_kit::actions!(dotpool_nav, [OpenPalette, OpenSearch]);
+
 const SAND: u32 = 0xf3eee5;
 const INK: u32 = 0x292b28;
 const MUTED: u32 = 0x77746d;
@@ -41,6 +43,7 @@ enum Selection {
     Room(Id),
     Mcp,
     Search,
+    Palette,
 }
 struct View {
     store: Store,
@@ -58,6 +61,7 @@ struct View {
     search_results: dotpool::search::Results,
     search_open: Option<(dotpool::search::Source, Id)>,
     search_busy: bool,
+    palette_query: Entity<InputState>,
     secret: Entity<InputState>,
     vault_pass: Entity<InputState>,
     vault_busy: bool,
@@ -115,6 +119,9 @@ impl View {
         let new_proxy = cx.new(|cx| InputState::new(window, cx).placeholder("Optional proxy URL"));
         let edit_proxy =
             cx.new(|cx| InputState::new(window, cx).placeholder("New proxy URL (blank = direct)"));
+        let palette_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find a command, account or room"));
+        cx.observe(&palette_query, |_, _, cx| cx.notify()).detach();
         let search_query = cx
             .new(|cx| InputState::new(window, cx).placeholder("Find text, sender or conversation"));
         let secret = cx.new(|cx| {
@@ -159,6 +166,7 @@ impl View {
             search_results: Default::default(),
             search_open: None,
             search_busy: false,
+            palette_query,
             secret,
             vault_pass,
             vault_busy: false,
@@ -1334,6 +1342,82 @@ impl View {
         }
         cx.notify();
     }
+    fn navigate(&mut self, selection: Selection, w: &mut Window, cx: &mut Context<Self>) {
+        self.selection = selection;
+        self.adding = false;
+        self.room_creating = false;
+        self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
+        self.secret.update(cx, |i, cx| i.set_value("", w, cx));
+        if selection == Selection::Palette {
+            self.palette_query
+                .update(cx, |i, cx| i.set_value("", w, cx));
+            self.palette_query.read(cx).focus_handle(cx).focus(w, cx);
+        }
+        if selection == Selection::Search {
+            self.search_query.read(cx).focus_handle(cx).focus(w, cx);
+        }
+        cx.notify();
+    }
+    fn palette_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.palette_query.read(cx).value().to_lowercase();
+        let mut items = vec![
+            ("Workspace dashboard".to_owned(), Selection::Workspace),
+            ("Search local transcripts".to_owned(), Selection::Search),
+            ("MCP workspace".to_owned(), Selection::Mcp),
+        ];
+        items.extend(self.data.accounts.iter().map(|a| {
+            (
+                format!("Account: {} • {}", a.name, a.provider.label()),
+                Selection::Account(a.id),
+            )
+        }));
+        items.extend(
+            self.data
+                .rooms
+                .iter()
+                .map(|r| (format!("Room: {}", r.name), Selection::Room(r.id))),
+        );
+        v_flex()
+            .p_5()
+            .gap_3()
+            .size_full()
+            .min_h_0()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Command palette"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Navigation only • no command sends a message or changes data"),
+            )
+            .child(Input::new(&self.palette_query))
+            .child(
+                div()
+                    .id("palette-actions")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex().gap_1().children(
+                            items
+                                .into_iter()
+                                .filter(|(label, _)| label.to_lowercase().contains(query.trim()))
+                                .enumerate()
+                                .map(|(i, (label, selection))| {
+                                    Button::new(SharedString::from(format!("palette-{i}")))
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.navigate(selection, w, cx)
+                                        }))
+                                }),
+                        ),
+                    ),
+            )
+    }
     fn start_search(&mut self, cx: &mut Context<Self>) {
         if self.search_busy {
             return;
@@ -1537,6 +1621,13 @@ impl View {
                         this.room_creating = false;
                         cx.notify()
                     })),
+            )
+            .child(
+                Button::new("command-palette")
+                    .label("Command palette")
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.navigate(Selection::Palette, w, cx)),
+                    ),
             )
             .child(
                 Button::new("local-search")
@@ -2311,7 +2402,7 @@ impl View {
                         .child(div().text_sm().child(format!("Pause: {:?}", r.paused)));
                 }
             }
-            Selection::Workspace | Selection::Mcp | Selection::Search => {
+            Selection::Workspace | Selection::Mcp | Selection::Search | Selection::Palette => {
                 panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
             }
         }
@@ -2420,6 +2511,7 @@ impl Render for View {
                 Selection::Workspace => self.dashboard(cx).into_any_element(),
                 Selection::Mcp => self.mcp_view(cx).into_any_element(),
                 Selection::Search => self.search_view(cx).into_any_element(),
+                Selection::Palette => self.palette_view(cx).into_any_element(),
                 Selection::Account(id) => match self.data.account(id) {
                     Ok(a) => self
                         .chat(a.name.clone(), id, self.data.messages(id), false, cx)
@@ -2435,6 +2527,16 @@ impl Render for View {
             }
         };
         v_flex()
+            .id("dotpool-root")
+            .key_context("DotPool")
+            .on_action(
+                cx.listener(|this, _: &OpenPalette, w, cx| {
+                    this.navigate(Selection::Palette, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &OpenSearch, w, cx| this.navigate(Selection::Search, w, cx)),
+            )
             .size_full()
             .bg(rgb(if self.dark { 0x20221f } else { WHITE }))
             .text_color(rgb(if self.dark { 0xe9e5db } else { INK }))
@@ -2481,6 +2583,19 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            let mac = cx.platform_info().is_mac();
+            cx.bind_keys([
+                KeyBinding::new(
+                    if mac { "cmd-shift-p" } else { "ctrl-shift-p" },
+                    OpenPalette,
+                    Some("DotPool"),
+                ),
+                KeyBinding::new(
+                    if mac { "cmd-shift-f" } else { "ctrl-shift-f" },
+                    OpenSearch,
+                    Some("DotPool"),
+                ),
+            ]);
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1260.), px(820.)), cx)),
                 titlebar: Some(TitlebarOptions {
