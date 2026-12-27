@@ -290,6 +290,7 @@ fn recurrence_history_bound_precedes_calendar_slot_validation() {
                 finished_ms: Some(before + i * 86_400_000),
                 outcome: Outcome::Missed,
                 manual: false,
+                archived_rule: None,
             })
             .collect();
         schedule.validate().unwrap();

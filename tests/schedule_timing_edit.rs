@@ -172,6 +172,7 @@ fn timing_edit_never_rearms_history_or_active_and_preserves_original_text() {
             },
             outcome,
             manual: true,
+            archived_rule: None,
         });
         assert!(ScheduleTimingEditReview::prepare(&used, &credentials, &form, now).is_err());
     }

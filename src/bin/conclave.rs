@@ -8400,9 +8400,7 @@ impl View {
         }
         if !self.data.schedules.iter().any(|s| {
             s.id == id
-                && s.next_at_ms.is_none()
-                && s.history.is_empty()
-                && s.calendar_available()
+                && s.timing_edit_eligible()
                 && self
                     .data
                     .active_account_for(&s.target, conclave::active_route::RouteUse::Direct)
@@ -8419,7 +8417,7 @@ impl View {
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.schedule_repeat
             .update(cx, |i, cx| i.set_value("", w, cx));
-        self.status = "Choose new timing for the paused, unused schedule. Name, prompt and target stay pinned.".into();
+        self.status = "Choose new timing for the paused schedule. Name, prompt and target stay pinned; prior runs keep their cadence.".into();
         cx.notify();
     }
     fn preview_schedule_timing_edit(&mut self, cx: &mut Context<Self>) {
@@ -8559,6 +8557,7 @@ impl View {
             })
             .when_some(self.schedule_timing_edit,|v,id|v
                 .child(div().text_xs().child(self.data.schedules.iter().find(|s|s.id==id).map_or("Original schedule unavailable".into(),|s|format!("Change timing: {} → {} • Current rule: {}. Name, prompt and target remain pinned.",s.name,s.target.name,s.recurrence_label()))))
+                .when(self.data.schedules.iter().any(|s|s.id==id&&!s.history.is_empty()),|v|v.child(div().text_xs().child("With prior runs, only another recurring rule may be enabled. Previous cadence and run outcomes are retained; no old slot is replayed.")))
                 .child(h_flex().gap_2()
                     .child(Button::new("review-schedule-timing").label("Review replacement timing").primary().disabled(self.vault_busy||self.schedule_calendar.is_some()).on_click(cx.listener(|this,_,_,cx|this.preview_schedule_timing_edit(cx))))
                     .child(Button::new("cancel-schedule-timing").label("Cancel timing edit").on_click(cx.listener(|this,_,w,cx|this.cancel_schedule_timing_edit(w,cx))))))
@@ -8573,6 +8572,7 @@ impl View {
                     .child(div().text_xs().child(format!("Old: {} (paused)",review.original().recurrence_label())))
                     .child(div().text_xs().child({let label=format!("New: {}",s.recurrence_label());label.clone().test_text(label)}))
                     .child(div().text_xs().child(format!("First run: {}",review.first_slot_label())))
+                    .when(!s.history.is_empty(),|p|p.child(div().text_xs().child({let label=format!("{} historical runs retained with their previous cadence.",s.history.len());label.clone().test_text(label)})))
                     .when(s.zoned_calendar.is_some()||s.cron.is_some(),|p|p.child(div().text_xs().child("IANA civil time: first occurrence on rollback; nonexistent times run at gap-end. Bundled TZDB pinned.")))
                     .when(s.absolute_once.is_some(),|p|p.child(div().text_xs().child("Absolute once: only reviewed UTC slot, no early run or replay.")))
                     .when(!route.model.is_empty(),|p|p.child(div().text_xs().child(format!("Model {}",route.model))))
@@ -8594,10 +8594,11 @@ impl View {
                     .child(div().text_xs().child(s.history.last().map_or("No history".into(),|r|format!("Last: {:?} • slot {}",r.outcome,r.slot_ms))))
                     .child(h_flex().gap_1()
                         .child(Button::new(SharedString::from(format!("edit-local-schedule-{id}"))).label("Edit name/prompt").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||s.pending()||(!s.is_recurring()&&!s.history.is_empty())).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_edit(id,w,cx))))
-                        .child(Button::new(SharedString::from(format!("timing-local-schedule-{id}"))).label("Change timing").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||enabled||!s.history.is_empty()||!s.calendar_available()||self.vault_busy||self.schedule_calendar.is_some()||self.data.active_account_for(&s.target,conclave::active_route::RouteUse::Direct).is_err()).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_timing_edit(id,w,cx))))
+                        .child(Button::new(SharedString::from(format!("timing-local-schedule-{id}"))).label("Change timing").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||!s.timing_edit_eligible()||self.vault_busy||self.schedule_calendar.is_some()||self.data.active_account_for(&s.target,conclave::active_route::RouteUse::Direct).is_err()).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_timing_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit==Some(id)||enabled||s.pending()).on_click(cx.listener(move |this,_,_,cx|this.remove_schedule(id,cx))))
                         .when(!enabled&&!s.is_recurring()&&s.absolute_once.is_none()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit==Some(id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
-                    .child(div().text_xs().children(s.history.iter().map(|r|div().child(format!("{:?} • slot {}",r.outcome,r.slot_ms)))))
+                    .child(div().text_xs().children(s.history.iter().map(|r|div().child(format!("{:?} • {} {}",r.outcome,if r.manual{"manual run"}else{"slot"},r.slot_ms))
+                        .when_some(r.archived_recurrence_label(),|row,rule|row.child(div().text_color(cx.theme().muted_foreground).child({let label=format!("Previous cadence: {rule}");label.clone().test_text(label)}))))))
                     .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.absolute_once.is_some()||!s.calendar_available()||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
                     .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else if s.absolute_once.is_some(){"Resume exact instant"}else{"Resume recurring"}).disabled((self.schedule_timing_edit==Some(id)&&!enabled)||!enabled&&((!s.is_recurring()&&!s.can_resume_absolute(now))||!s.calendar_available()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
             }))))

@@ -47,6 +47,15 @@ pub struct Run {
     pub outcome: Outcome,
     #[serde(default, skip_serializing_if = "is_false")]
     pub manual: bool,
+    /// Present only after this terminal run's recurrence was replaced.
+    /// It describes historical cadence, not the prompt or credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_rule: Option<ArchivedRecurrence>,
+}
+impl Run {
+    pub fn archived_recurrence_label(&self) -> Option<String> {
+        self.archived_rule.as_ref().map(ArchivedRecurrence::label)
+    }
 }
 /// UTC is intentional: no locale/DST assumptions or secret-dependent timezone
 /// lookup. A calendar rule is different from an interval measured from "now".
@@ -231,6 +240,50 @@ impl CalendarRule {
         }
     }
 }
+/// Exact historical recurrence of a terminal run before a reviewed timing
+/// replacement. Relative interval phase was not historically recorded;
+/// the period is retained without claiming canonical interval alignment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "rule",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum ArchivedRecurrence {
+    Interval(u32),
+    Calendar(CalendarRule),
+    Zoned(ZonedCalendarRule),
+    Cron(CronRule),
+}
+impl ArchivedRecurrence {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Interval(n) => format!("Every {n} min"),
+            Self::Calendar(rule) => rule.label(),
+            Self::Zoned(rule) => rule.label(),
+            Self::Cron(rule) => rule.label(),
+        }
+    }
+    fn validate_slots(&self, mut slots: impl Iterator<Item = u64>) -> Result<()> {
+        match self {
+            Self::Interval(n) => {
+                if !(1..=MAX_MINUTES).contains(n) {
+                    return Err(Error::Invalid("archived schedule interval"));
+                }
+            }
+            Self::Calendar(rule) => {
+                rule.validate()?;
+                if slots.any(|slot| !rule.aligned(slot)) {
+                    return Err(Error::Conflict);
+                }
+            }
+            Self::Zoned(rule) => rule.validate_slots(slots)?,
+            Self::Cron(rule) => rule.validate_slots(slots)?,
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
@@ -413,6 +466,26 @@ impl Schedule {
             || self.zoned_calendar.is_some()
             || self.cron.is_some()
     }
+    /// Timing review may replace a paused, currently valid recurrence.
+    /// A previously used schedule can only be changed recurring→recurring.
+    /// Pending/consumed once cannot be converted or replayed.
+    pub fn timing_edit_eligible(&self) -> bool {
+        self.next_at_ms.is_none()
+            && !self.pending()
+            && self.calendar_available()
+            && (self.history.is_empty() || self.is_recurring())
+    }
+    fn historical_recurrence(&self) -> Option<ArchivedRecurrence> {
+        if let Some(rule) = &self.cron {
+            Some(ArchivedRecurrence::Cron(rule.clone()))
+        } else if let Some(rule) = &self.zoned_calendar {
+            Some(ArchivedRecurrence::Zoned(rule.clone()))
+        } else if let Some(rule) = self.calendar {
+            Some(ArchivedRecurrence::Calendar(rule))
+        } else {
+            self.repeat_minutes.map(ArchivedRecurrence::Interval)
+        }
+    }
     /// A future bundled TZDB upgrade must not silently reauthorize an old
     /// civil rule. Retain local history; require a new explicit schedule.
     pub fn calendar_available(&self) -> bool {
@@ -491,7 +564,15 @@ impl Schedule {
         let mut ids = BTreeSet::new();
         let mut previous = None;
         let mut pending = 0;
+        let mut active_history = false;
         for run in &self.history {
+            if run.archived_rule.is_some() {
+                if active_history || !self.is_recurring() || run.outcome == Outcome::Claimed {
+                    return Err(Error::Conflict);
+                }
+            } else {
+                active_history = true;
+            }
             if !ids.insert(run.id)
                 || previous.is_some_and(|s| s >= run.slot_ms)
                 || (run.outcome == Outcome::Claimed) != run.finished_ms.is_none()
@@ -509,6 +590,16 @@ impl Schedule {
         {
             return Err(Error::Conflict);
         }
+        // At most HISTORY_LIMIT rows after the cheap checks above. Reuse
+        // parsed TZif/cron data for contiguous equal historical cadences.
+        for group in self
+            .history
+            .chunk_by(|a, b| a.archived_rule == b.archived_rule)
+        {
+            if let Some(rule) = &group[0].archived_rule {
+                rule.validate_slots(group.iter().filter(|r| !r.manual).map(|r| r.slot_ms))?;
+            }
+        }
         if let Some(instant) = self.absolute_once {
             instant.validate()?;
             let slot = instant.timestamp_ms();
@@ -522,26 +613,31 @@ impl Schedule {
         }
         if let Some(cron) = &self.cron {
             cron.validate_slots(
-                self.next_at_ms
-                    .into_iter()
-                    .chain(self.history.iter().filter(|r| !r.manual).map(|r| r.slot_ms)),
+                self.next_at_ms.into_iter().chain(
+                    self.history
+                        .iter()
+                        .filter(|r| !r.manual && r.archived_rule.is_none())
+                        .map(|r| r.slot_ms),
+                ),
             )?;
         }
         if let Some(calendar) = &self.zoned_calendar {
             calendar.validate_slots(
-                self.next_at_ms
-                    .into_iter()
-                    .chain(self.history.iter().filter(|r| !r.manual).map(|r| r.slot_ms)),
+                self.next_at_ms.into_iter().chain(
+                    self.history
+                        .iter()
+                        .filter(|r| !r.manual && r.archived_rule.is_none())
+                        .map(|r| r.slot_ms),
+                ),
             )?;
         }
         if let Some(calendar) = self.calendar {
             calendar.validate()?;
             if self.repeat_minutes.is_some()
                 || self.next_at_ms.is_some_and(|slot| !calendar.aligned(slot))
-                || self
-                    .history
-                    .iter()
-                    .any(|run| !run.manual && !calendar.aligned(run.slot_ms))
+                || self.history.iter().any(|run| {
+                    !run.manual && run.archived_rule.is_none() && !calendar.aligned(run.slot_ms)
+                })
             {
                 return Err(Error::Conflict);
             }
@@ -615,6 +711,7 @@ impl Schedule {
             },
             outcome,
             manual: false,
+            archived_rule: None,
         };
         if self.history.len() == HISTORY_LIMIT {
             let i = self
@@ -837,14 +934,16 @@ pub struct ScheduleTimingForm<'a> {
     pub delay: &'a str,
     pub repeat: &'a str,
 }
-/// Re-time only an explicitly paused, never-run schedule. The previous
-/// rule, target and prompt are pinned, and no history is rewritten. Preview
-/// is session-only; only explicit confirmation enables the exact new slot.
+/// Re-time an explicitly paused schedule. Existing terminal rows remain
+/// intact; recurring→recurring replacement archives their previous cadence.
+/// Pending or consumed one-time runs cannot be converted or replayed.
+/// Preview is session-only; explicit confirmation enables the exact slot.
 pub struct ScheduleTimingEditReview {
     original: Schedule,
     candidate: Schedule,
     mode: ScheduleMode,
     credential_generation: Option<Id>,
+    reviewed_at_ms: u64,
 }
 impl ScheduleTimingEditReview {
     pub fn prepare(
@@ -860,9 +959,10 @@ impl ScheduleTimingEditReview {
             .ok_or(Error::NotFound)?;
         original.validate()?;
         state.active_account_for(&original.target, RouteUse::Direct)?;
-        if original.next_at_ms.is_some()
-            || !original.history.is_empty()
-            || !original.calendar_available()
+        if !original.timing_edit_eligible()
+            || original.history.iter().any(|run| {
+                run.slot_ms > now || run.finished_ms.is_some_and(|finished| finished > now)
+            })
         {
             return Err(Error::Conflict);
         }
@@ -878,12 +978,28 @@ impl ScheduleTimingEditReview {
         // byte-for-byte, including valid legacy local rows.
         candidate.name = original.name.clone();
         candidate.prompt = original.prompt.clone();
+        if !original.history.is_empty() {
+            // Once history exists, only recurring→recurring is supported.
+            // Preserve existing archived rows exactly, annotate only the
+            // previous active suffix with its exact old recurrence.
+            let archived_rule = original.historical_recurrence().ok_or(Error::Conflict)?;
+            if !candidate.is_recurring() {
+                return Err(Error::Conflict);
+            }
+            candidate.history = original.history.clone();
+            for run in &mut candidate.history {
+                if run.archived_rule.is_none() {
+                    run.archived_rule = Some(archived_rule.clone());
+                }
+            }
+        }
         candidate.validate()?;
         Ok(Self {
             original: original.clone(),
             candidate,
             mode,
             credential_generation: credentials.generation(original.target.id),
+            reviewed_at_ms: now,
         })
     }
     pub fn original(&self) -> &Schedule {
@@ -920,14 +1036,15 @@ impl ScheduleTimingEditReview {
         now: u64,
     ) -> bool {
         form.id == self.original.id
+            && now >= self.reviewed_at_ms
             && self.scope_current(state, credentials)
             && ScheduleMode::parse(form.delay, form.repeat).is_ok_and(|mode| mode == self.mode)
             && self.candidate.next_at_ms.is_some_and(|slot| slot > now)
     }
 }
 impl Store {
-    /// Replace same paused/unused schedule with the exact reviewed future
-    /// slot and enable in one durable transaction. Cancel/no confirmation
+    /// Replace the same paused schedule with the exact reviewed future slot
+    /// and historical cadence, enabling in one durable transaction. Cancel/no confirmation
     /// leaves the original paused. No network or auto-retry.
     pub fn confirm_schedule_timing_edit(
         &self,
@@ -1897,6 +2014,7 @@ mod tests {
             finished_ms: Some(friday + DAY),
             outcome: Outcome::Missed,
             manual: false,
+            archived_rule: None,
         });
         forged.next_at_ms = Some(monday);
         assert!(forged.validate().is_err());

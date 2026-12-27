@@ -145,10 +145,7 @@ impl View {
                 .iter()
                 .find(|s| s.id == id)
                 .ok_or(Error::Conflict)?;
-            if original.next_at_ms.is_some()
-                || !original.history.is_empty()
-                || !original.calendar_available()
-            {
+            if !original.timing_edit_eligible() {
                 return Err(Error::Conflict);
             }
             return Ok(Some(
