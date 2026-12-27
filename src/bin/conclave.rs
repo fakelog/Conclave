@@ -53,7 +53,6 @@ enum Selection {
     Room(Id),
     Mcp,
     Search,
-    Palette,
     Schedules,
     Slack,
 }
@@ -636,7 +635,10 @@ struct View {
     search_results: conclave::search::Results,
     search_open: Option<(conclave::search::Source, Id)>,
     search_busy: bool,
-    palette_query: Entity<InputState>,
+    command_palette: Option<(
+        gpui_kit::component::dialog::DialogId,
+        Entity<gpui_kit::component::command::CommandState>,
+    )>,
     prompt_query: Entity<InputState>,
     prompt_title: Entity<InputState>,
     prompt_description: Entity<InputState>,
@@ -870,9 +872,7 @@ impl View {
             }
         })
         .detach();
-        let palette_query =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Find a command, account or room"));
-        cx.observe(&palette_query, |_, _, cx| cx.notify()).detach();
+
         let search_query = cx
             .new(|cx| InputState::new(window, cx).placeholder("Find text, sender or conversation"));
         let app_settings_query = cx
@@ -982,7 +982,7 @@ impl View {
             search_results: Default::default(),
             search_open: None,
             search_busy: false,
-            palette_query,
+            command_palette: None,
             prompt_query,
             prompt_title,
             prompt_description,
@@ -1163,7 +1163,7 @@ impl View {
     }
     fn open_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
-        if self.add_dialog.is_some() || self.vault_busy {
+        if self.add_dialog.is_some() || self.command_palette.is_some() || self.vault_busy {
             return;
         }
         if self.app_settings_has_draft(cx) {
@@ -6072,24 +6072,19 @@ impl View {
         }
         self.close_add_dialog(w, cx);
         self.room_creating = false;
-        if selection == Selection::Palette {
-            self.palette_query
-                .update(cx, |i, cx| i.set_value("", w, cx));
-            self.palette_query.read(cx).focus_handle(cx).focus(w, cx);
-        }
+        self.close_command_palette(w, cx);
         if selection == Selection::Search {
             self.search_query.read(cx).focus_handle(cx).focus(w, cx);
         }
         cx.notify();
     }
-    fn palette_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.palette_query.read(cx).value().to_lowercase();
+    fn palette_entries(&self) -> Vec<(String, Selection)> {
         let mut items = vec![
-            ("Workspace dashboard".to_owned(), Selection::Workspace),
-            ("Search local transcripts".to_owned(), Selection::Search),
-            ("MCP workspace".to_owned(), Selection::Mcp),
-            ("Prompt schedules".to_owned(), Selection::Schedules),
-            ("Slack Socket Mode".to_owned(), Selection::Slack),
+            ("Workspace dashboard".into(), Selection::Workspace),
+            ("Search local transcripts".into(), Selection::Search),
+            ("MCP workspace".into(), Selection::Mcp),
+            ("Prompt schedules".into(), Selection::Schedules),
+            ("Slack Socket Mode".into(), Selection::Slack),
         ];
         items.extend(
             self.data
@@ -6109,46 +6104,144 @@ impl View {
                 .iter()
                 .map(|r| (format!("Room: {}", r.name), Selection::Room(r.id))),
         );
-        v_flex()
-            .p_5()
-            .gap_3()
-            .size_full()
-            .min_h_0()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Command palette"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("Navigation only • no command sends a message or changes data"),
-            )
-            .child(Input::new(&self.palette_query))
-            .child(
-                div()
-                    .id("palette-actions")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        v_flex().gap_1().children(
-                            items
-                                .into_iter()
-                                .filter(|(label, _)| label.to_lowercase().contains(query.trim()))
-                                .enumerate()
-                                .map(|(i, (label, selection))| {
-                                    Button::new(SharedString::from(format!("palette-{i}")))
-                                        .label(label)
-                                        .on_click(cx.listener(move |this, _, w, cx| {
-                                            this.navigate(selection, w, cx)
-                                        }))
-                                }),
-                        ),
-                    ),
-            )
+        items
+    }
+
+    fn close_command_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        if let Some((id, _)) = self.command_palette.take() {
+            w.close_dialog_by_id(id, cx);
+            cx.notify();
+        }
+    }
+
+    fn open_command_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::{
+            WindowExt as _,
+            command::{Command, CommandItem, CommandState},
+        };
+        // Do not bury a modal decision or discard any pending chat draft.
+        if self.command_palette.is_some()
+            || self.adding
+            || self.room_creating
+            || self.workbench_tool.is_some()
+        {
+            return;
+        }
+        if self.app_settings_has_draft(cx) {
+            self.status =
+                "Finish or copy the current draft before changing the selected target.".into();
+            cx.notify();
+            return;
+        }
+        let origin = (
+            self.selection,
+            self.group_management,
+            self.app_settings_open,
+        );
+        // The Command component returns its original input index even after
+        // filtering. Capture that exact list for the whole modal lifetime.
+        let entries = std::rc::Rc::new(self.palette_entries());
+        let state = cx.new(|cx| CommandState::new(w, cx));
+        let state_for_dialog = state.clone();
+        let weak = cx.weak_entity();
+        let focus_on_mount = std::rc::Rc::new(std::cell::Cell::new(true));
+        let opening_id = std::rc::Rc::new(std::cell::Cell::new(None));
+        let close_id = opening_id.clone();
+        let handle = w.open_dialog(cx, move |dialog, _, _| {
+            let entries = entries.clone();
+            let state = state_for_dialog.clone();
+            let focus_on_mount = focus_on_mount.clone();
+            let weak_for_close = weak.clone();
+            let weak_for_confirm = weak.clone();
+            let close_id = close_id.clone();
+            let confirm_id = close_id.clone();
+            dialog
+                .title("Command palette")
+                .width(px(600.))
+                .overlay_closable(false)
+                .on_close(move |_, _, app| {
+                    let _ = weak_for_close.update(app, |view, cx| {
+                        if view
+                            .command_palette
+                            .as_ref()
+                            .is_some_and(|(id, _)| Some(*id) == close_id.get())
+                        {
+                            view.command_palette = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .content(move |content, window, app| {
+                    if focus_on_mount.replace(false) {
+                        let focus_state = state.clone();
+                        window.defer(app, move |window, app| {
+                            focus_state.read(app).focus_handle(app).focus(window, app);
+                        });
+                    }
+                    let choices = entries.clone();
+                    let owner = weak_for_confirm.clone();
+                    let confirm_id = confirm_id.clone();
+                    content.child(
+                        Command::new(&state)
+                            .placeholder("Search commands and chats…")
+                            .aria_label("Search commands and chats")
+                            .accessibility_id("conclave.command-palette.query")
+                            .bordered(false)
+                            .max_h(window.viewport_size().height * 0.60)
+                            .items(
+                                entries
+                                    .iter()
+                                    .map(|(label, _)| CommandItem::new().label(label.clone())),
+                            )
+                            .on_confirm(move |index, w, app| {
+                                let Some((label, target)) = (index.section == 0
+                                    && index.column == 0)
+                                    .then(|| choices.get(index.row))
+                                    .flatten()
+                                else {
+                                    return;
+                                };
+                                let target = *target;
+                                let _ = owner.update(app, |view, cx| {
+                                    if !view
+                                        .command_palette
+                                        .as_ref()
+                                        .is_some_and(|(id, _)| Some(*id) == confirm_id.get())
+                                    {
+                                        return;
+                                    }
+                                    // An account claimed by a group while the palette is open
+                                    // must not silently select a different conversation.
+                                    let current = view.palette_entries();
+                                    if origin
+                                        != (
+                                            view.selection,
+                                            view.group_management,
+                                            view.app_settings_open,
+                                        )
+                                        || view.app_settings_has_draft(cx)
+                                        || !current.iter().any(|(current_label, current_target)| {
+                                            current_label == label && *current_target == target
+                                        })
+                                    {
+                                        view.close_command_palette(w, cx);
+                                        view.status =
+                                            "Navigation changed; reopen the command palette."
+                                                .into();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    view.close_command_palette(w, cx);
+                                    view.navigate(target, w, cx);
+                                });
+                            }),
+                    )
+                })
+        });
+        opening_id.set(Some(handle));
+        self.command_palette = Some((handle, state));
+        cx.notify();
     }
     fn start_search(&mut self, cx: &mut Context<Self>) {
         if self.search_busy {
@@ -6496,10 +6589,10 @@ impl View {
                             .icon(IconName::Search)
                             .accessibility_label("Search")
                             .tooltip("Search commands and chats")
-                            .when(self.selection == Selection::Palette, |b| b.primary())
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.navigate(Selection::Palette, w, cx)
-                            })),
+                            .when(self.command_palette.is_some(), |b| b.primary())
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.open_command_palette(w, cx)),
+                            ),
                     )
                     .child(
                         Button::new("sidebar-prompts-open")
@@ -6602,8 +6695,8 @@ impl View {
                         .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))
                     .child(Button::new("command-palette").with_size(px(34.)).rounded(px(17.)).icon(IconName::Search)
                         .accessibility_label("Search").tooltip("Search commands and chats")
-                        .when(self.selection==Selection::Palette,|b|b.primary())
-                        .on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Palette,w,cx))))
+                        .when(self.command_palette.is_some(),|b|b.primary())
+                        .on_click(cx.listener(|this,_,w,cx|this.open_command_palette(w,cx))))
                     .child(Button::new("add").with_size(px(34.)).rounded(px(17.)).icon(IconName::Plus)
                         .accessibility_label("Add account").tooltip("Add account")
                         .on_click(cx.listener(|this,_,w,cx|{
@@ -7548,6 +7641,7 @@ impl View {
             || self.room_creating
             || self.group_management
             || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
             || !matches!(self.selection, Selection::Account(_) | Selection::Room(_))
         {
             return;
@@ -8664,7 +8758,11 @@ impl View {
         panel
     }
     fn workbench_tool_route_ok(&self, page: WorkbenchPage, selection: Selection) -> bool {
-        if selection != self.selection || self.adding || self.room_creating {
+        if selection != self.selection
+            || self.adding
+            || self.room_creating
+            || self.command_palette.is_some()
+        {
             return false;
         }
         if page == WorkbenchPage::Prompts {
@@ -10771,7 +10869,6 @@ impl View {
             Selection::Workspace
             | Selection::Mcp
             | Selection::Search
-            | Selection::Palette
             | Selection::Schedules
             | Selection::Slack => {
                 panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
@@ -10817,7 +10914,6 @@ impl Render for View {
                 Selection::Workspace => self.dashboard(cx).into_any_element(),
                 Selection::Mcp => self.mcp_view(cx).into_any_element(),
                 Selection::Search => self.search_view(cx).into_any_element(),
-                Selection::Palette => self.palette_view(cx).into_any_element(),
                 Selection::Schedules => self.schedules_view(cx).into_any_element(),
                 Selection::Slack => self.slack_view(cx).into_any_element(),
                 Selection::Account(id) => match self.data.account(id) {
@@ -10842,11 +10938,7 @@ impl Render for View {
         v_flex()
             .id("conclave-root")
             .key_context("Conclave")
-            .on_action(
-                cx.listener(|this, _: &OpenPalette, w, cx| {
-                    this.navigate(Selection::Palette, w, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_command_palette(w, cx)))
             .on_action(
                 cx.listener(|this, _: &OpenSearch, w, cx| this.navigate(Selection::Search, w, cx)),
             )
@@ -10939,6 +11031,11 @@ fn main() {
             gpui_kit::init(cx);
             let mac = cx.platform_info().is_mac();
             cx.bind_keys([
+                KeyBinding::new(
+                    if mac { "cmd-k" } else { "ctrl-k" },
+                    OpenPalette,
+                    Some("Conclave"),
+                ),
                 KeyBinding::new(
                     if mac { "cmd-shift-p" } else { "ctrl-shift-p" },
                     OpenPalette,
