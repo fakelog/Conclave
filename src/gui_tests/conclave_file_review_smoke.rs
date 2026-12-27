@@ -262,6 +262,25 @@ fn exercise_multifile(prompt: &'static str) {
         });
         window.render_frame(cx);
         window.click(SharedString::from(format!("account-{second}")), cx);
+        // Clearing only the caption must not silently discard an actual
+        // attachment selection or its stale review (including files-only).
+        let v = view.read(cx);
+        assert!(v.selection == Selection::Account(first));
+        assert!(v.composer.read(cx).value().is_empty());
+        assert!(!v.dot_files_input.read(cx).value().is_empty());
+        assert_eq!(
+            v.dot_files.as_ref().unwrap().journal.approval_sha256,
+            approval
+        );
+        // Explicit discard uses the same production handler as the Media
+        // button; no simulated state clearing or upload.
+        view.update(cx, |v, cx| v.discard_dot_files(window, cx));
+        let v = view.read(cx);
+        assert!(v.dot_files.is_none());
+        assert!(v.dot_files_input.read(cx).value().is_empty());
+        assert!(v.status.contains("Nothing uploaded"));
+        window.render_frame(cx);
+        window.click(SharedString::from(format!("account-{second}")), cx);
         assert!(view.read(cx).selection == Selection::Account(second));
         if window.try_find("dot-pane-Media").is_none() {
             window.click("workbench-category-Pages", cx);
@@ -285,7 +304,7 @@ fn exercise_multifile(prompt: &'static str) {
     .unwrap();
     capture_screen(&mut cx, "CONCLAVE_FILE_CLEARED_SMOKE_SCREENSHOT");
     println!(
-        "Native multi-file Media: actual review click, two visible SHA/name/MIME/size rows, pinned prompt and approval digest, edited input invalidation, offline Send disabled, target switch clears; physical {dimensions:?}; no credentials/network/storage mutation."
+        "Native multi-file Media: actual review click, two visible SHA/name/MIME/size rows, pinned prompt and approval digest, edited input invalidation, offline Send disabled, caption-only clear preserves selection, explicit discard permits target switch; physical {dimensions:?}; no credentials/network/storage mutation."
     );
 }
 
