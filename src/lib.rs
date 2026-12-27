@@ -10,6 +10,7 @@ pub mod model;
 pub mod models;
 pub mod provider;
 pub mod room;
+pub mod schedule;
 pub mod search;
 pub mod sse;
 pub mod store;

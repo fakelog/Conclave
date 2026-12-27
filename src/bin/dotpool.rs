@@ -44,6 +44,7 @@ enum Selection {
     Mcp,
     Search,
     Palette,
+    Schedules,
 }
 struct View {
     store: Store,
@@ -62,6 +63,11 @@ struct View {
     search_open: Option<(dotpool::search::Source, Id)>,
     search_busy: bool,
     palette_query: Entity<InputState>,
+    schedule_name: Entity<InputState>,
+    schedule_delay: Entity<InputState>,
+    schedule_repeat: Entity<InputState>,
+    schedule_prompt: Entity<TextareaState>,
+    schedule_target: Option<Id>,
     secret: Entity<InputState>,
     vault_pass: Entity<InputState>,
     vault_busy: bool,
@@ -109,6 +115,27 @@ impl View {
         let new_proxy = cx.new(|cx| InputState::new(window, cx).placeholder("Optional proxy URL"));
         let edit_proxy =
             cx.new(|cx| InputState::new(window, cx).placeholder("New proxy URL (blank = direct)"));
+        let schedule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Schedule name"));
+        let schedule_delay = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("First delay in minutes")
+                .default_value("5")
+        });
+        let schedule_repeat =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Repeat minutes (blank = once)"));
+        let schedule_prompt = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("Exact prompt to send automatically")
+        });
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                timer.timer(std::time::Duration::from_secs(5)).await;
+                if weak.update(cx, |this, cx| this.schedule_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let palette_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find a command, account or room"));
         cx.observe(&palette_query, |_, _, cx| cx.notify()).detach();
@@ -157,6 +184,11 @@ impl View {
             search_open: None,
             search_busy: false,
             palette_query,
+            schedule_name,
+            schedule_delay,
+            schedule_repeat,
+            schedule_prompt,
+            schedule_target: None,
             secret,
             vault_pass,
             vault_busy: false,
@@ -1397,6 +1429,216 @@ impl View {
         }
         cx.notify();
     }
+    fn schedule_tick(&mut self, cx: &mut Context<Self>) {
+        use dotpool::schedule::Outcome;
+        let now = dotpool::now_ms();
+        let due: Vec<_> = self
+            .data
+            .schedules
+            .iter()
+            .filter(|s| s.due(now))
+            .map(|s| (s.id, s.target.id))
+            .collect();
+        for (sid, aid) in due {
+            let busy = self.proxy_locked(aid);
+            let available = self.credentials.contains(aid)
+                || self.data.account(aid).is_ok_and(|a| {
+                    a.provider == Provider::Hermes && a.base_url.starts_with("http://127.0.0.1:")
+                });
+            let mut next = self.data.clone();
+            let dispatch = match next.claim_schedule(sid, now, busy, available) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.status = format!("Schedule claim blocked: {e}");
+                    cx.notify();
+                    continue;
+                }
+            };
+            if let Err(e) = self.store.save(&next) {
+                self.status = format!("Schedule blocked before dispatch: {e}");
+                cx.notify();
+                continue;
+            }
+            self.data = next;
+            let Some(d) = dispatch else {
+                self.status = "Schedule slot skipped; see history".into();
+                cx.notify();
+                continue;
+            };
+            let secret = self.credentials.get(aid);
+            let flag = Arc::new(AtomicBool::new(false));
+            self.busy.insert(aid, flag.clone());
+            self.status = "Scheduled prompt dispatched • no automatic retry".into();
+            cx.notify();
+            let run = d.run;
+            let task = cx.background_executor().spawn(async move {
+                Adapter::for_account(&d.account)?.send(
+                    &d.account,
+                    secret.as_ref().map(|s| s.as_str()),
+                    &[d.message],
+                    run,
+                    &flag,
+                )
+            });
+            cx.spawn(async move |weak, cx| {
+                let result = task.await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.busy.remove(&aid);
+                    let outcome = match result {
+                        Ok(SendOutcome::Reply(text)) => {
+                            let _ = this.data.transition(aid, run, Delivery::Accepted);
+                            if let Ok(m) =
+                                Message::new(Role::Assistant, text, Some(aid), Delivery::Accepted)
+                            {
+                                let _ = this.data.append(aid, m);
+                            }
+                            Outcome::Accepted
+                        }
+                        Ok(SendOutcome::Accepted { remote_id }) => {
+                            let _ = this.data.transition(aid, run, Delivery::Accepted);
+                            if let Some(m) = this
+                                .data
+                                .conversations
+                                .get_mut(&aid)
+                                .and_then(|c| c.messages.iter_mut().find(|m| m.id == run))
+                            {
+                                m.remote_id = remote_id;
+                            }
+                            Outcome::Accepted
+                        }
+                        Err(e) => {
+                            let ambiguous = matches!(
+                                e,
+                                Error::Transport
+                                    | Error::Protocol
+                                    | Error::Cancelled
+                                    | Error::Limit
+                            );
+                            let _ = this.data.transition(
+                                aid,
+                                run,
+                                if ambiguous {
+                                    Delivery::Unknown
+                                } else {
+                                    Delivery::Failed
+                                },
+                            );
+                            if ambiguous {
+                                Outcome::Unknown
+                            } else {
+                                Outcome::Failed
+                            }
+                        }
+                    };
+                    if let Some(s) = this.data.schedules.iter_mut().find(|s| s.id == sid) {
+                        let _ = s.finish(run, outcome, dotpool::now_ms());
+                    }
+                    this.status = format!("Scheduled run: {outcome:?}");
+                    this.save();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+    fn create_schedule(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| -> dotpool::Result<()> {
+            let aid = self
+                .schedule_target
+                .ok_or(Error::Invalid("select schedule account"))?;
+            let account = self.data.account(aid)?.clone();
+            let name = self.schedule_name.read(cx).value().to_string();
+            let prompt = self.schedule_prompt.read(cx).value().to_string();
+            let delay = self
+                .schedule_delay
+                .read(cx)
+                .value()
+                .trim()
+                .parse()
+                .map_err(|_| Error::Invalid("delay minutes"))?;
+            let raw = self.schedule_repeat.read(cx).value().to_string();
+            let repeat = if raw.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    raw.trim()
+                        .parse()
+                        .map_err(|_| Error::Invalid("repeat minutes"))?,
+                )
+            };
+            let schedule = dotpool::schedule::Schedule::new(
+                account,
+                &name,
+                &prompt,
+                dotpool::now_ms(),
+                delay,
+                repeat,
+            )?;
+            let mut next = self.data.clone();
+            next.add_schedule(schedule)?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => {
+                self.schedule_name
+                    .update(cx, |i, cx| i.set_value("", w, cx));
+                self.schedule_prompt
+                    .update(cx, |i, cx| i.set_value("", w, cx));
+                "Schedule enabled while DotPool is running".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn toggle_schedule(&mut self, id: Id, cx: &mut Context<Self>) {
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            let s = next
+                .schedules
+                .iter_mut()
+                .find(|s| s.id == id)
+                .ok_or(Error::NotFound)?;
+            if s.next_at_ms.is_some() {
+                s.pause();
+            } else {
+                s.resume(dotpool::now_ms())?;
+            }
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => "Schedule updated".into(),
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn schedules_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = dotpool::now_ms();
+        v_flex().size_full().min_h_0().gap_3().p_4()
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Prompt schedules"))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while DotPool runs. Missed slots skip; no retries. Native Hermes sessions and rooms not yet supported."))
+            .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|dotpool::schedule::can_schedule(a)).map(|a|{
+                let id=a.id;
+                Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);cx.notify();}))
+            }))))
+            .child(Input::new(&self.schedule_name))
+            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.schedule_delay))).child(div().flex_1().child(Input::new(&self.schedule_repeat))))
+            .child(Textarea::new(&self.schedule_prompt).max_h(px(100.)))
+            .child(Button::new("enable-schedule").label("Enable automatic scheduled prompt").primary().disabled(self.schedule_target.is_none()).on_click(cx.listener(|this,_,w,cx|this.create_schedule(w,cx))))
+            .child(div().id("schedule-list").flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2().children(self.data.schedules.iter().map(|s|{
+                let id=s.id;
+                let enabled=s.next_at_ms.is_some();
+                v_flex().gap_1().p_3().border_1().border_color(rgb(LINE))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} → {}",s.name,s.target.name)))
+                    .child(div().text_xs().child(format!("{} • {}",s.repeat_minutes.map_or("Once".into(),|n|format!("Every {n} min")),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
+                    .child(div().text_sm().child(s.prompt.clone()))
+                    .child(div().text_xs().child(s.history.last().map_or("No history".into(),|r|format!("Last: {:?} • slot {}",r.outcome,r.slot_ms))))
+                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(s.repeat_minutes.is_none()||s.pending())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
+            }))))
+    }
     fn navigate(&mut self, selection: Selection, w: &mut Window, cx: &mut Context<Self>) {
         self.selection = selection;
         self.adding = false;
@@ -1419,6 +1661,7 @@ impl View {
             ("Workspace dashboard".to_owned(), Selection::Workspace),
             ("Search local transcripts".to_owned(), Selection::Search),
             ("MCP workspace".to_owned(), Selection::Mcp),
+            ("Prompt schedules".to_owned(), Selection::Schedules),
         ];
         items.extend(self.data.accounts.iter().map(|a| {
             (
@@ -1693,6 +1936,13 @@ impl View {
                         this.room_creating = false;
                         cx.notify();
                     })),
+            )
+            .child(
+                Button::new("prompt-schedules")
+                    .label("Prompt schedules")
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.navigate(Selection::Schedules, w, cx)),
+                    ),
             )
             .child(
                 Button::new("mcp-workspace")
@@ -2496,7 +2746,11 @@ impl View {
                         .child(div().text_sm().child(format!("Pause: {:?}", r.paused)));
                 }
             }
-            Selection::Workspace | Selection::Mcp | Selection::Search | Selection::Palette => {
+            Selection::Workspace
+            | Selection::Mcp
+            | Selection::Search
+            | Selection::Palette
+            | Selection::Schedules => {
                 panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
             }
         }
@@ -2606,6 +2860,7 @@ impl Render for View {
                 Selection::Mcp => self.mcp_view(cx).into_any_element(),
                 Selection::Search => self.search_view(cx).into_any_element(),
                 Selection::Palette => self.palette_view(cx).into_any_element(),
+                Selection::Schedules => self.schedules_view(cx).into_any_element(),
                 Selection::Account(id) => match self.data.account(id) {
                     Ok(a) => self
                         .chat(a.name.clone(), id, self.data.messages(id), false, cx)

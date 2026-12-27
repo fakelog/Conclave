@@ -292,6 +292,8 @@ pub struct Snapshot {
     pub rooms: Vec<crate::room::Room>,
     #[serde(default)]
     pub mcp_servers: Vec<crate::mcp::Server>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<crate::schedule::Schedule>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -302,6 +304,7 @@ impl Default for Snapshot {
             saved_sessions: BTreeMap::new(),
             rooms: vec![],
             mcp_servers: vec![],
+            schedules: vec![],
         }
     }
 }
@@ -345,6 +348,16 @@ impl Snapshot {
         for server in &self.mcp_servers {
             server.validate()?;
             if !servers.insert(server.id) {
+                return Err(Error::Conflict);
+            }
+        }
+        if self.schedules.len() > crate::schedule::MAX_SCHEDULES {
+            return Err(Error::Limit);
+        }
+        let mut schedule_ids = BTreeSet::new();
+        for schedule in &self.schedules {
+            schedule.validate()?;
+            if !schedule_ids.insert(schedule.id) {
                 return Err(Error::Conflict);
             }
         }

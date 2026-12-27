@@ -1,0 +1,375 @@
+//! Persistent, locally clocked prompt schedules, adapted from the claim-before-
+//! dispatch design in BotArk schedules (MIT). No unattended provider login.
+use crate::{Account, Delivery, Error, Id, Message, Provider, Result, Role, Snapshot};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+pub const MAX_SCHEDULES: usize = 200;
+const HISTORY_LIMIT: usize = 50;
+const MINUTE: u64 = 60_000;
+const MAX_MINUTES: u32 = 525_600;
+const GRACE: u64 = MINUTE;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Claimed,
+    Accepted,
+    Failed,
+    Unknown,
+    Missed,
+    Busy,
+    MissingCredential,
+    TargetChanged,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Run {
+    pub id: Id,
+    pub slot_ms: u64,
+    pub finished_ms: Option<u64>,
+    pub outcome: Outcome,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    pub id: Id,
+    pub name: String,
+    /// Pin the exact provider, route, model and remote selection. No secret.
+    pub target: Account,
+    pub prompt: String,
+    pub repeat_minutes: Option<u32>,
+    pub next_at_ms: Option<u64>,
+    pub history: Vec<Run>,
+}
+pub fn can_schedule(a: &Account) -> bool {
+    match a.provider {
+        Provider::Hermes => a.hermes_session.is_none(),
+        Provider::Dot => a.remote_room.is_some(),
+        Provider::Hark => a.hark_project.is_some(),
+        Provider::GrokBot => a.grok_agent.is_some(),
+        Provider::GeminiApi | Provider::GrokApi | Provider::OpenAiCompatible => true,
+        _ => false,
+    }
+}
+impl Schedule {
+    pub fn new(
+        target: Account,
+        name: &str,
+        prompt: &str,
+        now: u64,
+        delay: u32,
+        repeat_minutes: Option<u32>,
+    ) -> Result<Self> {
+        if !(1..=MAX_MINUTES).contains(&delay) {
+            return Err(Error::Invalid("schedule delay"));
+        }
+        let next_at_ms = now
+            .checked_add(u64::from(delay) * MINUTE)
+            .ok_or(Error::Limit)?;
+        let schedule = Self {
+            id: Uuid::new_v4(),
+            name: name.trim().into(),
+            target,
+            prompt: prompt.trim().into(),
+            repeat_minutes,
+            next_at_ms: Some(next_at_ms),
+            history: vec![],
+        };
+        schedule.validate()?;
+        Ok(schedule)
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.target.validate()?;
+        if !can_schedule(&self.target)
+            || self.name.is_empty()
+            || self.name.len() > 120
+            || self.name.chars().any(char::is_control)
+            || self.prompt.is_empty()
+            || self.prompt.len() > 8000
+            || self
+                .repeat_minutes
+                .is_some_and(|n| !(1..=MAX_MINUTES).contains(&n))
+            || self.history.len() > HISTORY_LIMIT
+        {
+            return Err(Error::Invalid("schedule"));
+        }
+        let mut ids = BTreeSet::new();
+        let mut previous = None;
+        let mut pending = 0;
+        for run in &self.history {
+            if !ids.insert(run.id)
+                || previous.is_some_and(|s| s >= run.slot_ms)
+                || (run.outcome == Outcome::Claimed) != run.finished_ms.is_none()
+                || run.finished_ms.is_some_and(|t| t < run.slot_ms)
+            {
+                return Err(Error::Conflict);
+            }
+            previous = Some(run.slot_ms);
+            pending += usize::from(run.outcome == Outcome::Claimed);
+        }
+        if pending > 1
+            || self
+                .next_at_ms
+                .is_some_and(|next| previous.is_some_and(|slot| next <= slot))
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub fn due(&self, now: u64) -> bool {
+        self.next_at_ms.is_some_and(|t| t <= now)
+    }
+    pub fn pending(&self) -> bool {
+        self.history.iter().any(|r| r.outcome == Outcome::Claimed)
+    }
+    pub fn pause(&mut self) {
+        self.next_at_ms = None;
+    }
+    /// Resume only recurring schedules; a consumed once slot cannot be replayed.
+    pub fn resume(&mut self, now: u64) -> Result<()> {
+        if self.next_at_ms.is_some() || self.pending() {
+            return Err(Error::Conflict);
+        }
+        let repeat = self
+            .repeat_minutes
+            .ok_or(Error::Invalid("one-time schedules cannot be resumed"))?;
+        let floor = self.history.last().map_or(now, |r| now.max(r.slot_ms));
+        self.next_at_ms = Some(
+            floor
+                .checked_add(u64::from(repeat) * MINUTE)
+                .ok_or(Error::Limit)?,
+        );
+        Ok(())
+    }
+    fn consume(&mut self, now: u64, decision: Outcome) -> Result<Run> {
+        let slot = self
+            .next_at_ms
+            .filter(|t| *t <= now)
+            .ok_or(Error::Conflict)?;
+        if !matches!(
+            decision,
+            Outcome::Claimed | Outcome::Busy | Outcome::MissingCredential | Outcome::TargetChanged
+        ) {
+            return Err(Error::Invalid("schedule claim"));
+        }
+        let outcome = if now - slot > GRACE {
+            Outcome::Missed
+        } else if self.pending() {
+            Outcome::Busy
+        } else {
+            decision
+        };
+        self.next_at_ms = if let Some(repeat) = self.repeat_minutes {
+            let period = u64::from(repeat) * MINUTE;
+            let steps = (now - slot) / period + 1;
+            steps.checked_mul(period).and_then(|n| slot.checked_add(n))
+        } else {
+            None
+        };
+        let run = Run {
+            id: Uuid::new_v4(),
+            slot_ms: slot,
+            finished_ms: if outcome == Outcome::Claimed {
+                None
+            } else {
+                Some(now)
+            },
+            outcome,
+        };
+        if self.history.len() == HISTORY_LIMIT {
+            let i = self
+                .history
+                .iter()
+                .position(|r| r.outcome != Outcome::Claimed)
+                .ok_or(Error::Conflict)?;
+            self.history.remove(i);
+        }
+        self.history.push(run.clone());
+        Ok(run)
+    }
+    pub fn finish(&mut self, run: Id, outcome: Outcome, now: u64) -> Result<()> {
+        if !matches!(
+            outcome,
+            Outcome::Accepted | Outcome::Failed | Outcome::Unknown
+        ) {
+            return Err(Error::Invalid("schedule outcome"));
+        }
+        let row = self
+            .history
+            .iter_mut()
+            .find(|r| r.id == run && r.outcome == Outcome::Claimed)
+            .ok_or(Error::Conflict)?;
+        row.outcome = outcome;
+        row.finished_ms = Some(now.max(row.slot_ms));
+        Ok(())
+    }
+    pub fn recover(&mut self, now: u64) {
+        for run in &mut self.history {
+            if run.outcome == Outcome::Claimed {
+                run.outcome = Outcome::Unknown;
+                run.finished_ms = Some(now.max(run.slot_ms));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Dispatch {
+    pub schedule: Id,
+    pub run: Id,
+    pub account: Account,
+    pub message: Message,
+}
+impl Snapshot {
+    pub fn add_schedule(&mut self, schedule: Schedule) -> Result<Id> {
+        schedule.validate()?;
+        if self.schedules.len() >= MAX_SCHEDULES
+            || self.schedules.iter().any(|s| s.id == schedule.id)
+            || self.account(schedule.target.id)? != &schedule.target
+        {
+            return Err(Error::Conflict);
+        }
+        let id = schedule.id;
+        self.schedules.push(schedule);
+        Ok(id)
+    }
+    /// Returns a fully prepared message and claimed slot. The caller must
+    /// atomically persist this snapshot before any network dispatch.
+    pub fn claim_schedule(
+        &mut self,
+        id: Id,
+        now: u64,
+        busy: bool,
+        credential_available: bool,
+    ) -> Result<Option<Dispatch>> {
+        let i = self
+            .schedules
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(Error::NotFound)?;
+        let target = self.schedules[i].target.clone();
+        let decision = if self.account(target.id).ok() != Some(&target) {
+            Outcome::TargetChanged
+        } else if busy {
+            Outcome::Busy
+        } else if !credential_available {
+            Outcome::MissingCredential
+        } else {
+            Outcome::Claimed
+        };
+        let mut next = self.schedules[i].clone();
+        let run = next.consume(now, decision)?;
+        if run.outcome == Outcome::TargetChanged {
+            next.pause();
+        }
+        if run.outcome != Outcome::Claimed {
+            self.schedules[i] = next;
+            return Ok(None);
+        }
+        let mut message = Message::new(Role::User, next.prompt.clone(), None, Delivery::Sending)?;
+        message.id = run.id;
+        self.append(target.id, message.clone())?;
+        self.schedules[i] = next;
+        Ok(Some(Dispatch {
+            schedule: id,
+            run: run.id,
+            account: target,
+            message,
+        }))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn state(repeat: Option<u32>) -> (Snapshot, Id, Id) {
+        let a = Account::new(
+            "fixture",
+            Provider::OpenAiCompatible,
+            "http://127.0.0.1:1/v1",
+            "mock",
+        )
+        .unwrap();
+        let aid = a.id;
+        let mut s = Snapshot::default();
+        s.add_account(a.clone()).unwrap();
+        let id = s
+            .add_schedule(Schedule::new(a, "job", "prompt", 0, 1, repeat).unwrap())
+            .unwrap();
+        (s, id, aid)
+    }
+    #[test]
+    fn claim_advances_without_duplicate_or_crash_replay() {
+        let (mut s, id, aid) = state(Some(1));
+        assert!(s.claim_schedule(id, MINUTE - 1, false, true).is_err());
+        let d = s.claim_schedule(id, MINUTE, false, true).unwrap().unwrap();
+        assert_eq!(s.messages(aid)[0].id, d.run);
+        assert_eq!(s.schedules[0].next_at_ms, Some(2 * MINUTE));
+        assert!(s.claim_schedule(id, MINUTE, false, true).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&s).unwrap();
+        let recovered = store.load().unwrap();
+        assert_eq!(recovered.messages(aid)[0].delivery, Delivery::Unknown);
+        assert_eq!(recovered.schedules[0].history[0].outcome, Outcome::Unknown);
+        assert!(!recovered.schedules[0].due(MINUTE));
+    }
+    #[test]
+    fn missed_busy_missing_credential_and_changed_target_never_dispatch() {
+        let (mut s, id, aid) = state(Some(2));
+        assert!(
+            s.claim_schedule(id, 4 * MINUTE, false, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(s.schedules[0].history[0].outcome, Outcome::Missed);
+        assert_eq!(s.schedules[0].next_at_ms, Some(5 * MINUTE));
+        assert!(
+            s.claim_schedule(id, 5 * MINUTE, true, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(s.schedules[0].history[1].outcome, Outcome::Busy);
+        assert!(
+            s.claim_schedule(id, 7 * MINUTE, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            s.schedules[0].history[2].outcome,
+            Outcome::MissingCredential
+        );
+        s.account_mut(aid).unwrap().model = "changed".into();
+        assert!(
+            s.claim_schedule(id, 9 * MINUTE, false, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(s.schedules[0].history[3].outcome, Outcome::TargetChanged);
+        assert_eq!(s.schedules[0].next_at_ms, None);
+        assert!(s.messages(aid).is_empty());
+    }
+    #[test]
+    fn once_is_consumed_and_history_finalization_is_exact() {
+        let (mut s, id, _) = state(None);
+        let d = s.claim_schedule(id, MINUTE, false, true).unwrap().unwrap();
+        assert!(s.schedules[0].resume(MINUTE).is_err());
+        assert!(
+            s.schedules[0]
+                .finish(Id::new_v4(), Outcome::Accepted, MINUTE)
+                .is_err()
+        );
+        s.schedules[0]
+            .finish(d.run, Outcome::Accepted, MINUTE + 1)
+            .unwrap();
+        assert!(
+            s.schedules[0]
+                .finish(d.run, Outcome::Failed, MINUTE + 2)
+                .is_err()
+        );
+        assert_eq!(s.schedules[0].next_at_ms, None);
+    }
+}

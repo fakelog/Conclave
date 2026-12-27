@@ -107,6 +107,9 @@ impl Store {
                 }
             }
         }
+        for schedule in &mut s.schedules {
+            schedule.recover(crate::now_ms());
+        }
         for r in &mut s.rooms {
             r.recover_after_restart();
         }
