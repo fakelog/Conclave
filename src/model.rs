@@ -224,10 +224,10 @@ impl Account {
         }
         // Existing profile/room histories and scheduled actions cannot be
         // reinterpreted under another remote workspace.
-        if self.remote_room.is_some() || self.remote_profile.is_some() {
-            if id != self.dot_account_id {
-                return Err(Error::Conflict);
-            }
+        if (self.remote_room.is_some() || self.remote_profile.is_some())
+            && id != self.dot_account_id
+        {
+            return Err(Error::Conflict);
         }
         self.dot_account_id = id;
         Ok(())

@@ -583,6 +583,132 @@ fn fetch_file(
     };
     Ok(Downloaded { receipt, bytes })
 }
+/// Live observation is not proof of turn completion. Message pages carry
+/// the same exact history scope; activity is ephemeral.
+#[derive(Debug, Clone)]
+pub enum LiveObservation {
+    Message(Box<HistoryPage>),
+    Activity { busy: bool, label: Option<String> },
+}
+fn live_event(a: &Account, v: &Value) -> Result<Option<LiveObservation>> {
+    let (profile, room) = target(a)?;
+    let kind = v.get("type").and_then(Value::as_str).unwrap_or_default();
+    let data = v.get("payload").unwrap_or(v);
+    if data
+        .get("room_id")
+        .is_some_and(|r| r.as_str() != Some(room))
+        || v.get("room_id").is_some_and(|r| r.as_str() != Some(room))
+    {
+        return Ok(None);
+    }
+    match kind {
+        "calpico-message-add" | "calpico-message-update" => {
+            let Some(raw) = data.get("message") else {
+                return Ok(None);
+            };
+            let Some(msg) = normalize_message(raw, room) else {
+                return Ok(None);
+            };
+            if msg.role != Role::Assistant {
+                return Ok(None);
+            }
+            Ok(Some(LiveObservation::Message(Box::new(HistoryPage {
+                account: a.id,
+                profile: profile.into(),
+                room: room.into(),
+                after: None,
+                messages: vec![msg],
+                has_more: false,
+                skipped: 0,
+            }))))
+        }
+        "calpico-is-responding-heartbeat" => {
+            let Some(busy) = data.get("typing").and_then(Value::as_bool) else {
+                return Ok(None);
+            };
+            Ok(Some(LiveObservation::Activity { busy, label: None }))
+        }
+        "calpico-room-live" | "calpico-room-live-state" => {
+            let Some(first) = data.pointer("/threads/0") else {
+                return Ok(None);
+            };
+            let status = string(first, &["/activity_status/status_type"]);
+            let turn = string(first, &["/turn_status"]);
+            if status.is_none() && turn.is_none() {
+                return Ok(None);
+            }
+            let busy = turn == Some("in_progress")
+                || status.is_some_and(|s| !s.is_empty() && s != "ready");
+            let label = string(first, &["/activity_status/status_label", "/summary"])
+                .filter(|s| clean(s, 512))
+                .map(str::to_owned);
+            Ok(Some(LiveObservation::Activity { busy, label }))
+        }
+        _ => Ok(None),
+    }
+}
+fn read_live(
+    a: &Account,
+    reader: impl std::io::Read,
+    cancel: &AtomicBool,
+    mut observe: impl FnMut(LiveObservation) -> Result<()>,
+) -> Result<usize> {
+    use std::io::Read;
+    let mut bounded = reader.take(8 * 1024 * 1024 + 1);
+    let mut buffer = [0u8; 8192];
+    let mut line = Vec::new();
+    let mut count = 0;
+    let mut total = 0usize;
+    // Calpico emits one JSON envelope per data line, not text deltas.
+    let mut process = |line: &[u8]| -> Result<()> {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let text = std::str::from_utf8(line).map_err(|_| Error::Protocol)?;
+        let Some(data) = text.strip_prefix("data:") else {
+            return Ok(());
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(());
+        }
+        let v: Value = serde_json::from_str(data).map_err(|_| Error::Protocol)?;
+        if let Some(event) = live_event(a, &v)? {
+            if count >= 512 {
+                return Err(Error::Limit);
+            }
+            observe(event)?;
+            count += 1;
+        }
+        Ok(())
+    };
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let n = bounded.read(&mut buffer).map_err(|_| Error::Transport)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > 8 * 1024 * 1024 {
+            return Err(Error::Limit);
+        }
+        for &b in &buffer[..n] {
+            if b == b'\n' {
+                process(&line)?;
+                line.clear();
+            } else {
+                if line.len() >= 1024 * 1024 {
+                    return Err(Error::Limit);
+                }
+                line.push(b);
+            }
+        }
+    }
+    if !line.is_empty() {
+        return Err(Error::Protocol);
+    }
+    Ok(count)
+}
 /// Private transport capability. Production construction is fixed to the
 /// validated Dot origin; unit tests can exercise the same methods with a local
 /// fixture. No environment variable or public endpoint override exists.
@@ -694,6 +820,44 @@ impl<'a> DotHttp<'a> {
             remote_id: Some(remote_id),
         })
     }
+    fn live(
+        &self,
+        cancel: &AtomicBool,
+        observe: impl FnMut(LiveObservation) -> Result<()>,
+    ) -> Result<usize> {
+        let (_, room) = target(self.account)?;
+        let url = path(&self.root, &["messaging", "rooms", room, "live"])?;
+        self.adapter.check_route(self.account)?;
+        let key = Adapter::cred(self.account, self.secret)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let mut request = self
+            .adapter
+            .client
+            .post(url)
+            .bearer_auth(key)
+            .header("Accept", "text/event-stream")
+            .header("Origin", "https://chatgpt.com")
+            .header("Referer", "https://chatgpt.com/dots")
+            .timeout(std::time::Duration::from_secs(20));
+        if let Some(id) = &self.account.dot_account_id {
+            request = request.header("chatgpt-account-id", id);
+        }
+        let response = request.send().map_err(|_| Error::Transport)?;
+        if !response.status().is_success() {
+            return Err(Error::Http(response.status().as_u16()));
+        }
+        if !response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.split(';').next() == Some("text/event-stream"))
+        {
+            return Err(Error::Protocol);
+        }
+        read_live(self.account, response, cancel, observe)
+    }
     fn download(&self, target: &DownloadTarget, cancel: &AtomicBool) -> Result<Downloaded> {
         if self.account != &target.account {
             return Err(Error::Conflict);
@@ -793,6 +957,17 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<crate::SendOutcome> {
         DotHttp::new(self, a, secret)?.send_text(latest, request, cancel)
+    }
+    /// Explicit single bounded live subscription. The POST opens a stream,
+    /// not a message send. Never auto-reconnect or infer turn completion.
+    pub fn dot_live(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+        observe: impl FnMut(LiveObservation) -> Result<()>,
+    ) -> Result<usize> {
+        DotHttp::new(self, a, secret)?.live(cancel, observe)
     }
     pub fn dot_download(
         &self,
@@ -1216,6 +1391,62 @@ mod tests {
                 .contains("fixture-token")
         );
         worker.join().unwrap();
+    }
+    #[test]
+    fn calpico_live_events_exact_room_and_incremental_merge() {
+        let (mut s, id) = fixture();
+        let a = s.account(id).unwrap().clone();
+        let rows = [
+            json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":true}}),
+            json!({"type":"calpico-message-add","payload":{"room_id":"other","message":{"id":"bad","role":"assistant","text":"foreign"}}}),
+            json!({"type":"calpico-message-add","payload":{"room_id":"room-a","message":{"id":"m","role":"assistant","text":"first"}}}),
+            json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message":{"id":"m","role":"assistant","text":"updated"}}}),
+            json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":false}}),
+        ];
+        let lines = rows
+            .iter()
+            .map(|v| format!("data: {v}\r\n\r\n"))
+            .collect::<String>();
+        struct Fragment<'a>(&'a [u8]);
+        impl std::io::Read for Fragment<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = out.len().min(self.0.len()).min(3);
+                out[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let mut observed = Vec::new();
+        assert_eq!(
+            read_live(
+                &a,
+                Fragment(lines.as_bytes()),
+                &AtomicBool::new(false),
+                |event| {
+                    match event {
+                        LiveObservation::Message(p) => {
+                            s.merge_dot_page(id, *p)?;
+                        }
+                        LiveObservation::Activity { busy, .. } => observed.push(busy),
+                    }
+                    Ok(())
+                }
+            )
+            .unwrap(),
+            4
+        );
+        assert_eq!(observed, vec![true, false]);
+        assert_eq!(s.messages(id).len(), 1);
+        assert_eq!(s.messages(id)[0].text, "updated");
+        assert!(
+            read_live(
+                &a,
+                "data: {".as_bytes(),
+                &AtomicBool::new(false),
+                |_| Ok(())
+            )
+            .is_err()
+        );
     }
     #[test]
     fn actual_storage_download_no_bearer_exact_bytes_new_file() {
