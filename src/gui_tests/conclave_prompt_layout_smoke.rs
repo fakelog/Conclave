@@ -239,8 +239,99 @@ fn exercise(w: u32, h: u32) {
     .unwrap();
     shot(&mut cx, handle, "variables", w, h);
     cx.update_window(handle, |_, window, cx| {
+        let (session, review_a, field) = {
+            let fill = view.read(cx).prompt_fill.as_ref().unwrap();
+            (
+                fill.id,
+                fill.reviewed.as_ref().unwrap().id,
+                fill.fields[0].1.clone(),
+            )
+        };
+        let before = std::fs::read(&path).unwrap();
+        let usage = view.read(cx).data.prompts.get(first).unwrap().usage_count;
+        field.update(cx, |input, cx| input.set_value("new value B", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("prompt-variable-confirm").disabled(),
+            Some(true)
+        );
+        // Old action after editing without rereview must not even consume the
+        // form/fields. The current preview and local input remain separate.
+        view.update(cx, |v, cx| {
+            v.confirm_prompt_fill(session, review_a, window, cx);
+            let fill = v.prompt_fill.as_ref().unwrap();
+            assert_eq!(fill.reviewed.as_ref().unwrap().id, review_a);
+            assert_eq!(field.read(cx).value().as_ref(), "new value B");
+            assert!(v.composer.read(cx).value().is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        });
+        reveal(window, "prompt-variable-review", cx);
+        window.click("prompt-variable-review", cx);
+        let review_b = view
+            .read(cx)
+            .prompt_fill
+            .as_ref()
+            .unwrap()
+            .reviewed
+            .as_ref()
+            .unwrap()
+            .id;
+        assert_ne!(review_a, review_b);
+        view.update(cx, |v, cx| {
+            v.confirm_prompt_fill(session, review_a, window, cx);
+            let review = v.prompt_fill.as_ref().unwrap().reviewed.as_ref().unwrap();
+            assert_eq!(review.id, review_b);
+            assert_eq!(review.expanded.text, "Review new value B");
+            assert!(v.composer.read(cx).value().is_empty());
+            assert_eq!(v.data.prompts.get(first).unwrap().usage_count, usage);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        });
+        field.update(cx, |input, cx| input.set_value("agent fixture", window, cx));
+        window.render_frame(cx);
+        reveal(window, "prompt-variable-review", cx);
+        window.click("prompt-variable-review", cx);
+        let review_c = view
+            .read(cx)
+            .prompt_fill
+            .as_ref()
+            .unwrap()
+            .reviewed
+            .as_ref()
+            .unwrap()
+            .id;
+        assert_ne!(review_c, review_a);
+        assert_ne!(review_c, review_b);
+        // Even identical A→B→A, then same-content A rereview, has distinct
+        // presentation identity. Neither old confirmation can authorize C/D.
+        window.click("prompt-variable-review", cx);
+        let review_d = view
+            .read(cx)
+            .prompt_fill
+            .as_ref()
+            .unwrap()
+            .reviewed
+            .as_ref()
+            .unwrap()
+            .id;
+        assert_ne!(review_d, review_c);
+        view.update(cx, |v, cx| {
+            for stale in [review_a, review_b, review_c] {
+                v.confirm_prompt_fill(session, stale, window, cx);
+                let review = v.prompt_fill.as_ref().unwrap().reviewed.as_ref().unwrap();
+                assert_eq!(review.id, review_d);
+                assert_eq!(review.expanded.text, "Review agent fixture");
+                assert!(v.composer.read(cx).value().is_empty());
+                assert_eq!(v.data.prompts.get(first).unwrap().usage_count, usage);
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+        });
+        window.render_frame(cx);
         reveal(window, "prompt-variable-confirm", cx);
         window.click("prompt-variable-confirm", cx);
+        assert_eq!(
+            view.read(cx).data.prompts.get(first).unwrap().usage_count,
+            usage + 1
+        );
         assert!(window.find("prompt-library-list").visible());
         assert_eq!(
             view.read(cx).composer.read(cx).value().as_ref(),

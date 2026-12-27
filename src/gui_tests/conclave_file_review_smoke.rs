@@ -1277,6 +1277,7 @@ fn exercise_literal_slash_prompt(width: f32, height: f32) {
     .into_iter()
     .enumerate()
     {
+        let mut review_a = None;
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             w.click(SharedString::from(button.clone()), cx);
@@ -1460,12 +1461,13 @@ fn exercise_literal_slash_prompt(width: f32, height: f32) {
                 .reviewed
                 .as_ref()
                 .unwrap_or_else(|| panic!("review blocked: {}", v.status));
+            review_a = Some(reviewed.id);
             assert_eq!(
-                reviewed.text,
+                reviewed.expanded.text,
                 "Прежде Review manual {{date}} / manual-date  done afterward"
             );
             assert_eq!(
-                reviewed.cursor,
+                reviewed.expanded.cursor,
                 "Прежде Review manual {{date}} / manual-date ".len()
             );
             assert_eq!(
@@ -1500,6 +1502,48 @@ fn exercise_literal_slash_prompt(width: f32, height: f32) {
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             assert_eq!(w.find("prompt-variable-confirm").disabled(), Some(true));
+            let review_a = review_a.unwrap();
+            let before = std::fs::read(view.read(cx).store.path()).unwrap();
+            let session = view.read(cx).prompt_fill.as_ref().unwrap().id;
+            view.update(cx, |v, cx| {
+                v.confirm_prompt_fill(session, review_a, w, cx);
+                assert_eq!(
+                    v.prompt_fill
+                        .as_ref()
+                        .unwrap()
+                        .reviewed
+                        .as_ref()
+                        .unwrap()
+                        .id,
+                    review_a
+                );
+                assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            });
+            w.click("prompt-variable-review", cx);
+            let review_b = view
+                .read(cx)
+                .prompt_fill
+                .as_ref()
+                .unwrap()
+                .reviewed
+                .as_ref()
+                .unwrap()
+                .id;
+            assert_ne!(review_a, review_b);
+            view.update(cx, |v, cx| {
+                v.confirm_prompt_fill(session, review_a, w, cx);
+                assert_eq!(
+                    v.prompt_fill
+                        .as_ref()
+                        .unwrap()
+                        .reviewed
+                        .as_ref()
+                        .unwrap()
+                        .id,
+                    review_b
+                );
+                assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            });
             w.click("prompt-variable-1", cx);
             w.press("ctrl-a", cx);
             w.input("manual-date", cx);
@@ -1510,19 +1554,53 @@ fn exercise_literal_slash_prompt(width: f32, height: f32) {
             // cannot consume the current reviewed form.
             view.update(cx, |v, cx| {
                 let old = conclave::Id::new_v4();
-                v.confirm_prompt_fill(old, w, cx);
+                let review = v
+                    .prompt_fill
+                    .as_ref()
+                    .unwrap()
+                    .reviewed
+                    .as_ref()
+                    .unwrap()
+                    .id;
+                assert_ne!(review, review_a);
+                assert_ne!(review, review_b);
+                v.confirm_prompt_fill(old, review, w, cx);
                 assert!(v.prompt_fill.is_some());
                 let session = v.prompt_fill.as_ref().unwrap().id;
+                for stale in [old, review_a, review_b] {
+                    v.confirm_prompt_fill(session, stale, w, cx);
+                    assert_eq!(
+                        v.prompt_fill
+                            .as_ref()
+                            .unwrap()
+                            .reviewed
+                            .as_ref()
+                            .unwrap()
+                            .id,
+                        review
+                    );
+                    assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+                }
+                assert_eq!(
+                    v.prompt_fill
+                        .as_ref()
+                        .unwrap()
+                        .reviewed
+                        .as_ref()
+                        .unwrap()
+                        .id,
+                    review
+                );
                 let original_selection = v.composer.read(cx).selections();
                 v.composer.update(cx, |input, cx| {
                     input.set_selections(vec![(0..0, false)], cx)
                 });
-                v.confirm_prompt_fill(session, w, cx);
+                v.confirm_prompt_fill(session, review, w, cx);
                 assert!(v.prompt_fill.is_some());
                 v.composer
                     .update(cx, |input, cx| input.set_selections(original_selection, cx));
                 let dialog = v.workbench_tool.take();
-                v.confirm_prompt_fill(session, w, cx);
+                v.confirm_prompt_fill(session, review, w, cx);
                 assert!(v.prompt_fill.is_some());
                 v.workbench_tool = dialog;
                 assert_eq!(

@@ -995,6 +995,12 @@ enum PromptFillTarget {
     Empty(Box<Account>),
     Slash(Box<prompt_slash::SlashPin>),
 }
+/// One exact reviewed expansion. Re-reviewing even identical values creates
+/// a new presentation identity; an old confirmation cannot authorize it.
+struct ReviewedPromptExpansion {
+    id: Id,
+    expanded: prompt_variables::Expanded,
+}
 struct PromptFill {
     id: Id,
     dialog: gpui_kit::component::dialog::DialogId,
@@ -1003,7 +1009,7 @@ struct PromptFill {
     template: conclave::prompts::PromptTemplate,
     parsed: prompt_variables::Template,
     fields: Vec<(String, Entity<InputState>)>,
-    reviewed: Option<prompt_variables::Expanded>,
+    reviewed: Option<ReviewedPromptExpansion>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PromptTransferKind {
@@ -11565,7 +11571,10 @@ impl View {
         match result {
             Ok(expanded) => {
                 if let Some(fill) = self.prompt_fill.as_mut() {
-                    fill.reviewed = Some(expanded);
+                    fill.reviewed = Some(ReviewedPromptExpansion {
+                        id: Id::new_v4(),
+                        expanded,
+                    });
                 }
                 self.status =
                     "Review the complete resulting draft before inserting. No message sent.".into();
@@ -11579,14 +11588,28 @@ impl View {
         }
         cx.notify();
     }
-    fn confirm_prompt_fill(&mut self, expected: Id, w: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_prompt_fill(
+        &mut self,
+        expected: Id,
+        expected_review: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.prompt_fill_action_ok(expected, w, cx) {
             return;
         }
         let result = (|| -> conclave::Result<bool> {
-            let fill = self.prompt_fill.take().ok_or(Error::Conflict)?;
-            let expanded = self.prompt_fill_expanded(&fill, cx)?;
-            if fill.reviewed.as_ref() != Some(&expanded) {
+            // Confirmation is for one painted expansion, not for a later
+            // review in the same form. Do not consume fields on any mismatch
+            // or persistence failure.
+            let fill = self.prompt_fill.as_ref().ok_or(Error::Conflict)?;
+            let reviewed = fill
+                .reviewed
+                .as_ref()
+                .filter(|review| review.id == expected_review)
+                .ok_or(Error::Conflict)?;
+            let expanded = self.prompt_fill_expanded(fill, cx)?;
+            if reviewed.expanded != expanded {
                 return Err(Error::Conflict);
             }
             let mut next = self.data.clone();
@@ -11603,6 +11626,7 @@ impl View {
             }
             self.store.save(&next)?;
             self.data = next;
+            self.prompt_fill = None;
             if slash {
                 self.close_workbench_tool(w, cx);
             }
@@ -11624,7 +11648,7 @@ impl View {
                 "Reviewed prompt inserted into empty local draft. Review again before sending."
                     .into()
             }
-            Err(e) => format!("Prompt not inserted: {e}. Open a fresh review."),
+            Err(e) => format!("Prompt not inserted: {e}. Current values preserved; review again."),
         };
         cx.notify();
     }
@@ -12056,7 +12080,7 @@ impl View {
             let slash = matches!(fill.target, PromptFillTarget::Slash(_));
             let still_reviewed = fill.reviewed.as_ref().is_some_and(|reviewed| {
                 self.prompt_fill_expanded(fill, cx)
-                    .is_ok_and(|expanded| expanded == *reviewed)
+                    .is_ok_and(|expanded| expanded == reviewed.expanded)
             });
             return v_flex().id("prompt-variable-form").track_focus(&fill.focus).gap_1().p_2().border_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Fill template: {}",fill.template.draft.title)))
@@ -12067,11 +12091,12 @@ impl View {
                         .child(div().text_xs().child(label))
                         .child(div().text_xs().child("Only the selected slash token is replaced. The preview includes your complete resulting draft, with its original prefix and suffix.")))
                     .child(Button::new("prompt-variable-review").label("Review expanded text").on_click(cx.listener(move|this,_,w,cx|this.review_prompt_fill(session,w,cx))))
-                    .when_some(fill.reviewed.as_ref(),|p,reviewed|p
-                        .child(div().text_xs().child(if still_reviewed{"Exact reviewed text (not inserted)"}else{"Values changed. Review again before inserting."}))
-                        .child(div().id("prompt-variable-preview").max_h(px(200.)).overflow_y_scroll().child(div().text_sm().child(reviewed.text.clone())).test_support())
-                        .when(slash,|p|p.child(div().text_xs().child(format!("Caret byte offset in resulting draft: {}",reviewed.cursor))))
-                        .child(Button::new("prompt-variable-confirm").primary().label("Insert reviewed local draft").disabled(!still_reviewed).on_click(cx.listener(move|this,_,w,cx|this.confirm_prompt_fill(session,w,cx)))))
+                    .when_some(fill.reviewed.as_ref(),|p,reviewed|{
+                        let review_id=reviewed.id;
+                        p.child(div().text_xs().child(if still_reviewed{"Exact reviewed text (not inserted)"}else{"Values changed. Review again before inserting."}))
+                        .child(div().id("prompt-variable-preview").max_h(px(200.)).overflow_y_scroll().child(div().text_sm().child(reviewed.expanded.text.clone())).test_support())
+                        .when(slash,|p|p.child(div().text_xs().child(format!("Caret byte offset in resulting draft: {}",reviewed.expanded.cursor))))
+                        .child(Button::new("prompt-variable-confirm").primary().label("Insert reviewed local draft").disabled(!still_reviewed).on_click(cx.listener(move|this,_,w,cx|this.confirm_prompt_fill(session,review_id,w,cx))))})
                     .child(Button::new("prompt-variable-cancel").label("Discard values").on_click(cx.listener(move|this,_,w,cx|this.cancel_prompt_fill(session,w,cx))))
                     .test_support().into_any_element();
         }
