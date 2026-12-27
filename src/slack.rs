@@ -497,78 +497,6 @@ impl Session {
         Ok(())
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn identity() -> Identity {
-        Identity {
-            team: "T123".into(),
-            bot_user: "U999".into(),
-        }
-    }
-    fn event() -> Event {
-        let Envelope::Delivery{event,..}=parse_envelope(r#"{"type":"events_api","envelope_id":"fixture","payload":{"team_id":"T123","event":{"type":"app_mention","user":"U1","channel":"C1","ts":"100.20","thread_ts":"99.1","text":"<@U999> hello"}}}"#).unwrap()else{panic!()};
-        event
-    }
-    #[test]
-    fn exact_binding_identity_and_durable_dedup() {
-        let mut state = State::default();
-        state.attach_identity(identity()).unwrap();
-        let room = Id::new_v4();
-        state.bind(room, "C1", Some("99.1")).unwrap();
-        assert!(state.bind(Id::new_v4(), "C1", None).is_err());
-        let event = event();
-        assert_eq!(
-            state.accept(&identity(), &event, 100).unwrap(),
-            Route::Stored
-        );
-        let item = state.inbox[0].clone();
-        assert_eq!(item.text, "hello");
-        assert_eq!(item.thread, "99.1");
-        let mut recovered: State =
-            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
-        recovered.dismiss(&item.id).unwrap();
-        assert_eq!(
-            recovered.accept(&identity(), &event, 101).unwrap(),
-            Route::Duplicate
-        );
-        assert!(
-            recovered
-                .attach_identity(Identity {
-                    team: "T2".into(),
-                    bot_user: "U2".into()
-                })
-                .is_err()
-        );
-        let mut changed = event.clone();
-        changed.ts = "101.20".into();
-        changed.thread = "other".into();
-        assert_eq!(
-            recovered.accept(&identity(), &changed, 102).unwrap(),
-            Route::Ignore
-        );
-    }
-    #[test]
-    fn ack_exact_and_untrusted_events_are_not_dispatched() {
-        assert_eq!(
-            acknowledgement("test").unwrap(),
-            r#"{"envelope_id":"test"}"#
-        );
-        assert!(acknowledgement("").is_err());
-        assert!(matches!(
-            parse_envelope(r#"{"type":"hello"}"#).unwrap(),
-            Envelope::Hello
-        ));
-        let mut state = State::default();
-        state.attach_identity(identity()).unwrap();
-        state.bind(Id::new_v4(), "C1", None).unwrap();
-        let mut event = event();
-        event.bot = true;
-        assert_eq!(state.accept(&identity(), &event, 1).unwrap(), Route::Ignore);
-        assert!(state.inbox.is_empty());
-    }
-}
-
 /// One explicitly initiated, session-only socket worker. The UI receives a
 /// decision channel for each delivery; the worker will not ACK if it cannot
 /// confirm durable storage before the deadline. No reconnect or retry.
@@ -700,6 +628,9 @@ impl Worker {
             })
             .map_err(|_| Error::Conflict)
     }
+    pub fn stopping(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub fn stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -707,5 +638,134 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn identity() -> Identity {
+        Identity {
+            team: "T123".into(),
+            bot_user: "U999".into(),
+        }
+    }
+    fn event() -> Event {
+        let Envelope::Delivery{event,..}=parse_envelope(r#"{"type":"events_api","envelope_id":"fixture","payload":{"team_id":"T123","event":{"type":"app_mention","user":"U1","channel":"C1","ts":"100.20","thread_ts":"99.1","text":"<@U999> hello"}}}"#).unwrap()else{panic!()};
+        event
+    }
+    #[test]
+    fn exact_binding_identity_and_durable_dedup() {
+        let mut state = State::default();
+        state.attach_identity(identity()).unwrap();
+        let room = Id::new_v4();
+        state.bind(room, "C1", Some("99.1")).unwrap();
+        assert!(state.bind(Id::new_v4(), "C1", None).is_err());
+        let event = event();
+        assert_eq!(
+            state.accept(&identity(), &event, 100).unwrap(),
+            Route::Stored
+        );
+        let item = state.inbox[0].clone();
+        assert_eq!(item.text, "hello");
+        assert_eq!(item.thread, "99.1");
+        let mut recovered: State =
+            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        recovered.dismiss(&item.id).unwrap();
+        assert_eq!(
+            recovered.accept(&identity(), &event, 101).unwrap(),
+            Route::Duplicate
+        );
+        assert!(
+            recovered
+                .attach_identity(Identity {
+                    team: "T2".into(),
+                    bot_user: "U2".into()
+                })
+                .is_err()
+        );
+        let mut changed = event.clone();
+        changed.ts = "101.20".into();
+        changed.thread = "other".into();
+        assert_eq!(
+            recovered.accept(&identity(), &changed, 102).unwrap(),
+            Route::Ignore
+        );
+    }
+    #[test]
+    fn ack_exact_and_untrusted_events_are_not_dispatched() {
+        assert_eq!(
+            acknowledgement("test").unwrap(),
+            r#"{"envelope_id":"test"}"#
+        );
+        assert!(acknowledgement("").is_err());
+        assert!(matches!(
+            parse_envelope(r#"{"type":"hello"}"#).unwrap(),
+            Envelope::Hello
+        ));
+        let mut state = State::default();
+        state.attach_identity(identity()).unwrap();
+        state.bind(Id::new_v4(), "C1", None).unwrap();
+        let mut event = event();
+        event.bot = true;
+        assert_eq!(state.accept(&identity(), &event, 1).unwrap(), Route::Ignore);
+        assert!(state.inbox.is_empty());
+    }
+    #[test]
+    fn persisted_ingest_is_exactly_once_and_lock_failure_never_mutates() {
+        use crate::{Account, Provider, Room, RoomMode, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let a = Account::new(
+            "fixture",
+            Provider::Hermes,
+            Provider::Hermes.default_url(),
+            "hermes",
+        )
+        .unwrap();
+        let aid = a.id;
+        let mut state = Snapshot::default();
+        state.add_account(a).unwrap();
+        let room = Room::new("fixture room", vec![aid], RoomMode::Manual).unwrap();
+        let rid = room.id;
+        state.rooms.push(room);
+        state.slack.attach_identity(identity()).unwrap();
+        state.slack_bind(rid, "C1", Some("99.1")).unwrap();
+        let event = event();
+        assert!(
+            Store::new(path.clone())
+                .ingest_slack(&mut state, &identity(), &event, 1)
+                .is_err()
+        );
+        assert!(state.slack.inbox.is_empty());
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&state).unwrap();
+        assert_eq!(
+            store
+                .ingest_slack(&mut state, &identity(), &event, 2)
+                .unwrap(),
+            Route::Stored
+        );
+        let msg = state.slack.inbox[0].clone();
+        drop(store);
+        let store = Store::new(path).lock().unwrap();
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.slack.current(&msg.id).unwrap().text, "hello");
+        assert_eq!(
+            store
+                .ingest_slack(&mut loaded, &identity(), &event, 3)
+                .unwrap(),
+            Route::Duplicate
+        );
+        loaded.slack.dismiss(&msg.id).unwrap();
+        store.save(&loaded).unwrap();
+        let mut loaded = store.load().unwrap();
+        assert_eq!(
+            store
+                .ingest_slack(&mut loaded, &identity(), &event, 4)
+                .unwrap(),
+            Route::Duplicate
+        );
+        assert!(loaded.slack.inbox.is_empty());
     }
 }

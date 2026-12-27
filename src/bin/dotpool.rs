@@ -85,6 +85,7 @@ struct View {
     slack_worker: Option<dotpool::slack::Worker>,
     slack_online: bool,
     slack_posting: bool,
+    slack_last_post: Option<(String, String)>,
     secret: Entity<InputState>,
     vault_pass: Entity<InputState>,
     vault_busy: bool,
@@ -267,6 +268,7 @@ impl View {
             slack_worker: None,
             slack_online: false,
             slack_posting: false,
+            slack_last_post: None,
             secret,
             vault_pass,
             vault_busy: false,
@@ -2005,6 +2007,9 @@ impl View {
             match event {
                 WorkerEvent::Connected { identity, decision } => {
                     let result = (|| -> dotpool::Result<()> {
+                        if self.slack_worker.as_ref().is_none_or(|w| w.stopping()) {
+                            return Err(Error::Cancelled);
+                        }
                         let mut next = self.data.clone();
                         next.slack.attach_identity(identity)?;
                         self.store.save(&next)?;
@@ -2156,9 +2161,21 @@ impl View {
             return;
         };
         let text = self.slack_reply.read(cx).value().to_string();
-        self.status = match worker.post(self.data.slack.clone(), id, text) {
+        if self
+            .slack_last_post
+            .as_ref()
+            .is_some_and(|(previous, body)| previous == id && body == &text)
+        {
+            self.status =
+                "This exact reviewed reply was already submitted; edit before sending again."
+                    .into();
+            cx.notify();
+            return;
+        }
+        self.status = match worker.post(self.data.slack.clone(), id, text.clone()) {
             Ok(()) => {
                 self.slack_posting = true;
+                self.slack_last_post = Some((id.to_owned(), text));
                 "Posting reviewed Slack reply…".into()
             }
             Err(e) => e.to_string(),
