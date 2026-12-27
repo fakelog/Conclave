@@ -39,6 +39,13 @@ fn safe_arg(raw: &str, limit: usize) -> Result<&str> {
         Ok(raw)
     }
 }
+fn safe_identity(raw: &str) -> Result<&str> {
+    let raw = safe_arg(raw, 240)?;
+    if raw.chars().any(char::is_control) {
+        return Err(Error::Invalid("Orca identity"));
+    }
+    Ok(raw)
+}
 pub fn validate(a: &Account) -> Result<()> {
     if a.provider != Provider::Orca {
         if a.orca_bot.is_some() || a.orca_session.is_some() {
@@ -58,8 +65,8 @@ pub fn validate(a: &Account) -> Result<()> {
     match (&a.orca_bot, &a.orca_session) {
         (None, None) => Ok(()),
         (Some(bot), Some(session)) => {
-            safe_arg(bot, 240)?;
-            safe_arg(session, 240)?;
+            safe_identity(bot)?;
+            safe_identity(session)?;
             Ok(())
         }
         _ => Err(Error::Invalid("Orca bot/session selection")),
@@ -122,7 +129,7 @@ fn run(a: &Account, args: &[&str], cancel: &AtomicBool, timeout: Duration) -> Re
             .take(OUTPUT + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Transport)
-            .and_then(|_| {
+            .and({
                 if bytes.len() as u64 > OUTPUT {
                     Err(Error::Limit)
                 } else {
@@ -185,7 +192,7 @@ fn bots(v: &Value) -> Result<Vec<String>> {
             .get("name")
             .and_then(Value::as_str)
             .ok_or(Error::Protocol)?;
-        safe_arg(name, 240)?;
+        safe_identity(name)?;
         if !seen.insert(name) {
             return Err(Error::Protocol);
         }
@@ -194,7 +201,7 @@ fn bots(v: &Value) -> Result<Vec<String>> {
     Ok(out)
 }
 fn chats(bot: &str, v: &Value) -> Result<Vec<Chat>> {
-    safe_arg(bot, 240)?;
+    safe_identity(bot)?;
     let rows = v
         .get("chats")
         .and_then(Value::as_array)
@@ -215,7 +222,7 @@ fn chats(bot: &str, v: &Value) -> Result<Vec<Chat>> {
             .and_then(Value::as_str)
             .ok_or(Error::Protocol)?;
         let session = raw.strip_prefix("orca_session_id:").unwrap_or(raw);
-        safe_arg(session, 240)?;
+        safe_identity(session)?;
         if !seen.insert(session) {
             return Err(Error::Protocol);
         }
@@ -282,7 +289,7 @@ impl Adapter {
             bot,
             &run(
                 a,
-                &["bot", "chats", "--bot", safe_arg(bot, 240)?],
+                &["bot", "chats", "--bot", safe_identity(bot)?],
                 cancel,
                 Duration::from_secs(30),
             )?,
@@ -313,7 +320,7 @@ impl Adapter {
             .or_else(|| result.get("requestId"))
             .and_then(Value::as_str)
             .ok_or(Error::Protocol)?;
-        safe_arg(receipt, 240)?;
+        safe_identity(receipt)?;
         Ok(SendOutcome::Accepted {
             remote_id: Some(format!("orca-request:{receipt}")),
         })
