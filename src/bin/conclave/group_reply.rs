@@ -1,0 +1,552 @@
+//! Exact group-transcript reply actions. No relay, implicit final classification
+//! or full-transcript fallback; share only by an explicit local clipboard/file.
+use super::*;
+use conclave::artifact_gallery::{self as gallery, FinalExportReview, GroupReplyPin, Key, Source};
+use gpui_kit::component::{ActiveTheme, WindowExt as _, dialog::DialogId};
+
+pub(super) struct GroupFinalDialog {
+    handle: DialogId,
+    key: Key,
+    path: Entity<InputState>,
+    review: Option<FinalExportReview>,
+    error: Option<String>,
+}
+impl View {
+    fn group_reply_route_ok(&self, group: Id) -> bool {
+        self.selection == Selection::Room(group)
+            && !self.group_management
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && self.workbench_tool.is_none()
+            && self.command_palette.is_none()
+            && self.saved_document.is_none()
+    }
+    fn copy_group_reply(&mut self, pin: &GroupReplyPin, cx: &mut Context<Self>) {
+        if self.group_final_dialog.is_some() || !self.group_reply_route_ok(pin.group()) {
+            return;
+        }
+        self.status = match pin.resolve(&self.data) {
+            Some(m) if !gallery::group_reply_text(m).trim().is_empty() => {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    gallery::group_reply_text(m).to_owned(),
+                ));
+                if m.final_deliverable {
+                    "Final answer copied locally".into()
+                } else {
+                    "Group contribution copied locally".into()
+                }
+            }
+            _ => "Group contribution changed; select it again. Nothing copied.".into(),
+        };
+        cx.notify();
+    }
+    pub(super) fn group_reply_actions(
+        &self,
+        pin: GroupReplyPin,
+        final_deliverable: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = pin.message();
+        let copy_pin = pin.clone();
+        h_flex()
+            .gap_1()
+            .items_center()
+            .flex_wrap()
+            .when(final_deliverable, |p| {
+                p.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Final answer"),
+                )
+            })
+            .child(
+                Button::new(SharedString::from(format!("group-copy-reply-{id}")))
+                    .small()
+                    .ghost()
+                    .label(if final_deliverable {
+                        "Copy final answer"
+                    } else {
+                        "Copy contribution"
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| v.copy_group_reply(&copy_pin, cx))),
+            )
+            .when(final_deliverable, |p| {
+                p.child(
+                    Button::new(SharedString::from(format!("group-export-final-{id}")))
+                        .small()
+                        .ghost()
+                        .label("Export Markdown")
+                        .tooltip("Save only this final to a new local Markdown file")
+                        .on_click(
+                            cx.listener(move |v, _, w, cx| v.open_group_final_export(&pin, w, cx)),
+                        ),
+                )
+            })
+    }
+    fn group_final_key_ok(&self, key: &Key) -> bool {
+        let Source::Group(group) = key.source else {
+            return false;
+        };
+        self.group_reply_route_ok(group) && gallery::can_export_group_final(&self.data, key)
+    }
+    fn group_final_matches(&self, handle: DialogId) -> bool {
+        self.group_final_dialog
+            .as_ref()
+            .is_some_and(|d| d.handle == handle)
+    }
+    pub(super) fn close_group_final_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.group_final_dialog.take() {
+            w.close_dialog_by_id(d.handle, cx);
+            cx.notify();
+        }
+    }
+    fn open_group_final_export(
+        &mut self,
+        pin: &GroupReplyPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.group_final_dialog.is_some() || !self.group_reply_route_ok(pin.group()) {
+            return;
+        }
+        let Some(key) = pin.final_key(&self.data) else {
+            self.status =
+                "Final answer changed or is not classified as a final; nothing exported".into();
+            cx.notify();
+            return;
+        };
+        let path = cx.new(|cx| InputState::new(w, cx).placeholder("New absolute .md output path"));
+        cx.observe(&path, |this, observed, cx| {
+            if let Some(d) = this
+                .group_final_dialog
+                .as_mut()
+                .filter(|d| d.path.entity_id() == observed.entity_id())
+                && d.review.as_ref().is_some_and(|r| {
+                    r.summary().destination.to_str() != Some(d.path.read(cx).value().as_ref())
+                })
+            {
+                d.review = None;
+                d.error = None;
+            }
+            cx.notify();
+        })
+        .detach();
+        let weak = cx.weak_entity();
+        let handle_cell = std::rc::Rc::new(std::cell::Cell::new(None));
+        let close_id = handle_cell.clone();
+        let focus_once = std::rc::Rc::new(std::cell::Cell::new(true));
+        let handle = w.open_dialog(cx, move |dialog, window, app| {
+            let Some(handle) = close_id.get() else {
+                return dialog;
+            };
+            let body = weak.upgrade().map(|entity| {
+                entity.update(app, |v, cx| {
+                    if !v.group_final_matches(handle) {
+                        return div().into_any_element();
+                    }
+                    if focus_once.replace(false) {
+                        let focus = v.group_final_dialog.as_ref().map(|d| d.path.clone());
+                        if let Some(input) = focus {
+                            let weak_focus = weak.clone();
+                            window.defer(cx, move |w, cx| {
+                                if weak_focus.upgrade().is_some_and(|entity| {
+                                    entity.read(cx).group_final_matches(handle)
+                                }) {
+                                    input.read(cx).focus_handle(cx).focus(w, cx);
+                                }
+                            });
+                        }
+                    }
+                    v.group_final_body(cx).into_any_element()
+                })
+            });
+            let footer =
+                weak.upgrade().map(|entity| {
+                    entity.update(app, |v, cx| {
+                        if !v.group_final_matches(handle) {
+                            return div().into_any_element();
+                        }
+                        let d = v.group_final_dialog.as_ref().unwrap();
+                        let available = v.group_final_key_ok(&d.key);
+                        let reviewed = available
+                            && d.review.as_ref().is_some_and(|r| {
+                                r.summary().destination.to_str()
+                                    == Some(d.path.read(cx).value().as_ref())
+                            });
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(Button::new("group-final-cancel").label("Cancel").on_click(
+                                cx.listener(move |v, _, w, cx| {
+                                    if v.group_final_matches(handle) {
+                                        v.close_group_final_dialog(w, cx);
+                                    }
+                                }),
+                            ))
+                            .child(
+                                Button::new("group-final-review")
+                                    .label("Review Markdown")
+                                    .disabled(!available || reviewed)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.review_group_final(handle, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("group-final-confirm")
+                                    .primary()
+                                    .label("Save reviewed final")
+                                    .disabled(!reviewed)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.confirm_group_final(handle, w, cx)
+                                    })),
+                            )
+                            .into_any_element()
+                    })
+                });
+            let on_close = weak.clone();
+            dialog
+                .title("Export this final answer")
+                .width(window.rem_size() * 34.)
+                .overlay_closable(false)
+                .child(body.unwrap_or_else(|| div().into_any_element()))
+                .footer(footer.unwrap_or_else(|| div().into_any_element()))
+                .on_close(move |_, _, app| {
+                    let _ = on_close.update(app, |v, cx| {
+                        if v.group_final_matches(handle) {
+                            v.group_final_dialog = None;
+                            cx.notify();
+                        }
+                    });
+                })
+        });
+        handle_cell.set(Some(handle));
+        self.group_final_dialog = Some(GroupFinalDialog {
+            handle,
+            key,
+            path,
+            review: None,
+            error: None,
+        });
+        cx.notify();
+    }
+    fn group_final_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut p = v_flex().id("group-final-dialog-body").gap_2();
+        let Some(d) = self.group_final_dialog.as_ref() else {
+            return p;
+        };
+        p=p.child(div().text_sm().child("Only the selected final answer will be saved. No other messages, retained private history, attachments or remote sharing."))
+            .child(div().id("group-final-path").test_support().child(Input::new(&d.path)));
+        if !self.group_final_key_ok(&d.key) {
+            return p.child(div().text_sm().child("The selected group or answer changed. Close this review and select the answer again."));
+        }
+        if let Some(review) = &d.review {
+            let summary = review.summary();
+            p = p
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "Exact Markdown • {} bytes • SHA-256 {}",
+                            summary.bytes, summary.markdown_sha256
+                        )),
+                )
+                .child(
+                    div()
+                        .id("group-final-markdown-preview")
+                        .max_h(rems(11.))
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(review.markdown().to_owned())
+                                .test_text(review.markdown().to_owned()),
+                        )
+                        .test_support(),
+                );
+        }
+        if let Some(error) = &d.error {
+            p = p.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone()),
+            );
+        }
+        p
+    }
+    fn review_group_final(&mut self, handle: DialogId, cx: &mut Context<Self>) {
+        if !self.group_final_matches(handle) {
+            return;
+        }
+        let d = self.group_final_dialog.as_ref().unwrap();
+        let result = if self.group_final_key_ok(&d.key) {
+            let path = std::path::PathBuf::from(d.path.read(cx).value().as_ref());
+            FinalExportReview::prepare(&self.data, &d.key, &path)
+        } else {
+            Err(Error::Conflict)
+        };
+        let d = self.group_final_dialog.as_mut().unwrap();
+        match result {
+            Ok(review) => {
+                d.review = Some(review);
+                d.error = None;
+            }
+            Err(e) => {
+                d.review = None;
+                d.error = Some(format!("Cannot review final: {e}"));
+            }
+        }
+        cx.notify();
+    }
+    fn confirm_group_final(&mut self, handle: DialogId, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.group_final_matches(handle) {
+            return;
+        }
+        let result = (|| -> conclave::Result<()> {
+            let d = self.group_final_dialog.as_ref().ok_or(Error::Conflict)?;
+            if !self.group_final_key_ok(&d.key) {
+                return Err(Error::Conflict);
+            }
+            let d = self.group_final_dialog.as_mut().ok_or(Error::Conflict)?;
+            let review = d.review.take().ok_or(Error::Conflict)?;
+            if review.summary().destination.to_str() != Some(d.path.read(cx).value().as_ref()) {
+                return Err(Error::Conflict);
+            }
+            let approved = review.summary().approval_sha256.clone();
+            review.confirm(&self.data, &d.key, &approved)
+        })();
+        match result {
+            Ok(()) => {
+                self.status = "Saved this final answer to a new local Markdown file".into();
+                self.close_group_final_dialog(w, cx);
+            }
+            Err(e) => {
+                if let Some(d) = self.group_final_dialog.as_mut() {
+                    d.review = None;
+                    d.error = Some(format!("Final not saved: {e}. Review again."));
+                }
+                cx.notify();
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui_kit::{
+        component::{Theme, ThemeMode},
+        test::TestWindowExt,
+    };
+    use std::{cell::RefCell, rc::Rc};
+    #[::core::prelude::v1::test]
+    fn native_group_reply_copy_final_export_exact_row() {
+        std::thread::Builder::new()
+            .name("group-final-smoke".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state_path = root.join("workspace.json");
+        let output = root.join("selected.md");
+        let stale_path = root.join("stale.md");
+        let store = Store::new(state_path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut a = Account::new(
+            "Fixture Group Member",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.remote_profile = Some("fixture-group-profile".into());
+        a.remote_room = Some("fixture-group-room".into());
+        let member = a.id;
+        data.add_account(a).unwrap();
+        data.append(
+            member,
+            Message::new(
+                Role::Assistant,
+                "PRIVATE RETAINED HISTORY".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let group = data
+            .create_owned_room("Fixture Group", vec![member], RoomMode::Manual)
+            .unwrap();
+        let mut observed = Message::new(
+            Role::Assistant,
+            "[FINAL] uncorrelated remote text".into(),
+            Some(member),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        observed.final_deliverable = false;
+        let observed_id = observed.id;
+        let final_message = Message::new(
+            Role::Assistant,
+            "[FINAL] exact selected answer Ω\nsecond line".into(),
+            Some(member),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        let final_id = final_message.id;
+        let unknown = Message::new(
+            Role::Assistant,
+            "[FINAL] unknown delivery".into(),
+            Some(member),
+            Delivery::Unknown,
+        )
+        .unwrap();
+        let unknown_id = unknown.id;
+        let pin = gallery::GroupReplyScope::capture(&data, group)
+            .unwrap()
+            .pin(&observed)
+            .unwrap();
+        data.rooms[0]
+            .messages
+            .extend([observed, final_message, unknown]);
+        store.save(&data).unwrap();
+        let original = std::fs::read(&state_path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1024.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let v = cell.borrow_mut().take().unwrap();
+        let button = |prefix: &str, id: Id| SharedString::from(format!("{prefix}-{id}"));
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(button("room", group), cx);
+            v.update(cx, |v, cx| {
+                v.group_watch = None;
+                cx.notify();
+            });
+            assert!(v.read(cx).selection == Selection::Room(group));
+            assert!(v.read(cx).data.require_direct_owner(member).is_err());
+            w.render_frame(cx);
+            assert!(
+                w.try_find(button("group-export-final", observed_id))
+                    .is_none()
+            );
+            assert!(w.try_find(button("group-copy-reply", unknown_id)).is_none());
+            assert!(
+                w.try_find(button("group-export-final", unknown_id))
+                    .is_none()
+            );
+            w.click(button("group-copy-reply", observed_id), cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).unwrap(),
+                "[FINAL] uncorrelated remote text"
+            );
+            w.click(button("group-copy-reply", final_id), cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).unwrap(),
+                "exact selected answer Ω\nsecond line"
+            );
+            w.click(button("group-export-final", final_id), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(v.read(cx).group_final_dialog.is_some());
+            assert!(w.find("group-final-dialog-body").visible());
+            assert_eq!(w.find("group-final-confirm").disabled(), Some(true));
+            v.update(cx, |v, cx| {
+                let input = v.group_final_dialog.as_ref().unwrap().path.clone();
+                input.update(cx, |i, cx| i.set_value(stale_path.to_str().unwrap(), w, cx));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("group-final-review", cx);
+            assert!(w.find("group-final-markdown-preview").visible());
+            let d = v.read(cx).group_final_dialog.as_ref().unwrap();
+            assert_eq!(
+                d.review.as_ref().unwrap().markdown(),
+                "# Fixture Group\n\nexact selected answer Ω\nsecond line\n"
+            );
+            assert!(!stale_path.exists());
+            v.update(cx, |v, cx| {
+                let input = v.group_final_dialog.as_ref().unwrap().path.clone();
+                input.update(cx, |i, cx| i.set_value(output.to_str().unwrap(), w, cx));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("group-final-confirm").disabled(), Some(true));
+            let id = v.read(cx).group_final_dialog.as_ref().unwrap().handle;
+            v.update(cx, |v, cx| v.confirm_group_final(id, w, cx));
+            assert!(!output.exists() && !stale_path.exists());
+            w.render_frame(cx);
+            w.click("group-final-review", cx);
+            assert_ne!(w.find("group-final-confirm").disabled(), Some(true));
+            w.click("group-final-confirm", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(v.read(cx).group_final_dialog.is_none());
+            assert_eq!(
+                std::fs::read_to_string(&output).unwrap(),
+                "# Fixture Group\n\nexact selected answer Ω\nsecond line\n"
+            );
+            assert!(!stale_path.exists());
+            assert_eq!(std::fs::read(&state_path).unwrap(), original);
+            w.click("workspace", cx);
+            assert!(v.read(cx).selection == Selection::Workspace);
+            v.update(cx, |v, cx| v.copy_group_reply(&pin, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).unwrap(),
+                "exact selected answer Ω\nsecond line"
+            );
+            assert!(v.read(cx).credentials.is_empty() && v.read(cx).busy.is_empty());
+            assert!(
+                v.read(cx).group_watch.is_none()
+                    && v.read(cx).dot_watch.is_none()
+                    && v.read(cx).dot_live.is_none()
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let screen = cx.capture_screenshot(handle).unwrap();
+        assert!(screen.pixels().any(|p| p.0 != screen.get_pixel(0, 0).0));
+    }
+}

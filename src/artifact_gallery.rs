@@ -79,7 +79,11 @@ fn route(data: &Snapshot, source: Source) -> Option<(&str, &[Message], [u8; 32])
             Some((&a.name, data.messages(id), sha(a)?))
         }
         Source::Group(id) => {
-            let r = data.rooms.iter().find(|r| r.id == id)?;
+            let mut rooms = data.rooms.iter().filter(|r| r.id == id);
+            let r = rooms.next()?;
+            if rooms.next().is_some() {
+                return None;
+            }
             if r.members
                 .iter()
                 .any(|member| data.require_group_owner(id, *member).is_err())
@@ -103,6 +107,82 @@ pub fn resolve<'a>(data: &'a Snapshot, key: &Key) -> Option<&'a Message> {
     }
     let m = messages.iter().find(|m| m.id == key.message)?;
     (sha(m)? == key.message_sha).then_some(m)
+}
+
+/// A group transcript owns its own reply actions. Capture its exact route
+/// once for all displayed rows, without scanning the bounded artifact gallery.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GroupReplyScope {
+    group: Id,
+    route_sha: [u8; 32],
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct GroupReplyPin {
+    scope: GroupReplyScope,
+    message: Id,
+    message_sha: [u8; 32],
+}
+impl GroupReplyScope {
+    pub fn capture(data: &Snapshot, group: Id) -> Option<Self> {
+        let (_, _, route_sha) = route(data, Source::Group(group))?;
+        Some(Self { group, route_sha })
+    }
+    /// Render-time pin; always resolve against canonical data before an action.
+    pub fn pin(&self, message: &Message) -> Option<GroupReplyPin> {
+        if !accepted_group_reply(message) {
+            return None;
+        }
+        Some(GroupReplyPin {
+            scope: self.clone(),
+            message: message.id,
+            message_sha: sha(message)?,
+        })
+    }
+}
+fn accepted_group_reply(message: &Message) -> bool {
+    message.role == Role::Assistant && message.delivery == crate::Delivery::Accepted
+}
+/// Only a classified final strips the protocol prefix. An observed Dot reply
+/// beginning with [FINAL] is not a correlated final.
+pub fn group_reply_text(message: &Message) -> &str {
+    if accepted_group_reply(message) && message.final_deliverable {
+        final_content(&message.text)
+    } else {
+        &message.text
+    }
+}
+impl GroupReplyPin {
+    pub fn group(&self) -> Id {
+        self.scope.group
+    }
+    pub fn message(&self) -> Id {
+        self.message
+    }
+    pub fn resolve<'a>(&self, data: &'a Snapshot) -> Option<&'a Message> {
+        let (_, messages, route_sha) = route(data, Source::Group(self.scope.group))?;
+        if route_sha != self.scope.route_sha {
+            return None;
+        }
+        let mut rows = messages.iter().filter(|m| m.id == self.message);
+        let m = rows.next()?;
+        if rows.next().is_some() || !accepted_group_reply(m) || sha(m)? != self.message_sha {
+            return None;
+        }
+        Some(m)
+    }
+    pub fn final_key(&self, data: &Snapshot) -> Option<Key> {
+        let m = self.resolve(data)?;
+        if !m.final_deliverable {
+            return None;
+        }
+        Some(Key {
+            source: Source::Group(self.scope.group),
+            message: self.message,
+            kind: Kind::Final,
+            route_sha: self.scope.route_sha,
+            message_sha: self.message_sha,
+        })
+    }
 }
 
 fn snippet(text: &str, max: usize) -> String {

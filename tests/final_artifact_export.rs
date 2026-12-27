@@ -203,3 +203,76 @@ fn changed_path_symlink_replaced_parent_and_existing_file_never_overwrite() {
     assert!(!target.exists());
     assert!(!moved.join("final.md").exists());
 }
+
+#[test]
+fn exact_group_transcript_pins_do_not_infer_final_or_reuse_tampered_route() {
+    use artifact_gallery::{GroupReplyScope, group_reply_text};
+    let (mut data, _, group, _, final_id, _) = fixture();
+    let member = data.rooms[0].members[0];
+    let mut observed = assistant("[FINAL] uncorrelated observed reply", Some(member));
+    observed.final_deliverable = false;
+    let observed_id = observed.id;
+    data.rooms[0].messages.push(observed.clone());
+    let scope = GroupReplyScope::capture(&data, group).unwrap();
+    let observed_pin = scope.pin(&observed).unwrap();
+    assert!(observed_pin.final_key(&data).is_none());
+    assert_eq!(
+        group_reply_text(observed_pin.resolve(&data).unwrap()),
+        "[FINAL] uncorrelated observed reply"
+    );
+    let final_pin = scope
+        .pin(
+            data.rooms[0]
+                .messages
+                .iter()
+                .find(|m| m.id == final_id)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        group_reply_text(final_pin.resolve(&data).unwrap()),
+        "Exact selected final\nSecond line"
+    );
+    let selected = final_pin.final_key(&data).unwrap();
+    assert_eq!(selected, key(&data, final_id, Kind::Final));
+    let mut unknown = assistant("[FINAL] unknown", Some(member));
+    unknown.delivery = Delivery::Unknown;
+    assert!(scope.pin(&unknown).is_none());
+    let mut edited = data.clone();
+    edited.rooms[0]
+        .messages
+        .iter_mut()
+        .find(|m| m.id == observed_id)
+        .unwrap()
+        .text
+        .push_str(" altered");
+    assert!(observed_pin.resolve(&edited).is_none());
+    assert!(final_pin.resolve(&edited).is_some());
+    let mut duplicated = data.clone();
+    duplicated.rooms[0].messages.push(observed);
+    assert!(observed_pin.resolve(&duplicated).is_none());
+    // Same member and group after a leave/rejoin has a different epoch.
+    let mut epoch_changed = data.clone();
+    epoch_changed.remove_owned_member(group, member).unwrap();
+    epoch_changed.add_owned_member(group, member).unwrap();
+    assert!(observed_pin.resolve(&epoch_changed).is_none());
+    assert!(final_pin.final_key(&epoch_changed).is_none());
+    // A current route capture can select the same historical group-visible
+    // row again, but prior approval cannot be silently reused.
+    let new_scope = GroupReplyScope::capture(&epoch_changed, group).unwrap();
+    assert!(
+        new_scope
+            .pin(
+                epoch_changed.rooms[0]
+                    .messages
+                    .iter()
+                    .find(|m| m.id == observed_id)
+                    .unwrap()
+            )
+            .unwrap()
+            .resolve(&epoch_changed)
+            .is_some()
+    );
+    data.rooms.push(data.rooms[0].clone());
+    assert!(GroupReplyScope::capture(&data, group).is_none());
+}

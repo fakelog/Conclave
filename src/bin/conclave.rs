@@ -3,6 +3,8 @@ extern crate gpui_kit as gpui;
 #[path = "conclave/account_rename.rs"]
 mod account_rename;
 
+#[path = "conclave/group_reply.rs"]
+mod group_reply;
 #[path = "conclave/memory_migration.rs"]
 mod memory_migration;
 
@@ -756,6 +758,7 @@ struct View {
     artifact_query: Entity<InputState>,
     artifact_kind: Option<conclave::artifact_gallery::Kind>,
     artifact_open: Option<conclave::artifact_gallery::Key>,
+    group_final_dialog: Option<group_reply::GroupFinalDialog>,
     artifact_final_path: Entity<InputState>,
     artifact_final_target: Option<conclave::artifact_gallery::Key>,
     artifact_final_review: Option<conclave::artifact_gallery::FinalExportReview>,
@@ -1232,6 +1235,7 @@ impl View {
             artifact_query,
             artifact_kind: None,
             artifact_open: None,
+            group_final_dialog: None,
             artifact_final_path,
             artifact_final_target: None,
             artifact_final_review: None,
@@ -7211,6 +7215,7 @@ impl View {
             }
         }
         self.close_workbench_tool(w, cx);
+        self.close_group_final_dialog(w, cx);
         let changed = self.selection != selection || self.group_management != management;
         self.clear_quarantine_settings();
         self.app_settings_open = false;
@@ -9217,6 +9222,9 @@ impl View {
     ) -> impl IntoElement {
         use gpui_kit::assets::IconName;
         let rich_start = conclave_markdown::rich_start(messages);
+        let group_reply_scope = room
+            .then(|| conclave::artifact_gallery::GroupReplyScope::capture(&self.data, id))
+            .flatten();
         let busy = self.busy.contains_key(&id);
         let is_dot = !room
             && self
@@ -9451,7 +9459,7 @@ impl View {
                                     if !room && m.role == Role::Assistant && index >= rich_start {
                                         conclave_markdown::render(&m.text, self.dark)
                                     } else {
-                                        div().text_size(px(14.)).line_height(px(if room {22.} else {24.})).child(m.text.clone().test_text(m.text.clone()))
+                                        {let body=conclave::artifact_gallery::group_reply_text(m).to_owned();div().text_size(px(14.)).line_height(px(if room {22.} else {24.})).child(body.clone().test_text(body))}
                                     },
                                 )
                                 .when_some(m.dot_observation.as_ref().filter(|_|!room),|p,metadata|
@@ -9479,6 +9487,7 @@ impl View {
                                     ))
                                 })
                                 .test_support())
+                                .when_some(group_reply_scope.as_ref().and_then(|s|s.pin(m)), |column,pin|column.child(self.group_reply_actions(pin,m.final_deliverable,cx)))
                                 .when(room && m.role==Role::Assistant && m.delivery==Delivery::Accepted && m.member.is_some(),|column|{
                                     let source=m.id;
                                     let author=m.member;
