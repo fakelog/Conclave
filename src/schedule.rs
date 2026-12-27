@@ -1,8 +1,8 @@
 //! Persistent, locally clocked prompt schedules, adapted from the claim-before-
 //! dispatch design in BotArk schedules (MIT). No unattended provider login.
 use crate::{
-    Account, Delivery, Error, Id, Message, Provider, Result, Role, SendOutcome, Snapshot,
-    active_route::RouteUse,
+    Account, Credentials, Delivery, Error, Id, Message, Provider, Result, Role, SendOutcome,
+    Snapshot, Store, active_route::RouteUse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -431,6 +431,158 @@ impl Schedule {
                 run.finished_ms = Some(now.max(run.slot_ms));
             }
         }
+    }
+}
+
+/// The current GUI editor's explicit inputs. Parsed into a closed existing
+/// recurrence mode; no ambient timezone or implicit target selection.
+pub struct ScheduleForm<'a> {
+    pub target: Id,
+    pub name: &'a str,
+    pub prompt: &'a str,
+    pub delay: &'a str,
+    pub repeat: &'a str,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScheduleMode {
+    Delay { minutes: u32, repeat: Option<u32> },
+    Calendar(CalendarRule),
+}
+impl ScheduleMode {
+    fn parse(form: &ScheduleForm<'_>) -> Result<Self> {
+        let repeat = form.repeat.trim();
+        if repeat.contains('@') {
+            Ok(Self::Calendar(CalendarRule::parse_utc(repeat)?))
+        } else {
+            let minutes = form
+                .delay
+                .trim()
+                .parse()
+                .map_err(|_| Error::Invalid("delay minutes"))?;
+            let repeat = if repeat.is_empty() {
+                None
+            } else {
+                Some(
+                    repeat
+                        .parse()
+                        .map_err(|_| Error::Invalid("repeat minutes"))?,
+                )
+            };
+            Ok(Self::Delay { minutes, repeat })
+        }
+    }
+}
+/// Session-only preview of the exact local automation. Captures current
+/// account ownership and opaque credential generation, never the secret.
+/// The absolute next slot is fixed now and is never silently moved on
+/// confirmation. A fresh review is required if it expires or inputs change.
+pub struct ScheduleCreateReview {
+    candidate: Schedule,
+    mode: ScheduleMode,
+    credential_generation: Option<Id>,
+}
+impl ScheduleCreateReview {
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &Credentials,
+        form: &ScheduleForm<'_>,
+        now: u64,
+    ) -> Result<Self> {
+        let account = state
+            .active_account(form.target, RouteUse::Direct)?
+            .account()
+            .clone();
+        let mode = ScheduleMode::parse(form)?;
+        let candidate = match mode {
+            ScheduleMode::Delay { minutes, repeat } => {
+                Schedule::new(account, form.name, form.prompt, now, minutes, repeat)?
+            }
+            ScheduleMode::Calendar(rule) => {
+                Schedule::new_calendar(account, form.name, form.prompt, now, rule)?
+            }
+        };
+        if state.schedules.len() >= MAX_SCHEDULES {
+            return Err(Error::Limit);
+        }
+        Ok(Self {
+            candidate,
+            mode,
+            credential_generation: credentials.generation(form.target),
+        })
+    }
+    pub fn candidate(&self) -> &Schedule {
+        &self.candidate
+    }
+    pub fn credential_available(&self) -> bool {
+        self.credential_generation.is_some()
+    }
+    pub fn first_slot_label(&self) -> String {
+        // The candidate is created with a future slot and its fields cannot
+        // be changed through the review API. Retain the exact millisecond.
+        let ms = self
+            .candidate
+            .next_at_ms
+            .expect("review has an initial slot");
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+            .map(|t| {
+                format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} UTC",
+                    t.year(),
+                    t.month() as u8,
+                    t.day(),
+                    t.hour(),
+                    t.minute(),
+                    t.second(),
+                    t.millisecond()
+                )
+            })
+            .unwrap_or_else(|_| format!("{ms} ms since Unix epoch (UTC)"))
+    }
+    /// The UI calls this after route/ownership/credential mutations and
+    /// permanently drops a stale review, even if the route later returns.
+    pub fn scope_current(&self, state: &Snapshot, credentials: &Credentials) -> bool {
+        let target = &self.candidate.target;
+        state.active_account_for(target, RouteUse::Direct).is_ok()
+            && credentials.generation(target.id) == self.credential_generation
+    }
+    pub fn current(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        form: &ScheduleForm<'_>,
+        now: u64,
+    ) -> bool {
+        form.target == self.candidate.target.id
+            && form.name.trim() == self.candidate.name
+            && form.prompt.trim() == self.candidate.prompt
+            && ScheduleMode::parse(form).is_ok_and(|mode| mode == self.mode)
+            && self.candidate.next_at_ms.is_some_and(|slot| slot > now)
+            && self.scope_current(state, credentials)
+            && state.schedules.len() < MAX_SCHEDULES
+            && !state.schedules.iter().any(|s| s.id == self.candidate.id)
+    }
+}
+impl Store {
+    /// Confirm exactly the previewed automatic prompt and first slot in one
+    /// durable local transaction. No transport, credential lookup, remote
+    /// task creation or automatic retry occurs here.
+    pub fn confirm_schedule_create(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        review: ScheduleCreateReview,
+        form: &ScheduleForm<'_>,
+        now: u64,
+        explicit_confirm: bool,
+    ) -> Result<Id> {
+        if !explicit_confirm || !review.current(state, credentials, form, now) {
+            return Err(Error::Conflict);
+        }
+        let mut candidate = state.clone();
+        let id = candidate.add_schedule(review.candidate)?;
+        self.save(&candidate)?;
+        *state = candidate;
+        Ok(id)
     }
 }
 

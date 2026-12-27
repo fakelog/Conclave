@@ -3175,3 +3175,122 @@ fn exercise_verified_history_guards(width: f32, height: f32) {
     })
     .unwrap();
 }
+
+#[test]
+fn native_schedule_creation_review_stale_form_guard() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("schedule-review-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_schedule_creation_review(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_schedule_creation_review(width: f32, height: f32) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let path = store.path().to_path_buf();
+    let mut state = Snapshot::default();
+    let mut account = Account::new(
+        "Fixture Dot",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some("fixture-profile".into());
+    account.remote_room = Some("fixture-room".into());
+    let id = account.id;
+    state.add_account(account).unwrap();
+    store.save(&state).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, state, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate(Selection::Schedules, w, cx);
+            v.schedule_name
+                .update(cx, |i, cx| i.set_value("Fixture review", w, cx));
+            v.schedule_prompt
+                .update(cx, |i, cx| i.set_value("Local fixture prompt", w, cx));
+            v.schedule_delay
+                .update(cx, |i, cx| i.set_value("1440", w, cx));
+            v.schedule_repeat
+                .update(cx, |i, cx| i.set_value("60", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("schedule-target-{id}")), cx);
+        assert!(w.try_find("enable-schedule").is_none());
+        w.click("review-schedule-create", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("schedule-create-review").is_some());
+        assert_eq!(w.find("enable-schedule").disabled(), Some(false));
+        assert!(view.read(cx).data.schedules.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        view.update(cx, |v, cx| {
+            v.schedule_prompt
+                .update(cx, |i, cx| i.set_value("Changed fixture prompt", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("enable-schedule").disabled(), Some(true));
+        w.click("enable-schedule", cx);
+        assert!(view.read(cx).data.schedules.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        w.click("review-schedule-create", cx);
+        w.render_frame(cx);
+        let expected = view
+            .read(cx)
+            .schedule_create_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .next_at_ms;
+        assert_eq!(w.find("enable-schedule").disabled(), Some(false));
+        w.click("enable-schedule", cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.data.schedules.len(), 1);
+        assert_eq!(v.data.schedules[0].target.id, id);
+        assert_eq!(v.data.schedules[0].next_at_ms, expected);
+        assert_eq!(v.data.schedules[0].prompt, "Changed fixture prompt");
+        assert!(v.data.messages(id).is_empty());
+        assert!(v.credentials.is_empty());
+        assert!(v.busy.is_empty());
+    })
+    .unwrap();
+}

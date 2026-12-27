@@ -1305,6 +1305,7 @@ struct View {
     schedule_repeat: Entity<InputState>,
     schedule_prompt: Entity<TextareaState>,
     schedule_target: Option<Id>,
+    schedule_create_review: Option<conclave::schedule::ScheduleCreateReview>,
     schedule_edit: Option<Id>,
     slack_app: Entity<InputState>,
     slack_bot: Entity<InputState>,
@@ -1806,6 +1807,7 @@ impl View {
             schedule_repeat,
             schedule_prompt,
             schedule_target: None,
+            schedule_create_review: None,
             schedule_edit: None,
             slack_app,
             slack_bot,
@@ -7872,49 +7874,92 @@ impl View {
         })
         .detach();
     }
-    fn create_schedule(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> conclave::Result<()> {
-            let aid = self
+    fn preview_schedule_create(&mut self, cx: &mut Context<Self>) {
+        self.schedule_create_review = None;
+        if self.schedule_edit.is_some() || self.vault_busy {
+            return;
+        }
+        let result = (|| -> conclave::Result<_> {
+            let target = self
                 .schedule_target
                 .ok_or(Error::Invalid("select schedule account"))?;
-            let account = self.data.account(aid)?.clone();
-            let name = self.schedule_name.read(cx).value().to_string();
-            let prompt = self.schedule_prompt.read(cx).value().to_string();
-            let raw = self.schedule_repeat.read(cx).value().trim().to_string();
-            let schedule = if raw.contains('@') {
-                conclave::schedule::Schedule::new_calendar(
-                    account,
-                    &name,
-                    &prompt,
-                    conclave::now_ms(),
-                    conclave::schedule::CalendarRule::parse_utc(&raw)?,
-                )?
-            } else {
-                let delay = self
-                    .schedule_delay
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .parse()
-                    .map_err(|_| Error::Invalid("delay minutes"))?;
-                let repeat = if raw.is_empty() {
-                    None
-                } else {
-                    Some(raw.parse().map_err(|_| Error::Invalid("repeat minutes"))?)
-                };
-                conclave::schedule::Schedule::new(
-                    account,
-                    &name,
-                    &prompt,
-                    conclave::now_ms(),
-                    delay,
-                    repeat,
-                )?
-            };
-            let mut next = self.data.clone();
-            next.add_schedule(schedule)?;
-            self.store.save(&next)?;
-            self.data = next;
+            let name = self.schedule_name.read(cx).value();
+            let prompt = self.schedule_prompt.read(cx).value();
+            let delay = self.schedule_delay.read(cx).value();
+            let repeat = self.schedule_repeat.read(cx).value();
+            conclave::schedule::ScheduleCreateReview::prepare(
+                &self.data,
+                &self.credentials,
+                &conclave::schedule::ScheduleForm {
+                    target,
+                    name: &name,
+                    prompt: &prompt,
+                    delay: &delay,
+                    repeat: &repeat,
+                },
+                conclave::now_ms(),
+            )
+        })();
+        self.status = match result {
+            Ok(review) => {
+                self.schedule_create_review = Some(review);
+                "Review exact schedule and UTC first slot. Nothing enabled yet.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn schedule_create_review_current(&self, cx: &mut Context<Self>) -> bool {
+        let (Some(target), Some(review)) =
+            (self.schedule_target, self.schedule_create_review.as_ref())
+        else {
+            return false;
+        };
+        if self.schedule_edit.is_some() || self.vault_busy {
+            return false;
+        }
+        let name = self.schedule_name.read(cx).value();
+        let prompt = self.schedule_prompt.read(cx).value();
+        let delay = self.schedule_delay.read(cx).value();
+        let repeat = self.schedule_repeat.read(cx).value();
+        review.current(
+            &self.data,
+            &self.credentials,
+            &conclave::schedule::ScheduleForm {
+                target,
+                name: &name,
+                prompt: &prompt,
+                delay: &delay,
+                repeat: &repeat,
+            },
+            conclave::now_ms(),
+        )
+    }
+    fn create_schedule(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.schedule_edit.is_some() || self.vault_busy {
+            return;
+        }
+        let result = (|| -> conclave::Result<()> {
+            let review = self.schedule_create_review.take().ok_or(Error::Conflict)?;
+            let target = self.schedule_target.ok_or(Error::Conflict)?;
+            let name = self.schedule_name.read(cx).value();
+            let prompt = self.schedule_prompt.read(cx).value();
+            let delay = self.schedule_delay.read(cx).value();
+            let repeat = self.schedule_repeat.read(cx).value();
+            self.store.confirm_schedule_create(
+                &mut self.data,
+                &self.credentials,
+                review,
+                &conclave::schedule::ScheduleForm {
+                    target,
+                    name: &name,
+                    prompt: &prompt,
+                    delay: &delay,
+                    repeat: &repeat,
+                },
+                conclave::now_ms(),
+                true,
+            )?;
             Ok(())
         })();
         self.status = match result {
@@ -7923,9 +7968,9 @@ impl View {
                     .update(cx, |i, cx| i.set_value("", w, cx));
                 self.schedule_prompt
                     .update(cx, |i, cx| i.set_value("", w, cx));
-                "Schedule enabled while Conclave is running".into()
+                "Exact reviewed schedule enabled while Conclave is running".into()
             }
-            Err(e) => e.to_string(),
+            Err(e) => format!("Schedule not enabled: {e}. Review the current form again."),
         };
         cx.notify();
     }
@@ -7966,6 +8011,7 @@ impl View {
             self.schedule_prompt
                 .update(cx, |i, cx| i.set_value(prompt, w, cx));
             self.schedule_edit = Some(id);
+            self.schedule_create_review = None;
             self.status = "Editing pinned local schedule: saving will pause future sends.".into();
             cx.notify();
         }
@@ -8042,12 +8088,29 @@ impl View {
             .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. For daily/weekly UTC rules, enter daily@09:30Z or weekly@mon@09:30Z in repeat; first delay is not used. Native Hermes sessions and rooms not yet supported."))
             .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|conclave::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                 let id=a.id;
-                Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);cx.notify();}))
+                Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);this.schedule_create_review=None;cx.notify();}))
             }))))
             .child(Input::new(&self.schedule_name))
             .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.schedule_delay))).child(div().flex_1().child(Input::new(&self.schedule_repeat))))
             .child(Textarea::new(&self.schedule_prompt).max_h(px(100.)))
-            .child(Button::new("enable-schedule").label("Enable automatic scheduled prompt").primary().disabled(self.schedule_target.is_none()||self.schedule_edit.is_some()).on_click(cx.listener(|this,_,w,cx|this.create_schedule(w,cx))))
+            .child(Button::new("review-schedule-create").label("Review schedule and next UTC run").primary().disabled(self.schedule_target.is_none()||self.schedule_edit.is_some()||self.vault_busy).on_click(cx.listener(|this,_,_,cx|this.preview_schedule_create(cx))))
+            .when_some(self.schedule_create_review.as_ref(),|v,review|{
+                let s=review.candidate();
+                let route=&s.target;
+                let current=self.schedule_create_review_current(cx);
+                v.child(v_flex().id("schedule-create-review").test_support().gap_1().p_3().border_1().border_color(rgb(LINE))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review {} → {} ({})",s.name,route.name,route.provider.label())))
+                    .child(div().text_xs().child(format!("Account {} • {}",route.id,s.recurrence_label())))
+                    .when(route.provider==Provider::Dot,|p|p.child(div().text_xs().child(format!("Profile {} • Room {} • Workspace {}",route.remote_profile.as_deref().unwrap_or("unselected"),route.remote_room.as_deref().unwrap_or("unselected"),route.dot_account_id.as_deref().unwrap_or("default")))))
+                    .child(div().text_xs().child(format!("First run: {}",review.first_slot_label())))
+                    .when(!route.model.is_empty(),|p|p.child(div().text_xs().child(format!("Model {}",route.model))))
+                    .child(div().id("schedule-reviewed-prompt").max_h(px(100.)).overflow_y_scroll().child(div().text_sm().child(s.prompt.clone())))
+                    .child(div().text_xs().child(if review.credential_available(){"Current session credential is pinned for confirmation."}else if route.provider==Provider::Hermes&&route.base_url.starts_with("http://127.0.0.1:"){"Local loopback Hermes can run without a session credential; changing credentials pauses schedules for review."}else{"No session credential loaded. Missing-credential slots skip; changing credentials pauses schedules for review."}))
+                    .when(!current,|p|p.child(div().text_xs().child("Review expired: form, target, credential, or first slot changed.")))
+                    .child(h_flex().gap_1()
+                        .child(Button::new("enable-schedule").label("Confirm & enable automatic prompt").primary().disabled(!current).on_click(cx.listener(|this,_,w,cx|this.create_schedule(w,cx))))
+                        .child(Button::new("cancel-schedule-create").label("Cancel review").on_click(cx.listener(|this,_,_,cx|{this.schedule_create_review=None;cx.notify();})))))
+            })
             .when_some(self.schedule_edit, |v, id| v.child(div().text_xs().child(format!("Editing local schedule {id}; target and recurrence remain pinned"))).child(h_flex().gap_2().child(Button::new("save-schedule-edit").label("Save edit and pause").primary().on_click(cx.listener(|this,_,w,cx|this.save_schedule_edit(w,cx)))).child(Button::new("cancel-schedule-edit").label("Cancel edit").on_click(cx.listener(|this,_,w,cx|this.cancel_schedule_edit(w,cx))))))
             .child(div().id("schedule-list").flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2().children(self.data.schedules.iter().map(|s|{
                 let id=s.id;
@@ -8086,6 +8149,13 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        if self
+            .schedule_create_review
+            .as_ref()
+            .is_some_and(|review| !review.scope_current(&self.data, &self.credentials))
+        {
+            self.schedule_create_review = None;
+        }
         self.kept_drafts.reconcile(&self.data, &self.credentials);
         if let Some((pin, stale)) = self.restored_draft.as_mut() {
             *stale |= !pin.matches(&self.data, &self.credentials);
