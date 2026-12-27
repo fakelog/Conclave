@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+# An AppImage runtime supplies APPDIR. Also support an ordinary extracted AppDir.
+HERE=${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)}
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [ "${1:-}" = "--cli" ]; then
+    shift
+    exec "$HERE/usr/bin/dotpoolctl" "$@"
+fi
+exec "$HERE/usr/bin/dotpool" "$@"
