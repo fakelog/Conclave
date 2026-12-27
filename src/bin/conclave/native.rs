@@ -308,6 +308,7 @@ pub(super) struct NativeViewState {
     journal_page: usize,
     removal_review: Option<RemovalReview>,
     export_path: Entity<InputState>,
+    export_open: bool,
     export_review: Option<conclave::dot_native_export::NativeExportPlan>,
     // Changes to local view identity fence read/start/resume observations;
     // durable turn journals intentionally continue across navigation.
@@ -351,6 +352,7 @@ impl NativeViewState {
             journal_page: 0,
             removal_review: None,
             export_path,
+            export_open: false,
             export_review: None,
             view_generation: Id::new_v4(),
             jobs: BTreeMap::new(),
@@ -384,6 +386,7 @@ impl NativeViewState {
         self.journal_page = 0;
         self.removal_review = None;
         self.export_review = None;
+        self.export_open = false;
         self.view_generation = Id::new_v4();
     }
     pub(super) fn invalidate_accounts(&mut self, changed: &BTreeSet<Id>) {
@@ -584,6 +587,7 @@ impl View {
             self.native.review = None;
             self.native.removal_review = None;
             self.native.export_review = None;
+            self.native.export_open = false;
             self.native.journal_filter = JournalFilter::All;
             self.native.journal_page = 0;
             Ok(())
@@ -1108,6 +1112,7 @@ impl View {
             self.native.review = None;
             self.native.removal_review = None;
             self.native.export_review = None;
+            self.native.export_open = false;
             self.native.journal_filter = JournalFilter::All;
             self.native.journal_page = 0;
             Ok(())
@@ -1126,12 +1131,7 @@ impl View {
         target: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut body = v_flex().gap_2().child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("PRIVATE LOCAL NATIVE JOURNAL"),
-        );
+        let mut body = v_flex().w_full().min_w_0().gap_2();
         if !supported {
             return body.child(
                 div()
@@ -1142,7 +1142,8 @@ impl View {
         let Some(thread) = target else {
             let threads = journal_threads(&self.data, id);
             let total = threads.len();
-            body=body.child(div().text_xs().text_color(rgb(MUTED)).child(format!("Select an exact native thread to view its turns. {} local threads; showing up to {} recently updated IDs only.",total,JOURNAL_THREAD_LIMIT)));
+            body=body.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Private Native threads"))
+                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{} local threads · select an exact thread to see its journal (up to {} recent IDs).",total,JOURNAL_THREAD_LIMIT)));
             if total == 0 {
                 return body.child(div().text_sm().child("No local native journal records."));
             }
@@ -1158,7 +1159,8 @@ impl View {
                             .gap_1()
                             .border_1()
                             .border_color(rgb(LINE))
-                            .p_2()
+                            .rounded_lg()
+                            .p_3()
                             .child(
                                 div()
                                     .text_sm()
@@ -1172,6 +1174,7 @@ impl View {
                             )))
                             .child(
                                 Button::new(SharedString::from(format!("native-index-select-{i}")))
+                                    .small()
                                     .label("View local thread journal")
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         this.native_select_journal_thread(id, thread.clone(), w, cx)
@@ -1189,12 +1192,12 @@ impl View {
             self.native.journal_page,
         );
         let total = page.counts.total();
-        body = body
-            .child(
+        body =
+            body.child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Thread: {thread}")),
+                    .child(format!("Local journal · {thread}")),
             )
             .child(
                 div()
@@ -1202,26 +1205,26 @@ impl View {
                     .text_color(rgb(MUTED))
                     .child(page.counts.label()),
             )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .children(JournalFilter::ALL.into_iter().map(|filter| {
-                        let btn = Button::new(SharedString::from(format!(
-                            "native-journal-filter-{}",
-                            filter.id()
-                        )))
-                        .small()
-                        .label(filter.label());
-                        let btn = if self.native.journal_filter == filter {
-                            btn.primary()
-                        } else {
-                            btn
-                        };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
+            .child(h_flex().gap_1().flex_wrap().children(
+                JournalFilter::ALL.into_iter().map(|filter| {
+                    let btn = Button::new(SharedString::from(format!(
+                        "native-journal-filter-{}",
+                        filter.id()
+                    )))
+                    .small()
+                    .label(filter.label());
+                    let btn = if self.native.journal_filter == filter {
+                        btn.primary()
+                    } else {
+                        btn
+                    };
+                    btn.on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.native_set_journal_filter(filter, cx)
-                        }))
-                    })),
-            );
+                        }),
+                    )
+                }),
+            ));
         if page.matching == 0 {
             return body.child(div().text_sm().child(if total == 0 {
                 "No local records for this exact native thread."
@@ -1236,6 +1239,8 @@ impl View {
         body = body.child(
             h_flex()
                 .gap_2()
+                .flex_wrap()
+                .items_center()
                 .child(
                     Button::new("native-journal-newer")
                         .small()
@@ -1246,7 +1251,7 @@ impl View {
                         })),
                 )
                 .child(div().text_xs().child(format!(
-                    "{start}–{end} of {} matching · newest first",
+                    "{start}–{end} of {} matching · chronological page",
                     page.matching
                 )))
                 .child(
@@ -1259,7 +1264,7 @@ impl View {
                         })),
                 ),
         );
-        body.children(page.rows.into_iter().map(|r| {
+        body.children(page.rows.into_iter().rev().map(|r| {
             let rid = r.id();
             let final_items = r.state() == NativeState::Completed;
             let messages = r.messages();
@@ -1279,10 +1284,11 @@ impl View {
             v_flex()
                 .id(SharedString::from(format!("native-journal-record-{rid}")))
                 .gap_2()
-                .p_3()
-                .border_1()
+                .w_full()
+                .min_w_0()
+                .py_3()
+                .border_b_1()
                 .border_color(rgb(LINE))
-                .rounded_lg()
                 .child(
                     div()
                         .text_sm()
@@ -1291,17 +1297,10 @@ impl View {
                         .child(state_label(r.state())),
                 )
                 .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                    "{} · updated {} · {:?} · model {} / effort {}",
+                    "{} · {} / {}",
                     journal_time(r.created_at_ms()),
-                    journal_time(r.updated_at_ms()),
-                    r.mode(),
                     r.model(),
                     r.effort()
-                )))
-                .child(div().text_xs().child(format!(
-                    "Local record: {rid} · Accepted remote turn ID: {} · Interrupt: {:?}",
-                    r.remote_turn_id().unwrap_or("not observed"),
-                    r.interrupt()
                 )))
                 .when_some(
                     stop_status_label(r.state(), r.interrupt(), local_requested, signal),
@@ -1336,18 +1335,33 @@ impl View {
                     )
                 })
                 .child(
-                    v_flex()
-                        .gap_1()
-                        .p_2()
-                        .border_1()
-                        .border_color(rgb(LINE))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Requested native prompt"),
-                        )
-                        .child(div().text_sm().child(preview_text(r.prompt(), 4096))),
+                    h_flex().w_full().min_w_0().justify_end().child(
+                        v_flex()
+                            .w(relative(0.78))
+                            .max_w(px(570.))
+                            .min_w_0()
+                            .gap_1()
+                            .items_end()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("You · requested native prompt"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .bg(rgb(if self.dark { 0x30332e } else { 0xece7dd }))
+                                    .text_sm()
+                                    .child(preview_text(r.prompt(), 4096)),
+                            ),
+                    ),
                 )
                 .child(
                     div()
@@ -1368,18 +1382,50 @@ impl View {
                     )
                 })
                 .children(messages.iter().take(16).map(|m| {
-                    v_flex()
-                        .gap_1()
-                        .p_2()
-                        .border_1()
-                        .border_color(rgb(LINE))
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_start()
                         .child(
                             div()
+                                .size(px(20.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(ACCENT))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(format!("Item {}", m.item_id)),
+                                .text_color(rgb(WHITE))
+                                .child("N"),
                         )
-                        .child(div().text_sm().child(preview_text(&m.text, 4096)))
+                        .child(
+                            v_flex()
+                                .w(relative(0.87))
+                                .max_w(px(720.))
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(format!("Native · item {}", m.item_id)),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(rgb(LINE))
+                                        .bg(rgb(if self.dark { 0x30332e } else { WHITE }))
+                                        .text_sm()
+                                        .child(preview_text(&m.text, 4096)),
+                                ),
+                        )
                 }))
                 .when(messages.len() > 16, |p| {
                     p.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
@@ -1402,7 +1448,7 @@ impl View {
                         .border_1()
                         .border_color(rgb(LINE))
                         .p_2()
-                        .rounded_lg()
+                        .rounded_md()
                         .child(
                             div()
                                 .text_sm()
@@ -1427,6 +1473,22 @@ impl View {
                     )))
                 })
                 .child(
+                    v_flex()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!(
+                            "Record {rid} · Accepted remote turn ID: {}",
+                            r.remote_turn_id().unwrap_or("not observed")
+                        ))
+                        .child(format!(
+                            "Updated {} · {:?} · Interrupt: {:?}",
+                            journal_time(r.updated_at_ms()),
+                            r.mode(),
+                            r.interrupt()
+                        )),
+                )
+                .child(
                     Button::new(SharedString::from(format!(
                         "native-journal-review-remove-{rid}"
                     )))
@@ -1441,6 +1503,7 @@ impl View {
         }))
     }
     fn native_prepare_export(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.native.export_open = true;
         self.native.export_review = None;
         self.native.removal_review = None;
         self.native.review = None;
@@ -1537,68 +1600,108 @@ impl View {
             .turn_leases
             .get(&id)
             .filter(|l| self.native_lease_matches(id, &l.flag));
-        v_flex().size_full().min_h_0().gap_2().p_4()
-            .child(h_flex().justify_between().child(div().text_xl().font_weight(FontWeight::BOLD).child("Native App-Server")).child(Button::new("native-back-chat").label("Back to Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}}))))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Separate native thread and journal, direct owner only. Default App-Server route; no workspace/proxy fallback. No Calpico transcript, implicit creation, or retry."))
-            .when(!supported,|v|v.child(div().text_sm().child("This account route does not support Native mode.")))
-            .when(live_lease,|v|v.child(div().text_xs().child("Waiting for Calpico live observer to finish before Native operations.")))
-            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.native.thread)))
-                .child(Button::new("native-select-thread").label("Select exact native ID").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_select(id,w,cx,None))))
-                .child(Button::new("native-read-thread").label("Read selected").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_read(id,cx)))))
-            .child(div().text_xs().child(format!("Selected native thread: {}",target.unwrap_or("none"))))
-            .when_some(self.native.observed.as_ref().filter(|(expected,_)|expected==a),|v,(_,o)|{
-                let thread=o.target.thread().to_owned();
-                v.child(h_flex().gap_2().child(div().text_sm().child(format!("Observed {} · {}",thread,o.status)))
-                    .child(Button::new("native-use-observed").label("Select observed ID").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_select(id,w,cx,Some(thread.clone()))))))
-            })
-            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.native.model))).child(div().flex_1().child(Input::new(&self.native.effort))))
-            .child(h_flex().gap_2()
-                .child(Button::new("native-review-start").label("Review new thread").disabled(blocked).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Start,cx))))
-                .child(Button::new("native-review-resume").label("Review resume selected").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Resume,cx))))
-                 .when(is_native_job&&worker.is_none(),|bar|bar.child(Button::new("native-cancel-thread-operation").label("Cancel thread operation locally").disabled(self.native.jobs.get(&id).is_some_and(|f|f.load(Ordering::Acquire))).on_click(cx.listener(move|this,_,_,cx|this.native_cancel_thread_operation(id,cx)))))) 
-            .when_some(worker,|v,lease|{
-                let thread=lease.target.thread().to_owned();
-                v.child(h_flex().gap_2().child(div().text_xs().text_color(rgb(MUTED)).child(format!("Native worker pinned to thread {} · record {}. Stop is available only on its exact active journal row.",thread,lease.record)))
-                    .child(Button::new("native-open-worker-journal").small().label("View worker journal").on_click(cx.listener(move|this,_,w,cx|this.native_select_journal_thread(id,thread.clone(),w,cx)))))
-            })
-            .child(div().id("native-journal").flex_1().min_h_0().overflow_y_scroll().child(self.native_journal_panel(id,supported,blocked,target,cx)))
-            .when(supported&&target.is_some(),|v|v.child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.native.export_path)))
-                .child(Button::new("native-export-review").small().label("Review private export").on_click(cx.listener(move|this,_,_,cx|this.native_prepare_export(id,cx))))))
-            .when_some(self.native.export_review.as_ref().filter(|r|r.account_id()==id&&target==Some(r.thread())),|v,r|{
-                let summary=r.summary();
-                v.child(v_flex().gap_1().p_2().border_1().border_color(rgb(LINE))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Review local native thread export"))
-                    .child(div().text_xs().child(format!("{} records · {} accepted · {} terminal · {} unknown · {} redacted tokens · {} bytes",summary.records,summary.accepted,summary.remote_terminal,summary.unknown,summary.redacted_tokens,summary.bytes)))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Exact selected thread only; local private file. URLs/known credential-like tokens redacted; other private text may remain. No remote fetch/import. Preview below may be clipped; CLI preview can show complete redacted Markdown."))
-                    .child(div().id("native-export-preview").max_h(px(120.)).overflow_y_scroll().child(div().text_xs().child(r.markdown().chars().take(8192).collect::<String>())).test_support())
-                    .child(h_flex().gap_2().child(Button::new("native-export-confirm").primary().label("Confirm new private Markdown file").on_click(cx.listener(move|this,_,_,cx|this.native_confirm_export(id,cx))))
-                        .child(Button::new("native-export-cancel").label("Cancel export").on_click(cx.listener(|this,_,_,cx|{this.native.export_review=None;cx.notify();}))))
-                )
-            })
-            .when_some(self.native.removal_review.as_ref().filter(|r|&r.account==a&&target==Some(r.target.thread())),|v,r|{
-                v.child(v_flex().id("native-journal-removal-review").gap_1().p_2().border_1().border_color(rgb(0xa05b41))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Remove this local journal record?"))
-                    .child(div().text_xs().child(format!("Thread {} · record {} · {}",r.target.thread(),r.record.id(),state_label(r.record.state()))))
-                    .child(div().text_xs().child(format!("{} assistant items · {} tool observations",r.record.messages().len(),r.record.tools().len())))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Only local evidence is removed, irreversibly. Remote thread/turn, Calpico, and schedules stay unchanged. Unknown outcomes remain unknown; removal is not permission to resend."))
-                    .child(h_flex().gap_2().child(Button::new("native-journal-confirm-remove").label("Confirm local-only removal").disabled(blocked).on_click(cx.listener(move|this,_,_,cx|this.native_confirm_removal(id,cx))))
-                        .child(Button::new("native-journal-cancel-remove").label("Cancel removal").on_click(cx.listener(|this,_,_,cx|{this.native.removal_review=None;cx.notify();}))))
-                    .test_support())
-            })
-            .child(Textarea::new(&self.native.prompt).max_h(px(110.)))
-            .child(h_flex().gap_2()
-                .child(Button::new("native-review-turn").label("Review text turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExistingThread),cx))))
-                .child(Button::new("native-review-resumed-turn").label("Review resume + turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExplicitResume),cx))))
-                .child(Button::new("native-clear-draft").label("Clear native draft").on_click(cx.listener(|this,_,w,cx|{this.native.prompt.update(cx,|i,cx|i.set_value("",w,cx));this.native.review=None;cx.notify();}))))
-            .when_some(self.native.review.as_ref().filter(|r|&r.account==a),|v,r|{
-                let action=match r.intent{Intent::Start=>"Create new native thread (lost ack may leave an orphan)",Intent::Resume=>"Resume exact existing native thread",Intent::Turn(NativeMode::ExistingThread)=>"Send one native text turn",Intent::Turn(NativeMode::ExplicitResume)=>"Resume and send one native text turn"};
-                v.child(v_flex().gap_1().border_1().border_color(rgb(ACCENT)).p_2()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(action))
-                    .child(div().text_xs().child(format!("Account: {} ({}) · Thread: {} · Model: {} · Effort: {}",a.name,a.id,r.target.as_ref().map_or("new",|t|t.thread()),r.model,r.effort)))
-                    .when(!r.prompt.is_empty(),|p|p.child(div().id("native-review-exact-prompt").max_h(px(100.)).overflow_y_scroll().child(div().text_sm().child(r.prompt.clone()))))
-                    .child(h_flex().gap_2().child(Button::new("native-confirm-reviewed").primary().label("Confirm exact native operation").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_confirm(id,w,cx))))
-                        .child(Button::new("native-cancel-review").label("Cancel review").on_click(cx.listener(|this,_,_,cx|{this.native.review=None;cx.notify();})))))
-            })
+        let export_review = self
+            .native
+            .export_review
+            .as_ref()
+            .filter(|r| r.account_id() == id && target == Some(r.thread()));
+        let removal_review = self
+            .native
+            .removal_review
+            .as_ref()
+            .filter(|r| &r.account == a && target == Some(r.target.thread()));
+        let turn_review = self.native.review.as_ref().filter(|r| &r.account == a);
+        let reviewing =
+            export_review.is_some() || removal_review.is_some() || turn_review.is_some();
+        // Keep the native draft fixed below the scrollable journal/review.
+        // All controls retain their exact route/owner gates and original IDs.
+        v_flex().size_full().min_w_0().min_h_0()
+            .child(v_flex().id("native-layout-header").flex_shrink_0().min_w_0().gap_2().px_4().py_3().border_b_1().border_color(rgb(LINE))
+                .child(h_flex().min_w_0().h(px(42.)).items_center().gap_1()
+                    .child(div().flex_1().min_w_0())
+                    .child(h_flex().gap_1().items_center().rounded_full().border_1().border_color(rgb(LINE)).px_3().py_1()
+                        .child(div().size(px(18.)).rounded_full().bg(rgb(ACCENT)).flex().items_center().justify_center().text_xs().text_color(rgb(WHITE)).child("N"))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Native App-Server")))
+                    .child(h_flex().flex_1().min_w_0().justify_end().gap_1().items_center()
+                        .when(supported&&target.is_some(),|bar|bar.child(Button::new("native-export-toggle").small().label("Export…").on_click(cx.listener(|this,_,_,cx|{this.native.export_open=true;cx.notify();}))))
+                        .child(Button::new("native-back-chat").small().label("Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}})))))
+                .when(!supported,|v|v.child(div().text_xs().text_color(rgb(MUTED)).child("Native unavailable for this route (default App-Server, direct owner only).")))
+                .when(live_lease,|v|v.child(div().text_xs().text_color(rgb(MUTED)).child("Waiting for Calpico live observer before Native operations.")))
+                .child(h_flex().min_w_0().flex_wrap().gap_1().items_center()
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child("Thread"))
+                    .child(div().flex_1().min_w(px(115.)).child(Input::new(&self.native.thread).small()))
+                    .child(Button::new("native-select-thread").small().label("Select").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_select(id,w,cx,None))))
+                    .child(Button::new("native-read-thread").small().label("Read").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_read(id,cx))))
+                    .child(Button::new("native-review-start").small().label("New…").disabled(blocked).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Start,cx))))
+                    .child(Button::new("native-review-resume").small().label("Resume…").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Resume,cx))))
+                    .when(is_native_job&&worker.is_none(),|bar|bar.child(Button::new("native-cancel-thread-operation").small().label("Cancel local operation").disabled(self.native.jobs.get(&id).is_some_and(|f|f.load(Ordering::Acquire))).on_click(cx.listener(move|this,_,_,cx|this.native_cancel_thread_operation(id,cx))))))
+                .when(target.is_none(),|v|v.child(div().text_xs().text_color(rgb(MUTED)).child("Select exact Native thread ID · direct owner only · no Calpico fallback.")))
+                .when_some(self.native.observed.as_ref().filter(|(expected,_)|expected==a),|v,(_,o)|{
+                    let thread=o.target.thread().to_owned();
+                    v.child(h_flex().min_w_0().flex_wrap().gap_1().items_center()
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Observed {} · {}",thread,o.status)))
+                        .child(Button::new("native-use-observed").small().label("Select observed ID").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_select(id,w,cx,Some(thread.clone()))))))
+                })
+                .when_some(worker,|v,lease|{
+                    let thread=lease.target.thread().to_owned();
+                    v.child(v_flex().min_w_0().gap_1().rounded_md().bg(rgb(if self.dark{0x252725}else{SAND})).px_2().py_1()
+                        .child(h_flex().min_w_0().flex_wrap().gap_1().items_center()
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Native worker active"))
+                            .child(Button::new("native-open-worker-journal").small().label("View worker journal").on_click(cx.listener(move|this,_,w,cx|this.native_select_journal_thread(id,thread.clone(),w,cx)))))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Pinned {} · {}. Stop only on exact journal row.",lease.target.thread(),lease.record))))
+                })
+                .test_support())
+            .child(div().id("native-journal").flex_1().min_w_0().min_h_0().overflow_y_scroll().px_4().py_3()
+                .child(v_flex().w_full().items_center().child(v_flex().w_full().max_w(px(860.)).min_w_0().gap_3()
+                    .when(supported&&target.is_some()&&(self.native.export_open||!self.native.export_path.read(cx).value().trim().is_empty()||export_review.is_some()),|v|v.child(h_flex().min_w_0().gap_1().items_center()
+                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child("Local export"))
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.native.export_path).small()))
+                         .child(Button::new("native-export-review").small().label("Review").on_click(cx.listener(move|this,_,_,cx|this.native_prepare_export(id,cx))))
+                        .child(Button::new("native-export-hide").small().label("Close").on_click(cx.listener(|this,_,w,cx|{this.native.export_open=false;this.native.export_review=None;this.native.export_path.update(cx,|i,cx|i.set_value("",w,cx));cx.notify();})))))
+                    .when_some(export_review,|v,r|{
+                        let summary=r.summary();
+                        v.child(v_flex().min_w_0().gap_2().p_3().rounded_lg().border_1().border_color(rgb(ACCENT))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Review private Markdown export"))
+                            .child(div().text_xs().child(format!("{} records · {} accepted · {} terminal · {} unknown · {} redacted tokens · {} bytes",summary.records,summary.accepted,summary.remote_terminal,summary.unknown,summary.redacted_tokens,summary.bytes)))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("Exact local thread only. URLs and known credential-like tokens redacted; private text may remain. No remote fetch/import. Preview may be clipped; CLI shows complete redacted Markdown."))
+                            .child(div().id("native-export-preview").max_h(px(140.)).overflow_y_scroll().p_2().rounded_md().bg(rgb(if self.dark{0x252725}else{SAND})).child(div().text_xs().child(r.markdown().chars().take(8192).collect::<String>())).test_support())
+                            .child(h_flex().flex_wrap().gap_2()
+                                .child(Button::new("native-export-confirm").small().primary().label("Save new private Markdown").on_click(cx.listener(move|this,_,_,cx|this.native_confirm_export(id,cx))))
+                                .child(Button::new("native-export-cancel").small().label("Cancel").on_click(cx.listener(|this,_,_,cx|{this.native.export_review=None;cx.notify();})))))
+                    })
+                    .when_some(removal_review,|v,r|{
+                        v.child(v_flex().id("native-journal-removal-review").min_w_0().gap_2().p_3().rounded_lg().border_1().border_color(rgb(0xa05b41))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Remove this local journal record?"))
+                            .child(div().text_xs().child(format!("Thread {} · record {} · {}",r.target.thread(),r.record.id(),state_label(r.record.state()))))
+                            .child(div().text_xs().child(format!("{} assistant items · {} tool observations",r.record.messages().len(),r.record.tools().len())))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("Only local evidence is removed, irreversibly. Remote thread/turn, Calpico and schedules stay unchanged. Unknown remains unknown; removal is not permission to resend."))
+                            .child(h_flex().flex_wrap().gap_2().child(Button::new("native-journal-confirm-remove").small().label("Confirm local-only removal").disabled(blocked).on_click(cx.listener(move|this,_,_,cx|this.native_confirm_removal(id,cx))))
+                                .child(Button::new("native-journal-cancel-remove").small().label("Cancel").on_click(cx.listener(|this,_,_,cx|{this.native.removal_review=None;cx.notify();}))))
+                            .test_support())
+                    })
+                    .when_some(turn_review,|v,r|{
+                        let action=match r.intent{Intent::Start=>"Create new native thread (lost ack may leave an orphan)",Intent::Resume=>"Resume exact existing native thread",Intent::Turn(NativeMode::ExistingThread)=>"Send one native text turn",Intent::Turn(NativeMode::ExplicitResume)=>"Resume and send one native text turn"};
+                        v.child(v_flex().min_w_0().gap_2().p_3().rounded_lg().border_1().border_color(rgb(ACCENT))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(action))
+                            .child(div().text_xs().child(format!("Account: {} ({}) · Thread: {} · Model: {} · Effort: {}",a.name,a.id,r.target.as_ref().map_or("new",|t|t.thread()),r.model,r.effort)))
+                            .when(!r.prompt.is_empty(),|p|p.child(div().id("native-review-exact-prompt").max_h(px(140.)).overflow_y_scroll().p_2().rounded_md().bg(rgb(if self.dark{0x252725}else{SAND})).child(div().text_sm().child(r.prompt.clone()))))
+                            .child(h_flex().flex_wrap().gap_2().child(Button::new("native-confirm-reviewed").small().primary().label("Confirm exact operation").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_confirm(id,w,cx))))
+                                .child(Button::new("native-cancel-review").small().label("Cancel review").on_click(cx.listener(|this,_,_,cx|{this.native.review=None;cx.notify();})))))
+                    })
+                    .when(!reviewing,|v|v.child(self.native_journal_panel(id,supported,blocked,target,cx)))))
+                .test_support())
+            .child(v_flex().id("native-layout-composer").w_full().min_w_0().flex_shrink_0().items_center().px_4().pb_3().pt_2()
+                .child(v_flex().w_full().max_w(px(860.)).min_w_0().gap_1().p_2().rounded_lg().border_1().border_color(rgb(LINE))
+                    .child(h_flex().min_w_0().flex_wrap().gap_1().items_center()
+                        .child(div().flex_1().min_w(px(100.)).child(Input::new(&self.native.model).small()))
+                        .child(div().flex_1().min_w(px(80.)).child(Input::new(&self.native.effort).small()))
+                        .child(Button::new("native-review-resumed-turn").small().label("Review resume + turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExplicitResume),cx))))
+                        .child(Button::new("native-clear-draft").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.native.prompt.update(cx,|i,cx|i.set_value("",w,cx));this.native.review=None;cx.notify();}))))
+                    .child(h_flex().min_w_0().gap_2().items_center()
+                        .child(div().flex_1().min_w_0().child(Textarea::new(&self.native.prompt).appearance(false).bordered(false).h(px(58.))))
+                        .child(Button::new("native-review-turn").primary().small().label("Review turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExistingThread),cx)))))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Native draft · explicit review before sending · no implicit retry")))
+                .test_support())
     }
 }
 
@@ -2759,6 +2862,147 @@ mod tests {
             Some("fixture-worker-turn")
         );
         assert_eq!(persisted.messages(one)[0].text, "PRIVATE CALPICO CONTENT");
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[test]
+    fn native_layout_screenshot_fixture() {
+        std::thread::Builder::new()
+            .name("native-layout-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                render_native_layout(1440., 900.);
+                render_native_layout(1024., 768.);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn render_native_layout(width: f32, height: f32) {
+        use gpui_kit::test::TestWindowExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut data = Snapshot::default();
+        let mut a = Account::new(
+            "Design assistant",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.remote_profile = Some("fixture-profile".into());
+        a.remote_room = Some("fixture-room".into());
+        let id = a.id;
+        data.add_account(a.clone()).unwrap();
+        record(
+            &mut data,
+            &a,
+            "native-design-review",
+            NativeState::Unknown,
+            1_767_521_000_000,
+        );
+        let claim=data.native_journal.claim(&a,"native-design-review",NativeMode::ExistingThread,"gpt-6-astra","medium",
+            "Review the release notes and summarize the important changes. Separate confirmed results from anything that still needs verification.",1_767_521_060_000).unwrap();
+        let target = claim.draft().target().clone();
+        let rid = claim.id();
+        data.native_journal
+            .event(
+                rid,
+                &target,
+                NativeTurnEvent::Accepted {
+                    turn_id: "fixture-review-turn".into(),
+                },
+                1_767_521_061_000,
+            )
+            .unwrap();
+        data.native_journal.finish(rid,&target,Ok(NativeTurnObservation{target:target.clone(),turn_id:"fixture-review-turn".into(),
+            messages:vec![NativeMessageObservation{item_id:"fixture-answer".into(),text:"The release notes are ready for review.\n\nConfirmed: the local journal records acceptance separately from completion. The new export flow preserves that distinction.\n\nNext: review the remaining platform-specific checks before announcing readiness.".into()}],
+            tools:vec![NativeToolObservation{item_id:"fixture-tool".into(),name:"Read release notes".into(),completed:true}]}),1_767_521_063_000).unwrap();
+        store.save(&data).unwrap();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(move |cx| {
+                        let mut view = View::new(store, data, window, cx);
+                        view.selection = Selection::Account(id);
+                        view.dot_pane = DotPane::Native;
+                        view.native
+                            .thread
+                            .update(cx, |i, cx| i.set_value("native-design-review", window, cx));
+                        view.native
+                            .model
+                            .update(cx, |i, cx| i.set_value("gpt-6-astra", window, cx));
+                        view.native
+                            .effort
+                            .update(cx, |i, cx| i.set_value("medium", window, cx));
+                        view.native.prompt.update(cx, |i, cx| {
+                            i.set_value(
+                                "Compare the remaining checks and write the next steps.",
+                                window,
+                                cx,
+                            )
+                        });
+                        view.native.selected = Some((a, target));
+                        view
+                    })
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let scale=cx.update_window(handle,|_,w,cx|{
+            w.render_frame(cx);
+            let header=w.find("native-layout-header").bounds();
+            let journal=w.find("native-journal").bounds();
+            let composer=w.find("native-layout-composer").bounds();
+            assert!(journal.size.height>px(120.),"journal should retain useful height: {:?}",journal);
+            assert!(header.origin.y+header.size.height<=journal.origin.y+px(2.));
+            assert!(journal.origin.y+journal.size.height<=composer.origin.y+px(2.));
+            assert!(composer.origin.y+composer.size.height<=px(height)+px(2.));
+            assert!(w.try_find("native-review-turn").is_some());
+            assert!(w.try_find("native-export-toggle").is_some());
+            println!("Native layout logical {width}x{height}: header {:?}, journal {:?}, composer {:?}",header,journal,composer);
+            w.scale_factor()
+        }).unwrap();
+        cx.run_until_parked();
+        let image = cx
+            .capture_screenshot(handle)
+            .expect("actual offscreen WGPU screenshot");
+        assert_eq!(
+            image.dimensions(),
+            (
+                (width * scale).round() as u32,
+                (height * scale).round() as u32
+            )
+        );
+        assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+        if let Some(folder) = std::env::var_os("CONCLAVE_NATIVE_LAYOUT_SCREENSHOTS") {
+            let folder = std::path::PathBuf::from(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            image
+                .save(folder.join(format!("native-{}x{}.png", width as u32, height as u32)))
+                .unwrap();
+        }
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     #[test]
