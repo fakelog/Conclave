@@ -3,7 +3,7 @@
 use super::*;
 use dotpool::{
     dot_native::{NativeThreadObservation, NativeThreadTarget, NativeTurnDraft, NativeTurnEvent},
-    dot_native_journal::NativeMode,
+    dot_native_journal::{NativeMode, NativeRecord, NativeState},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,220 @@ struct Review {
     prompt: String,
     credential_pin: Option<[u8; 32]>,
 }
+const JOURNAL_PAGE_SIZE: usize = 12;
+const JOURNAL_THREAD_LIMIT: usize = 40;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum JournalFilter {
+    #[default]
+    All,
+    Active,
+    Terminal,
+    Unknown,
+}
+impl JournalFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Active, Self::Terminal, Self::Unknown];
+    fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::Terminal => "terminal",
+            Self::Unknown => "unknown",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Active => "Claimed / accepted",
+            Self::Terminal => "Remote terminal",
+            Self::Unknown => "Unknown",
+        }
+    }
+    fn matches(self, state: NativeState) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => state.active(),
+            Self::Terminal => !state.active() && state != NativeState::Unknown,
+            Self::Unknown => state == NativeState::Unknown,
+        }
+    }
+}
+#[derive(Default, Clone, Copy)]
+struct JournalCounts {
+    claimed: usize,
+    accepted: usize,
+    terminal: usize,
+    unknown: usize,
+}
+impl JournalCounts {
+    fn add(&mut self, state: NativeState) {
+        match state {
+            NativeState::Claimed => self.claimed += 1,
+            NativeState::Accepted => self.accepted += 1,
+            NativeState::Unknown => self.unknown += 1,
+            _ => self.terminal += 1,
+        }
+    }
+    fn total(self) -> usize {
+        self.claimed + self.accepted + self.terminal + self.unknown
+    }
+    fn label(self) -> String {
+        format!(
+            "{} claimed · {} accepted · {} remote terminal · {} unknown",
+            self.claimed, self.accepted, self.terminal, self.unknown
+        )
+    }
+}
+fn state_label(state: NativeState) -> &'static str {
+    match state {
+        NativeState::Claimed => "Local claim · remote acceptance not confirmed",
+        NativeState::Accepted => "Accepted remotely · final reply not confirmed",
+        NativeState::Completed => "Completed remotely · final items observed",
+        NativeState::Interrupted => "Remote interruption confirmed",
+        NativeState::RemoteCompletedWithoutResult => "Remote completed · final result unavailable",
+        NativeState::RemoteFailed => "Remote failure confirmed",
+        NativeState::Unknown => "Unknown outcome · never automatically resend",
+    }
+}
+fn state_color(state: NativeState) -> u32 {
+    match state {
+        NativeState::Claimed | NativeState::Accepted => 0x997426,
+        NativeState::Completed => ACCENT,
+        NativeState::Interrupted | NativeState::RemoteCompletedWithoutResult => MUTED,
+        NativeState::RemoteFailed | NativeState::Unknown => 0xa05b41,
+    }
+}
+fn journal_time(ms: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map(|t| {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+                t.year(),
+                t.month() as u8,
+                t.day(),
+                t.hour(),
+                t.minute(),
+                t.second()
+            )
+        })
+        .unwrap_or_else(|_| format!("Unix ms {ms}"))
+}
+struct JournalThread<'a> {
+    thread: &'a str,
+    counts: JournalCounts,
+    latest: u64,
+}
+fn journal_threads(state: &Snapshot, id: Id) -> Vec<JournalThread<'_>> {
+    let mut threads: BTreeMap<&str, (JournalCounts, u64)> = BTreeMap::new();
+    for row in state
+        .native_journal
+        .records()
+        .iter()
+        .filter(|r| r.account() == id)
+    {
+        let (counts, latest) = threads.entry(row.thread()).or_default();
+        counts.add(row.state());
+        *latest = (*latest).max(row.updated_at_ms());
+    }
+    let mut rows: Vec<_> = threads
+        .into_iter()
+        .map(|(thread, (counts, latest))| JournalThread {
+            thread,
+            counts,
+            latest,
+        })
+        .collect();
+    rows.sort_by(|a, b| b.latest.cmp(&a.latest).then_with(|| a.thread.cmp(b.thread)));
+    rows
+}
+struct JournalPage<'a> {
+    counts: JournalCounts,
+    matching: usize,
+    page: usize,
+    rows: Vec<&'a NativeRecord>,
+}
+fn journal_page<'a>(
+    state: &'a Snapshot,
+    id: Id,
+    thread: &str,
+    filter: JournalFilter,
+    requested: usize,
+) -> JournalPage<'a> {
+    let mut counts = JournalCounts::default();
+    let mut matching = vec![];
+    for row in state
+        .native_journal
+        .records()
+        .iter()
+        .rev()
+        .filter(|r| r.account() == id && r.thread() == thread)
+    {
+        counts.add(row.state());
+        if filter.matches(row.state()) {
+            matching.push(row);
+        }
+    }
+    let page = requested.min(matching.len().saturating_sub(1) / JOURNAL_PAGE_SIZE);
+    JournalPage {
+        counts,
+        matching: matching.len(),
+        page,
+        rows: matching
+            .into_iter()
+            .skip(page * JOURNAL_PAGE_SIZE)
+            .take(JOURNAL_PAGE_SIZE)
+            .collect(),
+    }
+}
+#[derive(Clone)]
+struct RemovalReview {
+    account: Account,
+    target: NativeThreadTarget,
+    record: NativeRecord,
+    generation: Id,
+}
+fn prepare_removal(
+    state: &Snapshot,
+    account: &Account,
+    target: &NativeThreadTarget,
+    record: Id,
+    generation: Id,
+) -> dotpool::Result<RemovalReview> {
+    if supported_account(state, account.id)? != *account
+        || NativeThreadTarget::new(account, target.thread())? != *target
+    {
+        return Err(Error::Conflict);
+    }
+    let row = state.native_journal.get(record)?;
+    if row.account() != account.id || row.thread() != target.thread() || row.state().active() {
+        return Err(Error::Conflict);
+    }
+    Ok(RemovalReview {
+        account: account.clone(),
+        target: target.clone(),
+        record: row.clone(),
+        generation,
+    })
+}
+fn removal_candidate(
+    state: &Snapshot,
+    review: &RemovalReview,
+    account: &Account,
+    target: &NativeThreadTarget,
+    generation: Id,
+) -> dotpool::Result<Snapshot> {
+    if &review.account != account || &review.target != target || review.generation != generation {
+        return Err(Error::Conflict);
+    }
+    let current = prepare_removal(state, account, target, review.record.id(), generation)?;
+    if current.record != review.record {
+        return Err(Error::Conflict);
+    }
+    let mut next = state.clone();
+    next.native_journal.remove(review.record.id())?;
+    next.validate()?;
+    Ok(next)
+}
 pub(super) struct NativeViewState {
     thread: Entity<InputState>,
     model: Entity<InputState>,
@@ -30,6 +244,9 @@ pub(super) struct NativeViewState {
     selected: Option<(Account, NativeThreadTarget)>,
     observed: Option<(Account, NativeThreadObservation)>,
     review: Option<Review>,
+    journal_filter: JournalFilter,
+    journal_page: usize,
+    removal_review: Option<RemovalReview>,
     // Changes to local view identity fence read/start/resume observations;
     // durable turn journals intentionally continue across navigation.
     view_generation: Id,
@@ -40,7 +257,11 @@ impl NativeViewState {
     pub(super) fn new(w: &mut Window, cx: &mut Context<View>) -> Self {
         let thread =
             cx.new(|cx| InputState::new(w, cx).placeholder("Exact existing native thread ID"));
-        cx.observe(&thread, |_, _, cx| cx.notify()).detach();
+        cx.observe(&thread, |this, _, cx| {
+            this.native.removal_review = None;
+            cx.notify();
+        })
+        .detach();
         let model = cx.new(|cx| InputState::new(w, cx).placeholder("Explicit native model ID"));
         let effort =
             cx.new(|cx| InputState::new(w, cx).placeholder("Explicit effort (e.g. medium)"));
@@ -55,6 +276,9 @@ impl NativeViewState {
             selected: None,
             observed: None,
             review: None,
+            journal_filter: JournalFilter::All,
+            journal_page: 0,
+            removal_review: None,
             view_generation: Id::new_v4(),
             jobs: BTreeMap::new(),
         }
@@ -78,6 +302,9 @@ impl NativeViewState {
         self.selected = None;
         self.observed = None;
         self.review = None;
+        self.journal_filter = JournalFilter::All;
+        self.journal_page = 0;
+        self.removal_review = None;
         self.view_generation = Id::new_v4();
     }
     pub(super) fn invalidate_accounts(&mut self, changed: &BTreeSet<Id>) {
@@ -91,6 +318,10 @@ impl NativeViewState {
                 .is_some_and(|(a, _)| changed.contains(&a.id))
             || self
                 .review
+                .as_ref()
+                .is_some_and(|r| changed.contains(&r.account.id))
+            || self
+                .removal_review
                 .as_ref()
                 .is_some_and(|r| changed.contains(&r.account.id))
             || self.jobs.keys().any(|id| changed.contains(id));
@@ -226,6 +457,7 @@ impl View {
         }
         if self.dot_pane != pane {
             self.native.review = None;
+            self.native.removal_review = None;
         }
         true
     }
@@ -270,6 +502,9 @@ impl View {
                 .update(cx, |i, cx| i.set_value(raw, w, cx));
             self.native.selected = Some((a, target));
             self.native.review = None;
+            self.native.removal_review = None;
+            self.native.journal_filter = JournalFilter::All;
+            self.native.journal_page = 0;
             Ok(())
         })();
         self.status = match result {
@@ -331,6 +566,7 @@ impl View {
         })
     }
     fn native_review(&mut self, id: Id, intent: Intent, cx: &mut Context<Self>) {
+        self.native.removal_review = None;
         self.native.review = None;
         self.status = match self.native_build_review(id, intent, cx) {
             Ok(r) => {
@@ -585,6 +821,406 @@ impl View {
             cx.notify();
         }
     }
+    fn native_prepare_removal(&mut self, id: Id, record: Id, cx: &mut Context<Self>) {
+        self.native.removal_review = None;
+        self.native.review = None;
+        let result = (|| {
+            let account = self.native_account(id)?;
+            let target = reviewed_target(
+                &account,
+                &self.native.thread.read(cx).value(),
+                self.native.selected.as_ref(),
+            )?;
+            prepare_removal(
+                &self.data,
+                &account,
+                &target,
+                record,
+                self.native.view_generation,
+            )
+        })();
+        self.status = match result {
+            Ok(review) => {
+                self.native.removal_review = Some(review);
+                "Review removal of exact local journal evidence. No remote action.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn native_confirm_removal(&mut self, id: Id, cx: &mut Context<Self>) {
+        let Some(review) = self.native.removal_review.take() else {
+            return;
+        };
+        let result = (|| -> dotpool::Result<()> {
+            let account = self.native_account(id)?;
+            let target = reviewed_target(
+                &account,
+                &self.native.thread.read(cx).value(),
+                self.native.selected.as_ref(),
+            )?;
+            let next = removal_candidate(
+                &self.data,
+                &review,
+                &account,
+                &target,
+                self.native.view_generation,
+            )?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status=match result{Ok(())=>"Exact local native journal record removed. No remote deletion, retry, or Calpico change.".into(),Err(e)=>format!("Local journal removal not committed: {e}")};
+        cx.notify();
+    }
+    fn native_set_journal_filter(&mut self, filter: JournalFilter, cx: &mut Context<Self>) {
+        self.native.journal_filter = filter;
+        self.native.journal_page = 0;
+        self.native.removal_review = None;
+        cx.notify();
+    }
+    fn native_set_journal_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.native.journal_page = page;
+        self.native.removal_review = None;
+        cx.notify();
+    }
+    /// Local browsing remains available during an active native worker:
+    /// selecting evidence cannot change the already pinned worker target.
+    fn native_select_journal_thread(
+        &mut self,
+        id: Id,
+        thread: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = (|| -> dotpool::Result<()> {
+            if self.selection != Selection::Account(id)
+                || self.dot_pane != DotPane::Native
+                || self.group_management
+            {
+                return Err(Error::Conflict);
+            }
+            self.data.require_direct_owner(id)?;
+            let a = self.data.account(id)?.clone();
+            if !self
+                .data
+                .native_journal
+                .records()
+                .iter()
+                .any(|r| r.account() == id && r.thread() == thread)
+            {
+                return Err(Error::NotFound);
+            }
+            let target = NativeThreadTarget::new(&a, &thread)?;
+            if self.native.has_draft(cx)
+                && self
+                    .native
+                    .selected
+                    .as_ref()
+                    .is_some_and(|(old, t)| old != &a || t != &target)
+            {
+                return Err(Error::Invalid(
+                    "clear or copy the native draft before changing native thread",
+                ));
+            }
+            self.native
+                .thread
+                .update(cx, |i, cx| i.set_value(thread, w, cx));
+            self.native.selected = Some((a, target));
+            // A local journal view change must fence any older read/start/
+            // resume result; durable native turns keep their own exact lease.
+            self.native.view_generation = Id::new_v4();
+            self.native.observed = None;
+            self.native.review = None;
+            self.native.removal_review = None;
+            self.native.journal_filter = JournalFilter::All;
+            self.native.journal_page = 0;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => "Viewing exact local native thread journal; no remote operation.".into(),
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn native_journal_panel(
+        &self,
+        id: Id,
+        supported: bool,
+        blocked: bool,
+        target: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut body = v_flex().gap_2().child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("PRIVATE LOCAL NATIVE JOURNAL"),
+        );
+        if !supported {
+            return body.child(
+                div()
+                    .text_xs()
+                    .child("Journal unavailable on this account route."),
+            );
+        }
+        let Some(thread) = target else {
+            let threads = journal_threads(&self.data, id);
+            let total = threads.len();
+            body=body.child(div().text_xs().text_color(rgb(MUTED)).child(format!("Select an exact native thread to view its turns. {} local threads; showing up to {} recently updated IDs only.",total,JOURNAL_THREAD_LIMIT)));
+            if total == 0 {
+                return body.child(div().text_sm().child("No local native journal records."));
+            }
+            return body.children(
+                threads
+                    .into_iter()
+                    .take(JOURNAL_THREAD_LIMIT)
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let thread = t.thread.to_owned();
+                        v_flex()
+                            .id(SharedString::from(format!("native-thread-index-{i}")))
+                            .gap_1()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .p_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(thread.clone()),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                "{} · updated {}",
+                                t.counts.label(),
+                                journal_time(t.latest)
+                            )))
+                            .child(
+                                Button::new(SharedString::from(format!("native-index-select-{i}")))
+                                    .label("View local thread journal")
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.native_select_journal_thread(id, thread.clone(), w, cx)
+                                    })),
+                            )
+                            .test_support()
+                    }),
+            );
+        };
+        let page = journal_page(
+            &self.data,
+            id,
+            thread,
+            self.native.journal_filter,
+            self.native.journal_page,
+        );
+        let total = page.counts.total();
+        body = body
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Thread: {thread}")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(page.counts.label()),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .children(JournalFilter::ALL.into_iter().map(|filter| {
+                        let btn = Button::new(SharedString::from(format!(
+                            "native-journal-filter-{}",
+                            filter.id()
+                        )))
+                        .small()
+                        .label(filter.label());
+                        let btn = if self.native.journal_filter == filter {
+                            btn.primary()
+                        } else {
+                            btn
+                        };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.native_set_journal_filter(filter, cx)
+                        }))
+                    })),
+            );
+        if page.matching == 0 {
+            return body.child(div().text_sm().child(if total == 0 {
+                "No local records for this exact native thread."
+            } else {
+                "No records match this filter."
+            }));
+        }
+        let start = page.page * JOURNAL_PAGE_SIZE + 1;
+        let end = start + page.rows.len() - 1;
+        let previous = page.page.saturating_sub(1);
+        let next = page.page + 1;
+        body = body.child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("native-journal-newer")
+                        .small()
+                        .label("Newer")
+                        .disabled(page.page == 0)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.native_set_journal_page(previous, cx)
+                        })),
+                )
+                .child(div().text_xs().child(format!(
+                    "{start}–{end} of {} matching · newest first",
+                    page.matching
+                )))
+                .child(
+                    Button::new("native-journal-older")
+                        .small()
+                        .label("Older")
+                        .disabled(end >= page.matching)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.native_set_journal_page(next, cx)
+                        })),
+                ),
+        );
+        body.children(page.rows.into_iter().map(|r| {
+            let rid = r.id();
+            let final_items = r.state() == NativeState::Completed;
+            let messages = r.messages();
+            let tools = r.tools();
+            v_flex()
+                .id(SharedString::from(format!("native-journal-record-{rid}")))
+                .gap_2()
+                .p_3()
+                .border_1()
+                .border_color(rgb(LINE))
+                .rounded_lg()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(state_color(r.state())))
+                        .child(state_label(r.state())),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                    "{} · updated {} · {:?} · model {} / effort {}",
+                    journal_time(r.created_at_ms()),
+                    journal_time(r.updated_at_ms()),
+                    r.mode(),
+                    r.model(),
+                    r.effort()
+                )))
+                .child(div().text_xs().child(format!(
+                    "Local record: {rid} · Accepted remote turn ID: {} · Interrupt: {:?}",
+                    r.remote_turn_id().unwrap_or("not observed"),
+                    r.interrupt()
+                )))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .p_2()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Requested native prompt"),
+                        )
+                        .child(div().text_sm().child(preview_text(r.prompt(), 4096))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if final_items {
+                            "Final observed assistant items"
+                        } else {
+                            "Observed assistant items (not confirmed final)"
+                        }),
+                )
+                .when(messages.is_empty(), |p| {
+                    p.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("No assistant text item observed."),
+                    )
+                })
+                .children(messages.iter().take(16).map(|m| {
+                    v_flex()
+                        .gap_1()
+                        .p_2()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format!("Item {}", m.item_id)),
+                        )
+                        .child(div().text_sm().child(preview_text(&m.text, 4096)))
+                }))
+                .when(messages.len() > 16, |p| {
+                    p.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "{} more assistant items retained in local journal (CLI exact view).",
+                        messages.len() - 16
+                    )))
+                })
+                .when(!tools.is_empty(), |p| {
+                    p.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Observed tool items · never executed locally"),
+                    )
+                })
+                .children(tools.iter().take(16).enumerate().map(|(i, t)| {
+                    v_flex()
+                        .id(SharedString::from(format!("native-journal-tool-{rid}-{i}")))
+                        .gap_1()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .p_2()
+                        .rounded_lg()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t.name.clone()),
+                        )
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                            "Item {} · {}",
+                            t.item_id,
+                            if t.completed {
+                                "Item completed (not proof of tool success)"
+                            } else {
+                                "Item observed; completion not confirmed"
+                            }
+                        )))
+                        .test_support()
+                }))
+                .when(tools.len() > 16, |p| {
+                    p.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "{} more tool observations retained.",
+                        tools.len() - 16
+                    )))
+                })
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "native-journal-review-remove-{rid}"
+                    )))
+                    .small()
+                    .label("Review local removal")
+                    .disabled(blocked || r.state().active())
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.native_prepare_removal(id, rid, cx)),
+                    ),
+                )
+                .test_support()
+        }))
+    }
     pub(super) fn native_view(
         &self,
         id: Id,
@@ -612,18 +1248,6 @@ impl View {
             })
             .map(|(_, t)| t.thread());
         let is_native_job = self.native.jobs.contains_key(&id);
-        let selected = target.map(str::to_owned);
-        let records: Vec<_> = self
-            .data
-            .native_journal
-            .records()
-            .iter()
-            .filter(|r| {
-                supported && r.account() == id && selected.as_ref().is_none_or(|s| r.thread() == s)
-            })
-            .rev()
-            .take(20)
-            .collect();
         v_flex().size_full().min_h_0().gap_2().p_4()
             .child(h_flex().justify_between().child(div().text_xl().font_weight(FontWeight::BOLD).child("Native App-Server")).child(Button::new("native-back-chat").label("Back to Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}}))))
             .child(div().text_xs().text_color(rgb(MUTED)).child("Separate native thread and journal, direct owner only. Default App-Server route; no workspace/proxy fallback. No Calpico transcript, implicit creation, or retry."))
@@ -643,18 +1267,17 @@ impl View {
                 .child(Button::new("native-review-start").label("Review new thread").disabled(blocked).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Start,cx))))
                 .child(Button::new("native-review-resume").label("Review resume selected").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Resume,cx))))
                 .when(is_native_job,|bar|bar.child(Button::new("native-stop").label("Request stop").on_click(cx.listener(move|this,_,_,cx|this.native_stop(id,cx))))))
-            .child(div().id("native-journal").flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2()
-                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("PRIVATE NATIVE JOURNAL · last 20 matching records"))
-                .children(records.into_iter().rev().map(|r|{
-                    let thread=r.thread().to_owned();let rid=r.id();
-                    v_flex().gap_1().p_2().border_1().border_color(rgb(LINE))
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{:?} · {:?} · {} · {}",r.state(),r.interrupt(),r.thread(),r.remote_turn_id().unwrap_or("no accepted ID"))))
-                        .child(div().text_xs().child(rid.to_string()))
-                        .child(div().text_sm().child(preview_text(r.prompt(),4096)))
-                        .children(r.messages().iter().take(16).map(|m|div().text_sm().child(preview_text(&m.text,4096))))
-                        .children(r.tools().iter().take(16).map(|t|div().text_xs().text_color(rgb(MUTED)).child(format!("Observed tool item {} · {} · completed {} (not tool success)",t.item_id,t.name,t.completed))))
-                        .child(Button::new(SharedString::from(format!("native-journal-select-{rid}"))).label("Select this native thread").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_select(id,w,cx,Some(thread.clone())))))
-                }))))
+            .child(div().id("native-journal").flex_1().min_h_0().overflow_y_scroll().child(self.native_journal_panel(id,supported,blocked,target,cx)))
+            .when_some(self.native.removal_review.as_ref().filter(|r|&r.account==a&&target==Some(r.target.thread())),|v,r|{
+                v.child(v_flex().id("native-journal-removal-review").gap_1().p_2().border_1().border_color(rgb(0xa05b41))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Remove this local journal record?"))
+                    .child(div().text_xs().child(format!("Thread {} · record {} · {}",r.target.thread(),r.record.id(),state_label(r.record.state()))))
+                    .child(div().text_xs().child(format!("{} assistant items · {} tool observations",r.record.messages().len(),r.record.tools().len())))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Only local evidence is removed, irreversibly. Remote thread/turn, Calpico, and schedules stay unchanged. Unknown outcomes remain unknown; removal is not permission to resend."))
+                    .child(h_flex().gap_2().child(Button::new("native-journal-confirm-remove").label("Confirm local-only removal").disabled(blocked).on_click(cx.listener(move|this,_,_,cx|this.native_confirm_removal(id,cx))))
+                        .child(Button::new("native-journal-cancel-remove").label("Cancel removal").on_click(cx.listener(|this,_,_,cx|{this.native.removal_review=None;cx.notify();}))))
+                    .test_support())
+            })
             .child(Textarea::new(&self.native.prompt).max_h(px(110.)))
             .child(h_flex().gap_2()
                 .child(Button::new("native-review-turn").label("Review text turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExistingThread),cx))))
@@ -675,8 +1298,18 @@ impl View {
 #[cfg(test)]
 mod tests {
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
-    use super::{DotPane, NativeMode, Selection, View};
-    use super::{reviewed_target, supported_account};
+    use super::{DotPane, Selection, View};
+    use super::{
+        JOURNAL_PAGE_SIZE, JournalFilter, journal_page, journal_threads, prepare_removal,
+        removal_candidate, reviewed_target, supported_account,
+    };
+    use dotpool::{
+        dot_native::{
+            NativeMessageObservation, NativeToolObservation, NativeTurnEvent, NativeTurnObservation,
+        },
+        dot_native_journal::{NativeMode, NativeState},
+    };
+
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     use dotpool::Store;
     use dotpool::{Account, Id, Provider, RoomMode, Snapshot, dot_native::NativeThreadTarget};
@@ -720,6 +1353,286 @@ mod tests {
             .unwrap();
         assert!(supported_account(&state, one).is_err());
         assert!(supported_account(&state, two).is_ok());
+    }
+    fn record(
+        state: &mut Snapshot,
+        a: &Account,
+        thread: &str,
+        terminal: NativeState,
+        now: u64,
+    ) -> Id {
+        let claim = state
+            .native_journal
+            .claim(
+                a,
+                thread,
+                NativeMode::ExistingThread,
+                "fixture-model",
+                "medium",
+                "synthetic prompt",
+                now,
+            )
+            .unwrap();
+        let id = claim.id();
+        let target = claim.draft().target();
+        let turn = id.to_string();
+        state
+            .native_journal
+            .event(
+                id,
+                target,
+                NativeTurnEvent::Accepted {
+                    turn_id: turn.clone(),
+                },
+                now + 1,
+            )
+            .unwrap();
+        if terminal == NativeState::Completed {
+            state
+                .native_journal
+                .finish(
+                    id,
+                    target,
+                    Ok(NativeTurnObservation {
+                        target: target.clone(),
+                        turn_id: turn,
+                        messages: vec![NativeMessageObservation {
+                            item_id: "fixture-message".into(),
+                            text: "synthetic observed answer".into(),
+                        }],
+                        tools: vec![NativeToolObservation {
+                            item_id: "fixture-tool".into(),
+                            name: "fixture read-only observation".into(),
+                            completed: true,
+                        }],
+                    }),
+                    now + 2,
+                )
+                .unwrap();
+        } else if terminal == NativeState::Unknown {
+            state
+                .native_journal
+                .finish(id, target, Err(dotpool::Error::Transport), now + 2)
+                .unwrap();
+        }
+        id
+    }
+    #[test]
+    fn journal_scope_filters_pages_and_exact_removal_review() {
+        let (mut state, one, two) = fixture();
+        let a = state.account(one).unwrap().clone();
+        let b = state.account(two).unwrap().clone();
+        let completed = record(&mut state, &a, "native-one", NativeState::Completed, 10);
+        let unknown = record(&mut state, &a, "native-one", NativeState::Unknown, 20);
+        let other_thread = record(&mut state, &a, "native-other", NativeState::Completed, 30);
+        let foreign = record(&mut state, &b, "native-one", NativeState::Completed, 40);
+        for n in 0..JOURNAL_PAGE_SIZE {
+            record(
+                &mut state,
+                &a,
+                "native-one",
+                NativeState::Completed,
+                50 + n as u64 * 3,
+            );
+        }
+        let threads = journal_threads(&state, one);
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0].thread, "native-one");
+        assert_eq!(threads[0].counts.total(), JOURNAL_PAGE_SIZE + 2);
+        let page = journal_page(&state, one, "native-one", JournalFilter::All, 0);
+        assert_eq!(page.rows.len(), JOURNAL_PAGE_SIZE);
+        assert_eq!(page.counts.terminal, JOURNAL_PAGE_SIZE + 1);
+        assert_eq!(page.counts.unknown, 1);
+        assert!(
+            page.rows
+                .iter()
+                .all(|r| r.account() == one && r.thread() == "native-one")
+        );
+        let older = journal_page(&state, one, "native-one", JournalFilter::All, 9999);
+        assert_eq!(older.page, 1);
+        assert_eq!(
+            older.rows.iter().map(|r| r.id()).collect::<Vec<_>>(),
+            vec![unknown, completed]
+        );
+        let unknown_page = journal_page(&state, one, "native-one", JournalFilter::Unknown, 0);
+        assert_eq!(unknown_page.rows[0].id(), unknown);
+        let target = NativeThreadTarget::new(&a, "native-one").unwrap();
+        let generation = Id::new_v4();
+        assert!(prepare_removal(&state, &a, &target, other_thread, generation).is_err());
+        assert!(prepare_removal(&state, &a, &target, foreign, generation).is_err());
+        let review = prepare_removal(&state, &a, &target, unknown, generation).unwrap();
+        assert_eq!(
+            state.native_journal.get(unknown).unwrap().state(),
+            NativeState::Unknown
+        );
+        assert!(removal_candidate(&state, &review, &a, &target, Id::new_v4()).is_err());
+        let mut changed = a.clone();
+        changed.name = "changed account metadata".into();
+        assert!(removal_candidate(&state, &review, &changed, &target, generation).is_err());
+        let candidate = removal_candidate(&state, &review, &a, &target, generation).unwrap();
+        assert!(candidate.native_journal.get(unknown).is_err());
+        assert!(candidate.native_journal.get(completed).is_ok());
+        assert!(candidate.native_journal.get(other_thread).is_ok());
+        assert!(candidate.native_journal.get(foreign).is_ok());
+        assert!(
+            state.native_journal.get(unknown).is_ok(),
+            "review and candidate do not mutate original"
+        );
+        let active = record(&mut state, &a, "native-one", NativeState::Accepted, 100);
+        let active_page = journal_page(&state, one, "native-one", JournalFilter::Active, 0);
+        assert_eq!(active_page.rows[0].id(), active);
+        assert_eq!(active_page.counts.accepted, 1);
+        assert!(prepare_removal(&state, &a, &target, active, generation).is_err());
+        assert!(
+            removal_candidate(&state, &review, &a, &target, generation).is_err(),
+            "busy native account is not locally removed"
+        );
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[test]
+    fn native_journal_timeline_offscreen_fixture() {
+        std::thread::Builder::new()
+            .name("native-journal-timeline-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_journal_timeline)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_journal_timeline() {
+        use gpui_kit::test::TestWindowExt;
+        use std::{cell::RefCell, rc::Rc};
+        let (mut data, one, two) = fixture();
+        let a = data.account(one).unwrap().clone();
+        let b = data.account(two).unwrap().clone();
+        let other_thread = record(&mut data, &a, "native-other", NativeState::Completed, 5);
+        let completed = record(&mut data, &a, "native-one", NativeState::Completed, 10);
+        let unknown = record(&mut data, &a, "native-one", NativeState::Unknown, 20);
+        let foreign = record(&mut data, &b, "native-one", NativeState::Completed, 30);
+        data.append(
+            one,
+            dotpool::Message::new(
+                dotpool::Role::User,
+                "separate Calpico fixture".into(),
+                None,
+                dotpool::Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1400.), px(1000.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, window, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let row = |id: Id| SharedString::from(format!("native-journal-record-{id}"));
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{one}")), cx);
+            w.render_frame(cx);
+            w.click("dot-pane-Native", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("native-thread-index-0").is_some());
+            assert!(
+                w.try_find(row(completed)).is_none(),
+                "no mixed turns before selecting an exact thread"
+            );
+            w.click("native-index-select-0", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).native.selected.as_ref().unwrap().1.thread(),
+                "native-one"
+            );
+            assert!(w.try_find(row(unknown)).is_some());
+            assert!(w.try_find(row(other_thread)).is_none());
+            assert!(w.try_find(row(foreign)).is_none());
+            w.click("native-journal-filter-terminal", cx);
+            w.render_frame(cx);
+            assert!(w.try_find(row(completed)).is_some());
+            assert!(w.try_find(row(unknown)).is_none());
+            assert!(
+                w.try_find(SharedString::from(format!(
+                    "native-journal-tool-{completed}-0"
+                )))
+                .is_some()
+            );
+            w.click("native-journal-filter-unknown", cx);
+            w.render_frame(cx);
+            assert!(w.try_find(row(unknown)).is_some());
+            assert!(w.try_find(row(completed)).is_none());
+            let review = SharedString::from(format!("native-journal-review-remove-{unknown}"));
+            w.click(review.clone(), cx);
+            w.render_frame(cx);
+            assert!(w.try_find("native-journal-removal-review").is_some());
+            assert_eq!(
+                view.read(cx)
+                    .native
+                    .removal_review
+                    .as_ref()
+                    .unwrap()
+                    .record
+                    .id(),
+                unknown
+            );
+            assert!(view.read(cx).data.native_journal.get(unknown).is_ok());
+            w.click("native-journal-cancel-remove", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).native.removal_review.is_none());
+            assert!(view.read(cx).data.native_journal.get(unknown).is_ok());
+            w.click(review, cx);
+            w.render_frame(cx);
+            w.click("native-journal-confirm-remove", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.data.native_journal.get(unknown).is_err());
+            assert!(v.data.native_journal.get(completed).is_ok());
+            assert!(v.data.native_journal.get(other_thread).is_ok());
+            assert!(v.data.native_journal.get(foreign).is_ok());
+            assert_eq!(v.data.messages(one)[0].text, "separate Calpico fixture");
+            assert!(v.credentials.get(one).is_none());
+            assert!(v.native.jobs.is_empty());
+            assert!(v.data.schedules.is_empty());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let persisted: Snapshot = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(persisted.native_journal.get(unknown).is_err());
+        assert!(persisted.native_journal.get(completed).is_ok());
+        assert!(persisted.native_journal.get(other_thread).is_ok());
+        assert!(persisted.native_journal.get(foreign).is_ok());
+        assert_eq!(persisted.messages(one)[0].text, "separate Calpico fixture");
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     #[test]
@@ -878,3 +1791,7 @@ mod tests {
         cx.run_until_parked();
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../../gui_tests/dotpool_model_roster_smoke.rs"]
+mod model_roster_smoke;

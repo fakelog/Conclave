@@ -173,9 +173,9 @@ impl RoomProjection {
         let room = &mut after.rooms[index];
         let mut known = BTreeMap::new();
         for (i, msg) in room.messages.iter().enumerate() {
-            if msg.member == Some(self.member())
-                && let Some(remote) = &msg.remote_id
-                && known.insert(remote.clone(), i).is_some()
+            if let Some(stamp) = room.projection_provenance.get(&msg.id)
+                && stamp.matches(&self.account, self.epoch)
+                && known.insert(stamp.remote_id.clone(), i).is_some()
             {
                 return Err(Error::Conflict);
             }
@@ -195,7 +195,14 @@ impl RoomProjection {
                 // account, identical IDs in another profile/rejoin cannot
                 // establish the provenance of an existing group row.
                 let source = old.ok_or(Error::Conflict)?;
-                if !matches_source(prev, source, self.member()) {
+                let stamp = room
+                    .projection_provenance
+                    .get(&prev.id)
+                    .ok_or(Error::Conflict)?;
+                if !stamp.matches_source(source)
+                    || !stamp.matches_source(&current)
+                    || !matches_source(prev, source, self.member())
+                {
                     return Err(Error::Conflict);
                 }
                 let replacement = projected(&current, self.member(), prev.id);
@@ -218,6 +225,14 @@ impl RoomProjection {
                 return Err(Error::Limit);
             }
             let entry = projected(&current, self.member(), Id::new_v4());
+            let stamp = crate::room_projected_provenance::ProjectionProvenance::new(
+                &self.account,
+                self.epoch,
+                &current,
+            )?;
+            if room.projection_provenance.insert(entry.id, stamp).is_some() {
+                return Err(Error::Conflict);
+            }
             known.insert(remote, room.messages.len());
             room.messages.push(entry);
             group.added += 1;
@@ -421,6 +436,121 @@ mod tests {
         );
         assert_eq!(serde_json::to_vec(&s).unwrap(), before);
     }
+    #[test]
+    fn former_epoch_projection_is_immutable_under_fresh_observation() {
+        let (mut s, a, _, owner) = fixture();
+        let first = capture_at(&mut s, a, owner, 10);
+        first
+            .merge_celsius(&mut s, incoming(a, message("remote", "first epoch", 11)))
+            .unwrap();
+        let original = s.rooms[0].messages[0].clone();
+        let stamp = s.rooms[0].projection_provenance[&original.id].clone();
+        let source = s.messages(a)[0].id;
+        assert_eq!(stamp.source_id, source);
+        // A current-epoch correction updates the exact row in place.
+        let same = first
+            .merge_celsius(&mut s, incoming(a, message("remote", "current edited", 12)))
+            .unwrap();
+        assert_eq!(same.group.updated, 1);
+        let old = s.rooms[0].messages[0].clone();
+        assert_eq!(old.id, original.id);
+        assert_eq!(s.rooms[0].projection_provenance[&old.id], stamp);
+        s.remove_owned_member(owner, a).unwrap();
+        s.add_owned_member(owner, a).unwrap();
+        let second = capture_at(&mut s, a, owner, 20);
+        assert_ne!(s.rooms[0].member_epoch(a).unwrap(), stamp.epoch);
+        // Same canonical remote ID, but no current projection epoch binding.
+        let changed = second
+            .merge_celsius(
+                &mut s,
+                incoming(a, message("remote", "later account history", 21)),
+            )
+            .unwrap();
+        assert_eq!(changed.history.updated, 1);
+        assert_eq!(changed.group.updated, 0);
+        assert_eq!(changed.group.added, 0);
+        assert_eq!(s.rooms[0].messages[0], old);
+        second
+            .merge_celsius(
+                &mut s,
+                incoming(a, message("remote", "again after rejoin", 22)),
+            )
+            .unwrap();
+        assert_eq!(s.rooms[0].messages[0], old);
+        assert_eq!(s.messages(a)[0].text, "again after rejoin");
+        // New remote ID receives its own epoch and projected local row.
+        second
+            .merge_celsius(&mut s, incoming(a, message("new-remote", "new epoch", 23)))
+            .unwrap();
+        assert_eq!(s.rooms[0].messages.len(), 2);
+        let newer = &s.rooms[0].messages[1];
+        assert_eq!(
+            s.rooms[0].projection_provenance[&newer.id].epoch,
+            s.rooms[0].member_epoch(a).unwrap()
+        );
+        s.validate().unwrap();
+    }
+
+    #[test]
+    fn legacy_projection_without_provenance_is_frozen_not_backfilled() {
+        let (mut s, a, _, owner) = fixture();
+        let first = capture_at(&mut s, a, owner, 10);
+        first
+            .merge_celsius(
+                &mut s,
+                incoming(a, message("legacy", "old rendered content", 11)),
+            )
+            .unwrap();
+        let old = s.rooms[0].messages[0].clone();
+        s.rooms[0].projection_provenance.clear();
+        let encoded = serde_json::to_vec(&s).unwrap();
+        let mut s: Snapshot = serde_json::from_slice(&encoded).unwrap();
+        assert!(s.rooms[0].projection_provenance.is_empty());
+        let fresh = RoomProjection::capture(&s, a, owner, 10).unwrap();
+        let count = fresh
+            .merge_celsius(
+                &mut s,
+                incoming(a, message("legacy", "updated remote content", 12)),
+            )
+            .unwrap();
+        assert_eq!(count.history.updated, 1);
+        assert_eq!(count.group.updated, 0);
+        assert_eq!(s.rooms[0].messages[0], old);
+        assert!(s.rooms[0].projection_provenance.is_empty());
+        s.validate().unwrap();
+    }
+
+    #[test]
+    fn projection_stamp_rejects_tampered_source_or_epoch() {
+        let (mut s, a, _, owner) = fixture();
+        let pin = capture_at(&mut s, a, owner, 10);
+        pin.merge_celsius(&mut s, incoming(a, message("remote", "fixture", 11)))
+            .unwrap();
+        let row = s.rooms[0].messages[0].id;
+        let mut wrong = s.clone();
+        wrong.rooms[0]
+            .projection_provenance
+            .get_mut(&row)
+            .unwrap()
+            .source_id = Id::new_v4();
+        assert!(wrong.validate().is_err());
+        let mut wrong = s.clone();
+        wrong.rooms[0]
+            .projection_provenance
+            .get_mut(&row)
+            .unwrap()
+            .epoch
+            .joined_at_ms = 9;
+        assert!(wrong.validate().is_err());
+        let mut wrong = s.clone();
+        wrong.rooms[0]
+            .projection_provenance
+            .get_mut(&row)
+            .unwrap()
+            .remote_id = "foreign".into();
+        assert!(wrong.validate().is_err());
+    }
+
     #[test]
     fn activity_and_unaccepted_rows_never_finish_or_project() {
         let (mut s, a, _, owner) = fixture();

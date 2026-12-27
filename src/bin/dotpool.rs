@@ -6441,20 +6441,41 @@ impl View {
         let Ok(history) = self.data.group_private_history(room.id, member) else {
             return (0, vec![]);
         };
-        let projected: BTreeSet<&str> = room
+        let canonical_by_id: BTreeMap<_, _> = history.iter().map(|m| (m.id, m)).collect();
+        let canonical_by_remote: BTreeMap<_, _> = history
+            .iter()
+            .filter_map(|m| m.remote_id.as_deref().map(|remote| (remote, m)))
+            .collect();
+        // Deduplicate only the exact canonical source when a projection
+        // matches its visible content. A retained prior epoch with a reused
+        // remote ID must not hide a different or corrected local record.
+        let projected: BTreeSet<Id> = room
             .messages
             .iter()
-            .filter(|m| m.member == Some(member))
-            .filter_map(|m| m.remote_id.as_deref())
+            .filter(|row| row.member == Some(member) && row.role == Role::Assistant)
+            .filter_map(|row| {
+                let source = if let Some(stamp) = room.projection_provenance.get(&row.id) {
+                    let source = canonical_by_id.get(&stamp.source_id).copied()?;
+                    if !stamp.matches_source(source) {
+                        return None;
+                    }
+                    source
+                } else {
+                    canonical_by_remote
+                        .get(row.remote_id.as_deref()?)
+                        .copied()?
+                };
+                (source.role == Role::Assistant
+                    && source.text == row.text
+                    && source.created_at_ms == row.created_at_ms
+                    && source.dot_attachments == row.dot_attachments)
+                    .then_some(source.id)
+            })
             .collect();
         let mut visible = history
             .iter()
             .filter(|m| {
-                !(m.role == Role::User && m.member == Some(member))
-                    && !m
-                        .remote_id
-                        .as_deref()
-                        .is_some_and(|remote| projected.contains(remote))
+                !(m.role == Role::User && m.member == Some(member)) && !projected.contains(&m.id)
             })
             .collect::<Vec<_>>();
         let total = visible.len();
@@ -7781,7 +7802,7 @@ impl View {
                                 .child(Button::new("dot-usage-models-read").label("Read model roster").disabled(disabled).on_click(cx.listener(move |this, _, _, cx| this.read_dot_usage(id, DotUsageRead::Models, cx))))
                                 .when_some(self.dot_usage_models.as_ref().filter(|(target, _)| target == a), |panel, (_, roster)| panel
                                     .child(div().text_xs().child(format!("{} models on first page • {}", roster.models.len(), if roster.more_available {"more pages reported; not fetched"} else {"no further page reported"})))
-                                    .child(div().id("dot-usage-roster").max_h(px(240.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.models.iter().map(|m| {
+                                    .child(div().id("dot-usage-roster").h(px(240.)).flex_shrink_0().overflow_y_scroll().child(v_flex().gap_1().children(roster.models.iter().map(|m| {
                                         v_flex().gap_1().child(div().text_sm().child(m.display_name.clone()))
                                             .child(div().text_xs().child(format!("{} • {}{}{}", m.model, m.id, if m.hidden {" • hidden"} else {""}, if m.is_default {" • default"} else {""})))
                                             .when_some(m.description.as_ref(),|p,desc|p.child(div().text_xs().child(desc.clone())))

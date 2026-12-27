@@ -654,6 +654,7 @@ impl Snapshot {
         let mut room_ids = BTreeSet::new();
         for room in &self.rooms {
             room.validate(&ids)?;
+            crate::room_projected_provenance::validate_for_snapshot(room, self)?;
             if room
                 .messages
                 .iter()

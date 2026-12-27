@@ -88,6 +88,8 @@ pub struct Room {
     pub member_deliveries: BTreeMap<Id, MemberDelivery>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forward_provenance: Vec<crate::room_forward::ForwardProvenance>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projection_provenance: BTreeMap<Id, crate::room_projected_provenance::ProjectionProvenance>,
     pub mode: RoomMode,
     pub caps: RelayCaps,
     pub messages: Vec<Message>,
@@ -111,6 +113,7 @@ impl Room {
             member_epochs: BTreeMap::new(),
             member_deliveries: BTreeMap::new(),
             forward_provenance: Vec::new(),
+            projection_provenance: BTreeMap::new(),
             mode,
             caps: RelayCaps::default(),
             messages: vec![],
@@ -199,7 +202,8 @@ impl Room {
             }
         }
         validate_messages(&self.messages, known)?;
-        crate::room_forward::validate_room(self, known)
+        crate::room_forward::validate_room(self, known)?;
+        crate::room_projected_provenance::validate_room(self, known)
     }
     pub fn submit(&mut self, prompt: String, targets: &[Id]) -> Result<()> {
         if self.active.is_some() || !self.queue.is_empty() {

@@ -375,14 +375,22 @@ fn existing_projection(state: &Snapshot, scope: &Scope, source: &Message) -> Res
         .iter()
         .find(|r| r.id == scope.owner)
         .ok_or(Error::Conflict)?;
-    let mut rows = room
-        .messages
-        .iter()
-        .filter(|m| m.member == Some(scope.member) && m.remote_id == source.remote_id);
+    let account = state.account(scope.member)?;
+    let mut rows = room.messages.iter().filter(|m| {
+        room.projection_provenance.get(&m.id).is_some_and(|stamp| {
+            stamp.matches(account, scope.epoch) && m.remote_id == source.remote_id
+        })
+    });
     let Some(row) = rows.next() else {
         return Ok(None);
     };
-    if rows.next().is_some() || *row != projection(source, scope.member, row.id) {
+    if rows.next().is_some()
+        || !room
+            .projection_provenance
+            .get(&row.id)
+            .is_some_and(|stamp| stamp.matches_source(source))
+        || *row != projection(source, scope.member, row.id)
+    {
         return Err(Error::Conflict);
     }
     Ok(Some(row.id))
@@ -391,6 +399,11 @@ fn promote(state: &mut Snapshot, scope: &Scope, source: &Message) -> Result<usiz
     if existing_projection(state, scope, source)?.is_some() {
         return Ok(0);
     }
+    let stamp = crate::room_projected_provenance::ProjectionProvenance::new(
+        state.account(scope.member)?,
+        scope.epoch,
+        source,
+    )?;
     let room = state
         .rooms
         .iter_mut()
@@ -399,8 +412,11 @@ fn promote(state: &mut Snapshot, scope: &Scope, source: &Message) -> Result<usiz
     if room.messages.len() >= 10_000 {
         return Err(Error::Limit);
     }
-    room.messages
-        .push(projection(source, scope.member, Id::new_v4()));
+    let row = projection(source, scope.member, Id::new_v4());
+    if room.projection_provenance.insert(row.id, stamp).is_some() {
+        return Err(Error::Conflict);
+    }
+    room.messages.push(row);
     Ok(1)
 }
 
@@ -481,6 +497,12 @@ mod tests {
         assert_eq!(state.rooms[0].active.as_ref().unwrap().id, turn.id);
         assert_eq!(state.rooms[0].turns, 0);
         assert_eq!(state.rooms[0].messages.len(), 3);
+        assert_eq!(state.rooms[0].projection_provenance.len(), 2);
+        for row in &state.rooms[0].messages[1..] {
+            let stamp = &state.rooms[0].projection_provenance[&row.id];
+            assert_eq!(stamp.epoch, state.rooms[0].member_epoch(a).unwrap());
+            assert!(state.messages(a).iter().any(|m| stamp.matches_source(m)));
+        }
         assert!(state.rooms[0].messages.iter().all(|m| !m.final_deliverable));
         assert_eq!(
             ledger
