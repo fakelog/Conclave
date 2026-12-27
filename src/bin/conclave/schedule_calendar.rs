@@ -645,4 +645,248 @@ mod tests {
             "Native calendar helper {width}x{height}: real Select and HH:MM keyboard, canonical explicit zone, cancel/stale/target gates, existing review only, no enable/send"
         );
     }
+
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[::core::prelude::v1::test]
+    fn native_calendar_helper_timing_edit_exact_review() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                for (width, height) in [(1440., 900.), (1024., 768.)] {
+                    exercise_timing_helper(width, height);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_timing_helper(width: f32, height: f32) {
+        use gpui_kit::{base::test_support::texts, component::IndexPath, test::TestWindowExt};
+        use std::{cell::RefCell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("schedule-helper.json"))
+            .lock()
+            .unwrap();
+        let mut data = Snapshot::default();
+        let mut ids = Vec::new();
+        for suffix in ["one", "two"] {
+            let mut a =
+                Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("helper-profile-{suffix}"));
+            a.remote_room = Some(format!("helper-room-{suffix}"));
+            ids.push(a.id);
+            data.add_account(a).unwrap();
+        }
+        let first = ids[0];
+        let second = ids[1];
+        let mut original = conclave::schedule::Schedule::new(
+            data.accounts
+                .iter()
+                .find(|a| a.id == first)
+                .unwrap()
+                .clone(),
+            "Paused fixture",
+            "Exact pinned prompt",
+            conclave::now_ms(),
+            1440,
+            Some(60),
+        )
+        .unwrap();
+        original.pause();
+        let sid = data.add_schedule(original.clone()).unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(store.path()).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let timing_button = SharedString::from(format!("timing-local-schedule-{sid}"));
+        let day = ((conclave::now_ms() / 86_400_000 + 5) % 7) as usize;
+        let exact = format!("weekly@{}@09:30[America/New_York]", DAY_CODES[day]);
+        let choose = |w: &mut Window, id: &'static str, row: usize, cx: &mut App| {
+            w.click(id, cx);
+            w.render_frame(cx);
+            w.click(
+                SharedString::from(format!("list-item-{}", IndexPath::new(row))),
+                cx,
+            );
+            w.render_frame(cx);
+        };
+        let clock = |w: &mut Window, cx: &mut App| {
+            w.click("hour", cx);
+            w.press("0", cx);
+            w.press("9", cx);
+            w.click("minute", cx);
+            w.press("3", cx);
+            w.press("0", cx);
+            w.render_frame(cx);
+        };
+        let zone = |w: &mut Window, value: &str, cx: &mut App| {
+            w.click("schedule-calendar-zone", cx);
+            w.press("ctrl-a", cx);
+            w.input(value, cx);
+            w.render_frame(cx);
+        };
+        let preview = |w: &Window, exact: &str| {
+            assert!(w.find("schedule-calendar-preview").visible());
+            assert!(
+                texts(w).iter().any(|t| t.visible() && t.text() == exact),
+                "missing {exact}"
+            );
+        };
+        // Another account is selected for new schedules. Timing changes must
+        // use the paused schedule's exact original account, not that selector.
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| v.navigate(Selection::Schedules, w, cx));
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("schedule-target-{second}")), cx);
+            w.click(timing_button.clone(), cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).schedule_target, Some(second));
+            assert_eq!(view.read(cx).schedule_timing_edit, Some(sid));
+            assert!(w.try_find("review-schedule-create").is_none());
+            w.click("schedule-calendar-open", cx);
+            w.render_frame(cx);
+            let helper = view.read(cx).schedule_calendar.as_ref().unwrap();
+            assert_eq!(helper.timing_schedule, Some(sid));
+            assert_eq!(helper.target.as_ref().unwrap().0.id, first);
+            assert_eq!(w.find("review-schedule-timing").disabled(), Some(true));
+            // Canceling this helper must preserve the original paused schedule.
+            w.click("schedule-calendar-cancel", cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).data.schedules[0], original);
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            w.click("schedule-calendar-open", cx);
+            choose(w, "schedule-calendar-frequency", 2, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            choose(w, "schedule-calendar-weekday", day, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            clock(w, cx);
+            zone(w, "America/New_York", cx);
+            preview(w, &exact);
+            let h = view.read(cx).schedule_calendar.as_ref().unwrap();
+            assert_eq!(h.rule(cx).unwrap(), exact);
+            let stale_session = h.id;
+            // Leaving the route closes both the helper and timing edit.
+            w.click("workspace", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(
+                v.schedule_calendar.is_none()
+                    && v.schedule_timing_edit.is_none()
+                    && v.schedule_timing_review.is_none()
+            );
+            assert_eq!(v.data.schedules[0], original);
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Schedules, w, cx);
+                v.apply_schedule_calendar(stale_session, &exact, w, cx);
+                assert!(v.schedule_repeat.read(cx).value().is_empty());
+            });
+            w.render_frame(cx);
+            w.click(timing_button.clone(), cx);
+            w.click("schedule-calendar-open", cx);
+            choose(w, "schedule-calendar-frequency", 2, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            choose(w, "schedule-calendar-weekday", day, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            clock(w, cx);
+            zone(w, "America/New_York", cx);
+            preview(w, &exact);
+            w.click("schedule-calendar-apply", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(v.schedule_repeat.read(cx).value().as_ref(), exact);
+            assert_eq!(v.schedule_timing_edit, Some(sid));
+            assert!(v.schedule_timing_review.is_none() && v.schedule_calendar.is_none());
+            assert_eq!(v.data.schedules[0], original);
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+            w.click("review-schedule-timing", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            let replacement = v
+                .schedule_timing_review
+                .as_ref()
+                .unwrap()
+                .candidate()
+                .clone();
+            assert_eq!(replacement.id, sid);
+            assert_eq!(replacement.target, original.target);
+            assert_eq!(replacement.name, original.name);
+            assert_eq!(replacement.prompt, original.prompt);
+            assert_eq!(
+                replacement.zoned_calendar.as_ref(),
+                Some(&conclave::schedule_zone::ZonedCalendarRule::parse(&exact).unwrap())
+            );
+            assert!(replacement.next_at_ms.unwrap() > conclave::now_ms() + 86_400_000);
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+            assert_eq!(v.data.schedules[0], original);
+            assert_ne!(w.find("confirm-schedule-timing").disabled(), Some(true));
+            w.click("confirm-schedule-timing", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(v.data.schedules[0], replacement);
+            assert_eq!(v.store.load().unwrap().schedules[0], replacement);
+            assert!(
+                v.schedule_calendar.is_none()
+                    && v.schedule_timing_edit.is_none()
+                    && v.schedule_timing_review.is_none()
+            );
+            assert!(
+                v.busy.is_empty()
+                    && v.credentials.is_empty()
+                    && v.data.messages(first).is_empty()
+                    && v.data.messages(second).is_empty()
+            );
+        })
+        .unwrap();
+        println!(
+            "Native calendar timing edit {width}x{height}: original account despite different creation target; explicit helper cancellation/navigation and reviewed replacement only; no network"
+        );
+    }
 }
