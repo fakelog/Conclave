@@ -323,14 +323,29 @@ fn image_form(
         .map_err(|_| Error::Invalid("image MIME"))?;
     Ok(reqwest::blocking::multipart::Form::new().part("file", file))
 }
-impl Adapter {
+/// Private transport capability. Production construction is fixed to the
+/// validated Dot origin; unit tests can exercise the same methods with a local
+/// fixture. No environment variable or public endpoint override exists.
+struct DotHttp<'a> {
+    adapter: &'a Adapter,
+    account: &'a Account,
+    secret: Option<&'a str>,
+    root: url::Url,
+}
+impl<'a> DotHttp<'a> {
+    fn new(adapter: &'a Adapter, account: &'a Account, secret: Option<&'a str>) -> Result<Self> {
+        Ok(Self {
+            adapter,
+            account,
+            secret,
+            root: base(account)?,
+        })
+    }
     /// Dot's native room-scoped image registration: POST multipart to the
     /// selected room, then one message POST using the returned file ID.
     /// No external upload URL, retry, or silent text-only fallback.
-    pub(crate) fn dot_send_image(
+    fn send_image(
         &self,
-        a: &Account,
-        secret: Option<&str>,
         latest: &Message,
         image: crate::attachment::ApprovedImage<'_>,
         cancel: &AtomicBool,
@@ -341,17 +356,18 @@ impl Adapter {
         {
             return Err(Error::Conflict);
         }
-        let (_, room) = target(a)?;
-        let root = base(a)?;
-        let upload = path(&root, &["messaging", "rooms", room, "files"])?;
-        let send = path(&root, &["messaging", "rooms", room, "messages"])?;
-        self.check_route(a)?;
-        let key = Self::cred(a, secret)?;
+        let (_, room) = target(self.account)?;
+        let root = &self.root;
+        let upload = path(root, &["messaging", "rooms", room, "files"])?;
+        let send = path(root, &["messaging", "rooms", room, "messages"])?;
+        self.adapter.check_route(self.account)?;
+        let key = Adapter::cred(self.account, self.secret)?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
         let form = image_form(&image)?;
         let request = self
+            .adapter
             .client
             .post(upload)
             .bearer_auth(key)
@@ -362,7 +378,7 @@ impl Adapter {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let v = Self::json(Self::checked(request.send())?)?;
+        let v = Adapter::json(Adapter::checked(request.send())?)?;
         let att = room_attachment(&v, room)?;
         // Cancellation after upload does not send a message and cannot undo a
         // possibly registered orphan; never auto-delete or retry.
@@ -370,16 +386,20 @@ impl Adapter {
             return Err(Error::Cancelled);
         }
         let body = send_body(&latest.text, latest.id, vec![att])?;
-        let v = Self::json(self.request(a, secret, send, reqwest::Method::POST, Some(body))?)?;
+        let v = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            send,
+            reqwest::Method::POST,
+            Some(body),
+        )?)?;
         let remote_id = accepted_message(&v, room, latest.id).map_err(|_| Error::Protocol)?;
         Ok(crate::SendOutcome::Accepted {
             remote_id: Some(remote_id),
         })
     }
-    pub(crate) fn dot_send_text(
+    fn send_text(
         &self,
-        a: &Account,
-        secret: Option<&str>,
         latest: &Message,
         request: Id,
         cancel: &AtomicBool,
@@ -391,13 +411,19 @@ impl Adapter {
         {
             return Err(Error::Conflict);
         }
-        let (_, room) = target(a)?;
+        let (_, room) = target(self.account)?;
         let body = send_body(&latest.text, request, vec![])?;
-        let url = path(&base(a)?, &["messaging", "rooms", room, "messages"])?;
+        let url = path(&self.root, &["messaging", "rooms", room, "messages"])?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let v = Self::json(self.request(a, secret, url, reqwest::Method::POST, Some(body))?)?;
+        let v = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::POST,
+            Some(body),
+        )?)?;
         // A successful HTTP response without an exact remote ID is ambiguous,
         // not a delivered message. No retry, even if the response is malformed.
         let remote_id = accepted_message(&v, room, request).map_err(|_| Error::Protocol)?;
@@ -405,25 +431,25 @@ impl Adapter {
             remote_id: Some(remote_id),
         })
     }
-    pub fn dot_profiles(&self, a: &Account, secret: Option<&str>) -> Result<Vec<Profile>> {
-        let mut u = path(&base(a)?, &["tbo"])?;
+    fn profiles(&self) -> Result<Vec<Profile>> {
+        let mut u = path(&self.root, &["tbo"])?;
         u.query_pairs_mut().append_pair("limit", "25");
-        parse_roster(&Self::json(self.request(
-            a,
-            secret,
+        parse_roster(&Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
             u,
             reqwest::Method::GET,
             None,
         )?)?)
     }
-    pub fn dot_profile(&self, a: &Account, secret: Option<&str>, id: &str) -> Result<Profile> {
+    fn profile(&self, id: &str) -> Result<Profile> {
         if !valid_id(id) {
             return Err(Error::Invalid("Dot profile id"));
         }
-        let u = path(&base(a)?, &["tbo", id])?;
-        let p = parse_profile(&Self::json(self.request(
-            a,
-            secret,
+        let u = path(&self.root, &["tbo", id])?;
+        let p = parse_profile(&Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
             u,
             reqwest::Method::GET,
             None,
@@ -433,6 +459,57 @@ impl Adapter {
         }
         Ok(p)
     }
+    fn history_page(&self, after: Option<&str>, limit: usize) -> Result<HistoryPage> {
+        let (_, room) = target(self.account)?;
+        if !(1..=MAX_PAGE).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
+            return Err(Error::Invalid("history page"));
+        }
+        let mut u = path(&self.root, &["messaging", "rooms", room, "messages"])?;
+        u.query_pairs_mut().append_pair("limit", &limit.to_string());
+        if let Some(after) = after {
+            u.query_pairs_mut().append_pair("after", after);
+        }
+        parse_page(
+            self.account,
+            after,
+            limit,
+            &Adapter::json(self.adapter.request(
+                self.account,
+                self.secret,
+                u,
+                reqwest::Method::GET,
+                None,
+            )?)?,
+        )
+    }
+}
+impl Adapter {
+    pub(crate) fn dot_send_image(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        latest: &Message,
+        image: crate::attachment::ApprovedImage<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<crate::SendOutcome> {
+        DotHttp::new(self, a, secret)?.send_image(latest, image, cancel)
+    }
+    pub(crate) fn dot_send_text(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        latest: &Message,
+        request: Id,
+        cancel: &AtomicBool,
+    ) -> Result<crate::SendOutcome> {
+        DotHttp::new(self, a, secret)?.send_text(latest, request, cancel)
+    }
+    pub fn dot_profiles(&self, a: &Account, secret: Option<&str>) -> Result<Vec<Profile>> {
+        DotHttp::new(self, a, secret)?.profiles()
+    }
+    pub fn dot_profile(&self, a: &Account, secret: Option<&str>, id: &str) -> Result<Profile> {
+        DotHttp::new(self, a, secret)?.profile(id)
+    }
     pub fn dot_history_page(
         &self,
         a: &Account,
@@ -440,21 +517,7 @@ impl Adapter {
         after: Option<&str>,
         limit: usize,
     ) -> Result<HistoryPage> {
-        let (_, room) = target(a)?;
-        if !(1..=MAX_PAGE).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
-            return Err(Error::Invalid("history page"));
-        }
-        let mut u = path(&base(a)?, &["messaging", "rooms", room, "messages"])?;
-        u.query_pairs_mut().append_pair("limit", &limit.to_string());
-        if let Some(after) = after {
-            u.query_pairs_mut().append_pair("after", after);
-        }
-        parse_page(
-            a,
-            after,
-            limit,
-            &Self::json(self.request(a, secret, u, reqwest::Method::GET, None)?)?,
-        )
+        DotHttp::new(self, a, secret)?.history_page(after, limit)
     }
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -579,6 +642,281 @@ mod tests {
         s.add_account(a).unwrap();
         s.choose_dot(id, &profile("dot-a", "room-a")).unwrap();
         (s, id)
+    }
+    #[test]
+    fn real_dot_http_profile_text_image_restart_and_dedup() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            thread,
+            time::{Duration, Instant},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let mut raw = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(2, 2, image::Rgb([23, 45, 67]))
+            .write_to(&mut raw, image::ImageFormat::Png)
+            .unwrap();
+        let image = crate::attachment::PreparedImage::decode(&raw.into_inner()).unwrap();
+        let png = image.png().to_vec();
+        let mut text = Message::new(
+            Role::User,
+            "one explicit text".into(),
+            None,
+            Delivery::Sending,
+        )
+        .unwrap();
+        let mut picture = Message::new(
+            Role::User,
+            "one explicit image".into(),
+            None,
+            Delivery::Sending,
+        )
+        .unwrap();
+        picture.image = Some(image.receipt().clone());
+        let text_id = text.id;
+        let image_id = picture.id;
+        let worker = thread::spawn(move || {
+            let profile = json!({"id":"dot-a","display_name":"Fixture","messaging_room_id":"room-a","active_root_thread_id":"thread-a"});
+            let sent_text = json!({"id":"sent-text","room_id":"room-a","role":"user","text":"one explicit text","created_at":"2026-01-01T00:00:01Z"});
+            let sent_image = json!({"id":"sent-image","room_id":"room-a","role":"user","text":"one explicit image","created_at":"2026-01-01T00:00:03Z"});
+            let reply = json!({"id":"reply-text","room_id":"room-a","role":"assistant","text":"fixture reply","created_at":"2026-01-01T00:00:02Z"});
+            let image_reply = json!({"id":"reply-image","room_id":"room-a","role":"assistant","text":"fixture image reply","created_at":"2026-01-01T00:00:04Z"});
+            let all = json!({"items":[image_reply,sent_image,reply,sent_text],"has_more":false});
+            for step in 0..9 {
+                let start = Instant::now();
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(8) =>
+                        {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("fixture step {step}: {e}"),
+                    }
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request = line.trim().to_owned();
+                let mut length = 0;
+                let mut authorization = false;
+                let mut multipart = false;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line
+                        == "
+"
+                    {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = raw.trim().parse().unwrap();
+                    }
+                    if line.eq_ignore_ascii_case(
+                        "Authorization: Bearer fixture-token
+",
+                    ) {
+                        authorization = true;
+                    }
+                    if line
+                        .to_ascii_lowercase()
+                        .starts_with("content-type: multipart/form-data; boundary=")
+                    {
+                        multipart = true;
+                    }
+                }
+                assert!(authorization);
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                let res = match step {
+                    0 => {
+                        assert_eq!(request, "GET /backend-api/tbo?limit=25 HTTP/1.1");
+                        json!({"items":[profile]})
+                    }
+                    1 => {
+                        assert_eq!(request, "GET /backend-api/tbo/dot-a HTTP/1.1");
+                        profile.clone()
+                    }
+                    2 => {
+                        assert_eq!(
+                            request,
+                            "GET /backend-api/messaging/rooms/room-a/messages?limit=32 HTTP/1.1"
+                        );
+                        json!({"items":[]})
+                    }
+                    3 | 6 => {
+                        assert_eq!(
+                            request,
+                            "POST /backend-api/messaging/rooms/room-a/messages HTTP/1.1"
+                        );
+                        let b: Value = serde_json::from_slice(&bytes).unwrap();
+                        let id = if step == 3 { text_id } else { image_id };
+                        assert_eq!(b["request_id"], id.to_string());
+                        assert_eq!(b["idempotency_token"], id.to_string());
+                        if step == 3 {
+                            assert_eq!(
+                                b["content"],
+                                json!({"text":"one explicit text","attachments":[]})
+                            );
+                            sent_text.clone()
+                        } else {
+                            assert_eq!(
+                                b["content"],
+                                json!({"text":"one explicit image","attachments":[{"type":"file","file_id":"file-1"}]})
+                            );
+                            sent_image.clone()
+                        }
+                    }
+                    4 => {
+                        assert_eq!(
+                            request,
+                            "GET /backend-api/messaging/rooms/room-a/messages?limit=32&after=sent-text HTTP/1.1"
+                        );
+                        json!({"items":[reply]})
+                    }
+                    5 => {
+                        assert_eq!(
+                            request,
+                            "POST /backend-api/messaging/rooms/room-a/files HTTP/1.1"
+                        );
+                        assert!(multipart);
+                        assert!(bytes.windows(png.len()).any(|w| w == png));
+                        assert!(
+                            bytes
+                                .windows(br#"filename="image.png""#.len())
+                                .any(|w| w == br#"filename="image.png""#)
+                        );
+                        json!({"id":"file-1","room_id":"room-a"})
+                    }
+                    7 | 8 => {
+                        assert_eq!(
+                            request,
+                            "GET /backend-api/messaging/rooms/room-a/messages?limit=32 HTTP/1.1"
+                        );
+                        all.clone()
+                    }
+                    _ => unreachable!(),
+                };
+                let out = res.to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{}",
+                    out.len(),
+                    out
+                )
+                .unwrap();
+            }
+            assert!(listener.accept().is_err());
+        });
+        let mut s = Snapshot::default();
+        let a = Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let aid = a.id;
+        s.add_account(a.clone()).unwrap();
+        let ad = Adapter::for_account(&a).unwrap();
+        fn mock<'a>(adapter: &'a Adapter, account: &'a Account, root: &url::Url) -> DotHttp<'a> {
+            DotHttp {
+                adapter,
+                account,
+                secret: Some("fixture-token"),
+                root: root.clone(),
+            }
+        }
+        let initial = mock(&ad, &a, &root);
+        let rows = initial.profiles().unwrap();
+        assert_eq!(rows.len(), 1);
+        let p = initial.profile(&rows[0].id).unwrap();
+        s.choose_dot(aid, &p).unwrap();
+        let a = s.account(aid).unwrap().clone();
+        let http = mock(&ad, &a, &root);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("workspace.json");
+        let store = crate::Store::new(db.clone()).lock().unwrap();
+        s.merge_dot_page(aid, http.history_page(None, 32).unwrap())
+            .unwrap();
+        s.append(aid, text.clone()).unwrap();
+        store.save(&s).unwrap();
+        let crate::SendOutcome::Accepted {
+            remote_id: Some(remote),
+        } = http
+            .send_text(&text, text_id, &AtomicBool::new(false))
+            .unwrap()
+        else {
+            panic!()
+        };
+        text.remote_id = Some(remote);
+        text.delivery = Delivery::Accepted;
+        s.conversations.get_mut(&aid).unwrap().messages[0] = text;
+        store.save(&s).unwrap();
+        assert_eq!(
+            s.merge_dot_page(aid, http.history_page(Some("sent-text"), 32).unwrap())
+                .unwrap()
+                .added,
+            1
+        );
+        s.append(aid, picture.clone()).unwrap();
+        store.save(&s).unwrap();
+        let approved = image.approve(&image.receipt().sha256).unwrap();
+        let crate::SendOutcome::Accepted {
+            remote_id: Some(remote),
+        } = http
+            .send_image(&picture, approved, &AtomicBool::new(false))
+            .unwrap()
+        else {
+            panic!()
+        };
+        picture.remote_id = Some(remote);
+        picture.delivery = Delivery::Accepted;
+        let pos = s
+            .messages(aid)
+            .iter()
+            .position(|m| m.id == image_id)
+            .unwrap();
+        s.conversations.get_mut(&aid).unwrap().messages[pos] = picture;
+        assert_eq!(
+            s.merge_dot_page(aid, http.history_page(None, 32).unwrap())
+                .unwrap()
+                .added,
+            1
+        );
+        store.save(&s).unwrap();
+        drop(store);
+        let store = crate::Store::new(db.clone()).lock().unwrap();
+        let mut restored = store.load().unwrap();
+        assert_eq!(
+            restored
+                .merge_dot_page(aid, http.history_page(None, 32).unwrap())
+                .unwrap()
+                .added,
+            0
+        );
+        assert_eq!(restored.messages(aid).len(), 4);
+        assert_eq!(restored.messages(aid)[0].id, text_id);
+        assert_eq!(restored.messages(aid)[2].id, image_id);
+        assert!(restored.messages(aid)[2].image.is_some());
+        assert!(
+            !std::fs::read_to_string(db)
+                .unwrap()
+                .contains("fixture-token")
+        );
+        worker.join().unwrap();
     }
     #[test]
     fn watcher_fences_target_and_rate() {
