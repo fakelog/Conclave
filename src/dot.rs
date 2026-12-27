@@ -777,6 +777,9 @@ impl VerifiedHistoryPage {
         if !self.proof.matches(account, secret.as_str()) {
             return Err(Error::Conflict);
         }
+        if let Some(anchor) = self.page.after() {
+            crate::dot_history_cursor::check_direct_after_anchor(state, id, anchor)?;
+        }
         // An incomplete single-page read cannot disambiguate other matching
         // requests in the unread portion; merge transcript normally only.
         let counts = if self.page.has_more() || self.page.skipped() != 0 {

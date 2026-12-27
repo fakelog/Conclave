@@ -1184,3 +1184,117 @@ fn direct_watch_stop_during_first_page_prevents_continuation_and_preserves_pendi
     assert_eq!(state.messages(a.id).len(), 1);
     assert_eq!(state.messages(a.id)[0].delivery, Delivery::Sending);
 }
+
+#[test]
+fn direct_after_anchor_guard_refuses_deleted_or_unaccepted_boundary_before_and_after_read() {
+    use crate::dot_history_cursor::{check_direct_after_anchor, latest_direct_after_anchor};
+    for mode in [
+        "accepted-undated",
+        "deleted",
+        "unknown",
+        "duplicate",
+        "changed-after-read",
+        "deleted-after-read",
+        "deleted-in-continuation",
+    ] {
+        let a = make_account("cursor");
+        let mut credentials = crate::Credentials::default();
+        credentials
+            .set(a.id, "fixture-cursor-token".into())
+            .unwrap();
+        let generation = credentials.generation(a.id).unwrap();
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let mut anchor = Message::new(
+            Role::User,
+            "Exact live anchor".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        let anchor_id = anchor.id;
+        anchor.remote_id = Some("anchor".into());
+        anchor.created_at_ms = 0;
+        state.append(a.id, anchor).unwrap();
+        // The latest local row cannot displace a valid observed live anchor.
+        let mut invalid = Message::new(
+            Role::User,
+            "Unknown local row".into(),
+            None,
+            Delivery::Unknown,
+        )
+        .unwrap();
+        invalid.remote_id = Some("unknown-id".into());
+        state.append(a.id, invalid).unwrap();
+        assert!(check_direct_after_anchor(&state, a.id, "unknown-id").is_err());
+        assert_eq!(
+            latest_direct_after_anchor(&state, a.id).as_deref(),
+            Some("anchor")
+        );
+        assert!(check_direct_after_anchor(&state, a.id, "anchor").is_ok());
+        if mode == "deleted" {
+            let page=parse_page(&a,None,32,&json!({"items":[{"id":"anchor","room_id":"room-cursor","deleted_at":"2026-01-01T00:01:00Z"}]})).unwrap();
+            state.merge_dot_page(a.id, page).unwrap();
+            assert!(check_direct_after_anchor(&state, a.id, "anchor").is_err());
+            assert!(latest_direct_after_anchor(&state, a.id).is_none());
+            continue;
+        }
+        if mode == "unknown" {
+            state.conversations.get_mut(&a.id).unwrap().messages[0].delivery = Delivery::Unknown;
+            assert!(check_direct_after_anchor(&state, a.id, "anchor").is_err());
+            assert!(latest_direct_after_anchor(&state, a.id).is_none());
+            continue;
+        }
+        if mode == "duplicate" {
+            let mut row = Message::new(
+                Role::Assistant,
+                "Duplicate".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            row.remote_id = Some("anchor".into());
+            state.append(a.id, row).unwrap();
+            assert!(check_direct_after_anchor(&state, a.id, "anchor").is_err());
+            assert!(latest_direct_after_anchor(&state, a.id).is_none());
+            continue;
+        }
+        let mut pages = vec![(
+            Some("anchor".into()),
+            json!({"items":[cursor_row("fresh-after","fresh","2026-01-01T00:00:01Z")],"has_more":false}),
+        )];
+        if mode == "deleted-in-continuation" {
+            pages[0].1["has_more"] = json!(true);
+            pages[0].1["next_cursor"] = json!("opaque-next");
+            pages.push((Some("opaque-next".into()),json!({"items":[{"id":"anchor","room_id":"room-cursor","deleted_at":"2026-01-01T00:01:00Z"}],"has_more":false})));
+        }
+        let scan = forward_fixture(&a, generation, Some("anchor"), pages).unwrap();
+        if mode == "changed-after-read" {
+            state
+                .conversations
+                .get_mut(&a.id)
+                .unwrap()
+                .messages
+                .iter_mut()
+                .find(|m| m.id == anchor_id)
+                .unwrap()
+                .delivery = Delivery::Unknown;
+        }
+        if mode == "deleted-after-read" {
+            let page=parse_page(&a,None,32,&json!({"items":[{"id":"anchor","room_id":"room-cursor","deleted_at":"2026-01-01T00:01:00Z"}]})).unwrap();
+            state.merge_dot_page(a.id, page).unwrap();
+        }
+        let before = serde_json::to_vec(&state).unwrap();
+        let result = scan.merge_direct(&mut state, &credentials);
+        if matches!(mode, "accepted-undated" | "deleted-in-continuation") {
+            assert_eq!(result.unwrap().added, 1);
+            if mode == "deleted-in-continuation" {
+                assert!(state.dot_message_deleted_at(a.id, "anchor").is_some());
+                assert!(check_direct_after_anchor(&state, a.id, "anchor").is_err());
+            }
+        } else {
+            assert!(result.is_err(), "{mode}");
+            assert_eq!(serde_json::to_vec(&state).unwrap(), before, "{mode}");
+        }
+    }
+}

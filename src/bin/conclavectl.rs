@@ -674,15 +674,14 @@ fn run() -> conclave::Result<()> {
             data.require_direct_owner(id)?;
             let a = data.active_account(id, RouteUse::Direct)?.account().clone();
             let after = args.get(2).map(String::as_str);
-            if let Some(after) = after
-                && !data
-                    .messages(id)
-                    .iter()
-                    .any(|m| m.remote_id.as_deref() == Some(after))
-            {
-                return Err(conclave::Error::Invalid(
-                    "cursor not observed in this Dot room",
-                ));
+            if let Some(after) = after {
+                conclave::dot_history_cursor::check_direct_after_anchor(&data, id, after).map_err(
+                    |_| {
+                        conclave::Error::Invalid(
+                            "cursor must be a unique live accepted message in this Dot room",
+                        )
+                    },
+                )?;
             }
             let secret = data
                 .active_account_for(&a, RouteUse::Direct)?

@@ -47,6 +47,63 @@ impl HistoryCredential {
         Ok((self.secret.as_str(), self.generation))
     }
 }
+/// Validate the exact local live direct message used as the existing after
+/// boundary. An ID string by itself, an Unknown row or a tombstone is not a
+/// usable observed anchor. Unlike older chronological reads, date is not
+/// required: this query is anchored solely by the provider message ID.
+fn direct_after_route(state: &Snapshot, account: Id) -> Result<()> {
+    let a = state.active_account(account, RouteUse::Direct)?.account();
+    if a.provider != Provider::Dot || a.remote_profile.is_none() || a.remote_room.is_none() {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+fn live_after_row(state: &Snapshot, account: Id, row: &crate::Message) -> bool {
+    matches!(row.role, Role::User | Role::Assistant)
+        && row.delivery == Delivery::Accepted
+        && row.remote_id.as_deref().is_some_and(|remote| {
+            valid_id(remote) && state.dot_message_deleted_at(account, remote).is_none()
+        })
+}
+pub fn check_direct_after_anchor(state: &Snapshot, account: Id, remote: &str) -> Result<()> {
+    direct_after_route(state, account)?;
+    if !valid_id(remote) {
+        return Err(Error::Conflict);
+    }
+    let mut rows = state
+        .messages(account)
+        .iter()
+        .filter(|row| row.remote_id.as_deref() == Some(remote));
+    let row = rows.next().ok_or(Error::NotFound)?;
+    if rows.next().is_some() || !live_after_row(state, account, row) {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+/// Last live accepted ID in the existing local order. No guessed timestamp or
+/// provider cursor. Omitted when no unique valid row is available.
+pub fn latest_direct_after_anchor(state: &Snapshot, account: Id) -> Option<String> {
+    direct_after_route(state, account).ok()?;
+    let mut counts = BTreeMap::new();
+    for row in state.messages(account) {
+        if let Some(remote) = row.remote_id.as_deref() {
+            *counts.entry(remote).or_insert(0usize) += 1;
+        }
+    }
+    state
+        .messages(account)
+        .iter()
+        .rev()
+        .find(|row| {
+            live_after_row(state, account, row)
+                && row
+                    .remote_id
+                    .as_deref()
+                    .is_some_and(|remote| counts.get(remote) == Some(&1))
+        })
+        .and_then(|row| row.remote_id.clone())
+}
+
 /// Exact owner/member roster, epoch, accepted legacy anchor and credential
 /// generation captured before a group read chain. Unlike a provider cursor,
 /// this is a local ownership proof, not a request or causal-response ID.
@@ -307,6 +364,9 @@ impl HistoryCatchUp {
         state.active_account_for(&self.account, RouteUse::Direct)?;
         if credentials.generation(id) != Some(self.generation) {
             return Err(Error::Conflict);
+        }
+        if let Some(anchor) = self.pages.first().and_then(HistoryPage::after) {
+            check_direct_after_anchor(state, id, anchor)?;
         }
         let mut next = state.clone();
         let mut total = Merge::default();

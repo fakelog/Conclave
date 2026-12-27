@@ -4641,13 +4641,11 @@ impl View {
             return;
         };
         if let Some(cursor) = &after
-            && !self
-                .data
-                .messages(id)
-                .iter()
-                .any(|m| m.remote_id.as_ref() == Some(cursor))
+            && conclave::dot_history_cursor::check_direct_after_anchor(&self.data, id, cursor)
+                .is_err()
         {
-            self.status = "History cursor not observed in this room".into();
+            self.status =
+                "History cursor must be a unique live accepted message in this room".into();
             cx.notify();
             return;
         }
@@ -13513,15 +13511,11 @@ impl View {
                                     a.remote_room.as_deref().unwrap_or("none")
                                 )))
                                 .when_some(
-                                    self.data
-                                        .messages(id)
-                                        .iter()
-                                        .rev()
-                                        .find_map(|m| m.remote_id.clone()),
+                                    conclave::dot_history_cursor::latest_direct_after_anchor(&self.data,id),
                                     |panel, cursor| {
                                         panel.child(
                                             Button::new("dot-after")
-                                                .label("Check after last observed message")
+                                                .label("Check after last live accepted message")
                                                 .disabled(self.proxy_locked(id))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.refresh_dot_page(
