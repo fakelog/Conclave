@@ -265,7 +265,47 @@ mod transfer {
     #[serde(deny_unknown_fields)]
     struct IncomingDocument {
         version: u8,
-        templates: Vec<IncomingTemplate>,
+        templates: BoundedTemplates,
+    }
+    struct BoundedTemplates(Vec<IncomingTemplate>);
+    impl<'de> Deserialize<'de> for BoundedTemplates {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = BoundedTemplates;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("array of at most 200 prompt templates")
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut rows = Vec::new();
+                    while rows.len() < MAX_TEMPLATES {
+                        match seq.next_element()? {
+                            Some(row) => rows.push(row),
+                            None => return Ok(BoundedTemplates(rows)),
+                        }
+                    }
+                    if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom("too many prompt templates"));
+                    }
+                    Ok(BoundedTemplates(rows))
+                }
+            }
+            deserializer.deserialize_seq(Visitor)
+        }
+    }
+    fn json_error(error: serde_json::Error) -> Error {
+        // Constant count-bound error only; never include untrusted JSON in
+        // the user-visible error or diagnostic.
+        if error.to_string().starts_with("too many prompt templates") {
+            Error::Limit
+        } else {
+            Error::Invalid("prompt JSON")
+        }
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -469,15 +509,15 @@ mod transfer {
         // duplicate JSON keys, ambiguous body/content, unknown field names,
         // invalid UTF-8, malformed values and trailing documents.
         let rows = if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
-            serde_json::from_slice::<Vec<IncomingTemplate>>(bytes)
-                .map_err(|_| Error::Invalid("prompt JSON"))?
+            serde_json::from_slice::<BoundedTemplates>(bytes)
+                .map_err(json_error)?
+                .0
         } else {
-            let doc: IncomingDocument =
-                serde_json::from_slice(bytes).map_err(|_| Error::Invalid("prompt JSON"))?;
+            let doc: IncomingDocument = serde_json::from_slice(bytes).map_err(json_error)?;
             if doc.version != 1 {
                 return Err(Error::Invalid("prompt JSON version"));
             }
-            doc.templates
+            doc.templates.0
         };
         if rows.is_empty() {
             return Err(Error::Invalid("empty prompt import"));
