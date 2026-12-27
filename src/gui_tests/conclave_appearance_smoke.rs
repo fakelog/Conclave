@@ -77,6 +77,7 @@ fn exercise() {
             view.read(cx).data.local_settings.appearance,
             AppearancePreference::Dark
         );
+        window.click("app-settings-open", cx);
         for button in ["appearance-light", "appearance-dark", "appearance-system"] {
             assert!(window.find(button).visible(), "appearance button {button}");
         }

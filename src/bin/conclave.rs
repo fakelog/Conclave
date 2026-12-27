@@ -180,6 +180,23 @@ impl DotPane {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkbenchPage {
+    Chat,
+    Prompts,
+    Context,
+    Export,
+}
+impl WorkbenchPage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Details",
+            Self::Prompts => "Prompts",
+            Self::Context => "Context",
+            Self::Export => "Export",
+        }
+    }
+}
 #[derive(Clone, Copy)]
 enum DotUsageRead {
     Limits,
@@ -688,6 +705,8 @@ struct View {
     approving: BTreeSet<(Id, String)>,
     dark: bool,
     inspector: bool,
+    workbench_page: WorkbenchPage,
+    app_settings_open: bool,
 }
 fn appearance_dark(preference: AppearancePreference, actual: WindowAppearance) -> bool {
     preference.is_dark(ThemeMode::from(actual).is_dark())
@@ -1000,6 +1019,8 @@ impl View {
             approving: BTreeSet::new(),
             dark,
             inspector: true,
+            workbench_page: WorkbenchPage::Chat,
+            app_settings_open: false,
         }
     }
     /// Match application surfaces and the GPUI component theme to the same
@@ -5804,6 +5825,7 @@ impl View {
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.
             self.prompt_fill = None;
+            self.workbench_page = WorkbenchPage::Chat;
             self.direct_search = None;
             self.direct_search_query
                 .update(cx, |input, cx| input.set_value("", w, cx));
@@ -5858,6 +5880,7 @@ impl View {
             }
         }
         let changed = self.selection != selection || self.group_management != management;
+        self.app_settings_open = false;
         self.selection = selection;
         self.group_management = management;
         if changed {
@@ -5879,6 +5902,7 @@ impl View {
         self.room_history_member = None;
         if management {
             self.dot_pane = DotPane::Settings;
+            self.workbench_page = WorkbenchPage::Chat;
             self.inspector = true;
         }
         self.adding = false;
@@ -6117,6 +6141,10 @@ impl View {
         )
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::{
+            IconName,
+            avatar::{Avatar, AvatarGroup},
+        };
         let accounts: Vec<_> = self
             .data
             .accounts
@@ -6125,175 +6153,116 @@ impl View {
             .cloned()
             .collect();
         let rooms = self.data.rooms.clone();
-        v_flex()
-            .w(px(252.))
-            .h_full()
-            .flex_shrink_0()
-            .bg(rgb(if self.dark { 0x252725 } else { SAND }))
-            .border_r_1()
-            .border_color(rgb(if self.dark { 0x3d403a } else { LINE }))
-            .p_4()
-            .gap_3()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("◈ Conclave"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child("NATIVE AGENT WORKSPACE"),
-                            ),
-                    )
-                    .child(Button::new("add").label("+").small().on_click(cx.listener(
-                        |this, _, w, cx| {
-                            if !this.composer.read(cx).value().trim().is_empty() {
-                                this.status =
-                                    "Finish or copy the current draft before adding an account."
-                                        .into();
-                                cx.notify();
-                                return;
-                            }
-                            this.secret.update(cx, |i, cx| i.set_value("", w, cx));
-                            this.adding = true;
-                            this.room_creating = false;
-                            cx.notify()
-                        },
-                    ))),
-            )
-            .child(
-                Button::new("workspace").label("Workspace").on_click(
-                    cx.listener(|this, _, w, cx| this.navigate(Selection::Workspace, w, cx)),
-                ),
-            )
-            .child(
-                Button::new("command-palette")
-                    .label("Command palette")
-                    .on_click(
-                        cx.listener(|this, _, w, cx| this.navigate(Selection::Palette, w, cx)),
-                    ),
-            )
-            .child(
-                Button::new("local-search")
-                    .label("Search transcripts")
-                    .on_click(
-                        cx.listener(|this, _, w, cx| this.navigate(Selection::Search, w, cx)),
-                    ),
-            )
-            .child(
-                Button::new("prompt-schedules")
-                    .label("Prompt schedules")
-                    .on_click(
-                        cx.listener(|this, _, w, cx| this.navigate(Selection::Schedules, w, cx)),
-                    ),
-            )
-            .child(
-                Button::new("advanced-navigation")
-                    .label(if self.advanced_navigation {
-                        "Hide advanced tools"
-                    } else {
-                        "Advanced tools"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.advanced_navigation = !this.advanced_navigation;
-                        cx.notify();
-                    })),
-            )
-            .when(self.advanced_navigation, |sidebar| {
-                sidebar
-                    .child(
-                        Button::new("slack-workspace")
-                            .label("Slack Socket Mode")
-                            .on_click(
-                                cx.listener(|this, _, w, cx| {
-                                    this.navigate(Selection::Slack, w, cx)
-                                }),
-                            ),
-                    )
-                    .child(
-                        Button::new("mcp-workspace")
-                            .label("MCP Workspace")
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.navigate(Selection::Mcp, w, cx)),
-                            ),
-                    )
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("DIRECT CHATS"),
-            )
-            .child(v_flex().gap_1().children(accounts.into_iter().map(|a| {
-                let id = a.id;
-                let selected = self.selection == Selection::Account(id);
-                let text = format!(
-                    "{}  {}",
-                    if self.credentials.contains(id) {
-                        "●"
-                    } else {
-                        "○"
-                    },
-                    a.name
-                );
-                Button::new(SharedString::from(format!("account-{id}")))
-                    .label(text)
-                    .when(selected, |b| b.primary())
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.navigate(Selection::Account(id), w, cx)
-                    }))
-            })))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("GROUP CHATS"),
-                    )
-                    .child(
-                        Button::new("new-room")
-                            .label("+")
-                            .small()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.room_creating = true;
-                                this.room_members.clear();
-                                this.adding = false;
-                                cx.notify()
-                            })),
-                    ),
-            )
-            .child(v_flex().gap_1().children(rooms.into_iter().map(|r| {
-                let id = r.id;
-                let selected = self.selection == Selection::Room(id);
-                Button::new(SharedString::from(format!("room-{id}")))
-                    .label(format!("# {} ({})", r.name, r.members.len()))
-                    .when(selected, |b| b.primary())
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| {
-                            this.navigate(Selection::Room(id), w, cx)
-                        }),
-                    )
-            })))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("LOCAL ONLY  •  NO TELEMETRY"),
-            )
+        let direct_count = accounts.len();
+        let group_count = rooms.len();
+        // Same local message rows used by the transcript; only one line.
+        // Never read credentials, other chats, or remote history for previews.
+        let preview = |text: &str| {
+            let mut out = String::new();
+            let mut seen_space = false;
+            for ch in text.chars().take(192) {
+                if ch.is_whitespace() || ch.is_control() {
+                    if !out.is_empty() {
+                        seen_space = true;
+                    }
+                } else if !matches!(ch,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                {
+                    if seen_space {
+                        out.push(' ');
+                        seen_space = false;
+                    }
+                    out.push(ch);
+                }
+            }
+            out
+        };
+        // Keep the direct conversation list dominant, groups anchored nearer
+        // the bottom; both have independent natural, bounded scroll areas.
+        let direct_weight = direct_count.clamp(1, 24) as f32;
+        let group_weight = group_count.clamp(1, 12) as f32;
+        v_flex().w(px(248.)).h_full().min_h_0().flex_shrink_0()
+            .bg(rgb(if self.dark{0x252725}else{SAND})).border_r_1()
+            .border_color(rgb(if self.dark{0x3d403a}else{LINE}))
+            .p_3().gap_2()
+            .child(h_flex().flex_shrink_0().items_center().justify_between()
+                .child(div().text_lg().font_weight(FontWeight::BOLD).child("◈ Conclave"))
+                .child(h_flex().items_center().gap_1()
+                    .child(Button::new("local-search").small().icon(IconName::Search)
+                        .accessibility_label("Search transcripts").tooltip("Search transcripts")
+                        .when(self.selection==Selection::Search,|b|b.primary())
+                        .on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Search,w,cx))))
+                    .child(Button::new("add").small().icon(IconName::Plus)
+                        .accessibility_label("Add account").tooltip("Add account")
+                        .on_click(cx.listener(|this,_,w,cx|{
+                            if !this.composer.read(cx).value().trim().is_empty(){this.status="Finish or copy the current draft before adding an account.".into();cx.notify();return;}
+                            this.secret.update(cx,|i,cx|i.set_value("",w,cx));
+                            this.adding=true;this.room_creating=false;cx.notify();
+                        })))))
+            .child(v_flex().gap_2().flex_1().min_h_0()
+                .child(v_flex().gap_1().min_h_0()
+                    .when(direct_count>0,|s|s.flex_1().flex_grow(direct_weight))
+                    .child(h_flex().flex_shrink_0().items_center().justify_between()
+                        .child(div().text_xs().text_color(rgb(MUTED)).font_weight(FontWeight::SEMIBOLD).child("DIRECT CHATS"))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(direct_count.to_string())))
+                    .when(direct_count==0,|s|s.child(div().text_xs().text_color(rgb(MUTED)).child("No direct chats")))
+                    .when(direct_count>0,|s|s.child(v_flex().id("sidebar-direct-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_1()
+                        .children(accounts.into_iter().map(|a|{
+                            let id=a.id;
+                            let selected=self.selection==Selection::Account(id);
+                            let secondary=self.data.messages(id).last().map(|m|preview(&m.text)).filter(|s|!s.is_empty()).unwrap_or_else(||if self.credentials.contains(id){"Session credential present".into()}else{"No local messages".into()});
+                            let muted=if selected{0xe0d9ce}else{MUTED};
+                            Button::new(SharedString::from(format!("account-{id}"))).ghost().w_full().min_w_0().h(px(44.))
+                                .accessibility_label(a.name.clone()).tooltip(a.name.clone())
+                                .when(selected,|b|b.primary())
+                                .child(h_flex().w_full().min_w_0().items_center().gap_2()
+                                    .child(Avatar::new().name(a.name.clone()).small().flex_shrink_0())
+                                    .child(v_flex().flex_1().min_w_0().gap_1()
+                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(a.name))
+                                        .child(div().text_xs().text_color(rgb(muted)).truncate().child(secondary))))
+                                .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Account(id),w,cx)))
+                        })).test_support())))
+                .child(v_flex().gap_1().min_h_0()
+                    .when(group_count>0,|s|s.flex_1().flex_grow(group_weight))
+                    .child(h_flex().flex_shrink_0().items_center().justify_between()
+                        .child(h_flex().items_center().gap_1()
+                            .child(div().text_xs().text_color(rgb(MUTED)).font_weight(FontWeight::SEMIBOLD).child("GROUP CHATS"))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(group_count.to_string())))
+                        .child(Button::new("new-room").small().icon(IconName::Plus)
+                            .accessibility_label("New group").tooltip("New group")
+                            .on_click(cx.listener(|this,_,_,cx|{this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();}))))
+                    .when(group_count==0,|s|s.child(div().text_xs().text_color(rgb(MUTED)).child("No group chats")))
+                    .when(group_count>0,|s|s.child(v_flex().id("sidebar-group-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_1()
+                        .children(rooms.into_iter().map(|r|{
+                            let id=r.id;
+                            let selected=self.selection==Selection::Room(id);
+                            let muted=if selected{0xe0d9ce}else{MUTED};
+                            let secondary=r.messages.last().map(|m|preview(&m.text)).filter(|s|!s.is_empty()).unwrap_or_else(||format!("{} member{}",r.members.len(),if r.members.len()==1{""}else{"s"}));
+                            let avatars:Vec<_>=r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|Avatar::new().name(a.name.clone())).collect();
+                            Button::new(SharedString::from(format!("room-{id}"))).ghost().w_full().min_w_0().h(px(44.))
+                                .accessibility_label(format!("{} · {} members",r.name,r.members.len())).tooltip(r.name.clone())
+                                .when(selected,|b|b.primary())
+                                .child(h_flex().w_full().min_w_0().items_center().gap_2()
+                                    .child(div().w(px(44.)).flex_shrink_0().child(if avatars.is_empty(){
+                                        Avatar::new().name("Group").small().into_any_element()
+                                    }else{AvatarGroup::new().children(avatars).small().limit(2).ellipsis().into_any_element()}))
+                                    .child(v_flex().flex_1().min_w_0().gap_1()
+                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(r.name))
+                                        .child(div().text_xs().text_color(rgb(muted)).truncate().child(secondary))))
+                                .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Room(id),w,cx)))
+                        })).test_support()))))
+            .child(v_flex().flex_shrink_0().gap_1().pt_2().border_t_1().border_color(rgb(if self.dark{0x3d403a}else{LINE}))
+                .when(self.advanced_navigation,|footer|footer
+                    .child(h_flex().gap_1()
+                        .child(Button::new("workspace").small().flex_1().min_w_0().label("Workspace").when(self.selection==Selection::Workspace,|b|b.primary()).on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Workspace,w,cx))))
+                        .child(Button::new("command-palette").small().flex_1().min_w_0().label("Commands").when(self.selection==Selection::Palette,|b|b.primary()).on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Palette,w,cx)))))
+                    .child(h_flex().gap_1()
+                        .child(Button::new("prompt-schedules").small().flex_1().min_w_0().label("Schedules").when(self.selection==Selection::Schedules,|b|b.primary()).on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Schedules,w,cx))))
+                        .child(Button::new("slack-workspace").small().label("Slack").on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Slack,w,cx))))
+                        .child(Button::new("mcp-workspace").small().label("MCP").on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Mcp,w,cx))))))
+                .child(h_flex().gap_1().items_center()
+                    .child(Button::new("app-settings-open").small().flex_1().min_w_0().icon(IconName::Settings).label("Settings & accounts")
+                        .on_click(cx.listener(|this,_,_,cx|this.open_app_settings(cx))))
+                    .child(Button::new("advanced-navigation").small().label(if self.advanced_navigation{"▴"}else{"▾"}).accessibility_label("Additional navigation").tooltip("Workspace, commands, schedules and tools").on_click(cx.listener(|this,_,_,cx|{this.advanced_navigation=!this.advanced_navigation;cx.notify();})))))
     }
     fn add_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
@@ -7197,6 +7166,7 @@ impl View {
                                 .label("Members / settings")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.inspector = true;
+                                    this.workbench_page = WorkbenchPage::Chat;
                                     cx.notify();
                                 })),
                         )
@@ -7205,7 +7175,7 @@ impl View {
                         Button::new("native-open-from-chat")
                             .label("Open Native controls")
                             .on_click(cx.listener(move|this,_,_,cx|{
-                                if this.allow_dot_pane(id,DotPane::Native,cx){this.dot_pane=DotPane::Native;this.inspector=true;cx.notify();}
+                                if this.allow_dot_pane(id,DotPane::Native,cx){this.dot_pane=DotPane::Native;this.workbench_page=WorkbenchPage::Chat;this.inspector=true;cx.notify();}
                             }))
                     } else if busy {
                         Button::new("stop")
@@ -7216,6 +7186,7 @@ impl View {
                             .label("Connection settings")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dot_pane = DotPane::Settings;
+                                this.workbench_page = WorkbenchPage::Chat;
                                 this.inspector = true;
                                 cx.notify();
                             }))
@@ -7442,6 +7413,7 @@ impl View {
                                         .disabled(dot_unready || busy)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dot_pane = DotPane::Media;
+                                            this.workbench_page = WorkbenchPage::Chat;
                                             this.inspector = true;
                                             cx.notify();
                                         })),
@@ -7835,19 +7807,362 @@ impl View {
             .child(h_flex().gap_1().child(Button::new("prompt-save-local").label(if self.prompt_edit.is_some() {"Save edit"}else{"Save template"}).on_click(cx.listener(|this,_,w,cx|this.prompt_save(w,cx))))
                 .child(Button::new("prompt-reset-local").label("Clear").on_click(cx.listener(|this,_,w,cx|this.prompt_reset(w,cx)))))
     }
-    fn inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn workbench_aux_panel(
+        &self,
+        page: WorkbenchPage,
+        panel: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if page == WorkbenchPage::Prompts {
+            return panel.child(self.prompt_library_panel(cx));
+        }
+        if page == WorkbenchPage::Context {
+            return panel
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("WORKSPACE CONTEXT"),
+                )
+                .child(Input::new(&self.workspace_root))
+                .child(Input::new(&self.workspace_file))
+                .child(
+                    Button::new("read-context")
+                        .label("Read into composer (no send)")
+                        .on_click(cx.listener(|this, _, w, cx| this.read_context(w, cx))),
+                );
+        }
+        if page == WorkbenchPage::Export {
+            return panel
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("TRANSCRIPT EXPORT"),
+                )
+                .child(
+                    Button::new("copy-transcript")
+                        .label("Copy Markdown")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_export(false, cx))),
+                )
+                .child(Input::new(&self.export_path))
+                .child(
+                    Button::new("save-transcript")
+                        .label("Save as new .md")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_export(true, cx))),
+                )
+                .child(Button::new("review-transcript-html").label("Review private HTML export").on_click(cx.listener(|this,_,_,cx|this.prepare_html_export(cx))))
+                .when_some(self.html_export_review.as_ref(),|p,review|p
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {} messages · {} bytes",review.summary().title,review.summary().message_count,review.summary().bytes)))
+                    .child(div().text_xs().child(format!("Path: {}",review.summary().destination.display())))
+                    .child(div().text_xs().child(format!("Review SHA-256: {}",review.summary().approval_sha256)))
+                    .child(div().text_xs().child("Local private HTML, no live resources. Group export excludes retained private DM history."))
+                    .child(Button::new("confirm-transcript-html").primary().label("Save reviewed HTML once").on_click(cx.listener(|this,_,_,cx|this.confirm_html_export(cx))))
+                    .child(Button::new("discard-transcript-html").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.html_export_review=None;cx.notify();}))))
+                ;
+        }
+        panel
+    }
+    fn open_app_settings(&mut self, cx: &mut Context<Self>) {
+        self.app_settings_open = true;
+        cx.notify();
+    }
+    fn app_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("app-settings-page")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_4()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Button::new("app-settings-back")
+                            .small()
+                            .label("Back")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app_settings_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings & accounts"),
+                    ),
+            )
+            .child(div().text_sm().text_color(rgb(MUTED)).child(
+                "Local settings and credential vault. No account is connected automatically.",
+            ))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(div().text_sm().child(format!(
+                        "{} accounts • {} groups",
+                        self.data.accounts.len(),
+                        self.data.rooms.len()
+                    )))
+                    .child(
+                        Button::new("app-settings-accounts")
+                            .label("Workspace overview")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.navigate(Selection::Workspace, w, cx)
+                            })),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(rgb(LINE)))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .max_w(px(650.))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("ENCRYPTED CREDENTIAL VAULT"),
+                    )
+                    .child(Input::new(&self.vault_pass))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("vault-open")
+                                    .label("Unlock")
+                                    .disabled(self.vault_busy)
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.vault_action(false, w, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("vault-save")
+                                    .label("Save")
+                                    .disabled(self.vault_busy)
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| {
+                                            this.vault_action(true, w, cx)
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new("vault-lock")
+                            .label("Clear session credentials")
+                            .disabled(self.clear_credentials_blocked())
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.clear_session_credentials(cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("APPEARANCE"),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "Saved: {} • showing {}",
+                        self.data.local_settings.appearance.label(),
+                        if self.dark { "Dark" } else { "Light" }
+                    )))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .children(AppearancePreference::ALL.into_iter().map(|appearance| {
+                                let selected = self.data.local_settings.appearance == appearance;
+                                let button = Button::new(SharedString::from(format!(
+                                    "appearance-{}",
+                                    appearance.label().to_ascii_lowercase()
+                                )))
+                                .small()
+                                .label(appearance.label())
+                                .disabled(self.vault_busy)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.set_appearance(appearance, w, cx)
+                                }));
+                                if selected { button.primary() } else { button }
+                            })),
+                    ),
+            )
+    }
+    fn inspector_panel(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = v_flex()
-            .w(px(286.))
+            .w(px(if narrow { 270. } else { 320. }))
             .id("workbench-scroll")
             .overflow_y_scroll()
             .flex_shrink_0()
             .h_full()
-            .p_4()
-            .gap_3()
+            .p_3()
+            .gap_2()
             .border_l_1()
             .border_color(rgb(LINE))
             .bg(rgb(if self.dark { 0x252725 } else { 0xf7f3eb }))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Workbench"));
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("CONVERSATION"))
+                    .child(
+                        Button::new("close-workbench")
+                            .small()
+                            .label("×")
+                            .disabled(self.group_management)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        let account = match self.selection {
+            Selection::Account(id) => self.data.account(id).ok(),
+            _ => None,
+        };
+        let room = match self.selection {
+            Selection::Room(id) => self.data.rooms.iter().find(|room| room.id == id),
+            _ => None,
+        };
+        let dot_account = account.filter(|account| account.provider == Provider::Dot);
+        panel = panel
+            .when_some(account, |p, a| {
+                p.child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(a.name.clone()),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                    "{} • {}",
+                    a.provider.label(),
+                    if self.credentials.contains(a.id) {
+                        "session credential present"
+                    } else {
+                        "not connected"
+                    }
+                )))
+                .when(a.provider == Provider::Dot, |p| {
+                    p.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "Profile: {} • room: {}",
+                        a.remote_profile.as_deref().unwrap_or("none"),
+                        a.remote_room.as_deref().unwrap_or("none")
+                    )))
+                })
+            })
+            .when_some(room, |p, r| {
+                p.child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(r.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{} members", r.members.len())),
+                )
+            });
+        let chat_tools = !self.group_management
+            && (matches!(self.selection, Selection::Room(_))
+                || matches!(self.selection, Selection::Account(_))
+                    && self.dot_pane != DotPane::Native);
+        let page = if !chat_tools {
+            WorkbenchPage::Chat
+        } else {
+            self.workbench_page
+        };
+        let provider_tabs: Vec<Button> = if let Some(a) = dot_account {
+            let id = a.id;
+            [
+                DotPane::Chat,
+                DotPane::Profiles,
+                DotPane::Media,
+                DotPane::Library,
+                DotPane::Goals,
+                DotPane::Runtime,
+                DotPane::Usage,
+                DotPane::Settings,
+                DotPane::Native,
+            ]
+            .into_iter()
+            .filter(|pane| {
+                !self.group_management
+                    || !matches!(pane, DotPane::Chat | DotPane::Media | DotPane::Native)
+            })
+            .map(|pane| {
+                let b = Button::new(SharedString::from(format!("dot-pane-{}", pane.label())))
+                    .small()
+                    .label(pane.label());
+                let b = if page == WorkbenchPage::Chat && self.dot_pane == pane {
+                    b.primary()
+                } else {
+                    b
+                };
+                b.on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.allow_dot_pane(id, pane, cx) {
+                        return;
+                    }
+                    if pane != DotPane::Chat {
+                        if let Some((_, flag)) = &this.dot_live {
+                            flag.store(true, Ordering::Release);
+                        }
+                        this.dot_watch = None;
+                    }
+                    if this.dot_pane != pane {
+                        this.dot_delete_draft = None;
+                        this.dot_saved_preview = None;
+                    }
+                    this.dot_pane = pane;
+                    this.workbench_page = WorkbenchPage::Chat;
+                    cx.notify();
+                }))
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let local_tabs = [
+            WorkbenchPage::Chat,
+            WorkbenchPage::Prompts,
+            WorkbenchPage::Context,
+            WorkbenchPage::Export,
+        ]
+        .into_iter()
+        .filter(|pane| {
+            if *pane == WorkbenchPage::Chat {
+                dot_account.is_none()
+            } else {
+                chat_tools
+            }
+        })
+        .map(|pane| {
+            let key = match pane {
+                WorkbenchPage::Chat => "workbench-chat",
+                WorkbenchPage::Prompts => "workbench-prompts",
+                WorkbenchPage::Context => "workbench-context",
+                WorkbenchPage::Export => "workbench-export",
+            };
+            let b = Button::new(key).small().label(pane.label());
+            let b = if pane == page { b.primary() } else { b };
+            b.on_click(cx.listener(move |this, _, _, cx| {
+                this.workbench_page = pane;
+                cx.notify();
+            }))
+        });
+        // A single wrapping control strip for both provider and local pages.
+        panel = panel
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(provider_tabs.into_iter().chain(local_tabs)),
+            )
+            .child(div().h(px(1.)).bg(rgb(LINE)));
+        if page != WorkbenchPage::Chat {
+            return self.workbench_aux_panel(page, panel, cx);
+        }
         match self.selection {
             Selection::Account(id) => {
                 if let Ok(a) = self.data.account(id) {
@@ -7956,85 +8271,6 @@ impl View {
                         }
                     }
                     if a.provider == Provider::Dot {
-                        panel = panel
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
-                                format!(
-                                    "{} • {}",
-                                    a.name,
-                                    if self.credentials.contains(id) {
-                                        "session credential present"
-                                    } else {
-                                        "not connected"
-                                    }
-                                ),
-                            ))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                "Profile: {} • room: {}",
-                                a.remote_profile.as_deref().unwrap_or("none"),
-                                a.remote_room.as_deref().unwrap_or("none")
-                            )))
-                            .child(
-                                v_flex().gap_1().children(
-                                    [
-                                        [DotPane::Chat, DotPane::Profiles, DotPane::Media],
-                                        [DotPane::Library, DotPane::Goals, DotPane::Runtime],
-                                        [DotPane::Usage, DotPane::Settings, DotPane::Native],
-                                    ]
-                                    .into_iter()
-                                    .map(|row| {
-                                        let count = 3;
-                                        h_flex().gap_1().children(
-                                            row.into_iter()
-                                                .take(count)
-                                                .filter(|pane| {
-                                                    !self.group_management
-                                                        || !matches!(
-                                                            pane,
-                                                            DotPane::Chat
-                                                                | DotPane::Media
-                                                                | DotPane::Native
-                                                        )
-                                                })
-                                                .map(|pane| {
-                                                    let b = Button::new(SharedString::from(
-                                                        format!("dot-pane-{}", pane.label()),
-                                                    ))
-                                                    .label(pane.label())
-                                                    .small();
-                                                    let b = if self.dot_pane == pane {
-                                                        b.primary()
-                                                    } else {
-                                                        b
-                                                    };
-                                                    b.on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if !this.allow_dot_pane(id, pane, cx) {
-                                                                return;
-                                                            }
-                                                            if pane != DotPane::Chat {
-                                                                if let Some((_, flag)) =
-                                                                    &this.dot_live
-                                                                {
-                                                                    flag.store(
-                                                                        true,
-                                                                        Ordering::Release,
-                                                                    );
-                                                                }
-                                                                this.dot_watch = None;
-                                                            }
-                                                            if this.dot_pane != pane {
-                                                                this.dot_delete_draft = None;
-                                                                this.dot_saved_preview = None;
-                                                            }
-                                                            this.dot_pane = pane;
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                }),
-                                        )
-                                    }),
-                                ),
-                            );
                         if self.dot_pane == DotPane::Profiles {
                             panel = panel
                                 .child(
@@ -8962,126 +9198,21 @@ impl View {
                 panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
             }
         }
-        if !self.group_management
-            && self.dot_pane != DotPane::Native
-            && matches!(self.selection, Selection::Account(_) | Selection::Room(_))
-        {
-            panel = panel.child(self.prompt_library_panel(cx));
-            panel = panel
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("WORKSPACE CONTEXT"),
-                )
-                .child(Input::new(&self.workspace_root))
-                .child(Input::new(&self.workspace_file))
-                .child(
-                    Button::new("read-context")
-                        .label("Read into composer (no send)")
-                        .on_click(cx.listener(|this, _, w, cx| this.read_context(w, cx))),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("TRANSCRIPT EXPORT"),
-                )
-                .child(
-                    Button::new("copy-transcript")
-                        .label("Copy Markdown")
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_export(false, cx))),
-                )
-                .child(Input::new(&self.export_path))
-                .child(
-                    Button::new("save-transcript")
-                        .label("Save as new .md")
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_export(true, cx))),
-                )
-                .child(Button::new("review-transcript-html").label("Review private HTML export").on_click(cx.listener(|this,_,_,cx|this.prepare_html_export(cx))))
-                .when_some(self.html_export_review.as_ref(),|p,review|p
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {} messages · {} bytes",review.summary().title,review.summary().message_count,review.summary().bytes)))
-                    .child(div().text_xs().child(format!("Path: {}",review.summary().destination.display())))
-                    .child(div().text_xs().child(format!("Review SHA-256: {}",review.summary().approval_sha256)))
-                    .child(div().text_xs().child("Local private HTML, no live resources. Group export excludes retained private DM history."))
-                    .child(Button::new("confirm-transcript-html").primary().label("Save reviewed HTML once").on_click(cx.listener(|this,_,_,cx|this.confirm_html_export(cx))))
-                    .child(Button::new("discard-transcript-html").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.html_export_review=None;cx.notify();}))))
-                ;
-        }
         panel
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("ENCRYPTED CREDENTIAL VAULT"),
-            )
-            .child(Input::new(&self.vault_pass))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("vault-open")
-                            .label("Unlock")
-                            .disabled(self.vault_busy)
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.vault_action(false, w, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("vault-save")
-                            .label("Save")
-                            .disabled(self.vault_busy)
-                            .on_click(cx.listener(|this, _, w, cx| this.vault_action(true, w, cx))),
-                    ),
-            )
-            .child(
-                Button::new("vault-lock")
-                    .label("Clear session credentials")
-                    .disabled(self.clear_credentials_blocked())
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_session_credentials(cx))),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("APPEARANCE"),
-            )
-            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                "Saved: {} • showing {}",
-                self.data.local_settings.appearance.label(),
-                if self.dark { "Dark" } else { "Light" }
-            )))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .children(AppearancePreference::ALL.into_iter().map(|appearance| {
-                        let selected = self.data.local_settings.appearance == appearance;
-                        let button =
-                            Button::new(SharedString::from(format!(
-                                "appearance-{}",
-                                appearance.label().to_ascii_lowercase()
-                            )))
-                            .small()
-                            .label(appearance.label())
-                            .disabled(self.vault_busy)
-                            .on_click(cx.listener(
-                                move |this, _, w, cx| this.set_appearance(appearance, w, cx),
-                            ));
-                        if selected { button.primary() } else { button }
-                    })),
-            )
     }
 }
 impl Render for View {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let workbench_narrow = window.viewport_size().width < px(1200.);
         if self.prompt_fill.as_ref().is_some_and(|fill| {
             self.prompt_fill_target(cx).ok() != Some(&fill.account)
                 || self.data.prompts.get(fill.template.id).ok() != Some(&fill.template)
         }) {
             self.prompt_fill = None;
         }
-        let center = if self.adding {
+        let center = if self.app_settings_open {
+            self.app_settings_view(cx).into_any_element()
+        } else if self.adding {
             self.add_form(cx).into_any_element()
         } else if self.room_creating {
             self.room_form(cx).into_any_element()
@@ -9148,9 +9279,10 @@ impl Render for View {
                     .min_h_0()
                     .child(self.sidebar(cx))
                     .child(div().flex_1().min_w_0().h_full().child(center))
-                    .when(self.inspector || self.group_management, |d| {
-                        d.child(self.inspector_panel(cx))
-                    }),
+                    .when(
+                        !self.app_settings_open && (self.inspector || self.group_management),
+                        |d| d.child(self.inspector_panel(workbench_narrow, cx)),
+                    ),
             )
             .child(
                 h_flex()
@@ -9420,3 +9552,7 @@ mod desktop_workspace_dashboard_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_workspace_dashboard_layout_smoke.rs"]
 mod desktop_workspace_dashboard_layout_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_layout_smoke.rs"]
+mod desktop_layout_smoke;

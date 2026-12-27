@@ -172,6 +172,7 @@ fn exercise_html_export() {
         assert!(view.read(cx).selection == Selection::Account(direct));
         assert!(view.read(cx).dot_pane == DotPane::Chat);
         assert!(w.try_find("confirm-transcript-html").is_none());
+        w.click("workbench-export", cx);
         set_path(&direct_path, w, cx);
         w.render_frame(cx);
         assert!(w.find("review-transcript-html").visible());
@@ -308,6 +309,7 @@ fn exercise_html_export() {
             w.try_find(SharedString::from(format!("account-{member}")))
                 .is_none()
         );
+        w.click("workbench-export", cx);
         set_path(&group_path, w, cx);
         w.render_frame(cx);
         w.click("review-transcript-html", cx);
@@ -330,6 +332,7 @@ fn exercise_html_export() {
         assert!(!group_path.exists());
         w.click(SharedString::from(format!("room-{owner}")), cx);
         w.render_frame(cx);
+        w.click("workbench-export", cx);
         set_path(&group_path, w, cx);
         w.render_frame(cx);
         w.click("review-transcript-html", cx);

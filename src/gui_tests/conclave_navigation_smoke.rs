@@ -905,6 +905,7 @@ fn exercise_prompt_variable_fill() {
         window.render_frame(cx);
         window.click(button("account", first), cx);
         window.click("dot-pane-Chat", cx);
+        window.click("workbench-prompts", cx);
         assert!(window.find(template_button.clone()).visible());
         window.click(template_button.clone(), cx);
         assert!(window.find("prompt-variable-form").visible());
@@ -1041,6 +1042,7 @@ fn exercise_prompt_variable_fill() {
         assert!(view.read(cx).composer.read(cx).value().is_empty());
         window.click(button("account", first), cx);
         window.click("dot-pane-Chat", cx);
+        window.click("workbench-prompts", cx);
         window.click(template_button.clone(), cx);
         assert!(view.read(cx).prompt_fill.is_some());
         // Test-only local metadata change: do not call any remote discovery.
