@@ -671,6 +671,41 @@ impl Dispatch {
     }
 }
 
+/// Local UUIDs can intentionally pin the same Dot profile or room while
+/// both are direct-owned. They must still serialize durable dispatch claims.
+fn same_schedule_route(target: &Account, other: &Account) -> bool {
+    target.id == other.id || crate::room_dispatch_fence::dot_alias(target, other)
+}
+fn schedule_route_pending(state: &Snapshot, target: &Account, admitted: Option<&Dispatch>) -> bool {
+    state
+        .accounts
+        .iter()
+        .filter(|other| same_schedule_route(target, other))
+        .any(|other| {
+            // Before claim there is no exception. At worker admission only
+            // the exact already-correlated claim we are consuming is excluded.
+            let Some(own) = admitted.filter(|own| own.account.id == other.id) else {
+                return crate::room_dispatch_fence::pending_account(state, other.id);
+            };
+            let pending = |m: &Message| matches!(m.delivery, Delivery::Pending | Delivery::Sending);
+            state.native_journal.active_account(other.id)
+                || state
+                    .messages(other.id)
+                    .iter()
+                    .any(|m| pending(m) && m != &own.message)
+                || state
+                    .saved_sessions
+                    .values()
+                    .any(|c| c.account == other.id && c.messages.iter().any(pending))
+                || state.schedules.iter().any(|job| {
+                    job.target.id == other.id
+                        && job.history.iter().any(|run| {
+                            run.outcome == Outcome::Claimed
+                                && !(job.id == own.schedule && run.id == own.run)
+                        })
+                })
+        })
+}
 /// Single-use session worker for one *already durable* schedule claim. It
 /// owns the exact route/credential-generation/lease witness. Credentials
 /// are zeroized immediately when the one transport attempt finishes and
@@ -726,7 +761,12 @@ impl Store {
         dispatch.require_exact_claim(state)?;
         let id = dispatch.account.id;
         let admitted = (|| {
-            if leases.contains_key(&id) {
+            if leases.contains_key(&id)
+                || state.accounts.iter().any(|other| {
+                    same_schedule_route(&dispatch.account, other) && leases.contains_key(&other.id)
+                })
+                || schedule_route_pending(state, &dispatch.account, Some(&dispatch))
+            {
                 return Err(Error::Conflict);
             }
             state.active_account_for(&dispatch.account, RouteUse::Direct)?;
@@ -916,7 +956,7 @@ impl Snapshot {
         self.active_account_for(&original.target, RouteUse::Direct)?;
         let next = original.next_at_ms.ok_or(Error::Conflict)?;
         if busy
-            || self.native_journal.active_account(original.target.id)
+            || schedule_route_pending(self, &original.target, None)
             || original.pending()
             || original.history.last().is_some_and(|r| r.slot_ms >= now)
         {
@@ -1072,7 +1112,7 @@ impl Snapshot {
         }
         let decision = if self.active_account_for(&target, RouteUse::Direct).is_err() {
             Outcome::TargetChanged
-        } else if busy || self.native_journal.active_account(target.id) {
+        } else if busy || schedule_route_pending(self, &target, None) {
             Outcome::Busy
         } else if !credential_available {
             Outcome::MissingCredential
@@ -1100,6 +1140,9 @@ impl Snapshot {
         }))
     }
 }
+#[cfg(test)]
+#[path = "schedule_alias_tests.rs"]
+mod alias_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

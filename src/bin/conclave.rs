@@ -7855,6 +7855,34 @@ impl View {
         }
         view
     }
+    /// A scheduled send may run in the background, but not beside a
+    /// worker or an explicit reply draft on the same remote Dot alias.
+    fn schedule_route_busy(&self, id: Id) -> bool {
+        let Ok(target) = self.data.account(id) else {
+            return true;
+        };
+        self.data
+            .accounts
+            .iter()
+            .filter(|other| {
+                other.id == id || conclave::room_dispatch_fence::dot_alias(target, other)
+            })
+            .any(|other| {
+                self.proxy_locked(other.id)
+                    || self.native.has_job_for(other.id)
+                    || self.dot_watch_leases.contains_key(&other.id)
+                    || self.group_observation_leases.contains_key(&other.id)
+                    || self.dot_live.as_ref().is_some_and(|(a, _)| {
+                        a.id == other.id || conclave::room_dispatch_fence::dot_alias(a, other)
+                    })
+                    || (self.reply_intent_pending()
+                        && self.selection == Selection::Account(other.id))
+                    || self
+                        .dot_reply_draft
+                        .as_ref()
+                        .is_some_and(|d| d.account_id() == other.id)
+            })
+    }
     fn schedule_tick(&mut self, cx: &mut Context<Self>) {
         if self.vault_busy {
             return;
@@ -7869,8 +7897,7 @@ impl View {
             .map(|s| (s.id, s.target.id))
             .collect();
         for (sid, aid) in due {
-            let busy = self.proxy_locked(aid)
-                || (self.reply_intent_pending() && self.selection == Selection::Account(aid));
+            let busy = self.schedule_route_busy(aid);
             let available = self.credentials.contains(aid)
                 || self.data.account(aid).is_ok_and(|a| {
                     a.provider == Provider::Hermes && a.base_url.starts_with("http://127.0.0.1:")
@@ -7908,8 +7935,7 @@ impl View {
         else {
             return;
         };
-        let busy = self.proxy_locked(aid)
-            || (self.reply_intent_pending() && self.selection == Selection::Account(aid));
+        let busy = self.schedule_route_busy(aid);
         let available = self.credentials.contains(aid)
             || self.data.account(aid).is_ok_and(|a| {
                 a.provider == Provider::Hermes && a.base_url.starts_with("http://127.0.0.1:")
@@ -14505,6 +14531,9 @@ mod desktop_smoke {
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_navigation_smoke.rs"]
 mod desktop_navigation_smoke;
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_schedule_alias_smoke.rs"]
+mod desktop_schedule_alias_smoke;
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_file_review_smoke.rs"]
