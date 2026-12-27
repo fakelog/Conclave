@@ -2,6 +2,8 @@ extern crate gpui_kit as gpui;
 
 #[path = "dotpool/markdown.rs"]
 mod dotpool_markdown;
+#[path = "dotpool/native.rs"]
+mod dotpool_native;
 use dotpool::{
     Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role,
     RoomMode, SendOutcome, Snapshot, Store,
@@ -95,6 +97,7 @@ mod group_navigation_tests {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DotPane {
     Chat,
+    Native,
     Profiles,
     Media,
     Library,
@@ -107,6 +110,7 @@ impl DotPane {
     fn label(self) -> &'static str {
         match self {
             Self::Chat => "Chat",
+            Self::Native => "Native",
             Self::Profiles => "Dots",
             Self::Media => "Media",
             Self::Library => "Library",
@@ -317,6 +321,7 @@ struct View {
     room_history_member: Option<Id>,
     room_history_limits: BTreeMap<Id, usize>,
     dot_pane: DotPane,
+    native: dotpool_native::NativeViewState,
     advanced_navigation: bool,
     adding: bool,
     new_provider: Provider,
@@ -578,6 +583,7 @@ impl View {
             room_history_member: None,
             room_history_limits: BTreeMap::new(),
             dot_pane: DotPane::Chat,
+            native: dotpool_native::NativeViewState::new(window, cx),
             advanced_navigation: false,
             adding: false,
             new_provider: Provider::Dot,
@@ -709,7 +715,7 @@ impl View {
             return;
         }
 
-        if !self.composer.read(cx).value().trim().is_empty() {
+        if !self.composer.read(cx).value().trim().is_empty() || self.native.has_draft(cx) {
             self.status = "Finish or copy the current chat draft before adding an account.".into();
             cx.notify();
             return;
@@ -729,6 +735,7 @@ impl View {
                 self.dot_files = None;
                 self.dot_files_input
                     .update(cx, |i, cx| i.set_value("", w, cx));
+                self.native.reset(w, cx);
                 self.selection = Selection::Account(id);
                 self.group_management = false;
                 self.room_history_member = None;
@@ -752,6 +759,7 @@ impl View {
     }
     fn proxy_locked(&self, id: Id) -> bool {
         self.vault_busy
+            || self.data.native_journal.active_account(id)
             || self.busy.contains_key(&id)
             || self.data.rooms.iter().any(|r| {
                 r.members.contains(&id)
@@ -3626,7 +3634,7 @@ impl View {
             return;
         }
 
-        if self.busy.contains_key(&id) {
+        if self.busy.contains_key(&id) || self.data.native_journal.active_account(id) {
             return;
         }
         if self
@@ -5242,7 +5250,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         if self.selection != selection || self.group_management != management {
-            if !self.composer.read(cx).value().trim().is_empty() {
+            if !self.composer.read(cx).value().trim().is_empty() || self.native.has_draft(cx) {
                 self.status =
                     "Finish or copy the current draft before changing the selected target.".into();
                 cx.notify();
@@ -5250,6 +5258,7 @@ impl View {
             }
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.
+            self.native.reset(w, cx);
             self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
             self.secret.update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_workspace_id
@@ -6296,6 +6305,7 @@ impl View {
                 p.child(v_flex().gap_2().p_3().border_t_1().border_color(rgb(LINE))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review forwarding {} → {}",draft.author().name,draft.target().name)))
                     .child(div().text_xs().text_color(rgb(MUTED)).child("Text only. No private history, attachments or local identifiers sent."))
+                    .when_some(draft.target().remote_room.clone(),|p,remote_room|p.child(div().text_xs().text_color(rgb(MUTED)).child(format!("Pinned target room: {remote_room}"))))
                     .child(div().id("group-forward-review").max_h(px(130.)).overflow_y_scroll().child(div().text_sm().child(draft.prompt().to_string())))
                     .child(h_flex().gap_2()
                         .child(Button::new("group-forward-confirm").primary().label("Confirm exact forward").disabled(busy).on_click(cx.listener(move|this,_,_,cx|this.confirm_group_forward(id,cx))))
@@ -6650,12 +6660,11 @@ impl View {
                                     [
                                         [DotPane::Chat, DotPane::Profiles, DotPane::Media],
                                         [DotPane::Library, DotPane::Goals, DotPane::Runtime],
-                                        [DotPane::Usage, DotPane::Settings, DotPane::Settings],
+                                        [DotPane::Usage, DotPane::Settings, DotPane::Native],
                                     ]
                                     .into_iter()
-                                    .enumerate()
-                                    .map(|(n, row)| {
-                                        let count = if n == 2 { 2 } else { 3 };
+                                    .map(|row| {
+                                        let count = 3;
                                         h_flex().gap_1().children(
                                             row.into_iter()
                                                 .take(count)
@@ -6663,7 +6672,9 @@ impl View {
                                                     !self.group_management
                                                         || !matches!(
                                                             pane,
-                                                            DotPane::Chat | DotPane::Media
+                                                            DotPane::Chat
+                                                                | DotPane::Media
+                                                                | DotPane::Native
                                                         )
                                                 })
                                                 .map(|pane| {
@@ -6679,6 +6690,9 @@ impl View {
                                                     };
                                                     b.on_click(cx.listener(
                                                         move |this, _, _, cx| {
+                                                            if !this.allow_dot_pane(id, pane, cx) {
+                                                                return;
+                                                            }
                                                             if pane != DotPane::Chat {
                                                                 if let Some((_, flag)) =
                                                                     &this.dot_live
@@ -7548,6 +7562,7 @@ impl View {
             }
         }
         if !self.group_management
+            && self.dot_pane != DotPane::Native
             && matches!(self.selection, Selection::Account(_) | Selection::Room(_))
         {
             panel = panel.child(self.prompt_library_panel(cx));
@@ -7613,8 +7628,11 @@ impl View {
             .child(
                 Button::new("vault-lock")
                     .label("Clear session credentials")
-                    .disabled(self.vault_busy)
+                    .disabled(self.vault_busy || self.native.has_jobs())
                     .on_click(cx.listener(|this, _, _, cx| {
+                        if this.native.has_jobs() {
+                            return;
+                        }
                         this.credentials = Credentials::default();
                         this.status =
                             "Session credentials cleared. Encrypted vault unchanged.".into();
@@ -7677,6 +7695,9 @@ impl Render for View {
                 Selection::Schedules => self.schedules_view(cx).into_any_element(),
                 Selection::Slack => self.slack_view(cx).into_any_element(),
                 Selection::Account(id) => match self.data.account(id) {
+                    Ok(a) if a.provider == Provider::Dot && self.dot_pane == DotPane::Native => {
+                        self.native_view(id, a, cx).into_any_element()
+                    }
                     Ok(a) => self
                         .chat(a.name.clone(), id, self.data.messages(id), false, cx)
                         .into_any_element(),

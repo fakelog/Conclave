@@ -52,3 +52,16 @@ navigation invalidates late callbacks, and a send ACK cannot restart a
 stopped watcher. A paged or skipped history result is explicitly shown as
 incomplete; no unproven continuation cursor is fabricated. Added real
 subprocess route-fence tests and a native offscreen membership regression.
+
+Stages 82–83 extend the implementation: unknown/unproven incoming records
+first observed within an exact membership epoch can be durably tracked with
+ID-only provenance, and promoted after a later trustworthy timestamp or
+epoch-pinned after-boundary observation. Known prejoin rows never acquire
+that provenance. The local retained-history panel can expand and collapse
+up to 200 rows per member. Exact group recipient aliases reject unknown or
+ambiguous explicit addresses instead of guessing a destination; ownership
+changes also hold active/stopping direct live-observation leases. Explicit
+manual forwarding reviews a selected actual assistant contribution and
+another group member. Local source/target provenance is saved before the
+new send, never inserted as local IDs into remote text. No old private
+history, attachment bytes or automatic relays are included.

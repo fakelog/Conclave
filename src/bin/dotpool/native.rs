@@ -1,0 +1,767 @@
+//! Separate direct-only GPUI native App-Server mode. No Calpico composer,
+//! transcript merging, implicit native thread creation, or retry.
+use super::*;
+use dotpool::{
+    dot_native::{NativeThreadObservation, NativeThreadTarget, NativeTurnDraft, NativeTurnEvent},
+    dot_native_journal::{NativeMode, NativeState},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Start,
+    Resume,
+    Turn(NativeMode),
+}
+#[derive(Clone, PartialEq, Eq)]
+struct Review {
+    account: Account,
+    intent: Intent,
+    target: Option<NativeThreadTarget>,
+    model: String,
+    effort: String,
+    prompt: String,
+    credential_pin: Option<[u8; 32]>,
+}
+pub(super) struct NativeViewState {
+    thread: Entity<InputState>,
+    model: Entity<InputState>,
+    effort: Entity<InputState>,
+    prompt: Entity<TextareaState>,
+    selected: Option<(Account, NativeThreadTarget)>,
+    observed: Option<(Account, NativeThreadObservation)>,
+    review: Option<Review>,
+    // Only exact native worker leases may project journal results.
+    jobs: BTreeMap<Id, Arc<AtomicBool>>,
+}
+impl NativeViewState {
+    pub(super) fn new(w: &mut Window, cx: &mut Context<View>) -> Self {
+        let thread =
+            cx.new(|cx| InputState::new(w, cx).placeholder("Exact existing native thread ID"));
+        cx.observe(&thread, |_, _, cx| cx.notify()).detach();
+        let model = cx.new(|cx| InputState::new(w, cx).placeholder("Explicit native model ID"));
+        let effort =
+            cx.new(|cx| InputState::new(w, cx).placeholder("Explicit effort (e.g. medium)"));
+        let prompt = cx.new(|cx| {
+            TextareaState::new(w, cx).placeholder("Native prompt; never sent to Calpico")
+        });
+        Self {
+            thread,
+            model,
+            effort,
+            prompt,
+            selected: None,
+            observed: None,
+            review: None,
+            jobs: BTreeMap::new(),
+        }
+    }
+    pub(super) fn has_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+    pub(super) fn has_draft(&self, cx: &Context<View>) -> bool {
+        !self.prompt.read(cx).value().trim().is_empty()
+    }
+    pub(super) fn reset(&mut self, w: &mut Window, cx: &mut Context<View>) {
+        self.thread.update(cx, |i, cx| i.set_value("", w, cx));
+        self.model.update(cx, |i, cx| i.set_value("", w, cx));
+        self.effort.update(cx, |i, cx| i.set_value("", w, cx));
+        self.prompt.update(cx, |i, cx| i.set_value("", w, cx));
+        self.selected = None;
+        self.observed = None;
+        self.review = None;
+    }
+}
+fn valid_option(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+fn supported_account(state: &Snapshot, id: Id) -> dotpool::Result<Account> {
+    state.require_direct_owner(id)?;
+    let a = state.account(id)?;
+    a.validate()?;
+    if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
+        return Err(Error::Unsupported);
+    }
+    if state.native_journal.active_account(id)
+        || state
+            .messages(id)
+            .iter()
+            .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
+        || state.saved_sessions.values().any(|c| {
+            c.account == id
+                && c.messages
+                    .iter()
+                    .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
+        })
+        || state
+            .schedules
+            .iter()
+            .any(|s| s.target.id == id && s.pending())
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(a.clone())
+}
+fn reviewed_target(
+    account: &Account,
+    typed: &str,
+    selected: Option<&(Account, NativeThreadTarget)>,
+) -> dotpool::Result<NativeThreadTarget> {
+    let target = NativeThreadTarget::new(account, typed)?;
+    if selected != Some(&(account.clone(), target.clone())) {
+        return Err(Error::Conflict);
+    }
+    Ok(target)
+}
+fn preview_text(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let mut out: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        out.push_str("\n[View truncated; exact text retained in local journal]");
+    }
+    out
+}
+impl View {
+    pub(super) fn allow_dot_pane(&mut self, id: Id, pane: DotPane, cx: &mut Context<Self>) -> bool {
+        if pane == DotPane::Native {
+            if self.group_management
+                || self.selection != Selection::Account(id)
+                || self.data.require_direct_owner(id).is_err()
+                || !self
+                    .data
+                    .account(id)
+                    .is_ok_and(|a| a.provider == Provider::Dot)
+            {
+                self.status = "Native mode is a direct Dot route only.".into();
+                cx.notify();
+                return false;
+            }
+            if !self.composer.read(cx).value().trim().is_empty()
+                || self.dot_image.is_some()
+                || self.generic_files_pending(cx)
+            {
+                self.status =
+                    "Finish or clear the separate Calpico draft/attachments before opening Native."
+                        .into();
+                cx.notify();
+                return false;
+            }
+        }
+        if self.dot_pane == DotPane::Native && pane != DotPane::Native && self.native.has_draft(cx)
+        {
+            self.status = "Clear or copy the native draft before leaving Native mode.".into();
+            cx.notify();
+            return false;
+        }
+        if self.dot_pane != pane {
+            self.native.review = None;
+        }
+        true
+    }
+    fn native_account(&self, id: Id) -> dotpool::Result<Account> {
+        if self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Native
+            || self.group_management
+            || self.proxy_locked(id)
+        {
+            return Err(Error::Conflict);
+        }
+        supported_account(&self.data, id)
+    }
+    fn native_select(
+        &mut self,
+        id: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        observed: Option<String>,
+    ) {
+        let result = (|| -> dotpool::Result<()> {
+            let a = self.native_account(id)?;
+            let raw = observed.unwrap_or_else(|| self.native.thread.read(cx).value().to_string());
+            let target = NativeThreadTarget::new(&a, &raw)?;
+            if self.native.has_draft(cx)
+                && self
+                    .native
+                    .selected
+                    .as_ref()
+                    .is_some_and(|(old, t)| old != &a || t != &target)
+            {
+                return Err(Error::Invalid(
+                    "clear or copy the native draft before changing native thread",
+                ));
+            }
+            self.native
+                .thread
+                .update(cx, |i, cx| i.set_value(raw, w, cx));
+            self.native.selected = Some((a, target));
+            self.native.review = None;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => {
+                "Exact native thread selected locally; read it before reviewing a turn.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn native_build_review(
+        &self,
+        id: Id,
+        intent: Intent,
+        cx: &Context<Self>,
+    ) -> dotpool::Result<Review> {
+        let account = self.native_account(id)?;
+        let model = self.native.model.read(cx).value().to_string();
+        if !valid_option(&model, 160) {
+            return Err(Error::Invalid("explicit native model"));
+        }
+        let target = if intent == Intent::Start {
+            None
+        } else {
+            Some(reviewed_target(
+                &account,
+                &self.native.thread.read(cx).value(),
+                self.native.selected.as_ref(),
+            )?)
+        };
+        let (effort, prompt) = if matches!(intent, Intent::Turn(_)) {
+            let effort = self.native.effort.read(cx).value().to_string();
+            let prompt = self.native.prompt.read(cx).value().to_string();
+            NativeTurnDraft::new(
+                target.clone().ok_or(Error::Conflict)?,
+                &model,
+                &effort,
+                &prompt,
+            )?;
+            (effort, prompt)
+        } else {
+            (String::new(), String::new())
+        };
+        // Session-only pin; never serialized, displayed or stored in journal.
+        let credential_pin = self.credentials.get(id).map(|secret| {
+            let digest = ring::digest::digest(&ring::digest::SHA256, secret.as_bytes());
+            let mut pin = [0u8; 32];
+            pin.copy_from_slice(digest.as_ref());
+            pin
+        });
+        Ok(Review {
+            account,
+            intent,
+            target,
+            model,
+            effort,
+            prompt,
+            credential_pin,
+        })
+    }
+    fn native_review(&mut self, id: Id, intent: Intent, cx: &mut Context<Self>) {
+        self.native.review = None;
+        self.status = match self.native_build_review(id, intent, cx) {
+            Ok(r) => {
+                self.native.review = Some(r);
+                "Review exact native route and operation, then confirm separately.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn native_read(&mut self, id: Id, cx: &mut Context<Self>) {
+        let result = (|| -> dotpool::Result<_> {
+            let account = self.native_account(id)?;
+            let target = reviewed_target(
+                &account,
+                &self.native.thread.read(cx).value(),
+                self.native.selected.as_ref(),
+            )?;
+            Ok((account, target))
+        })();
+        match result {
+            Ok((a, target)) => self.native_thread_operation(a, Some(target), None, cx),
+            Err(e) => {
+                self.status = e.to_string();
+                cx.notify();
+            }
+        }
+    }
+    fn native_confirm(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(review) = self.native.review.take() else {
+            return;
+        };
+        let current = self.native_build_review(id, review.intent, cx);
+        if current.as_ref().ok() != Some(&review) {
+            self.status = "Native review changed; prepare and approve again.".into();
+            cx.notify();
+            return;
+        }
+        match review.intent {
+            Intent::Start | Intent::Resume => {
+                self.native_thread_operation(review.account, review.target, Some(review.model), cx)
+            }
+            Intent::Turn(mode) => self.native_dispatch(review, mode, w, cx),
+        }
+    }
+    fn native_begin_lease(&mut self, id: Id) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.native.jobs.insert(id, flag.clone());
+        flag
+    }
+    fn native_lease_matches(&self, id: Id, flag: &Arc<AtomicBool>) -> bool {
+        self.busy.get(&id).is_some_and(|f| Arc::ptr_eq(f, flag))
+            && self
+                .native
+                .jobs
+                .get(&id)
+                .is_some_and(|f| Arc::ptr_eq(f, flag))
+    }
+    fn native_end_lease(&mut self, id: Id, flag: &Arc<AtomicBool>) {
+        if self.native_lease_matches(id, flag) {
+            self.busy.remove(&id);
+            self.native.jobs.remove(&id);
+        }
+    }
+    fn native_thread_operation(
+        &mut self,
+        a: Account,
+        target: Option<NativeThreadTarget>,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = a.id;
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter Dot session credential in Settings.".into();
+            cx.notify();
+            return;
+        };
+        let expected = a.clone();
+        let flag = self.native_begin_lease(id);
+        let cancel = flag.clone();
+        self.status = "One explicit native thread operation…".into();
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            let adapter = Adapter::for_account(&a)?;
+            match (target, model) {
+                (Some(t), None) => {
+                    adapter.dot_native_thread_read(&a, Some(secret.as_str()), &t, &cancel)
+                }
+                (Some(t), Some(m)) => {
+                    adapter.dot_native_thread_resume(&a, Some(secret.as_str()), &t, &m, &cancel)
+                }
+                (None, Some(m)) => {
+                    adapter.dot_native_thread_start(&a, Some(secret.as_str()), &m, &cancel)
+                }
+                _ => Err(Error::Conflict),
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.native_lease_matches(id, &flag) {
+                    return;
+                }
+                this.native_end_lease(id, &flag);
+                if this.selection == Selection::Account(id)
+                    && this.dot_pane == DotPane::Native
+                    && this.data.require_direct_owner(id).is_ok()
+                    && this.data.account(id).ok() == Some(&expected)
+                {
+                    this.status = match result {
+                        Ok(o) => {
+                            this.native.observed = Some((expected, o));
+                            "Native thread observed. New thread is NOT selected automatically."
+                                .into()
+                        }
+                        Err(e) => {
+                            format!("Native thread operation unconfirmed: {e}. No automatic retry.")
+                        }
+                    };
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn native_dispatch(
+        &mut self,
+        review: Review,
+        mode: NativeMode,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = review.account.id;
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter Dot session credential in Settings.".into();
+            cx.notify();
+            return;
+        };
+        let result = (|| -> dotpool::Result<_> {
+            if self.native_account(id)? != review.account {
+                return Err(Error::Conflict);
+            }
+            let target = review.target.as_ref().ok_or(Error::Conflict)?;
+            let mut next = self.data.clone();
+            let claim = next.native_journal.claim(
+                &review.account,
+                target.thread(),
+                mode,
+                &review.model,
+                &review.effort,
+                &review.prompt,
+                dotpool::now_ms(),
+            )?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(claim)
+        })();
+        let claim = match result {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = format!("Native claim not saved; no send: {e}");
+                cx.notify();
+                return;
+            }
+        };
+        let local_id = claim.id();
+        let target = claim.draft().target().clone();
+        self.native
+            .prompt
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        let expected = review.account.clone();
+        let a = review.account;
+        let flag = self.native_begin_lease(id);
+        let cancel = flag.clone();
+        self.status = format!("Durable native claim {local_id}; no retry.");
+        cx.notify();
+        // Each event is acknowledged by GPUI only after its workspace commit.
+        // The adapter must not proceed to the next observation before that ack.
+        let (tx, rx) = async_channel::bounded::<(NativeTurnEvent, async_channel::Sender<bool>)>(1);
+        let job = cx.background_executor().spawn(async move {
+            let adapter = Adapter::for_account(&a)?;
+            let mut persistence_failed = false;
+            let mut emit = |event| {
+                if persistence_failed {
+                    return;
+                }
+                let (ack, wait) = async_channel::bounded(1);
+                if tx.send_blocking((event, ack)).is_err() || wait.recv_blocking() != Ok(true) {
+                    persistence_failed = true;
+                    cancel.store(true, Ordering::Release);
+                }
+            };
+            match claim.mode() {
+                NativeMode::ExistingThread => adapter.dot_native_turn(
+                    &a,
+                    Some(secret.as_str()),
+                    claim.draft(),
+                    &cancel,
+                    &mut emit,
+                ),
+                NativeMode::ExplicitResume => adapter.dot_native_turn_resumed(
+                    &a,
+                    Some(secret.as_str()),
+                    claim.draft(),
+                    &cancel,
+                    &mut emit,
+                ),
+            }
+        });
+        cx.spawn(async move|weak,cx|{
+            let mut failed=false;
+            while let Ok((event,ack))=rx.recv().await{
+                let applied=weak.update(cx,|this,cx|->dotpool::Result<()>{
+                    if !this.native_lease_matches(id,&flag)||this.data.require_direct_owner(id).is_err()||this.data.account(id)?!=&expected{return Err(Error::Conflict);}
+                    let mut next=this.data.clone();
+                    next.native_journal.event(local_id,&target,event,dotpool::now_ms())?;
+                    this.store.save(&next)?;
+                    this.data=next;
+                    cx.notify();
+                    Ok(())
+                });
+                let ok=matches!(applied,Ok(Ok(())));
+                let _=ack.try_send(ok);
+                if !ok{failed=true;flag.store(true,Ordering::Release);break;}
+            }
+            drop(rx);
+            let result=job.await;
+            let _=weak.update(cx,|this,cx|{
+                if !this.native_lease_matches(id,&flag){return;}
+                let scoped=this.data.require_direct_owner(id).is_ok()&&this.data.account(id).ok()==Some(&expected);
+                let mut next=this.data.clone();
+                let result=if failed||!scoped{Err(Error::Local)}else{result};
+                let outcome=(||->dotpool::Result<NativeState>{
+                    if let Err(e)=next.native_journal.finish(local_id,&target,result,dotpool::now_ms()){
+                        let mut unknown=this.data.clone();
+                        if unknown.native_journal.finish(local_id,&target,Err(Error::Protocol),dotpool::now_ms()).is_ok()&&this.store.save(&unknown).is_ok(){this.data=unknown;}
+                        return Err(e);
+                    }
+                    this.store.save(&next)?;
+                    this.data=next;
+                    Ok(this.data.native_journal.get(local_id)?.state())
+                })();
+                this.native_end_lease(id,&flag);
+                this.status=match outcome{
+                    Ok(state)=>format!("Native turn {local_id}: {state:?}. No automatic retry."),
+                    Err(e)=>format!("Native final journal save unconfirmed: {e}. Do not resend automatically; restart recovers active claim as Unknown."),
+                };
+                cx.notify();
+            });
+        }).detach();
+    }
+    fn native_stop(&mut self, id: Id, cx: &mut Context<Self>) {
+        if let Some(flag) = self.native.jobs.get(&id)
+            && self.native_lease_matches(id, flag)
+        {
+            flag.store(true, Ordering::Release);
+            self.status="Native cancellation requested. Only exact remote interrupt terminal evidence confirms stopping.".into();
+            cx.notify();
+        }
+    }
+    pub(super) fn native_view(
+        &self,
+        id: Id,
+        a: &Account,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let supported = !self.group_management
+            && self.data.require_direct_owner(id).is_ok()
+            && a.proxy.is_none()
+            && a.dot_account_id.is_none();
+        let blocked =
+            !supported || self.proxy_locked(id) || self.data.native_journal.active_account(id);
+        let target = self
+            .native
+            .selected
+            .as_ref()
+            .filter(|(expected, t)| {
+                expected == a && t.thread() == self.native.thread.read(cx).value().as_ref()
+            })
+            .map(|(_, t)| t.thread());
+        let is_native_job = self.native.jobs.contains_key(&id);
+        let selected = target.map(str::to_owned);
+        let records: Vec<_> = self
+            .data
+            .native_journal
+            .records()
+            .iter()
+            .filter(|r| {
+                supported && r.account() == id && selected.as_ref().is_none_or(|s| r.thread() == s)
+            })
+            .rev()
+            .take(20)
+            .collect();
+        v_flex().size_full().min_h_0().gap_2().p_4()
+            .child(h_flex().justify_between().child(div().text_xl().font_weight(FontWeight::BOLD).child("Native App-Server")).child(Button::new("native-back-chat").label("Back to Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}}))))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Separate native thread and journal, direct owner only. Default App-Server route; no workspace/proxy fallback. No Calpico transcript, implicit creation, or retry."))
+            .when(!supported,|v|v.child(div().text_sm().child("This account route does not support Native mode.")))
+            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.native.thread)))
+                .child(Button::new("native-select-thread").label("Select exact native ID").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_select(id,w,cx,None))))
+                .child(Button::new("native-read-thread").label("Read selected").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_read(id,cx)))))
+            .child(div().text_xs().child(format!("Selected native thread: {}",target.unwrap_or("none"))))
+            .when_some(self.native.observed.as_ref().filter(|(expected,_)|expected==a),|v,(_,o)|{
+                let thread=o.target.thread().to_owned();
+                v.child(h_flex().gap_2().child(div().text_sm().child(format!("Observed {} · {}",thread,o.status)))
+                    .child(Button::new("native-use-observed").label("Select observed ID").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_select(id,w,cx,Some(thread.clone()))))))
+            })
+            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.native.model))).child(div().flex_1().child(Input::new(&self.native.effort))))
+            .child(h_flex().gap_2()
+                .child(Button::new("native-review-start").label("Review new thread").disabled(blocked).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Start,cx))))
+                .child(Button::new("native-review-resume").label("Review resume selected").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Resume,cx))))
+                .when(is_native_job,|bar|bar.child(Button::new("native-stop").label("Request stop").on_click(cx.listener(move|this,_,_,cx|this.native_stop(id,cx))))))
+            .child(div().id("native-journal").flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2()
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("PRIVATE NATIVE JOURNAL · last 20 matching records"))
+                .children(records.into_iter().rev().map(|r|{
+                    let thread=r.thread().to_owned();let rid=r.id();
+                    v_flex().gap_1().p_2().border_1().border_color(rgb(LINE))
+                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{:?} · {:?} · {} · {}",r.state(),r.interrupt(),r.thread(),r.remote_turn_id().unwrap_or("no accepted ID"))))
+                        .child(div().text_xs().child(rid.to_string()))
+                        .child(div().text_sm().child(preview_text(r.prompt(),4096)))
+                        .children(r.messages().iter().take(16).map(|m|div().text_sm().child(preview_text(&m.text,4096))))
+                        .children(r.tools().iter().take(16).map(|t|div().text_xs().text_color(rgb(MUTED)).child(format!("Observed tool item {} · {} · completed {} (not tool success)",t.item_id,t.name,t.completed))))
+                        .child(Button::new(SharedString::from(format!("native-journal-select-{rid}"))).label("Select this native thread").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_select(id,w,cx,Some(thread.clone())))))
+                }))))
+            .child(Textarea::new(&self.native.prompt).max_h(px(110.)))
+            .child(h_flex().gap_2()
+                .child(Button::new("native-review-turn").label("Review text turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExistingThread),cx))))
+                .child(Button::new("native-review-resumed-turn").label("Review resume + turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExplicitResume),cx))))
+                .child(Button::new("native-clear-draft").label("Clear native draft").on_click(cx.listener(|this,_,w,cx|{this.native.prompt.update(cx,|i,cx|i.set_value("",w,cx));this.native.review=None;cx.notify();}))))
+            .when_some(self.native.review.as_ref().filter(|r|&r.account==a),|v,r|{
+                let action=match r.intent{Intent::Start=>"Create new native thread (lost ack may leave an orphan)",Intent::Resume=>"Resume exact existing native thread",Intent::Turn(NativeMode::ExistingThread)=>"Send one native text turn",Intent::Turn(NativeMode::ExplicitResume)=>"Resume and send one native text turn"};
+                v.child(v_flex().gap_1().border_1().border_color(rgb(ACCENT)).p_2()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(action))
+                    .child(div().text_xs().child(format!("Account: {} ({}) · Thread: {} · Model: {} · Effort: {}",a.name,a.id,r.target.as_ref().map_or("new",|t|t.thread()),r.model,r.effort)))
+                    .when(!r.prompt.is_empty(),|p|p.child(div().id("native-review-exact-prompt").max_h(px(100.)).overflow_y_scroll().child(div().text_sm().child(r.prompt.clone()))))
+                    .child(h_flex().gap_2().child(Button::new("native-confirm-reviewed").primary().label("Confirm exact native operation").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_confirm(id,w,cx))))
+                        .child(Button::new("native-cancel-review").label("Cancel review").on_click(cx.listener(|this,_,_,cx|{this.native.review=None;cx.notify();})))))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    use super::{DotPane, NativeMode, Selection, View};
+    use super::{reviewed_target, supported_account};
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    use dotpool::Store;
+    use dotpool::{Account, Id, Provider, RoomMode, Snapshot, dot_native::NativeThreadTarget};
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    use gpui_kit::{
+        AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions,
+        component::{Theme, ThemeMode},
+        px, size,
+    };
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    use std::sync::Arc;
+    fn fixture() -> (Snapshot, Id, Id) {
+        let mut state = Snapshot::default();
+        let mut ids = vec![];
+        for n in ["one", "two"] {
+            let mut a = Account::new(n, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("profile-{n}"));
+            a.remote_room = Some(format!("room-{n}"));
+            ids.push(a.id);
+            state.add_account(a).unwrap();
+        }
+        (state, ids[0], ids[1])
+    }
+    #[test]
+    fn native_target_is_explicit_and_route_bound() {
+        let (mut state, one, two) = fixture();
+        let a = supported_account(&state, one).unwrap();
+        let b = supported_account(&state, two).unwrap();
+        let target = NativeThreadTarget::new(&a, "native-one").unwrap();
+        let pinned = (a.clone(), target.clone());
+        assert_eq!(
+            reviewed_target(&a, "native-one", Some(&pinned)).unwrap(),
+            target
+        );
+        assert!(reviewed_target(&a, "native-other", Some(&pinned)).is_err());
+        assert!(reviewed_target(&b, "native-one", Some(&pinned)).is_err());
+        assert!(reviewed_target(&a, "room-one", Some(&pinned)).is_err());
+        assert!(reviewed_target(&a, "native-one", None).is_err());
+        state
+            .create_owned_room("fixture group", vec![one], RoomMode::Manual)
+            .unwrap();
+        assert!(supported_account(&state, one).is_err());
+        assert!(supported_account(&state, two).is_ok());
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[test]
+    fn native_mode_offscreen_fixture() {
+        std::thread::Builder::new()
+            .name("native-mode-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_native_mode)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_native_mode() {
+        use gpui_kit::test::TestWindowExt;
+        use std::{cell::RefCell, rc::Rc};
+        let (mut data, one, two) = fixture();
+        let a = data.account(one).unwrap().clone();
+        data.native_journal
+            .claim(
+                &a,
+                "native-one",
+                NativeMode::ExistingThread,
+                "fixture-model",
+                "medium",
+                "synthetic local journal",
+                0,
+            )
+            .unwrap();
+        data.native_journal.recover_after_restart(1);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&data).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1400.), px(1000.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, window, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{one}")), cx);
+            w.render_frame(cx);
+            w.click("dot-pane-Native", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).dot_pane == DotPane::Native);
+            assert!(w.try_find("native-select-thread").is_some());
+            assert!(
+                w.try_find("send").is_none(),
+                "Calpico send absent in native view"
+            );
+            view.update(cx, |v, cx| {
+                v.native
+                    .thread
+                    .update(cx, |i, cx| i.set_value("native-one", w, cx));
+                v.native
+                    .model
+                    .update(cx, |i, cx| i.set_value("fixture-model", w, cx));
+                v.native
+                    .effort
+                    .update(cx, |i, cx| i.set_value("medium", w, cx));
+                v.native.prompt.update(cx, |i, cx| {
+                    i.set_value("unsent fixture native draft", w, cx)
+                });
+            });
+            w.render_frame(cx);
+            w.click("native-select-thread", cx);
+            w.render_frame(cx);
+            w.click("native-review-turn", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("native-confirm-reviewed").is_some());
+            assert_eq!(
+                view.read(cx).native.review.as_ref().unwrap().prompt,
+                "unsent fixture native draft"
+            );
+            assert_eq!(view.read(cx).data.native_journal.records().len(), 1);
+            // No confirmation, credential, or adapter call in this test.
+            w.click(SharedString::from(format!("account-{two}")), cx);
+            assert!(view.read(cx).selection == Selection::Account(one));
+            w.click("native-clear-draft", cx);
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{two}")), cx);
+            assert!(view.read(cx).selection == Selection::Account(two));
+            assert!(view.read(cx).native.selected.is_none());
+            assert!(view.read(cx).native.review.is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+}
