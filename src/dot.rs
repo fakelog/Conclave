@@ -416,6 +416,13 @@ fn attachments(v: &Value) -> Result<(Vec<RemoteAttachment>, Option<u8>)> {
     Ok((out, widget_entries))
 }
 pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
+    normalize_message_with_role(v, room, None)
+}
+fn normalize_message_with_role(
+    v: &Value,
+    room: &str,
+    verified_role: Option<Role>,
+) -> Option<Message> {
     if has_deletion_marker(v) || v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
         return None;
     }
@@ -430,18 +437,22 @@ pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
     } else {
         text
     };
-    let actor = string(v, &["/author"]).unwrap_or_default();
-    let account_user = string(v, &["/account_user_id"]).unwrap_or_default();
-    let role = string(v, &["/role"]).unwrap_or_default();
-    let role = if account_user.starts_with("calpico-member-")
-        || role == "assistant"
-        || matches!(actor, "aeon" | "assistant" | "bot")
-    {
-        Role::Assistant
-    } else if role == "user" || actor == "user" || !account_user.is_empty() {
-        Role::User
+    let role = if let Some(role) = verified_role {
+        role
     } else {
-        return None;
+        let actor = string(v, &["/author"]).unwrap_or_default();
+        let account_user = string(v, &["/account_user_id"]).unwrap_or_default();
+        let role = string(v, &["/role"]).unwrap_or_default();
+        if account_user.starts_with("calpico-member-")
+            || role == "assistant"
+            || matches!(actor, "aeon" | "assistant" | "bot")
+        {
+            Role::Assistant
+        } else if role == "user" || actor == "user" || !account_user.is_empty() {
+            Role::User
+        } else {
+            return None;
+        }
     };
     let mut msg = Message::new(role, text.into(), None, Delivery::Accepted).ok()?;
     msg.remote_id = Some(id);
@@ -551,7 +562,32 @@ impl HistoryPage {
         &self.room
     }
 }
+/// Explicit verified history read: carries transient proof and its page.
+pub struct VerifiedHistoryPage {
+    proof: crate::dot_room_proof::DotRoomProof,
+    page: HistoryPage,
+}
+impl VerifiedHistoryPage {
+    pub fn proof(&self) -> &crate::dot_room_proof::DotRoomProof {
+        &self.proof
+    }
+    pub fn page(&self) -> &HistoryPage {
+        &self.page
+    }
+    pub fn into_parts(self) -> (crate::dot_room_proof::DotRoomProof, HistoryPage) {
+        (self.proof, self.page)
+    }
+}
 fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Result<HistoryPage> {
+    parse_page_with_proof(a, after, limit, v, None)
+}
+fn parse_page_with_proof(
+    a: &Account,
+    after: Option<&str>,
+    limit: usize,
+    v: &Value,
+    proof: Option<&crate::dot_room_proof::DotRoomProof>,
+) -> Result<HistoryPage> {
     let (profile, room) = target(a)?;
     if !(1..=MAX_PAGE).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
         return Err(Error::Invalid("history page"));
@@ -580,14 +616,19 @@ fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Resu
                 return Err(Error::Conflict);
             }
             tombstones.push(tombstone);
-        } else if let Some(m) = normalize_message(row, room) {
-            let remote = m.remote_id.as_ref().ok_or(Error::Protocol)?;
-            if Some(remote.as_str()) == after || !seen.insert(remote.clone()) {
-                return Err(Error::Conflict);
-            }
-            messages.push(m);
         } else {
-            skipped += 1;
+            // Valid tombstones need no message actor: they are deletion
+            // evidence only. Ordinary rows must have an exact known member.
+            let role = proof.map(|p| p.role_for_message(row)).transpose()?;
+            if let Some(m) = normalize_message_with_role(row, room, role) {
+                let remote = m.remote_id.as_ref().ok_or(Error::Protocol)?;
+                if Some(remote.as_str()) == after || !seen.insert(remote.clone()) {
+                    return Err(Error::Conflict);
+                }
+                messages.push(m);
+            } else {
+                skipped += 1;
+            }
         }
     }
     messages.reverse();
@@ -2163,6 +2204,70 @@ impl<'a> DotHttp<'a> {
             )?)?,
         )
     }
+    fn verify_room(&self, cancel: &AtomicBool) -> Result<crate::dot_room_proof::DotRoomProof> {
+        let (profile_id, room_id) = target(self.account)?;
+        let secret = Adapter::cred(self.account, self.secret)?;
+        crate::dot_room_proof::check_account_hint(self.account, secret)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let profile = self.profile(profile_id)?;
+        crate::dot_room_proof::check_profile(self.account, &profile)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let room_url = path(&self.root, &["messaging", "rooms", room_id])?;
+        let room = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            room_url,
+            reqwest::Method::GET,
+            None,
+        )?)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        crate::dot_room_proof::DotRoomProof::from_observed(self.account, secret, profile, &room)
+    }
+    fn verified_history_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<VerifiedHistoryPage> {
+        if !(1..=MAX_PAGE).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
+            return Err(Error::Invalid("history page"));
+        }
+        let proof = self.verify_room(cancel)?;
+        let secret = Adapter::cred(self.account, self.secret)?;
+        if !proof.matches(self.account, secret) {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let mut url = path(
+            &self.root,
+            &["messaging", "rooms", proof.room(), "messages"],
+        )?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+        if let Some(after) = after {
+            url.query_pairs_mut().append_pair("after", after);
+        }
+        let response = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::GET,
+            None,
+        )?)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let page = parse_page_with_proof(self.account, after, limit, &response, Some(&proof))?;
+        Ok(VerifiedHistoryPage { proof, page })
+    }
     fn history_page(&self, after: Option<&str>, limit: usize) -> Result<HistoryPage> {
         let (_, room) = target(self.account)?;
         if !(1..=MAX_PAGE).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
@@ -2399,6 +2504,27 @@ impl Adapter {
     }
     pub fn dot_threads(&self, a: &Account, secret: Option<&str>) -> Result<ThreadRoster> {
         DotHttp::new(self, a, secret)?.threads()
+    }
+    /// Explicit fresh room/profile proof, without history, write or selection.
+    pub fn dot_verify_room(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<crate::dot_room_proof::DotRoomProof> {
+        DotHttp::new(self, a, secret)?.verify_room(cancel)
+    }
+    /// Fresh profile + DM room verification, then one strict read of that
+    /// room. No fallback to legacy heuristic attribution.
+    pub fn dot_verified_history_page(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<VerifiedHistoryPage> {
+        DotHttp::new(self, a, secret)?.verified_history_page(after, limit, cancel)
     }
     pub fn dot_history_page(
         &self,
@@ -4769,5 +4895,255 @@ mod remote_deletion_tests {
         );
         state.validate().unwrap();
         crate::room_projected_provenance::validate_persisted_contents(&state).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod verified_history_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    fn fixture() -> (Account, Value, Value) {
+        let mut a = Account::new(
+            "Synthetic Dot",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.remote_profile = Some("fixture-aeon".into());
+        a.remote_room = Some("fixture-room".into());
+        let p = json!({"id":"fixture-aeon","display_name":"Dot","messaging_room_id":"fixture-room","active_root_thread_id":"fixture-thread","status":"active"});
+        let r = json!({"type":"DM","app_source":"chatgpt:messaging","id":"fixture-room","aeon_id":"fixture-aeon","members":[{"account_user_id":"opaque-dot-member","aeon_id":"fixture-aeon"},{"account_user_id":"human-member"}]});
+        (a, p, r)
+    }
+    fn server(steps: Vec<(&'static str, Value)>) -> (url::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let h = thread::spawn(move || {
+            for (path, doc) in steps {
+                let start = Instant::now();
+                let mut tcp = loop {
+                    match listener.accept() {
+                        Ok((tcp, _)) => break tcp,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(8) =>
+                        {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut tcp);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), path);
+                let mut auth = false;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    auth |= line
+                        .eq_ignore_ascii_case("authorization: Bearer synthetic-proof-token\r\n");
+                }
+                assert!(auth);
+                let json = doc.to_string();
+                write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",json.len(),json).unwrap();
+            }
+            assert!(listener.accept().is_err(), "unexpected retry or write");
+        });
+        (url, h)
+    }
+    const PROFILE: &str = "GET /backend-api/tbo/fixture-aeon HTTP/1.1";
+    const ROOM: &str = "GET /backend-api/messaging/rooms/fixture-room HTTP/1.1";
+    const HISTORY: &str =
+        "GET /backend-api/messaging/rooms/fixture-room/messages?limit=32 HTTP/1.1";
+    #[test]
+    fn fresh_proof_strict_participant_history_real_loopback() {
+        let (a, p, r) = fixture();
+        let page = json!({"items":[
+            {"id":"bot-message","account_user_id":"opaque-dot-member","role":"user","content":{"text":"Bot reply"}},
+            {"id":"human-message","account_user_id":"human-member","role":"assistant","content":{"text":"Human message"}}
+        ]});
+        let (root, h) = server(vec![(PROFILE, p), (ROOM, r), (HISTORY, page)]);
+        let adapter = Adapter::for_account(&a).unwrap();
+        let client = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        let verified = client
+            .verified_history_page(None, 32, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(
+            verified.proof().subject_hint(),
+            crate::dot_room_proof::SubjectHint::Unavailable
+        );
+        assert_eq!(verified.page().messages().len(), 2);
+        assert_eq!(verified.page().messages()[0].role, Role::User);
+        assert_eq!(verified.page().messages()[1].role, Role::Assistant);
+        h.join().unwrap();
+        // Same raw actor would be classified as User by the legacy
+        // nonempty actor heuristic, not by the new exact member mapping.
+        assert_eq!(
+            normalize_message(
+                &json!({"id":"legacy","account_user_id":"opaque-dot-member","text":"text"}),
+                "fixture-room"
+            )
+            .unwrap()
+            .role,
+            Role::User
+        );
+    }
+    #[test]
+    fn verified_tombstone_only_page_retains_explicit_cursor_metadata() {
+        let (a, p, r) = fixture();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let dead = json!({"id":"gone","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:05Z","content":{"text":"not imported"}});
+        let (root, h) = server(vec![
+            (PROFILE, p.clone()),
+            (ROOM, r.clone()),
+            (
+                HISTORY,
+                json!({"items":[dead.clone()],"next_cursor":"opaque/+cursor","prev_cursor":"other","has_more":true}),
+            ),
+        ]);
+        let client = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        let result = client
+            .verified_history_page(None, 32, &AtomicBool::new(false))
+            .unwrap();
+        assert!(result.page().messages().is_empty());
+        assert_eq!(result.page().tombstones().len(), 1);
+        assert_eq!(result.page().tombstones()[0].remote_id(), "gone");
+        assert!(result.page().has_next_cursor());
+        assert!(result.page().has_previous_cursor());
+        assert!(result.page().has_more());
+        assert_eq!(result.page().skipped(), 0);
+        let mut snap = Snapshot::default();
+        snap.add_account(a.clone()).unwrap();
+        assert_eq!(
+            snap.merge_dot_page(a.id, result.into_parts().1)
+                .unwrap()
+                .updated,
+            1
+        );
+        assert!(snap.messages(a.id).is_empty());
+        assert!(snap.dot_message_deleted_at(a.id, "gone").is_some());
+        h.join().unwrap();
+        for invalid in [
+            json!({"id":"gone","room_id":"foreign","deleted_at":"2026-01-01T00:00:05Z"}),
+            json!({"id":"gone","message_id":"other","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:05Z"}),
+            json!({"id":"gone","room_id":"fixture-room","deleted_at":"bad"}),
+            json!({"id":"gone","room_id":"fixture-room","deleted_at":null}),
+        ] {
+            let (root, h) = server(vec![
+                (PROFILE, p.clone()),
+                (ROOM, r.clone()),
+                (HISTORY, json!({"items":[invalid]})),
+            ]);
+            let client = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("synthetic-proof-token"),
+                root,
+            };
+            assert!(
+                client
+                    .verified_history_page(None, 32, &AtomicBool::new(false))
+                    .is_err()
+            );
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn stale_profile_room_or_unexpected_actor_never_falls_back() {
+        let (a, p, r) = fixture();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let mut wrong_room = r.clone();
+        wrong_room["aeon_id"] = json!("wrong");
+        let mut wrong_profile = p.clone();
+        wrong_profile["messaging_room_id"] = json!("other-room");
+        for steps in [
+            vec![(PROFILE, wrong_profile)],
+            vec![(PROFILE, p.clone()), (ROOM, wrong_room)],
+            vec![
+                (PROFILE, p.clone()),
+                (ROOM, r.clone()),
+                (
+                    HISTORY,
+                    json!({"items":[{"id":"known","account_user_id":"human-member","text":"known"},{"id":"unknown","account_user_id":"calpico-member-imposter","role":"assistant","text":"unexpected"}]}),
+                ),
+            ],
+            vec![
+                (PROFILE, p.clone()),
+                (ROOM, r.clone()),
+                (
+                    HISTORY,
+                    json!({"items":[{"id":"missing","role":"user","text":"missing actor"}]}),
+                ),
+            ],
+        ] {
+            let (root, h) = server(steps);
+            let client = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("synthetic-proof-token"),
+                root,
+            };
+            assert!(
+                client
+                    .verified_history_page(None, 32, &AtomicBool::new(false))
+                    .is_err()
+            );
+            h.join().unwrap();
+        }
+    }
+    #[test]
+    fn verified_read_preserves_conflicting_legacy_local_role() {
+        let (a, p, r) = fixture();
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let mut legacy = Message::new(
+            Role::User,
+            "Old legacy attribution".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        legacy.remote_id = Some("same-id".into());
+        state.append(a.id, legacy).unwrap();
+        let baseline = serde_json::to_vec(&state).unwrap();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let page=parse_page_with_proof(&a,None,32,&json!({"items":[{"id":"same-id","account_user_id":"opaque-dot-member","text":"Exact bot attribution"}]}),Some(&proof)).unwrap();
+        assert_eq!(page.messages()[0].role, Role::Assistant);
+        assert!(state.merge_dot_page(a.id, page).is_err());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
     }
 }

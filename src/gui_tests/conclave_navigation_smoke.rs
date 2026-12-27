@@ -2883,3 +2883,130 @@ fn exercise_other_profile_runtime(width: f32, height: f32) {
     })
     .unwrap();
 }
+
+// Explicit verified history button remains isolated to direct Dot chat with
+// selected route and session credential. No credential is installed in this
+// native fixture; actual authenticated request shape is tested on loopback.
+#[test]
+fn native_verified_history_direct_scope_guards() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("verified-history-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_verified_history_guards(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_verified_history_guards(width: f32, height: f32) {
+    use gpui_kit::Role as AxRole;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let account = Account::new(
+        "Synthetic direct",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let id = account.id;
+    data.add_account(account).unwrap();
+    let p=conclave::dot::parse_profile(&serde_json::json!({"id":"fixture-aeon","display_name":"Fixture","messaging_room_id":"fixture-room","status":"active"})).unwrap();
+    data.choose_dot(id, &p).unwrap();
+    let group_member = Account::new(
+        "Group member",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let mid = group_member.id;
+    data.add_account(group_member).unwrap();
+    let room = data
+        .create_owned_room("Synthetic group", vec![mid], conclave::RoomMode::Manual)
+        .unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        if !view.read(cx).inspector {
+            w.click("toggle-inspector", cx);
+        }
+        crate::open_inspector_section(w, "dot-pane-Chat", cx);
+        let control = w.find("dot-verified-history");
+        assert_eq!(control.role(), Some(AxRole::Button));
+        assert_eq!(control.label(), Some("Verify room & read recent history"));
+        assert_eq!(control.disabled(), Some(true));
+        let scroll = w.find("workbench-scroll").bounds();
+        for _ in 0..18 {
+            let target = w.find("dot-verified-history").bounds();
+            let center = target.center().y;
+            if center >= scroll.origin.y + px(2.)
+                && center <= scroll.origin.y + scroll.size.height - px(2.)
+            {
+                break;
+            }
+            w.scroll(
+                "workbench-scroll",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                    px(0.),
+                    px(if center < scroll.origin.y {
+                        120.
+                    } else {
+                        -120.
+                    }),
+                )),
+                cx,
+            );
+        }
+        // Actual disabled-button pointer click must start no transport.
+        w.click("dot-verified-history", cx);
+        assert!(view.read(cx).busy.is_empty());
+        assert!(view.read(cx).credentials.is_empty());
+        assert!(view.read(cx).dot_watch.is_none());
+        w.click("app-settings-open", cx);
+        assert!(w.try_find("dot-verified-history").is_none());
+        w.click(SharedString::from(format!("room-{room}")), cx);
+        assert!(view.read(cx).selection == Selection::Room(room));
+        assert!(w.try_find("dot-verified-history").is_none());
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        assert!(view.read(cx).busy.is_empty());
+    })
+    .unwrap();
+}

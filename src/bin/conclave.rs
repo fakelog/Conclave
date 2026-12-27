@@ -3770,6 +3770,85 @@ impl View {
             self.refresh_dot_page(id, None, true, cx);
         }
     }
+    fn verified_dot_read_allowed(&self, id: Id) -> bool {
+        self.selection == Selection::Account(id)
+            && self.dot_pane == DotPane::Chat
+            && self.inspector
+            && !self.group_management
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && self.dot_live.is_none()
+            && !self.proxy_locked(id)
+            && self.data.require_direct_owner(id).is_ok()
+            && self.credentials.contains(id)
+            && self.data.account(id).is_ok_and(|a| {
+                a.provider == Provider::Dot && a.remote_profile.is_some() && a.remote_room.is_some()
+            })
+    }
+    fn read_verified_dot_history(&mut self, id: Id, cx: &mut Context<Self>) {
+        if !self.verified_dot_read_allowed(id) {
+            return;
+        }
+        let Ok(account) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            return;
+        };
+        let Some(generation) = self.credentials.generation(id) else {
+            return;
+        };
+        // Explicit verified mode is independent of the legacy watcher. Do
+        // not run a heuristic read alongside this exact participant read.
+        self.dot_watch = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        self.busy.insert(id, cancel.clone());
+        self.status = "Verifying selected Dot profile, DM room and its two members…".into();
+        cx.notify();
+        let expected = account.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&account)?.dot_verified_history_page(
+                &account,
+                Some(secret.as_str()),
+                None,
+                32,
+                &worker_cancel,
+            )
+        });
+        cx.spawn(async move|weak,cx|{
+            let result=task.await;
+            let _=weak.update(cx,|this,cx|{
+                if !this.busy.get(&id).is_some_and(|current|Arc::ptr_eq(current,&cancel)){return;}
+                this.busy.remove(&id);
+                let merged=(||->conclave::Result<_>{
+                    if cancel.load(Ordering::Acquire){return Err(Error::Cancelled);}
+                    let verified=result?;
+                    if this.selection!=Selection::Account(id)||this.dot_pane!=DotPane::Chat||this.app_settings_open
+                        ||this.group_management||this.adding||this.room_creating||this.data.require_direct_owner(id).is_err()
+                        ||this.data.account(id)?!=&expected||this.credentials.generation(id)!=Some(generation){
+                        return Err(Error::Conflict);
+                    }
+                    let secret=this.credentials.get(id).ok_or(Error::MissingCredential)?;
+                    let (proof,page)=verified.into_parts();
+                    if !proof.matches(&expected,secret.as_str()){return Err(Error::Conflict);}
+                    let subject=proof.subject_hint();
+                    let more=page.has_more();let skipped=page.skipped();
+                    let mut next=this.data.clone();
+                    let count=next.merge_dot_page(id,page)?;
+                    if count.added>0||count.updated>0{this.store.save(&next)?;this.data=next;}
+                    Ok((count,more,skipped,subject))
+                })();
+                this.status=match merged{
+                    Ok((count,more,skipped,subject))=>format!("Verified Dot DM participants: {} new, {} updated, {} skipped; more: {}. Local subject hint: {} (not an auth proof).",
+                        count.added,count.updated,skipped,more,if subject==conclave::dot_room_proof::SubjectHint::Consistent{"consistent"}else{"unavailable"}),
+                    Err(error)=>format!("Verified Dot history unchanged: {error}. No legacy fallback."),
+                };
+                cx.notify();
+            });
+        }).detach();
+    }
     fn refresh_dot_page(
         &mut self,
         id: Id,
@@ -3811,7 +3890,7 @@ impl View {
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         if !auto {
-            self.status = "Reading selected Dot room (bounded history catch-up)…".into();
+            self.status = "Reading selected Dot room (legacy participant attribution, unverified bounded catch-up)…".into();
         }
         cx.notify();
         let expected = a.clone();
@@ -3858,7 +3937,7 @@ impl View {
                 })();
                 this.status = match merged {
                     Ok((count, report)) => format!(
-                        "Dot history: {} pages, {} new, {} updated, {} skipped, {} repeated; {}",
+                        "Legacy Dot history (participants unverified): {} pages, {} new, {} updated, {} skipped, {} repeated; {}",
                         report.pages,
                         count.added,
                         count.updated,
@@ -12336,6 +12415,10 @@ impl View {
                         }
                         if self.dot_pane == DotPane::Chat {
                             panel = panel
+                                .child(Button::new("dot-verified-history").small().label("Verify room & read recent history")
+                                    .disabled(!self.verified_dot_read_allowed(id))
+                                    .on_click(cx.listener(move|this,_,_,cx|this.read_verified_dot_history(id,cx))))
+                                .child(div().text_xs().text_color(rgb(MUTED)).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Legacy refresh/watch/live use unverified attribution."))
                                 .child(div().text_xs().text_color(rgb(MUTED)).child("One observer at a time; observations do not confirm a completed reply."))
                                 .child(h_flex().gap_1()
                                     .children([DotLiveMode::Sse, DotLiveMode::Celsius].into_iter().map(|mode| {
