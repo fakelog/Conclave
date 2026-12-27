@@ -68,17 +68,118 @@ pub(super) fn settings_click(
     }
 }
 
-fn account_words(a: &Account, page: AppSettingsPage) -> Vec<SharedString> {
-    vec![
-        a.name.clone().into(),
-        a.id.to_string().into(),
-        a.provider.label().into(),
-        page.title().into(),
-        "local accounts".into(),
-    ]
+/// The exact visible local facts and actions of one account row. Native
+/// Settings filters custom items only by keywords; derive the row's filter
+/// and action guard from these same labels, never from provider secrets or
+/// remote route IDs. A session credential is not verified sign-in status.
+struct SettingsAccountInfo {
+    owner_label: String,
+    grouped: bool,
+    conflict: bool,
+    state: String,
+    has_credential: bool,
+    quarantine_count: usize,
+}
+impl SettingsAccountInfo {
+    fn open_label(&self) -> &'static str {
+        if self.grouped {
+            "Open group"
+        } else {
+            "Open chat"
+        }
+    }
+    fn clear_visible(&self, a: &Account) -> bool {
+        a.provider == Provider::Dot && self.has_credential
+    }
+    fn keywords(&self, a: &Account, page: AppSettingsPage) -> Vec<SharedString> {
+        let mut words = vec![
+            a.name.clone().into(),
+            a.id.to_string().into(),
+            a.provider.label().into(),
+            page.title().into(),
+            "local accounts".into(),
+            self.owner_label.clone().into(),
+            format!("{} · {}", a.provider.label(), self.owner_label).into(),
+            self.state.clone().into(),
+            format!("Local ID: {}", a.id).into(),
+            self.open_label().into(),
+            "Settings".into(),
+            "Rename locally".into(),
+        ];
+        if self.clear_visible(a) {
+            words.push("Clear session credential".into());
+        }
+        if self.quarantine_count > 0 {
+            words.push(format!("Quarantined unsent ({})", self.quarantine_count).into());
+        }
+        words
+    }
 }
 
 impl View {
+    fn settings_account_info(&self, a: &Account) -> SettingsAccountInfo {
+        let id = a.id;
+        let owner = self.data.room_owner(id);
+        let conflict = owner.is_err();
+        let grouped = matches!(owner, Ok(RoomOwner::Group(_)));
+        let owner_label = match owner {
+            Ok(RoomOwner::Direct) => "Direct account".into(),
+            Ok(RoomOwner::Group(room)) => format!(
+                "Group-owned · {}",
+                self.data
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == room)
+                    .map_or("Unknown group", |r| r.name.as_str())
+            ),
+            Err(_) => "Ownership conflict — routing blocked".into(),
+        };
+        let has_credential = self.credentials.contains(id);
+        let mut state = if has_credential {
+            "Session credential present".to_owned()
+        } else {
+            "No session credential".to_owned()
+        };
+        if self.proxy_locked(id) && !self.vault_busy {
+            state.push_str(" · Local work pinned");
+        }
+        if !a.provider.supported() {
+            state.push_str(" · Adapter unavailable");
+        }
+        let quarantine_count = if grouped {
+            self.data
+                .dot_unsent
+                .items()
+                .iter()
+                .filter(|i| i.target().id == id && i.route_invalidated())
+                .count()
+        } else {
+            0
+        };
+        SettingsAccountInfo {
+            owner_label,
+            grouped,
+            conflict,
+            state,
+            has_credential,
+            quarantine_count,
+        }
+    }
+    fn settings_account_accessible_name(&self, a: &Account) -> String {
+        // Names need not be unique; duplicate display names receive the
+        // exact local UUID already visible on the card, never a remote ID.
+        let folded = a.name.to_lowercase();
+        let duplicate = self
+            .data
+            .accounts
+            .iter()
+            .any(|other| other.id != a.id && other.name.to_lowercase() == folded);
+        if duplicate {
+            format!("{} ({}, local ID {})", a.name, a.provider.label(), a.id)
+        } else {
+            a.name.clone()
+        }
+    }
     pub(super) fn app_settings_page(&self, cx: &App) -> AppSettingsPage {
         AppSettingsPage::from_index(self.app_settings_state.read(cx).selected_index().page_ix)
     }
@@ -100,7 +201,9 @@ impl View {
                 (page != AppSettingsPage::DotAccounts || a.provider == Provider::Dot) && {
                     let query = self.app_settings_state.read(cx).query(cx).to_lowercase();
                     query.is_empty()
-                        || account_words(a, page)
+                        || self
+                            .settings_account_info(a)
+                            .keywords(a, page)
                             .iter()
                             .any(|word| word.to_lowercase().contains(&query))
                 }
@@ -226,19 +329,13 @@ impl View {
             }))
     }
 
-    fn settings_overview(&self, weak: &WeakEntity<View>) -> SettingPage {
-        let grouped = self
-            .data
-            .accounts
-            .iter()
-            .filter(|a| matches!(self.data.room_owner(a.id), Ok(RoomOwner::Group(_))))
-            .count();
-        let conflicts = self
-            .data
-            .accounts
-            .iter()
-            .filter(|a| self.data.room_owner(a.id).is_err())
-            .count();
+    fn settings_overview(
+        &self,
+        weak: &WeakEntity<View>,
+        infos: &BTreeMap<Id, SettingsAccountInfo>,
+    ) -> SettingPage {
+        let grouped = infos.values().filter(|i| i.grouped).count();
+        let conflicts = infos.values().filter(|i| i.conflict).count();
         let count = self
             .data
             .accounts
@@ -319,33 +416,9 @@ impl View {
         let Ok(a) = self.data.account(id) else {
             return div().into_any_element();
         };
-        let owner = self.data.room_owner(id);
-        let conflict = owner.is_err();
-        let grouped = matches!(owner, Ok(RoomOwner::Group(_)));
-        let owner_label = match owner {
-            Ok(RoomOwner::Direct) => "Direct account".into(),
-            Ok(RoomOwner::Group(room)) => format!(
-                "Group-owned · {}",
-                self.data
-                    .rooms
-                    .iter()
-                    .find(|r| r.id == room)
-                    .map_or("Unknown group", |r| r.name.as_str())
-            ),
-            Err(_) => "Ownership conflict — routing blocked".into(),
-        };
-        let mut state = if self.credentials.contains(id) {
-            "Session credential present".to_owned()
-        } else {
-            "No session credential".to_owned()
-        };
-        if self.proxy_locked(id) && !self.vault_busy {
-            state.push_str(" · Local work pinned");
-        }
-        if !a.provider.supported() {
-            state.push_str(" · Adapter unavailable");
-        }
-        let disabled = conflict || self.vault_busy || options.is_disabled();
+        let info = self.settings_account_info(a);
+        let accessible_name = self.settings_account_accessible_name(a);
+        let disabled = info.conflict || self.vault_busy || options.is_disabled();
         let information = h_flex()
             .items_center()
             .gap_2()
@@ -368,9 +441,9 @@ impl View {
                         div()
                             .text_xs()
                             .text_color(app.theme().muted_foreground)
-                            .child(format!("{} · {owner_label}", a.provider.label())),
+                            .child(format!("{} · {}", a.provider.label(), info.owner_label)),
                     )
-                    .child(div().text_xs().child(state))
+                    .child(div().text_xs().child(info.state.clone()))
                     .child(
                         div()
                             .text_xs()
@@ -393,7 +466,8 @@ impl View {
             .child(
                 Button::new(SharedString::from(format!("app-account-open-{id}")))
                     .small()
-                    .label(if grouped { "Open group" } else { "Open chat" })
+                    .label(info.open_label())
+                    .accessibility_label(format!("{} for {}", info.open_label(), accessible_name))
                     .disabled(disabled)
                     .on_click(settings_click(weak, move |this, w, cx| {
                         this.app_settings_account_route(id, false, w, cx)
@@ -403,6 +477,7 @@ impl View {
                 Button::new(SharedString::from(format!("app-account-settings-{id}")))
                     .small()
                     .label("Settings")
+                    .accessibility_label(format!("Settings for {}", accessible_name))
                     .disabled(disabled)
                     .on_click(settings_click(weak, move |this, w, cx| {
                         this.app_settings_account_route(id, true, w, cx)
@@ -413,28 +488,28 @@ impl View {
                     .small()
                     .ghost()
                     .label("Rename locally")
-                    .disabled(conflict || self.proxy_locked(id) || options.is_disabled())
+                    .accessibility_label(format!("Rename locally: {}", accessible_name))
+                    .disabled(info.conflict || self.proxy_locked(id) || options.is_disabled())
                     .on_click(settings_click(weak, move |this, w, cx| {
                         this.open_account_rename(id, w, cx)
                     })),
             )
-            .when(
-                a.provider == Provider::Dot && self.credentials.contains(id),
-                |p| {
-                    p.child(
-                        Button::new(SharedString::from(format!("app-account-clear-{id}")))
-                            .small()
-                            .ghost()
-                            .label("Clear session credential")
-                            .disabled(
-                                !self.clear_account_route_idle(id, app) || options.is_disabled(),
-                            )
-                            .on_click(settings_click(weak, move |this, w, cx| {
-                                this.open_account_clear(id, w, cx)
-                            })),
-                    )
-                },
-            );
+            .when(info.clear_visible(a), |p| {
+                p.child(
+                    Button::new(SharedString::from(format!("app-account-clear-{id}")))
+                        .small()
+                        .ghost()
+                        .label("Clear session credential")
+                        .accessibility_label(format!(
+                            "Clear session credential for {}",
+                            accessible_name
+                        ))
+                        .disabled(!self.clear_account_route_idle(id, app) || options.is_disabled())
+                        .on_click(settings_click(weak, move |this, w, cx| {
+                            this.open_account_clear(id, w, cx)
+                        })),
+                )
+            });
         // A long account name or narrow page keeps the actions on their own
         // line. The Kit owns scrolling and card/group composition.
         v_flex()
@@ -470,6 +545,7 @@ impl View {
         &self,
         page: AppSettingsPage,
         weak: &WeakEntity<View>,
+        infos: &BTreeMap<Id, SettingsAccountInfo>,
     ) -> SettingPage {
         let mut accounts: Vec<_> = self
             .data
@@ -576,7 +652,10 @@ impl View {
                     "settings-account-{}-{id}",
                     page.slug()
                 )))
-                .keywords(account_words(a, page)),
+                .keywords(infos.get(&id).map_or_else(
+                    || self.settings_account_info(a).keywords(a, page),
+                    |info| info.keywords(a, page),
+                )),
             )
         }))
     }
@@ -762,16 +841,24 @@ impl View {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let weak = cx.weak_entity();
+        // The native component constructs every page's searchable items.
+        // Calculate shared local labels once, not twice per provider page.
+        let infos: BTreeMap<_, _> = self
+            .data
+            .accounts
+            .iter()
+            .map(|a| (a.id, self.settings_account_info(a)))
+            .collect();
         let native = Settings::new("conclave-native-settings")
             .state(&self.app_settings_state)
             .sidebar_width(px(if narrow { 155. } else { 200. }))
             .sidebar_size_range(px(140.)..px(320.))
             .with_group_variant(GroupBoxVariant::Outline)
-            .page(self.settings_overview(&weak))
+            .page(self.settings_overview(&weak, &infos))
             .section(
                 SettingSection::new("Bots")
-                    .page(self.settings_accounts_page(AppSettingsPage::Connections, &weak))
-                    .page(self.settings_accounts_page(AppSettingsPage::DotAccounts, &weak)),
+                    .page(self.settings_accounts_page(AppSettingsPage::Connections, &weak, &infos))
+                    .page(self.settings_accounts_page(AppSettingsPage::DotAccounts, &weak, &infos)),
             )
             .section(
                 SettingSection::new("Preferences")

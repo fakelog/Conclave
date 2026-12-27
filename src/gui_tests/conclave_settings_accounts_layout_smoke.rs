@@ -154,6 +154,103 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         w.press("escape", cx);
         w.render_frame(cx);
         assert!(state.read(cx).query(cx).is_empty());
+        // Custom account rows are native Kit SettingItems. Their visible
+        // owning group and credential/action labels must be searchable by
+        // the same exact keywords used by the action guard.
+        w.input("Fixture coordination group", cx);
+        w.render_frame(cx);
+        assert!(w.find(button("app-account-row", member)).visible());
+        assert!(w.try_find(button("app-account-row", direct)).is_none());
+        assert!(w.try_find(button("app-account-row", gateway)).is_none());
+        assert_eq!(
+            w.find(button("app-account-open", member)).label(),
+            Some("Open group for Alpha grouped")
+        );
+        assert_eq!(
+            w.find(button("app-account-settings", member)).label(),
+            Some("Settings for Alpha grouped")
+        );
+        view.update(cx, |v, cx| {
+            v.app_settings_account_route(direct, false, w, cx)
+        });
+        assert!(view.read(cx).app_settings_open);
+        assert!(view.read(cx).selection == Selection::Workspace);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        // Synthetic session credential only, not sent or persisted. Presence
+        // is a local label, never a claim of verified provider login.
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(direct, "fixture-private-session-secret".into())
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.input("Session credential present", cx);
+        w.render_frame(cx);
+        assert!(w.find(button("app-account-row", direct)).visible());
+        assert!(w.try_find(button("app-account-row", member)).is_none());
+        assert_eq!(
+            w.find(button("app-account-clear", direct)).label(),
+            Some("Clear session credential for Zulu direct")
+        );
+        w.press("escape", cx);
+        w.render_frame(cx);
+        w.input("Clear session credential", cx);
+        w.render_frame(cx);
+        assert!(w.find(button("app-account-clear", direct)).visible());
+        assert!(w.try_find(button("app-account-row", member)).is_none());
+        w.press("escape", cx);
+        w.render_frame(cx);
+        w.input("fixture-private-session-secret", cx);
+        w.render_frame(cx);
+        assert!(w.try_find(button("app-account-row", direct)).is_none());
+        w.press("escape", cx);
+        w.render_frame(cx);
+        w.input("fixture-profile-direct", cx);
+        w.render_frame(cx);
+        assert!(w.try_find(button("app-account-row", direct)).is_none());
+        w.press("escape", cx);
+        w.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.credentials.remove(direct);
+            v.data
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == gateway)
+                .unwrap()
+                .name = "Zulu direct".into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.input("Zulu direct", cx);
+        w.render_frame(cx);
+        let direct_label = format!("Settings for Zulu direct (ChatGPT Dot, local ID {direct})");
+        let gateway_label = format!("Settings for Zulu direct (Hermes, local ID {gateway})");
+        assert_eq!(
+            w.find(button("app-account-settings", direct)).label(),
+            Some(direct_label.as_str())
+        );
+        assert_eq!(
+            w.find(button("app-account-settings", gateway)).label(),
+            Some(gateway_label.as_str())
+        );
+        w.press("escape", cx);
+        w.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.data
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == gateway)
+                .unwrap()
+                .name = "Local gateway".into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        // Search may have selected another page when no row matched; return
+        // by the real native sidebar before the existing provider drilldown.
+        crate::app_settings::click_settings_page(w, "Bot Connections", cx);
         w.click("app-settings-dot", cx);
         w.render_frame(cx);
         assert!(w.find(button("app-account-row", member)).visible());
