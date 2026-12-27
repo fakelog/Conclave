@@ -172,6 +172,35 @@ pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
         .unwrap_or(0);
     Some(msg)
 }
+/// Session-only read watcher, fixed to one exact account and room. The UI
+/// stops on the first error or selection/identity change; no background POST.
+#[derive(Debug, Clone)]
+pub struct Watch {
+    target: Account,
+    next_ms: u64,
+}
+impl Watch {
+    pub fn new(a: &Account, now: u64) -> Result<Self> {
+        target(a)?;
+        Ok(Self {
+            target: a.clone(),
+            next_ms: now,
+        })
+    }
+    pub fn matches(&self, a: &Account) -> bool {
+        &self.target == a
+    }
+    pub fn account(&self) -> Id {
+        self.target.id
+    }
+    pub fn claim(&mut self, now: u64) -> bool {
+        if now < self.next_ms {
+            return false;
+        }
+        self.next_ms = now.saturating_add(10_000);
+        true
+    }
+}
 /// Page bound to exact account/profile/room when parsed; no untrusted cursor
 /// can change the path. has_more is observational, not automatic pagination.
 #[derive(Debug, Clone)]
@@ -550,6 +579,17 @@ mod tests {
         s.add_account(a).unwrap();
         s.choose_dot(id, &profile("dot-a", "room-a")).unwrap();
         (s, id)
+    }
+    #[test]
+    fn watcher_fences_target_and_rate() {
+        let (mut s, id) = fixture();
+        let mut watch = Watch::new(s.account(id).unwrap(), 1000).unwrap();
+        assert!(watch.claim(1000));
+        assert!(!watch.claim(1001));
+        assert!(!watch.claim(10999));
+        assert!(watch.claim(11000));
+        s.choose_dot(id, &profile("dot-b", "room-b")).unwrap();
+        assert!(!watch.matches(s.account(id).unwrap()));
     }
     #[test]
     fn dot_image_upload_requires_scoped_id_and_exact_message_link() {

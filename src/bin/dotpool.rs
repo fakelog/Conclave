@@ -117,6 +117,7 @@ struct View {
     streaming: BTreeMap<Id, String>,
     dots: BTreeMap<Id, Vec<RemoteDot>>,
     dot_image: Option<DotImageDraft>,
+    dot_watch: Option<dotpool::dot::Watch>,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
@@ -204,7 +205,13 @@ impl View {
         cx.spawn(async move |weak, cx| {
             loop {
                 timer.timer(std::time::Duration::from_secs(5)).await;
-                if weak.update(cx, |this, cx| this.schedule_tick(cx)).is_err() {
+                if weak
+                    .update(cx, |this, cx| {
+                        this.schedule_tick(cx);
+                        this.dot_watch_tick(cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -304,6 +311,7 @@ impl View {
             streaming: BTreeMap::new(),
             dots: BTreeMap::new(),
             dot_image: None,
+            dot_watch: None,
             hermes_sessions: BTreeMap::new(),
             hark_projects: BTreeMap::new(),
             grok_agents: BTreeMap::new(),
@@ -485,6 +493,13 @@ impl View {
         if self.proxy_locked(id) || self.vault_busy {
             return;
         }
+        if self
+            .dot_watch
+            .as_ref()
+            .is_some_and(|watch| watch.account() == id)
+        {
+            self.dot_watch = None;
+        }
         let pass = self.secret.read(cx).value().to_string();
         self.status = match self.credentials.set(id, pass) {
             Ok(()) => "Session credential updated".into(),
@@ -497,6 +512,7 @@ impl View {
         if self.vault_busy || !self.busy.is_empty() {
             return;
         }
+        self.dot_watch = None;
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
         let path = self.store.path().with_file_name("credentials.vault");
@@ -696,6 +712,7 @@ impl View {
                     this.store.save(&next)?;
                     this.data = next;
                     this.dot_image = None;
+                    this.dot_watch = None;
                     this.search_open = None;
                     this.search_results = Default::default();
                     Ok(p.name)
@@ -711,7 +728,65 @@ impl View {
         })
         .detach();
     }
-    fn refresh_dot_page(&mut self, id: Id, after: Option<String>, cx: &mut Context<Self>) {
+    fn toggle_dot_watch(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.dot_watch.as_ref().is_some_and(|w| w.account() == id) {
+            self.dot_watch = None;
+            self.status = "Dot auto-refresh stopped".into();
+            cx.notify();
+            return;
+        }
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || self.vault_busy
+            || self.credentials.get(id).is_none()
+        {
+            self.status = "Select a Dot and enter session credential first".into();
+            cx.notify();
+            return;
+        }
+        let Ok(a) = self.data.account(id) else {
+            return;
+        };
+        match dotpool::dot::Watch::new(a, dotpool::now_ms()) {
+            Ok(w) => {
+                self.dot_watch = Some(w);
+                self.status = "Auto-refresh selected Dot every 10 seconds, read only".into();
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+        cx.notify();
+    }
+    fn dot_watch_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(watch) = self.dot_watch.as_ref() else {
+            return;
+        };
+        let id = watch.account();
+        if self.selection != Selection::Account(id)
+            || !self.data.account(id).is_ok_and(|a| watch.matches(a))
+            || self.credentials.get(id).is_none()
+        {
+            self.dot_watch = None;
+            cx.notify();
+            return;
+        }
+        if self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        if self
+            .dot_watch
+            .as_mut()
+            .is_some_and(|w| w.claim(dotpool::now_ms()))
+        {
+            self.refresh_dot_page(id, None, true, cx);
+        }
+    }
+    fn refresh_dot_page(
+        &mut self,
+        id: Id,
+        after: Option<String>,
+        auto: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.proxy_locked(id) {
             return;
         }
@@ -732,7 +807,9 @@ impl View {
         let secret = self.credentials.get(id);
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
-        self.status = "Reading selected Dot room…".into();
+        if !auto {
+            self.status = "Reading selected Dot room…".into();
+        }
         cx.notify();
         let expected = a.clone();
         let task = cx.background_executor().spawn(async move {
@@ -747,7 +824,13 @@ impl View {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.busy.remove(&id);
-                if flag.load(Ordering::Acquire) {
+                if flag.load(Ordering::Acquire)
+                    || (auto
+                        && !this
+                            .dot_watch
+                            .as_ref()
+                            .is_some_and(|w| w.matches(&expected)))
+                {
                     cx.notify();
                     return;
                 }
@@ -760,8 +843,10 @@ impl View {
                     let skipped = page.skipped();
                     let mut next = this.data.clone();
                     let count = next.merge_dot_page(id, page)?;
-                    this.store.save(&next)?;
-                    this.data = next;
+                    if count.added > 0 || count.updated > 0 {
+                        this.store.save(&next)?;
+                        this.data = next;
+                    }
                     Ok((count, more, skipped))
                 })();
                 this.status = match merged {
@@ -769,7 +854,10 @@ impl View {
                         "Dot history: {} new, {} updated, {} skipped; more: {}",
                         count.added, count.updated, skipped, more
                     ),
-                    Err(e) => format!("Dot history unchanged: {e}"),
+                    Err(e) => {
+                        this.dot_watch = None;
+                        format!("Dot history unchanged; auto-refresh stopped: {e}")
+                    }
                 };
                 cx.notify();
             });
@@ -782,7 +870,7 @@ impl View {
             .account(id)
             .is_ok_and(|a| a.provider == Provider::Dot)
         {
-            self.refresh_dot_page(id, None, cx);
+            self.refresh_dot_page(id, None, false, cx);
             return;
         }
         if self.busy.contains_key(&id) {
@@ -3746,6 +3834,23 @@ impl View {
                                         this.refresh_history(id, cx)
                                     })),
                             )
+                            .child(
+                                Button::new("dot-watch")
+                                    .label(
+                                        if self
+                                            .dot_watch
+                                            .as_ref()
+                                            .is_some_and(|w| w.account() == id)
+                                        {
+                                            "Stop auto-refresh"
+                                        } else {
+                                            "Start auto-refresh (read only)"
+                                        },
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_dot_watch(id, cx)
+                                    })),
+                            )
                             .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
                                 "Selected profile: {} • room: {}",
                                 a.remote_profile.as_deref().unwrap_or("none"),
@@ -3763,7 +3868,12 @@ impl View {
                                             .label("Check after last observed message")
                                             .disabled(self.proxy_locked(id))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.refresh_dot_page(id, Some(cursor.clone()), cx)
+                                                this.refresh_dot_page(
+                                                    id,
+                                                    Some(cursor.clone()),
+                                                    false,
+                                                    cx,
+                                                )
                                             })),
                                     )
                                 },
