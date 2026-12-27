@@ -195,6 +195,22 @@ fn exercise() {
             prepended_id
         );
         assert!(w.find(button("chat-message", ids[17])).visible());
+        assert_eq!(
+            view.read(cx)
+                .virtual_direct
+                .as_ref()
+                .unwrap()
+                .search_hits("exact-needle"),
+            Some(&[ids[17], ids[941]][..])
+        );
+        assert!(
+            view.read(cx)
+                .virtual_direct
+                .as_ref()
+                .unwrap()
+                .search_hits("different-query")
+                .is_none()
+        );
         w.click("direct-search-next", cx);
         assert_eq!(
             view.read(cx).direct_search.as_ref().unwrap().selected,
@@ -235,6 +251,35 @@ fn exercise() {
         w.render_frame(cx);
         assert!(w.find(button("chat-message", ids[17])).visible());
         assert!(w.find(button("chat-message", ids[17])).bounds().size.height > before_height);
+        // Cached search IDs are invalidated even when the message ID stays
+        // the same and only its text ceases matching the active query.
+        view.update(cx, |v, cx| {
+            let row = v
+                .data
+                .conversations
+                .get_mut(&aid)
+                .unwrap()
+                .messages
+                .iter_mut()
+                .find(|m| m.id == ids[17])
+                .unwrap();
+            row.text = row.text.replace("exact-needle", "changed-content");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .virtual_direct
+                .as_ref()
+                .unwrap()
+                .search_hits("exact-needle"),
+            Some(&[ids[941]][..])
+        );
+        assert_eq!(
+            view.read(cx).virtual_direct.as_ref().unwrap().ids(),
+            vec![ids[941]]
+        );
+        assert!(w.find(button("chat-message", ids[941])).visible());
         w.click("direct-search-toggle", cx);
         assert_eq!(
             view.read(cx).virtual_direct.as_ref().unwrap().ids().len(),

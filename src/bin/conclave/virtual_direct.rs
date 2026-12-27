@@ -11,6 +11,42 @@ pub(super) enum ScrollRequest {
     Start,
 }
 
+/// A single coherent, borrowed model/search projection. Only the retained
+/// timeline copies messages, author names or query text when they change.
+pub(super) struct DirectProjection<'a> {
+    messages: &'a [Message],
+    authors: BTreeMap<Id, &'a str>,
+    query: &'a str,
+    filter: bool,
+    current: Option<Id>,
+    request: Option<ScrollRequest>,
+}
+impl<'a> DirectProjection<'a> {
+    pub(super) fn new(
+        messages: &'a [Message],
+        authors: BTreeMap<Id, &'a str>,
+        query: &'a str,
+        filter: bool,
+        current: Option<Id>,
+        request: Option<ScrollRequest>,
+    ) -> Self {
+        Self {
+            messages,
+            authors,
+            query,
+            filter,
+            current,
+            request,
+        }
+    }
+}
+
+fn requested_match(hits: &[Id], requested: Option<Id>) -> Option<Id> {
+    requested
+        .filter(|id| hits.contains(id))
+        .or_else(|| hits.first().copied())
+}
+
 pub(super) struct DirectTimeline {
     account: Account,
     state: Entity<MessageScrollerState>,
@@ -19,6 +55,7 @@ pub(super) struct DirectTimeline {
     authors: Arc<BTreeMap<Id, String>>,
     filter: bool,
     query: String,
+    hits: Vec<Id>,
     current: Option<Id>,
     rich_start: usize,
 }
@@ -54,15 +91,19 @@ impl DirectTimeline {
     }
     pub(super) fn new(
         account: Account,
-        messages: &[Message],
-        authors: BTreeMap<Id, String>,
-        query: String,
-        filter: bool,
-        current: Option<Id>,
-        request: Option<ScrollRequest>,
+        projection: DirectProjection<'_>,
         cx: &mut Context<View>,
     ) -> Self {
-        let hits = direct_message_hits(messages, &query);
+        let DirectProjection {
+            messages,
+            authors,
+            query,
+            filter,
+            current,
+            request,
+        } = projection;
+        let hits = direct_message_hits(messages, query);
+        let current = requested_match(&hits, current);
         let indices = indices_for(messages, filter, &hits);
         let state = cx.new(|cx| MessageScrollerState::new(indices.len(), cx));
         let rich_start = conclave_markdown::rich_start(messages);
@@ -71,9 +112,15 @@ impl DirectTimeline {
             state,
             messages: Arc::from(messages),
             indices,
-            authors: Arc::new(authors),
+            authors: Arc::new(
+                authors
+                    .into_iter()
+                    .map(|(id, name)| (id, name.to_owned()))
+                    .collect(),
+            ),
             filter,
-            query,
+            query: query.to_owned(),
+            hits,
             current,
             rich_start,
         };
@@ -99,22 +146,35 @@ impl DirectTimeline {
             });
         }
     }
-    pub(super) fn sync(
-        &mut self,
-        messages: &[Message],
-        authors: BTreeMap<Id, String>,
-        query: String,
-        filter: bool,
-        current: Option<Id>,
-        request: Option<ScrollRequest>,
-        cx: &mut Context<View>,
-    ) {
+    pub(super) fn sync(&mut self, projection: DirectProjection<'_>, cx: &mut Context<View>) {
+        let DirectProjection {
+            messages,
+            authors,
+            query,
+            filter,
+            current,
+            request,
+        } = projection;
         let source_changed = self.messages.as_ref() != messages;
-        let filter_changed = self.filter != filter || (filter && self.query != query);
-        let authors_changed = self.authors.as_ref() != &authors;
+        let query_changed = self.query != query;
+        let filter_changed = self.filter != filter || (filter && query_changed);
+        let authors_changed = !self
+            .authors
+            .iter()
+            .map(|(id, name)| (*id, name.as_str()))
+            .eq(authors.iter().map(|(id, name)| (*id, *name)));
+        // Reuse exact UUID matches unless their input text or query changed.
+        // The same results drive both projection and search toolbar.
+        let refreshed_hits =
+            (source_changed || query_changed).then(|| direct_message_hits(messages, query));
+        let hits = refreshed_hits.as_deref().unwrap_or(&self.hits);
+        let current = requested_match(hits, current);
         if !source_changed && !filter_changed && !authors_changed && self.current == current {
-            if self.query != query {
-                self.query = query;
+            if query_changed {
+                self.query = query.to_owned();
+            }
+            if let Some(hits) = refreshed_hits {
+                self.hits = hits;
             }
             self.apply_scroll(request, cx);
             return;
@@ -125,11 +185,15 @@ impl DirectTimeline {
             self.messages.clone()
         };
         let next_indices = if source_changed || filter_changed {
-            indices_for(messages, filter, &direct_message_hits(messages, &query))
+            indices_for(messages, filter, hits)
         } else {
             self.indices.clone()
         };
-        let next_rich = conclave_markdown::rich_start(messages);
+        let next_rich = if source_changed {
+            conclave_markdown::rich_start(messages)
+        } else {
+            self.rich_start
+        };
         let old_len = self.indices.len();
         let next_len = next_indices.len();
         let old_current = self.current;
@@ -170,12 +234,22 @@ impl DirectTimeline {
         self.messages = next_messages;
         self.indices = next_indices;
         self.authors = if authors_changed {
-            Arc::new(authors)
+            Arc::new(
+                authors
+                    .into_iter()
+                    .map(|(id, name)| (id, name.to_owned()))
+                    .collect(),
+            )
         } else {
             self.authors.clone()
         };
         self.filter = filter;
-        self.query = query;
+        if query_changed {
+            self.query = query.to_owned();
+        }
+        if let Some(hits) = refreshed_hits {
+            self.hits = hits;
+        }
         self.current = current;
         self.rich_start = next_rich;
         if changed || filter_changed {
@@ -220,6 +294,9 @@ impl DirectTimeline {
             });
         }
         self.apply_scroll(request, cx);
+    }
+    pub(super) fn search_hits(&self, query: &str) -> Option<&[Id]> {
+        (self.query == query).then_some(self.hits.as_slice())
     }
     pub(super) fn render(&self, dark: bool) -> impl IntoElement {
         let messages = self.messages.clone();

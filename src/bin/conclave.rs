@@ -7979,36 +7979,35 @@ impl View {
             .direct_search
             .as_ref()
             .filter(|pin| pin.account == account);
-        let query = search.map_or(String::new(), |_| {
-            self.direct_search_query.read(cx).value().to_string()
+        let query = search.map_or_else(SharedString::default, |_| {
+            self.direct_search_query.read(cx).value()
         });
-        let hits = direct_message_hits(messages, &query);
-        let current = search
-            .and_then(|pin| pin.selected.filter(|id| hits.contains(id)))
-            .or_else(|| hits.first().copied());
+        let current = search.and_then(|pin| pin.selected);
         let filter = search.is_some_and(|pin| pin.filter) && !query.trim().is_empty();
         let authors = messages
             .iter()
             .filter_map(|m| m.member)
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter_map(|id| self.data.account(id).ok().map(|a| (id, a.name.clone())))
+            .filter_map(|id| self.data.account(id).ok().map(|a| (id, a.name.as_str())))
             .collect();
         let request = self
             .virtual_direct_request
             .take()
             .filter(|_| search.is_some());
+        let projection = virtual_direct::DirectProjection::new(
+            messages, authors, &query, filter, current, request,
+        );
         if let Some(timeline) = self
             .virtual_direct
             .as_mut()
             .filter(|timeline| timeline.matches(&account))
         {
-            timeline.sync(messages, authors, query, filter, current, request, cx);
+            timeline.sync(projection, cx);
         } else {
             self.direct_search_scroll = ScrollHandle::new();
-            self.virtual_direct = Some(virtual_direct::DirectTimeline::new(
-                account, messages, authors, query, filter, current, request, cx,
-            ));
+            self.virtual_direct =
+                Some(virtual_direct::DirectTimeline::new(account, projection, cx));
         }
     }
     fn toggle_conversation_details(&mut self, cx: &mut Context<Self>) {
@@ -8094,18 +8093,29 @@ impl View {
                     .direct_search_account()
                     .is_some_and(|a| a == &pin.account && a.id == id)
         });
-        let query = if search.is_some() {
-            self.direct_search_query.read(cx).value().to_string()
-        } else {
-            String::new()
-        };
-        let hits = direct_message_hits(messages, &query);
+        let query = search.map_or_else(SharedString::default, |_| {
+            self.direct_search_query.read(cx).value()
+        });
+        let virtual_timeline = self
+            .virtual_direct
+            .as_ref()
+            .filter(|timeline| !room && self.data.account(id).is_ok_and(|a| timeline.matches(a)));
+        let hits = virtual_timeline
+            .and_then(|timeline| timeline.search_hits(&query))
+            .map_or_else(
+                || std::borrow::Cow::Owned(direct_message_hits(messages, &query)),
+                std::borrow::Cow::Borrowed,
+            );
         let current = search
             .and_then(|pin| pin.selected.filter(|m| hits.contains(m)))
             .or_else(|| hits.first().copied());
         let current_index = current.and_then(|m| hits.iter().position(|hit| *hit == m));
-        let matched: BTreeSet<_> = hits.iter().copied().collect();
         let filtering = search.is_some_and(|pin| pin.filter) && !query.trim().is_empty();
+        let matched: BTreeSet<_> = if filtering && virtual_timeline.is_none() {
+            hits.iter().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
         v_flex()
             .size_full()
             .min_h_0()
@@ -8195,7 +8205,7 @@ impl View {
                     .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
                     .test_support()
             ))
-            .child(if let Some(timeline)=self.virtual_direct.as_ref().filter(|timeline|!room&&self.data.account(id).is_ok_and(|a|timeline.matches(a))) {timeline.render(self.dark).into_any_element()}else{
+            .child(if let Some(timeline)=virtual_timeline {timeline.render(self.dark).into_any_element()}else{
                 v_flex()
                     .id("messages")
                     .gap(px(0.))
