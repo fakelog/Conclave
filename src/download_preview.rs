@@ -1,12 +1,118 @@
-//! A bounded, ephemeral plaintext snapshot of a successfully saved Dot file.
+//! Bounded, ephemeral plaintext or PNG/JPEG snapshot of a successfully saved Dot file.
 //! Never reopens the path (and therefore cannot follow a later symlink or
-//! replacement), renders HTML, accesses a URL or executes the content.
-use crate::dot::DownloadReceipt;
+//! replacement), renders HTML, accesses a URL or executes the content. Images
+//! are MIME-checked, decoded and re-encoded as bounded local PNG previews.
+use crate::{attachment::PreparedImage, dot::DownloadReceipt};
 use std::path::{Component, Path, PathBuf};
 
 pub const MAX_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_PREVIEW_LINES: usize = 1024;
 const MAX_LINE_BYTES: usize = 4096;
+
+/// A display-only snapshot, not an upload approval or a file-reading capability.
+pub enum SavedPreview {
+    Text(SavedTextPreview),
+    Image(SavedImagePreview),
+}
+impl SavedPreview {
+    pub(crate) fn after_save(path: &Path, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
+        if let Some(text) = SavedTextPreview::after_save(path, receipt, bytes) {
+            Some(Self::Text(text))
+        } else {
+            SavedImagePreview::after_save(path, receipt, bytes).map(Self::Image)
+        }
+    }
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Text(p) => p.path(),
+            Self::Image(p) => p.path(),
+        }
+    }
+    pub fn sha256(&self) -> &str {
+        match self {
+            Self::Text(p) => p.sha256(),
+            Self::Image(p) => p.sha256(),
+        }
+    }
+}
+fn exact_saved_source(path: &Path, receipt: &DownloadReceipt, bytes: &[u8], limit: usize) -> bool {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || bytes.len() > limit
+        || bytes.len() != receipt.bytes
+    {
+        return false;
+    }
+    let sha256: String = ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    sha256 == receipt.sha256
+}
+/// Source digest is of the exact successfully saved bytes. Display bytes are
+/// separately normalized PNG with source metadata removed, and never expose
+/// the original path as a decoder input or a reusable upload object.
+pub struct SavedImagePreview {
+    path: PathBuf,
+    sha256: String,
+    source_bytes: usize,
+    mime_type: String,
+    width: u32,
+    height: u32,
+    png_sha256: String,
+    png: zeroize::Zeroizing<Vec<u8>>,
+}
+impl SavedImagePreview {
+    pub(crate) fn after_save(path: &Path, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
+        let mime = receipt.mime_type.as_deref()?;
+        let expected = match mime {
+            "image/png" => image::ImageFormat::Png,
+            "image/jpeg" => image::ImageFormat::Jpeg,
+            _ => return None,
+        };
+        if !exact_saved_source(path, receipt, bytes, crate::attachment::MAX_INPUT as usize)
+            || image::guess_format(bytes).ok() != Some(expected)
+        {
+            return None;
+        }
+        let normalized = PreparedImage::decode(bytes).ok()?;
+        let meta = normalized.receipt();
+        Some(Self {
+            path: path.to_path_buf(),
+            sha256: receipt.sha256.clone(),
+            source_bytes: receipt.bytes,
+            mime_type: mime.into(),
+            width: meta.width,
+            height: meta.height,
+            png_sha256: meta.sha256.clone(),
+            png: zeroize::Zeroizing::new(normalized.png().to_vec()),
+        })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    pub fn source_bytes(&self) -> usize {
+        self.source_bytes
+    }
+    pub fn mime_type(&self) -> &str {
+        &self.mime_type
+    }
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+    pub fn preview_sha256(&self) -> &str {
+        &self.png_sha256
+    }
+    /// Only normalized, bounded PNG for local renderer. No original raw bytes.
+    pub fn png(&self) -> &[u8] {
+        &self.png
+    }
+}
 
 pub struct SavedTextPreview {
     path: PathBuf,
@@ -17,24 +123,11 @@ impl SavedTextPreview {
     // Only the successful Downloaded save path calls this. It takes the same
     // immutable bytes and provider receipt that save_new actually wrote.
     pub(crate) fn after_save(path: &Path, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
-        if !path.is_absolute()
-            || path.file_name().is_none()
-            || path.components().any(|c| matches!(c, Component::ParentDir))
-            || bytes.len() > MAX_PREVIEW_BYTES
-            || bytes.len() != receipt.bytes
-            || !matches!(
-                receipt.mime_type.as_deref(),
-                Some("text/plain" | "text/markdown" | "text/csv" | "application/json")
-            )
+        if !matches!(
+            receipt.mime_type.as_deref(),
+            Some("text/plain" | "text/markdown" | "text/csv" | "application/json")
+        ) || !exact_saved_source(path, receipt, bytes, MAX_PREVIEW_BYTES)
         {
-            return None;
-        }
-        let sha256: String = ring::digest::digest(&ring::digest::SHA256, bytes)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if sha256 != receipt.sha256 {
             return None;
         }
         let text = std::str::from_utf8(bytes).ok()?;
@@ -49,7 +142,7 @@ impl SavedTextPreview {
         Some(Self {
             path: path.to_path_buf(),
             text: zeroize::Zeroizing::new(text.to_owned()),
-            sha256,
+            sha256: receipt.sha256.clone(),
         })
     }
     pub fn path(&self) -> &Path {
@@ -80,6 +173,77 @@ mod tests {
                 .collect(),
             mime_type: Some(mime.into()),
         }
+    }
+    fn fixture_image(format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(3, 2, image::Rgb([37, 98, 122]))
+            .write_to(&mut out, format)
+            .unwrap();
+        out.into_inner()
+    }
+    #[test]
+    fn image_snapshot_mime_digest_and_immutable_normalized_pixels() {
+        let t = tempfile::tempdir().unwrap();
+        for (format, mime) in [
+            (image::ImageFormat::Png, "image/png"),
+            (image::ImageFormat::Jpeg, "image/jpeg"),
+        ] {
+            let bytes = fixture_image(format);
+            let path = t.path().join("downloaded-image");
+            std::fs::write(&path, &bytes).unwrap();
+            let receipt = receipt(mime, &bytes);
+            let Some(SavedPreview::Image(preview)) =
+                SavedPreview::after_save(&path, &receipt, &bytes)
+            else {
+                panic!("safe image snapshot missing");
+            };
+            assert_eq!(preview.path(), path);
+            assert_eq!(preview.sha256(), receipt.sha256);
+            assert_eq!(preview.source_bytes(), bytes.len());
+            assert_eq!(preview.mime_type(), mime);
+            assert_eq!(preview.dimensions(), (3, 2));
+            assert_eq!(
+                image::guess_format(preview.png()).unwrap(),
+                image::ImageFormat::Png
+            );
+            let expected = PreparedImage::decode(&bytes).unwrap();
+            assert_eq!(preview.preview_sha256(), expected.receipt().sha256);
+            assert_eq!(preview.png(), expected.png());
+            std::fs::write(&path, b"replacement").unwrap();
+            assert_eq!(preview.png(), expected.png());
+            assert!(SavedImagePreview::after_save(&path, &receipt, b"replacement").is_none());
+            assert!(
+                SavedImagePreview::after_save(Path::new("relative.png"), &receipt, &bytes)
+                    .is_none()
+            );
+        }
+    }
+    #[test]
+    fn image_preview_rejects_mismatched_mime_invalid_digest_and_bounded_input() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("download");
+        let png = fixture_image(image::ImageFormat::Png);
+        for mime in [
+            "image/jpeg",
+            "image/svg+xml",
+            "image/gif",
+            "application/octet-stream",
+            "text/plain",
+        ] {
+            assert!(SavedImagePreview::after_save(&path, &receipt(mime, &png), &png).is_none());
+        }
+        let mut wrong = receipt("image/png", &png);
+        wrong.sha256 = "0".repeat(64);
+        assert!(SavedImagePreview::after_save(&path, &wrong, &png).is_none());
+        let corrupt = &png[..16];
+        assert!(
+            SavedImagePreview::after_save(&path, &receipt("image/png", corrupt), corrupt).is_none()
+        );
+        let oversized = vec![0; crate::attachment::MAX_INPUT as usize + 1];
+        assert!(
+            SavedImagePreview::after_save(&path, &receipt("image/png", &oversized), &oversized)
+                .is_none()
+        );
     }
     #[test]
     fn bound_exact_saved_bytes_and_path_not_later_replacement() {

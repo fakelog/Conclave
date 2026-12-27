@@ -608,3 +608,209 @@ fn exercise_group_membership() {
         "Native group UI: pointer join, group history projection dedup, management only, pointer leave and DM restored. No credentials/network."
     );
 }
+
+// Native pointer + actual scroll handle regression. All messages are synthetic
+// and local; no credential, network, send, or history refresh is used.
+#[test]
+fn native_direct_transcript_search_offscreen_window() {
+    std::thread::Builder::new()
+        .name("dotpool-direct-search-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_direct_transcript_search)
+        .expect("search fixture thread")
+        .join()
+        .expect("search fixture completed");
+}
+fn exercise_direct_transcript_search() {
+    use dotpool::{Delivery, Message, Role};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let a = Account::new(
+        "Direct search fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let id = a.id;
+    data.add_account(a).unwrap();
+    let other = Account::new(
+        "Other direct fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let other_id = other.id;
+    data.add_account(other).unwrap();
+    let mut ids = Vec::new();
+    for n in 0..24 {
+        let body = if n == 1 || n == 23 {
+            format!("NEEDLE exact fixture {n}")
+        } else {
+            format!(
+                "Unrelated fixture row {n}: {}",
+                "Long local text. ".repeat(4)
+            )
+        };
+        let mut m = Message::new(Role::Assistant, body, None, Delivery::Accepted).unwrap();
+        m.created_at_ms = n + 1;
+        ids.push(data.append(id, m).unwrap());
+    }
+    data.append(
+        other_id,
+        Message::new(
+            Role::Assistant,
+            "needle other account".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    store.save(&data).unwrap();
+    let view_cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let view_capture = view_cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1400.), px(1000.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *view_capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = view_cell.borrow_mut().take().unwrap();
+    let button = |prefix: &str, id| SharedString::from(format!("{prefix}-{id}"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(button("account", id), cx);
+        window.click("direct-search-toggle", cx);
+        assert!(window.try_find("direct-transcript-search").is_some());
+        view.update(cx, |v, cx| {
+            v.direct_search_query
+                .update(cx, |input, cx| input.set_value("needle", window, cx))
+        });
+    })
+    .unwrap();
+    // GPUI's observe callbacks run after the current app update completes.
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).direct_search.as_ref().unwrap().selected,
+            Some(ids[1])
+        );
+        assert!(window.try_find("direct-search-current").is_some());
+        assert!(window.find(button("chat-message", ids[1])).visible());
+        window.click("direct-search-next", cx);
+        assert_eq!(
+            view.read(cx).direct_search.as_ref().unwrap().selected,
+            Some(ids[23])
+        );
+        assert!(
+            window.find(button("chat-message", ids[23])).visible(),
+            "next must actually scroll selected row into native viewport"
+        );
+        assert!(view.read(cx).direct_search_scroll.offset().y < px(0.));
+        window.click("direct-search-next", cx);
+        assert_eq!(
+            view.read(cx).direct_search.as_ref().unwrap().selected,
+            Some(ids[1])
+        );
+        window.click("direct-search-prev", cx);
+        assert_eq!(
+            view.read(cx).direct_search.as_ref().unwrap().selected,
+            Some(ids[23])
+        );
+        window.click("direct-search-filter", cx);
+        assert!(view.read(cx).direct_search.as_ref().unwrap().filter);
+        assert!(window.try_find(button("chat-message", ids[0])).is_none());
+        assert!(window.try_find(button("chat-message", ids[1])).is_some());
+        assert!(window.try_find(button("chat-message", ids[23])).is_some());
+        assert!(
+            view.read(cx).search_query.read(cx).value().is_empty(),
+            "global search query independent"
+        );
+        assert!(view.read(cx).busy.is_empty());
+        assert!(!view.read(cx).credentials.contains(id));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let output = cx
+        .capture_screenshot(handle)
+        .expect("direct transcript native search frame");
+    assert!(
+        output
+            .pixels()
+            .any(|pixel| pixel.0 != output.get_pixel(0, 0).0)
+    );
+    if let Some(path) = std::env::var_os("DOTPOOL_DIRECT_SEARCH_SMOKE_SCREENSHOT") {
+        output.save(path).unwrap();
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.click("direct-search-clear", cx);
+        assert!(
+            view.read(cx)
+                .direct_search_query
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(
+            view.read(cx)
+                .direct_search
+                .as_ref()
+                .unwrap()
+                .selected
+                .is_none()
+        );
+        assert!(window.try_find(button("chat-message", ids[0])).is_some());
+        window.click("direct-search-toggle", cx);
+        assert!(window.try_find("direct-transcript-search").is_none());
+        window.click("direct-search-toggle", cx);
+        view.update(cx, |v, cx| {
+            v.direct_search_query
+                .update(cx, |input, cx| input.set_value("needle", window, cx))
+        });
+        window.render_frame(cx);
+        window.click(button("account", other_id), cx);
+        assert!(view.read(cx).direct_search.is_none());
+        assert!(
+            view.read(cx)
+                .direct_search_query
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(window.try_find("direct-transcript-search").is_none());
+        assert!(view.read(cx).busy.is_empty());
+    })
+    .unwrap();
+    println!(
+        "Native direct transcript local search: exact UUID navigation, actual viewport scroll, filter, clear, account isolation. No credentials/network."
+    );
+}

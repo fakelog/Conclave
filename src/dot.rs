@@ -701,6 +701,19 @@ impl Downloaded {
             &self.bytes,
         ))
     }
+    /// Save exactly once and retain an optional bounded display-only text/image
+    /// snapshot from the same successfully written bytes. No later path read.
+    pub fn save_new_with_preview(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<crate::download_preview::SavedPreview>> {
+        self.save_new(path)?;
+        Ok(crate::download_preview::SavedPreview::after_save(
+            path,
+            &self.receipt,
+            &self.bytes,
+        ))
+    }
     /// Explicit caller-chosen new local file. Never use a provider filename
     /// as a path, auto-open, overwrite, or run downloaded content.
     pub fn save_new(&self, path: &std::path::Path) -> Result<()> {
@@ -3199,6 +3212,83 @@ mod tests {
                 .unwrap()
                 .contains("signature")
         );
+    }
+    #[test]
+    fn downloaded_image_saves_exact_original_and_preview_is_not_a_reread() {
+        use crate::download_preview::SavedPreview;
+        let dir = tempfile::tempdir().unwrap();
+        for (format, mime) in [
+            (image::ImageFormat::Png, "image/png"),
+            (image::ImageFormat::Jpeg, "image/jpeg"),
+        ] {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(8, 4, image::Rgb([17, 74, 114]))
+                .write_to(&mut out, format)
+                .unwrap();
+            let bytes = out.into_inner();
+            let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let item = Downloaded {
+                receipt: DownloadReceipt {
+                    message_id: Some("fixture-message".into()),
+                    library_node_id: None,
+                    file_id: "file-fixture".into(),
+                    bytes: bytes.len(),
+                    sha256,
+                    mime_type: Some(mime.into()),
+                },
+                bytes,
+            };
+            let path = dir.path().join(if format == image::ImageFormat::Png {
+                "saved-png"
+            } else {
+                "saved-jpeg"
+            });
+            let Some(SavedPreview::Image(preview)) = item.save_new_with_preview(&path).unwrap()
+            else {
+                panic!("expected image preview");
+            };
+            assert_eq!(std::fs::read(&path).unwrap(), item.bytes);
+            assert_eq!(preview.sha256(), item.receipt().sha256);
+            assert_eq!(preview.dimensions(), (8, 4));
+            assert_eq!(
+                preview.png(),
+                crate::attachment::PreparedImage::decode(&item.bytes)
+                    .unwrap()
+                    .png()
+            );
+            assert!(item.save_new_with_preview(&path).is_err());
+            std::fs::write(&path, b"different").unwrap();
+            assert_eq!(
+                preview.png(),
+                crate::attachment::PreparedImage::decode(&item.bytes)
+                    .unwrap()
+                    .png()
+            );
+        }
+        let bytes = b"<svg onload='never run'/>".to_vec();
+        let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let item = Downloaded {
+            receipt: DownloadReceipt {
+                message_id: Some("fixture-message".into()),
+                library_node_id: None,
+                file_id: "file-svg".into(),
+                bytes: bytes.len(),
+                sha256,
+                mime_type: Some("image/svg+xml".into()),
+            },
+            bytes,
+        };
+        let path = dir.path().join("saved-unsupported");
+        assert!(item.save_new_with_preview(&path).unwrap().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), item.bytes);
     }
     #[test]
     fn download_exact_observed_scope_and_no_arbitrary_hosts() {

@@ -363,10 +363,37 @@ mod dot_file_gui_tests {
         }
     }
 }
-struct DotSavedText {
+struct DotSavedPreview {
     target: Account,
-    snapshot: dotpool::download_preview::SavedTextPreview,
+    snapshot: dotpool::download_preview::SavedPreview,
     visible: bool,
+    image: Option<Arc<Image>>,
+}
+impl DotSavedPreview {
+    fn new(target: Account, snapshot: dotpool::download_preview::SavedPreview) -> Self {
+        Self {
+            target,
+            snapshot,
+            visible: false,
+            image: None,
+        }
+    }
+    fn toggle(&mut self) {
+        if self.visible {
+            self.visible = false;
+            self.image = None;
+        } else {
+            if let dotpool::download_preview::SavedPreview::Image(snapshot) = &self.snapshot {
+                // Only the normalized, bounded PNG byte snapshot enters GPUI.
+                // No disk reread, URL, or local upload approval is involved.
+                self.image = Some(Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    snapshot.png().to_vec(),
+                )));
+            }
+            self.visible = true;
+        }
+    }
 }
 /// In-memory composer selection, scoped to one exact group membership roster.
 /// Never saved, used for retries, or treated as authorization for a changed
@@ -447,6 +474,76 @@ fn composer_group_targets(
     }
     Ok(selection.selected.iter().copied().collect())
 }
+/// BotArk TranscriptSearchBar / findMessageMatchIds local direct transcript
+/// search. Match only the currently selected account's visible transcript.
+struct DirectTranscriptSearch {
+    account: Account,
+    last_query: String,
+    selected: Option<Id>,
+    filter: bool,
+}
+fn direct_message_hits(messages: &[Message], query: &str) -> Vec<Id> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || needle.len() > 4096 {
+        return vec![];
+    }
+    let mut last_stamp = 0;
+    let mut hits = Vec::new();
+    for m in messages {
+        if m.created_at_ms != 0 {
+            last_stamp = m.created_at_ms;
+        }
+        if m.text.to_lowercase().contains(&needle) {
+            hits.push((last_stamp, m.id));
+        }
+    }
+    hits.sort_by_key(|(stamp, _)| *stamp);
+    hits.into_iter().map(|(_, id)| id).collect()
+}
+fn direct_hit_step(hits: &[Id], selected: Option<Id>, direction: i32) -> Option<Id> {
+    if hits.is_empty() {
+        return None;
+    }
+    let index = selected
+        .and_then(|id| hits.iter().position(|m| *m == id))
+        .unwrap_or(0);
+    let next = (index as i64 + direction as i64).rem_euclid(hits.len() as i64) as usize;
+    Some(hits[next])
+}
+#[cfg(test)]
+mod direct_transcript_search_tests {
+    use super::{direct_hit_step, direct_message_hits};
+    use dotpool::{Delivery, Message, Role};
+    #[test]
+    fn direct_transcript_exact_local_ids_unicode_and_wrap() {
+        let mut late = Message::new(
+            Role::Assistant,
+            "Needle ДАННЫЕ".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        late.created_at_ms = 20;
+        let mut first =
+            Message::new(Role::User, "needle данные".into(), None, Delivery::Accepted).unwrap();
+        first.created_at_ms = 10;
+        let mut unrelated = Message::new(
+            Role::Assistant,
+            "other text".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        unrelated.created_at_ms = 0;
+        let ids = direct_message_hits(&[late.clone(), first.clone(), unrelated], "  ДаНнЫе ");
+        assert_eq!(ids, vec![first.id, late.id]);
+        assert_eq!(direct_hit_step(&ids, Some(first.id), -1), Some(late.id));
+        assert_eq!(direct_hit_step(&ids, Some(late.id), 1), Some(first.id));
+        assert!(direct_message_hits(&[late.clone()], "  ").is_empty());
+        assert!(direct_message_hits(&[late], "unknown").is_empty());
+        assert_eq!(direct_hit_step(&[], None, 1), None);
+    }
+}
 struct View {
     store: Store,
     data: Snapshot,
@@ -471,6 +568,9 @@ struct View {
     api_temperature: Entity<InputState>,
     api_system: Entity<TextareaState>,
     search_query: Entity<InputState>,
+    direct_search_query: Entity<InputState>,
+    direct_search: Option<DirectTranscriptSearch>,
+    direct_search_scroll: ScrollHandle,
     search_results: dotpool::search::Results,
     search_open: Option<(dotpool::search::Source, Id)>,
     search_busy: bool,
@@ -528,7 +628,7 @@ struct View {
     dots: BTreeMap<Id, Vec<RemoteDot>>,
     dot_image: Option<DotImageDraft>,
     dot_files: Option<DotFilesDraft>,
-    dot_saved_text: Option<DotSavedText>,
+    dot_saved_preview: Option<DotSavedPreview>,
     dot_watch: Option<dotpool::dot::Watch>,
     group_watch: Option<(Id, u64, usize, Id)>,
     group_overlap: BTreeSet<Id>,
@@ -672,6 +772,13 @@ impl View {
         cx.observe(&palette_query, |_, _, cx| cx.notify()).detach();
         let search_query = cx
             .new(|cx| InputState::new(window, cx).placeholder("Find text, sender or conversation"));
+        let direct_search_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in this conversation"));
+        cx.observe(&direct_search_query, |this, _, cx| {
+            this.direct_search_changed(cx)
+        })
+        .detach();
+
         let secret = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Session credential")
@@ -745,6 +852,9 @@ impl View {
             api_temperature,
             api_system,
             search_query,
+            direct_search_query,
+            direct_search: None,
+            direct_search_scroll: ScrollHandle::new(),
             search_results: Default::default(),
             search_open: None,
             search_busy: false,
@@ -802,7 +912,7 @@ impl View {
             dots: BTreeMap::new(),
             dot_image: None,
             dot_files: None,
-            dot_saved_text: None,
+            dot_saved_preview: None,
             dot_watch: None,
             group_watch: None,
             group_overlap: BTreeSet::new(),
@@ -1026,7 +1136,7 @@ impl View {
         })();
         self.status = match result {
             Ok(()) => {
-                self.dot_saved_text = None;
+                self.dot_saved_preview = None;
                 self.native.invalidate_accounts(&BTreeSet::from([id]));
                 self.group_forward = None;
                 self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
@@ -1104,7 +1214,7 @@ impl View {
                 self.dot_runtime_change = None;
                 self.dot_image = None;
                 self.dot_files = None;
-                self.dot_saved_text = None;
+                self.dot_saved_preview = None;
                 format!(
                     "Session credentials cleared; {} schedules paused for review. Encrypted vault unchanged.",
                     report.paused_schedules
@@ -1144,7 +1254,7 @@ impl View {
         self.dot_runtime_change = None;
         self.dot_image = None;
         self.dot_files = None;
-        self.dot_saved_text = None;
+        self.dot_saved_preview = None;
         self.dots.remove(&id);
         let pass = self.secret.read(cx).value().to_string();
         let result = (|| -> dotpool::Result<_> {
@@ -1185,7 +1295,7 @@ impl View {
             }
             self.dot_image = None;
             self.dot_files = None;
-            self.dot_saved_text = None;
+            self.dot_saved_preview = None;
             self.dots.remove(&id);
             self.dot_threads_observed = None;
             self.dot_goal_observed = None;
@@ -1232,7 +1342,7 @@ impl View {
         self.dot_runtime_change = None;
         self.dot_image = None;
         self.dot_files = None;
-        self.dot_saved_text = None;
+        self.dot_saved_preview = None;
         self.dots.clear();
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
@@ -1454,7 +1564,7 @@ impl View {
                     this.native.invalidate_accounts(&BTreeSet::from([id]));
                     this.dot_image = None;
                     this.dot_files = None;
-                    this.dot_saved_text = None;
+                    this.dot_saved_preview = None;
                     this.dot_watch = None;
                     this.search_open = None;
                     this.search_results = Default::default();
@@ -3323,7 +3433,7 @@ impl View {
             self.dot_watch = None;
             self.dot_image = None;
             self.dot_files = None;
-            self.dot_saved_text = None;
+            self.dot_saved_preview = None;
             Ok(())
         })();
         self.status = match r {
@@ -3379,9 +3489,10 @@ impl View {
             cx.notify();
             return;
         }
+        let preview_allowed = self.data.require_direct_owner(id).is_ok();
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
-        self.dot_saved_text = None;
+        self.dot_saved_preview = None;
         let expected = a.clone();
         let completion_flag = flag.clone();
         self.status =
@@ -3397,7 +3508,12 @@ impl View {
             if flag.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            let preview = downloaded.save_new_with_text_preview(&path)?;
+            let preview = if preview_allowed {
+                downloaded.save_new_with_preview(&path)?
+            } else {
+                downloaded.save_new(&path)?;
+                None
+            };
             Ok::<_, Error>((
                 downloaded.receipt().bytes,
                 downloaded.receipt().sha256.clone(),
@@ -3413,13 +3529,12 @@ impl View {
                         if !completion_flag.load(Ordering::Acquire)
                             && this.selection == Selection::Account(id)
                             && this.data.account(id).is_ok_and(|a| a == &expected)
+                            && this.data.require_direct_owner(id).is_ok()
+                            && this.dot_pane == DotPane::Library
                             && !this.vault_busy
                         {
-                            this.dot_saved_text = preview.map(|snapshot| DotSavedText {
-                                target: expected,
-                                snapshot,
-                                visible: false,
-                            });
+                            this.dot_saved_preview =
+                                preview.map(|snapshot| DotSavedPreview::new(expected, snapshot));
                         }
                         format!("Saved new library file: {bytes} bytes • SHA-256 {sha}")
                     }
@@ -3464,7 +3579,7 @@ impl View {
         }
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
-        self.dot_saved_text = None;
+        self.dot_saved_preview = None;
         let expected = a.clone();
         let completion_flag = flag.clone();
         self.status =
@@ -3480,7 +3595,7 @@ impl View {
             if flag.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            let preview = result.save_new_with_text_preview(&path)?;
+            let preview = result.save_new_with_preview(&path)?;
             Ok::<_, Error>((
                 result.receipt().bytes,
                 result.receipt().sha256.clone(),
@@ -3496,13 +3611,12 @@ impl View {
                         if !completion_flag.load(Ordering::Acquire)
                             && this.selection == Selection::Account(id)
                             && this.data.account(id).is_ok_and(|a| a == &expected)
+                            && this.data.require_direct_owner(id).is_ok()
+                            && this.dot_pane == DotPane::Media
                             && !this.vault_busy
                         {
-                            this.dot_saved_text = preview.map(|snapshot| DotSavedText {
-                                target: expected,
-                                snapshot,
-                                visible: false,
-                            });
+                            this.dot_saved_preview =
+                                preview.map(|snapshot| DotSavedPreview::new(expected, snapshot));
                         }
                         format!("Saved new file: {bytes} bytes • SHA-256 {sha}")
                     }
@@ -5551,6 +5665,11 @@ impl View {
             }
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.
+            self.direct_search = None;
+            self.direct_search_query
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            self.direct_search_scroll = ScrollHandle::new();
+
             self.native.reset(w, cx);
             self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
             self.secret.update(cx, |i, cx| i.set_value("", w, cx));
@@ -5569,7 +5688,7 @@ impl View {
             self.dot_files = None;
             self.dot_files_input
                 .update(cx, |i, cx| i.set_value("", w, cx));
-            self.dot_saved_text = None;
+            self.dot_saved_preview = None;
             self.dot_goal_change = None;
             self.dot_usage_limits = None;
             self.dot_usage_models = None;
@@ -6389,6 +6508,140 @@ impl View {
         }
         cx.notify();
     }
+    fn direct_search_account(&self) -> Option<&Account> {
+        let Selection::Account(id) = self.selection else {
+            return None;
+        };
+        if self.group_management || self.data.require_direct_owner(id).is_err() {
+            return None;
+        }
+        self.data.account(id).ok()
+    }
+    fn direct_search_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(pin) = self.direct_search.as_ref() else {
+            cx.notify();
+            return;
+        };
+        if self.direct_search_account() != Some(&pin.account) {
+            self.direct_search = None;
+            cx.notify();
+            return;
+        }
+        let account = pin.account.id;
+        let query = self.direct_search_query.read(cx).value().to_string();
+        // Input entity also notifies on focus/selection; only real text edits
+        // reset the current match.
+        if pin.last_query == query {
+            cx.notify();
+            return;
+        }
+        let hits = direct_message_hits(self.data.messages(account), &query);
+        if let Some(pin) = self.direct_search.as_mut() {
+            pin.last_query = query;
+            pin.selected = hits.first().copied();
+        }
+        self.scroll_direct_search(cx);
+    }
+    fn toggle_direct_search(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(account) = self.direct_search_account().filter(|a| a.id == id).cloned() else {
+            return;
+        };
+        if self
+            .direct_search
+            .as_ref()
+            .is_some_and(|s| s.account == account)
+        {
+            self.direct_search = None;
+            self.direct_search_query
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            self.composer.read(cx).focus_handle(cx).focus(w, cx);
+        } else {
+            self.direct_search_query
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            self.direct_search = Some(DirectTranscriptSearch {
+                account,
+                last_query: String::new(),
+                selected: None,
+                filter: false,
+            });
+            self.direct_search_query
+                .read(cx)
+                .focus_handle(cx)
+                .focus(w, cx);
+        }
+        cx.notify();
+    }
+    fn scroll_direct_search(&mut self, cx: &mut Context<Self>) {
+        let Some(pin) = self.direct_search.as_ref() else {
+            return;
+        };
+        if self.direct_search_account() != Some(&pin.account) {
+            self.direct_search = None;
+            cx.notify();
+            return;
+        }
+        let query = self.direct_search_query.read(cx).value().to_string();
+        let messages = self.data.messages(pin.account.id);
+        let hits = direct_message_hits(messages, &query);
+        let selected = pin
+            .selected
+            .filter(|id| hits.contains(id))
+            .or_else(|| hits.first().copied());
+        let matched: BTreeSet<_> = hits.into_iter().collect();
+        if let Some(id) = selected {
+            let filter = pin.filter && !query.trim().is_empty();
+            if let Some(index) = messages
+                .iter()
+                .filter(|m| !filter || matched.contains(&m.id))
+                .position(|m| m.id == id)
+            {
+                self.direct_search_scroll.scroll_to_item(index);
+            }
+        } else if pin.filter {
+            self.direct_search_scroll.scroll_to_item(0);
+        }
+        if let Some(pin) = self.direct_search.as_mut() {
+            pin.selected = selected;
+        }
+        cx.notify();
+    }
+    fn step_direct_search(&mut self, direction: i32, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(pin) = self.direct_search.as_ref() else {
+            return;
+        };
+        if self.direct_search_account() != Some(&pin.account) {
+            self.direct_search = None;
+            cx.notify();
+            return;
+        }
+        let hits = direct_message_hits(
+            self.data.messages(pin.account.id),
+            &self.direct_search_query.read(cx).value(),
+        );
+        let next = direct_hit_step(&hits, pin.selected, direction);
+        if let Some(pin) = self.direct_search.as_mut() {
+            pin.selected = next;
+        }
+        self.direct_search_query
+            .read(cx)
+            .focus_handle(cx)
+            .focus(w, cx);
+        self.scroll_direct_search(cx);
+    }
+    fn toggle_direct_search_filter(&mut self, cx: &mut Context<Self>) {
+        let Some(pin) = self.direct_search.as_ref() else {
+            return;
+        };
+        if self.direct_search_account() != Some(&pin.account) {
+            self.direct_search = None;
+            cx.notify();
+            return;
+        }
+        if let Some(pin) = self.direct_search.as_mut() {
+            pin.filter = !pin.filter;
+        }
+        self.scroll_direct_search(cx);
+    }
     fn chat(
         &self,
         title: String,
@@ -6417,6 +6670,24 @@ impl View {
                         .iter()
                         .any(|member| self.data.require_group_owner(id, *member).is_err())
             });
+        let search = self.direct_search.as_ref().filter(|pin| {
+            !room
+                && self
+                    .direct_search_account()
+                    .is_some_and(|a| a == &pin.account && a.id == id)
+        });
+        let query = if search.is_some() {
+            self.direct_search_query.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        let hits = direct_message_hits(messages, &query);
+        let current = search
+            .and_then(|pin| pin.selected.filter(|m| hits.contains(m)))
+            .or_else(|| hits.first().copied());
+        let current_index = current.and_then(|m| hits.iter().position(|hit| *hit == m));
+        let matched: BTreeSet<_> = hits.iter().copied().collect();
+        let filtering = search.is_some_and(|pin| pin.filter) && !query.trim().is_empty();
         v_flex()
             .size_full()
             .min_h_0()
@@ -6443,6 +6714,7 @@ impl View {
                                 "DIRECT CHAT"
                             })),
                     )
+                    .when(!room,|bar|bar.child(Button::new("direct-search-toggle").small().label(if search.is_some(){"Close find"}else{"Find in chat"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
                     .when(room, |bar| {
                         bar.child(
                             Button::new("group-members-workbench")
@@ -6479,14 +6751,25 @@ impl View {
                         ))))
                     .test_support()
             ))
+            .when_some(search,|panel,pin|panel.child(
+                h_flex().id("direct-transcript-search").gap_1().px_4().py_2().border_b_1().border_color(rgb(LINE))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.direct_search_query)))
+                    .child(div().id("direct-search-count").text_xs().child(format!("{} / {}",current_index.map_or(0,|i|i+1),hits.len())).test_support())
+                    .child(Button::new("direct-search-prev").small().label("Previous").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(-1,w,cx))))
+                    .child(Button::new("direct-search-next").small().label("Next").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(1,w,cx))))
+                    .child(Button::new("direct-search-filter").small().label(if pin.filter{"Show all"}else{"Matches only"}).when(pin.filter,|b|b.primary()).on_click(cx.listener(|this,_,_,cx|this.toggle_direct_search_filter(cx))))
+                    .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
+                    .test_support()
+            ))
             .child(
-                div()
+                v_flex()
                     .id("messages")
+                    .gap_4()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_5()
-                    .child(v_flex().gap_4()
+                    .when(!room,|list|list.track_scroll(&self.direct_search_scroll))
                         .when(room,|list|{
                             let room_data=self.data.rooms.iter().find(|r|r.id==id);
                             list.children(room_data.into_iter().flat_map(|r|r.members.iter().map(move|member|(r,*member))).filter_map(|(r,member)|{
@@ -6510,7 +6793,7 @@ impl View {
                                     })))
                             }))
                         })
-                        .children(messages.iter().enumerate().map(
+                        .children(messages.iter().enumerate().filter(|(_,m)|!filtering||matched.contains(&m.id)).map(
                         |(index, m)| {
                             let author = match m.role {
                                 Role::User => "You".into(),
@@ -6532,7 +6815,8 @@ impl View {
                                 .max_w(px(800.))
                                 .rounded_lg()
                                 .border_1()
-                                .border_color(rgb(if m.final_deliverable { ACCENT } else { LINE }))
+                                .border_color(rgb(if current==Some(m.id) {0xb27b14} else if m.final_deliverable { ACCENT } else { LINE }))
+                                .when(current==Some(m.id),|bubble|bubble.border_2().child(div().id("direct-search-current").text_xs().child("Current search match").test_support()))
                                 .bg(rgb(if self.dark {
                                     0x30332e
                                 } else if m.role == Role::User {
@@ -6598,7 +6882,7 @@ impl View {
                                 })
                                 .test_support()
                         },
-                    ))),
+                    )),
             )
             .when_some(self.group_forward.as_ref().filter(|d|room&&d.room()==id),|p,draft|{
                 p.child(v_flex().gap_2().p_3().border_t_1().border_color(rgb(LINE))
@@ -7124,7 +7408,7 @@ impl View {
                                                             }
                                                             if this.dot_pane != pane {
                                                                 this.dot_delete_draft = None;
-                                                                this.dot_saved_text = None;
+                                                                this.dot_saved_preview = None;
                                                             }
                                                             this.dot_pane = pane;
                                                             cx.notify();
@@ -7283,31 +7567,49 @@ impl View {
                                     },
                                 );
                         }
-                        if matches!(self.dot_pane, DotPane::Media | DotPane::Library) {
+                        if matches!(self.dot_pane, DotPane::Media | DotPane::Library)
+                            && self.data.require_direct_owner(id).is_ok()
+                        {
                             panel = panel.when_some(
-                                self.dot_saved_text.as_ref().filter(|saved| saved.target == *a),
-                                |panel, saved| panel
-                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Last saved plaintext file"))
-                                    .child(div().text_xs().child(saved.snapshot.path().display().to_string()))
-                                    .child(div().text_xs().child(format!("SHA-256: {}", saved.snapshot.sha256())))
-                                    .child(Button::new("dot-saved-preview-toggle")
-                                        .label(if saved.visible {"Hide local preview"} else {"Preview exact saved text"})
-                                        .on_click(cx.listener(move |this,_,_,cx| {
-                                            if this.selection == Selection::Account(id)
-                                                && let Some(saved) = &mut this.dot_saved_text
-                                                && this.data.account(id).is_ok_and(|a| a == &saved.target)
-                                            {
-                                                saved.visible = !saved.visible;
-                                                cx.notify();
-                                            }
+                                self.dot_saved_preview.as_ref().filter(|saved| saved.target == *a),
+                                |panel, saved| {
+                                    use dotpool::download_preview::SavedPreview;
+                                    let is_image=matches!(&saved.snapshot,SavedPreview::Image(_));
+                                    panel
+                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if is_image {"Last saved PNG/JPEG image"} else {"Last saved plaintext file"}))
+                                        .child(div().text_xs().child(saved.snapshot.path().display().to_string()))
+                                        .child(div().text_xs().child(format!("Source SHA-256: {}",saved.snapshot.sha256())))
+                                        .when_some(match &saved.snapshot {SavedPreview::Image(p)=>Some(p),_=>None}, |panel,image| {
+                                            let (width,height)=image.dimensions();
+                                            panel.child(div().text_xs().child(format!("{}×{} • {} • {} saved bytes",width,height,image.mime_type(),image.source_bytes())))
+                                                .child(div().text_xs().child(format!("Normalized preview PNG SHA-256: {}",image.preview_sha256())))
+                                        })
+                                        .child(Button::new("dot-saved-preview-toggle")
+                                            .label(if saved.visible {"Hide local preview"} else if is_image {"Show saved image preview"} else {"Preview exact saved text"})
+                                            .on_click(cx.listener(move |this,_,_,cx| {
+                                                if this.selection == Selection::Account(id)
+                                                    && matches!(this.dot_pane,DotPane::Media|DotPane::Library)
+                                                    && this.data.require_direct_owner(id).is_ok()
+                                                    && let Some(saved) = &mut this.dot_saved_preview
+                                                    && this.data.account(id).is_ok_and(|a| a == &saved.target)
+                                                {
+                                                    saved.toggle();
+                                                    cx.notify();
+                                                }
+                                            })))
+                                        .child(Button::new("dot-saved-preview-discard").label("Discard local preview").on_click(cx.listener(|this,_,_,cx| {
+                                            this.dot_saved_preview = None;
+                                            cx.notify();
                                         })))
-                                    .child(Button::new("dot-saved-preview-discard").label("Discard local preview").on_click(cx.listener(|this,_,_,cx| {
-                                        this.dot_saved_text = None;
-                                        cx.notify();
-                                    })))
-                                    .when(saved.visible, |panel| panel
-                                        .child(div().text_xs().child("Exact snapshot saved earlier; not a reread of the current disk file. Content is inert plain text."))
-                                        .child(div().id("dot-saved-preview-body").max_h(px(220.)).overflow_y_scroll().p_2().border_1().border_color(rgb(LINE)).text_xs().child(saved.snapshot.text().to_owned())))
+                                        .when(saved.visible, |panel| match &saved.snapshot {
+                                            SavedPreview::Text(text) => panel
+                                                .child(div().text_xs().child("Exact snapshot saved earlier; not a reread of the current disk file. Content is inert plain text."))
+                                                .child(div().id("dot-saved-preview-body").h(px(124.)).flex_shrink_0().overflow_y_scroll().p_2().border_1().border_color(rgb(LINE)).text_xs().child(text.text().to_owned())),
+                                            SavedPreview::Image(_) => panel
+                                                .child(div().text_xs().child("Local normalized PNG of the exact saved bytes; no disk reread, remote image fetch, or upload."))
+                                                .when_some(saved.image.as_ref(),|panel,image|panel.child(img(image.clone()).w_full().h(px(170.)).object_fit(ObjectFit::Contain))),
+                                        })
+                                },
                             );
                         }
                         if self.dot_pane == DotPane::Media {
