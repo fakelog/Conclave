@@ -5,7 +5,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Area | Status / boundary |
 |---|---|
 | Rust project, gpui-kit + gpui-fast native shell | Implemented; Linux native binary linked repeatedly, real WGPU offscreen fixture passed at stage61, logical 1400×1000 physical 2800×2000 scale2, synthetic local Dot history; physical/live acceptance remains separate |
-| Account list, direct conversation, workspace canvas, workbench | Native Linux GUI with dedicated Dot tabs (Chat, Dots, Media, Library, Goals, Runtime, Settings), collapsed advanced navigation, explicit send/attachment controls. Offscreen verified previous stage; current tabs pending offscreen recheck. Physical runtime/other OS pending |
+| Account list, direct conversation, workspace canvas, workbench | Native Linux GUI with dedicated Dot tabs (Chat, Dots, Media, Library, Goals, Runtime, Settings), collapsed advanced navigation, explicit send/attachment controls. Offscreen verified previous stage; stage62 tabs offscreen verified; central target-switch guard and credential clearing added at stage63. Physical runtime/other OS pending |
 | Atomic local metadata and transcript persistence | Locally verified atomic persistence; process-exclusive OS lock for GUI/CLI read-modify-write sessions, corrupted workspace fails closed; no encrypted transcript migration yet |
 | Per-account network routing | Explicit HTTP(S)/SOCKS5(H) URL, no credentials in config, no ambient proxy or direct fallback; CLI and native UI configuration implemented; actual loopback HTTP proxy fixture verified |
 | Credential isolation | Session-only default, explicit Argon2id/XChaCha20-Poly1305 vault; OS keychain migration planned |

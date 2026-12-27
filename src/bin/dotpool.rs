@@ -406,6 +406,11 @@ impl View {
         cx.notify();
     }
     fn add_account(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer.read(cx).value().trim().is_empty() {
+            self.status = "Finish or copy the current chat draft before adding an account.".into();
+            cx.notify();
+            return;
+        }
         let n = self.name.read(cx).value().to_string();
         let e = self.endpoint.read(cx).value().to_string();
         let m = self.model.read(cx).value().to_string();
@@ -2697,6 +2702,11 @@ impl View {
         .detach();
     }
     fn create_room(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer.read(cx).value().trim().is_empty() {
+            self.status = "Finish or copy the current chat draft before creating a room.".into();
+            cx.notify();
+            return;
+        }
         let name = self.room_name.read(cx).value().to_string();
         let ids = self.room_members.iter().copied().collect();
         match Room::new(&name, ids, self.room_mode) {
@@ -3654,11 +3664,51 @@ impl View {
             }))))
     }
     fn navigate(&mut self, selection: Selection, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection != selection {
+            if !self.composer.read(cx).value().trim().is_empty() {
+                self.status =
+                    "Finish or copy the current draft before changing the selected target.".into();
+                cx.notify();
+                return;
+            }
+            // No target-specific draft or masked credential may be reused
+            // for another account, room, or non-chat view.
+            self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
+            self.secret.update(cx, |i, cx| i.set_value("", w, cx));
+            self.dot_workspace_id
+                .update(cx, |i, cx| i.set_value("", w, cx));
+            self.dot_download_path
+                .update(cx, |i, cx| i.set_value("", w, cx));
+            self.dot_goal_draft
+                .update(cx, |i, cx| i.set_value("", w, cx));
+            self.dot_page_title
+                .update(cx, |i, cx| i.set_value("", w, cx));
+            self.session_name.update(cx, |i, cx| i.set_value("", w, cx));
+            self.dot_image = None;
+            self.dot_goal_change = None;
+            self.dot_page_draft = None;
+            self.dot_runtime_change = None;
+            self.mcp_preview = None;
+            self.dot_watch = None;
+            if let Some((_, flag)) = &self.dot_live {
+                flag.store(true, Ordering::Release);
+            }
+            if let Selection::Account(id) = selection
+                && let Ok(a) = self.data.account(id)
+                && a.provider == Provider::Dot
+            {
+                self.dot_pane = if !self.credentials.contains(id) {
+                    DotPane::Settings
+                } else if a.remote_profile.is_none() {
+                    DotPane::Profiles
+                } else {
+                    DotPane::Chat
+                };
+            }
+        }
         self.selection = selection;
         self.adding = false;
         self.room_creating = false;
-        self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
-        self.secret.update(cx, |i, cx| i.set_value("", w, cx));
         if selection == Selection::Palette {
             self.palette_query
                 .update(cx, |i, cx| i.set_value("", w, cx));
@@ -3918,7 +3968,15 @@ impl View {
                             ),
                     )
                     .child(Button::new("add").label("+").small().on_click(cx.listener(
-                        |this, _, _, cx| {
+                        |this, _, w, cx| {
+                            if !this.composer.read(cx).value().trim().is_empty() {
+                                this.status =
+                                    "Finish or copy the current draft before adding an account."
+                                        .into();
+                                cx.notify();
+                                return;
+                            }
+                            this.secret.update(cx, |i, cx| i.set_value("", w, cx));
                             this.adding = true;
                             this.room_creating = false;
                             cx.notify()
@@ -3926,14 +3984,9 @@ impl View {
                     ))),
             )
             .child(
-                Button::new("workspace")
-                    .label("Workspace")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selection = Selection::Workspace;
-                        this.adding = false;
-                        this.room_creating = false;
-                        cx.notify()
-                    })),
+                Button::new("workspace").label("Workspace").on_click(
+                    cx.listener(|this, _, w, cx| this.navigate(Selection::Workspace, w, cx)),
+                ),
             )
             .child(
                 Button::new("command-palette")
@@ -3945,12 +3998,9 @@ impl View {
             .child(
                 Button::new("local-search")
                     .label("Search transcripts")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selection = Selection::Search;
-                        this.adding = false;
-                        this.room_creating = false;
-                        cx.notify();
-                    })),
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.navigate(Selection::Search, w, cx)),
+                    ),
             )
             .child(
                 Button::new("prompt-schedules")
@@ -3985,12 +4035,9 @@ impl View {
                     .child(
                         Button::new("mcp-workspace")
                             .label("MCP Workspace")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selection = Selection::Mcp;
-                                this.adding = false;
-                                this.room_creating = false;
-                                cx.notify()
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.navigate(Selection::Mcp, w, cx)),
+                            ),
                     )
             })
             .child(
@@ -4016,11 +4063,7 @@ impl View {
                     .label(text)
                     .when(selected, |b| b.primary())
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        this.selection = Selection::Account(id);
-                        this.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
-                        this.adding = false;
-                        this.room_creating = false;
-                        cx.notify()
+                        this.navigate(Selection::Account(id), w, cx)
                     }))
             })))
             .child(
@@ -4051,12 +4094,11 @@ impl View {
                 Button::new(SharedString::from(format!("room-{id}")))
                     .label(format!("# {}", r.name))
                     .when(selected, |b| b.primary())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selection = Selection::Room(id);
-                        this.adding = false;
-                        this.room_creating = false;
-                        cx.notify()
-                    }))
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| {
+                            this.navigate(Selection::Room(id), w, cx)
+                        }),
+                    )
             })))
             .child(div().flex_1())
             .child(
