@@ -313,10 +313,7 @@ impl Adapter {
         mut delta: impl FnMut(&str),
     ) -> Result<SendOutcome> {
         a.validate()?;
-        if matches!(
-            a.provider,
-            Provider::Dot | Provider::Hark | Provider::GrokBot | Provider::DsBot | Provider::Cue
-        ) {
+        if a.provider.asynchronous() {
             return self.send(a, secret, history, request_id, cancel);
         }
         if !a.provider.supported() {
@@ -421,6 +418,9 @@ impl Adapter {
             .ok_or(Error::Invalid("empty prompt"))?;
         if latest.text.len() > MAX_TEXT {
             return Err(Error::Limit);
+        }
+        if a.provider == Provider::Orca {
+            return self.orca_send(a, &latest.text, cancel);
         }
         if a.provider == Provider::Cue {
             return self.cue_send(a, secret, &latest.text);

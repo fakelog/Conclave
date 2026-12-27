@@ -87,6 +87,13 @@ impl Provider {
                 | Self::Qwen
                 | Self::Doubao
                 | Self::Cue
+                | Self::Orca
+        )
+    }
+    pub fn asynchronous(self) -> bool {
+        matches!(
+            self,
+            Self::Dot | Self::Hark | Self::GrokBot | Self::DsBot | Self::Cue | Self::Orca
         )
     }
     pub fn default_url(self) -> &'static str {
@@ -142,6 +149,10 @@ pub struct Account {
     pub cue_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cue_task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_bot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_session: Option<String>,
     /// Explicit, credential-free network route; None means direct, never environment proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
@@ -162,12 +173,17 @@ impl Account {
             ds_target: None,
             cue_agent: None,
             cue_task: None,
+            orca_bot: None,
+            orca_session: None,
             proxy: None,
         };
         account.validate()?;
         Ok(account)
     }
     pub fn set_proxy(&mut self, raw: &str) -> Result<()> {
+        if self.provider == Provider::Orca && !raw.trim().is_empty() {
+            return Err(Error::Invalid("Orca supports no account HTTP proxy"));
+        }
         let route = if raw.trim().is_empty() {
             None
         } else {
@@ -184,7 +200,7 @@ impl Account {
         if let Some(proxy) = &self.proxy {
             crate::provider::validate_proxy(proxy)?;
         }
-        if self.provider.supported() {
+        if self.provider.supported() && self.provider != Provider::Orca {
             crate::provider::validate_endpoint(self.provider, &self.base_url)?;
         }
         if self.provider.supported()
@@ -195,6 +211,7 @@ impl Account {
                     | Provider::GrokBot
                     | Provider::DsBot
                     | Provider::Cue
+                    | Provider::Orca
             )
             && (self.model.is_empty()
                 || self.model.len() > 160
@@ -208,6 +225,7 @@ impl Account {
             return Err(Error::Invalid("regional provider model"));
         }
         crate::cue::validate_selection(self)?;
+        crate::orca::validate(self)?;
         if let Some(target) = &self.ds_target {
             if self.provider != Provider::DsBot {
                 return Err(Error::Invalid("DS Bot target assigned to another provider"));

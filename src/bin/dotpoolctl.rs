@@ -4,7 +4,7 @@ use std::{env, process::ExitCode, sync::atomic::AtomicBool};
 use uuid::Uuid;
 fn usage() {
     println!(
-        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl cue-agents <account-id> (DOTPOOL_API_KEY = Manus API key)\ndotpoolctl cue-select <account-id> <agent-id>\ndotpoolctl cue-history <account-id>\ndotpoolctl cue-stop <account-id>\ndotpoolctl ds-targets <account-id> (DOTPOOL_API_KEY = explicit Cookie)\ndotpoolctl ds-select <account-id> <bot:id-or-room:id>\ndotpoolctl ds-history <account-id>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
+        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl orca-bots <account-id>\ndotpoolctl orca-chats <account-id> <bot>\ndotpoolctl orca-select <account-id> <bot> <session>\ndotpoolctl orca-history <account-id>\ndotpoolctl cue-agents <account-id> (DOTPOOL_API_KEY = Manus API key)\ndotpoolctl cue-select <account-id> <agent-id>\ndotpoolctl cue-history <account-id>\ndotpoolctl cue-stop <account-id>\ndotpoolctl ds-targets <account-id> (DOTPOOL_API_KEY = explicit Cookie)\ndotpoolctl ds-select <account-id> <bot:id-or-room:id>\ndotpoolctl ds-history <account-id>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
     );
 }
 fn main() -> ExitCode {
@@ -171,6 +171,46 @@ fn run() -> dotpool::Result<()> {
                 store.save(&data)?;
                 println!("{sid} {outcome:?}");
             }
+        }
+        [command @ ("orca-bots" | "orca-history"), id] => {
+            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let a = data.account(aid)?;
+            let c = Adapter::for_account(a)?;
+            let stop = AtomicBool::new(false);
+            let value = if *command == "orca-bots" {
+                serde_json::to_value(c.orca_bots(a, &stop)?)
+            } else {
+                serde_json::to_value(c.orca_read(a, &stop)?)
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value.map_err(|_| dotpool::Error::Local)?)
+                    .map_err(|_| dotpool::Error::Local)?
+            );
+        }
+        ["orca-chats", id, bot] => {
+            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let a = data.account(aid)?;
+            let chats = Adapter::for_account(a)?.orca_chats(a, bot, &AtomicBool::new(false))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&chats).map_err(|_| dotpool::Error::Local)?
+            );
+        }
+        ["orca-select", id, bot, session] => {
+            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let a = data.account(aid)?.clone();
+            let chats = Adapter::for_account(&a)?.orca_chats(&a, bot, &AtomicBool::new(false))?;
+            let chat = chats
+                .into_iter()
+                .find(|c| c.session == *session)
+                .ok_or(dotpool::Error::NotFound)?;
+            data.switch_remote(aid, a.orca_session.as_deref(), &chat.session)?;
+            let a = data.account_mut(aid)?;
+            a.orca_bot = Some(chat.bot);
+            a.orca_session = Some(chat.session);
+            store.save(&data)?;
+            println!("Orca session selected");
         }
         [command @ ("cue-agents" | "cue-history" | "cue-stop"), id] => {
             let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;

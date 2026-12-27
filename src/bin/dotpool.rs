@@ -99,6 +99,9 @@ struct View {
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
     ds_targets: BTreeMap<Id, Vec<DsTarget>>,
     cue_agents: BTreeMap<Id, Vec<CueAgent>>,
+    orca_bots: BTreeMap<Id, Vec<String>>,
+    orca_chats: BTreeMap<Id, Vec<dotpool::orca::Chat>>,
+    orca_transcripts: BTreeMap<Id, Vec<dotpool::orca::Entry>>,
     model_catalogs: BTreeMap<Id, dotpool::models::Catalog>,
     hermes_runs: BTreeMap<Id, String>,
     approvals: BTreeMap<Id, BTreeMap<String, Approval>>,
@@ -222,6 +225,9 @@ impl View {
             grok_agents: BTreeMap::new(),
             ds_targets: BTreeMap::new(),
             cue_agents: BTreeMap::new(),
+            orca_bots: BTreeMap::new(),
+            orca_chats: BTreeMap::new(),
+            orca_transcripts: BTreeMap::new(),
             model_catalogs: BTreeMap::new(),
             hermes_runs: BTreeMap::new(),
             approvals: BTreeMap::new(),
@@ -931,6 +937,106 @@ impl View {
         })
         .detach();
     }
+    fn discover_orca(&mut self, id: Id, bot: Option<String>, cx: &mut Context<Self>) {
+        if self.proxy_locked(id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.orca_chats.remove(&id);
+        self.status = "Reading explicitly configured Orca CLI…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let adapter = Adapter::for_account(&a)?;
+            match bot {
+                Some(bot) => Ok::<_, Error>((None, Some(adapter.orca_chats(&a, &bot, &flag)?))),
+                None => Ok((Some(adapter.orca_bots(&a, &flag)?), None)),
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                match result {
+                    Ok((bots, chats)) => {
+                        if let Some(b) = bots {
+                            this.orca_bots.insert(id, b);
+                        }
+                        if let Some(c) = chats {
+                            this.orca_chats.insert(id, c);
+                        }
+                        this.status = "Orca roster updated".into();
+                    }
+                    Err(e) => this.status = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn select_orca(&mut self, id: Id, chat: dotpool::orca::Chat, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || !self
+                .orca_chats
+                .get(&id)
+                .is_some_and(|cs| cs.contains(&chat))
+        {
+            return;
+        }
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            let old = next.account(id)?.orca_session.clone();
+            next.switch_remote(id, old.as_deref(), &chat.session)?;
+            let a = next.account_mut(id)?;
+            a.orca_bot = Some(chat.bot.clone());
+            a.orca_session = Some(chat.session.clone());
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => {
+                self.orca_transcripts.remove(&id);
+                format!("Selected Orca session: {}", chat.title)
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn read_orca(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.proxy_locked(id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Reading Orca transcript snapshot…".into();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { Adapter::for_account(&a)?.orca_read(&a, &flag) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                match result {
+                    Ok(entries) => {
+                        this.orca_transcripts.insert(id, entries);
+                        this.status = "Orca read-only transcript refreshed".into();
+                    }
+                    Err(e) => this.status = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.contains_key(&id) {
             return;
@@ -951,6 +1057,11 @@ impl View {
         }
         if a.provider == Provider::Hark && a.hark_project.is_none() {
             self.status = "Select a Hark project before sending.".into();
+            cx.notify();
+            return;
+        }
+        if a.provider == Provider::Orca && a.orca_session.is_none() {
+            self.status = "Select an explicit Orca chat first".into();
             cx.notify();
             return;
         }
@@ -1179,11 +1290,7 @@ impl View {
         };
         // Native Dot delivery is asynchronous; never pretend an accepted POST is a
         // reply or autonomously relay an uncorrelated message.
-        if matches!(
-            account.provider,
-            Provider::Dot | Provider::Hark | Provider::GrokBot | Provider::DsBot | Provider::Cue
-        ) || !account.provider.supported()
-        {
+        if account.provider.asynchronous() || !account.provider.supported() {
             if let Some(r) = self.data.rooms.iter_mut().find(|r| r.id == id) {
                 let _ = r.fail(turn.id, false);
             }
@@ -2217,7 +2324,15 @@ impl View {
             )
             .child(div().text_sm().child("Account label"))
             .child(Input::new(&self.name))
-            .child(div().text_sm().child("Endpoint"))
+            .child(
+                div()
+                    .text_sm()
+                    .child(if self.new_provider == Provider::Orca {
+                        "Absolute path to local Orca executable (no shell)"
+                    } else {
+                        "Endpoint"
+                    }),
+            )
             .when(self.new_provider == Provider::Qwen, |v| {
                 v.child(
                     h_flex()
@@ -2347,15 +2462,7 @@ impl View {
                                 a.name,
                                 a.name.replace(' ', "_")
                             ))
-                            .disabled(
-                                matches!(
-                                    a.provider,
-                                    Provider::Dot
-                                        | Provider::Hark
-                                        | Provider::GrokBot
-                                        | Provider::DsBot
-                                ) || !a.provider.supported(),
-                            )
+                            .disabled(a.provider.asynchronous() || !a.provider.supported())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.room_members.remove(&id) {
                                     this.room_members.insert(id);
@@ -2884,6 +2991,84 @@ impl View {
                                             }),
                                     ),
                                 );
+                    }
+                    if a.provider == Provider::Orca {
+                        panel = panel
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Orca local CLI • selected executable, no shell"),
+                            )
+                            .child(
+                                Button::new("orca-bots")
+                                    .label("Discover local Orca bots")
+                                    .disabled(self.proxy_locked(id))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.discover_orca(id, None, cx)
+                                    })),
+                            )
+                            .child(
+                                v_flex().gap_1().children(
+                                    self.orca_bots
+                                        .get(&id)
+                                        .into_iter()
+                                        .flatten()
+                                        .cloned()
+                                        .enumerate()
+                                        .map(|(i, bot)| {
+                                            Button::new(SharedString::from(format!("orca-bot-{i}")))
+                                                .label(bot.clone())
+                                                .disabled(self.proxy_locked(id))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.discover_orca(id, Some(bot.clone()), cx)
+                                                }))
+                                        }),
+                                ),
+                            )
+                            .child(
+                                v_flex().gap_1().children(
+                                    self.orca_chats
+                                        .get(&id)
+                                        .into_iter()
+                                        .flatten()
+                                        .cloned()
+                                        .enumerate()
+                                        .map(|(i, chat)| {
+                                            Button::new(SharedString::from(format!(
+                                                "orca-chat-{i}"
+                                            )))
+                                            .label(chat.title.clone())
+                                            .disabled(self.proxy_locked(id))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_orca(id, chat.clone(), cx)
+                                            }))
+                                        }),
+                                ),
+                            )
+                            .child(
+                                Button::new("orca-read")
+                                    .label("Read selected chat snapshot")
+                                    .disabled(self.proxy_locked(id) || a.orca_session.is_none())
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.read_orca(id, cx)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("orca-transcript")
+                                    .max_h(px(240.))
+                                    .overflow_y_scroll()
+                                    .child(v_flex().gap_1().children(
+                                        self.orca_transcripts.get(&id).into_iter().flatten().map(
+                                            |m| {
+                                                div()
+                                                    .text_xs()
+                                                    .child(format!("{:?}: {}", m.role, m.text))
+                                            },
+                                        ),
+                                    )),
+                            );
                     }
                     if a.provider == Provider::Cue {
                         panel = panel
