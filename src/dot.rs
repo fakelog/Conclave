@@ -773,6 +773,155 @@ fn read_live(
     }
     Ok(count)
 }
+/// Library is account/workspace-scoped, not a particular Dot room. Keep only
+/// display metadata and stable identities; never persist signed download URLs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LibraryNode {
+    pub id: String,
+    pub title: String,
+    pub kind: Option<String>,
+    pub file_id: Option<String>,
+    pub updated_at_ms: Option<u64>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct LibraryRoster {
+    #[serde(skip_serializing)]
+    account: Account,
+    pub items: Vec<LibraryNode>,
+    pub has_more: bool,
+}
+impl LibraryRoster {
+    pub fn matches(&self, a: &Account) -> bool {
+        &self.account == a
+    }
+}
+fn parse_library(a: &Account, limit: usize, v: &Value) -> Result<LibraryRoster> {
+    base(a)?;
+    if !(1..=25).contains(&limit) {
+        return Err(Error::Invalid("library limit"));
+    }
+    let rows = v
+        .get("items")
+        .or_else(|| v.get("nodes"))
+        .and_then(Value::as_array)
+        .ok_or(Error::Protocol)?;
+    if rows.len() > limit {
+        return Err(Error::Limit);
+    }
+    if let Some(scope) = v.get("account_id")
+        && a.dot_account_id
+            .as_ref()
+            .is_some_and(|id| scope.as_str() != Some(id.as_str()))
+    {
+        return Err(Error::Conflict);
+    }
+    let mut items = Vec::new();
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let id = string(row, &["/id", "/page_id", "/node_id"])
+            .filter(|id| valid_id(id))
+            .ok_or(Error::Protocol)?;
+        if !seen.insert(id.to_owned()) {
+            return Err(Error::Conflict);
+        }
+        let title = string(row, &["/title", "/name"])
+            .filter(|s| !s.trim().is_empty() && clean(s, 512))
+            .unwrap_or("Untitled node")
+            .to_owned();
+        let kind = string(row, &["/node_type", "/type", "/layout"])
+            .filter(|s| clean(s, 64))
+            .map(str::to_owned);
+        let file_id = string(row, &["/file_id"])
+            .filter(|id| valid_id(id) && (id.starts_with("file_") || id.starts_with("file-")))
+            .or_else(|| (id.starts_with("file_") || id.starts_with("file-")).then_some(id))
+            .map(str::to_owned);
+        let updated_at_ms = string(row, &["/updated_at"])
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+            .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok());
+        items.push(LibraryNode {
+            id: id.into(),
+            title,
+            kind,
+            file_id,
+            updated_at_ms,
+        });
+    }
+    let has_more = match v.get("has_more") {
+        Some(v) => v.as_bool().ok_or(Error::Protocol)?,
+        None => false,
+    };
+    Ok(LibraryRoster {
+        account: a.clone(),
+        items,
+        has_more,
+    })
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageLayout {
+    Document,
+    Spatial,
+}
+impl PageLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Spatial => "spatial",
+        }
+    }
+}
+#[derive(Debug, Clone)]
+pub struct PageDraft {
+    account: Account,
+    title: String,
+    layout: PageLayout,
+}
+impl PageDraft {
+    pub fn new(a: &Account, title: &str, layout: PageLayout) -> Result<Self> {
+        base(a)?;
+        let title = title.trim();
+        if title.is_empty() || !clean(title, 256) {
+            return Err(Error::Invalid("new page title"));
+        }
+        Ok(Self {
+            account: a.clone(),
+            title: title.into(),
+            layout,
+        })
+    }
+    pub fn matches(&self, a: &Account) -> bool {
+        &self.account == a
+    }
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+    pub fn layout(&self) -> PageLayout {
+        self.layout
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PageReceipt {
+    pub id: String,
+    pub requested_title: String,
+    pub requested_layout: PageLayout,
+}
+fn page_receipt(draft: &PageDraft, v: &Value) -> Result<PageReceipt> {
+    let id = string(v, &["/id", "/page_id"])
+        .filter(|id| valid_id(id))
+        .ok_or(Error::Protocol)?;
+    if v.get("title")
+        .is_some_and(|s| s.as_str() != Some(&draft.title))
+        || v.get("layout")
+            .is_some_and(|s| s.as_str() != Some(draft.layout.as_str()))
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(PageReceipt {
+        id: id.into(),
+        requested_title: draft.title.clone(),
+        requested_layout: draft.layout,
+    })
+}
 /// Private transport capability. Production construction is fixed to the
 /// validated Dot origin; unit tests can exercise the same methods with a local
 /// fixture. No environment variable or public endpoint override exists.
@@ -977,6 +1126,42 @@ impl<'a> DotHttp<'a> {
         }
         Ok(p)
     }
+    fn library(&self, limit: usize) -> Result<LibraryRoster> {
+        if !(1..=25).contains(&limit) {
+            return Err(Error::Invalid("library limit"));
+        }
+        let mut u = path(&self.root, &["files", "library", "nodes"])?;
+        u.query_pairs_mut()
+            .append_pair("limit", &limit.to_string())
+            .append_pair("include_pages", "true");
+        let value = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            u,
+            reqwest::Method::GET,
+            None,
+        )?)?;
+        parse_library(self.account, limit, &value)
+    }
+    fn create_page(&self, draft: PageDraft, cancel: &AtomicBool) -> Result<PageReceipt> {
+        if !draft.matches(self.account) {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let url = path(&self.root, &["pages"])?;
+        let body = json!({"title":draft.title,"layout":draft.layout.as_str()});
+        let value = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::POST,
+            Some(body),
+        )?)?;
+        // No automatic retry: even a malformed receipt may follow a real creation.
+        page_receipt(&draft, &value)
+    }
     fn threads(&self) -> Result<ThreadRoster> {
         let (profile, room) = target(self.account)?;
         let p = self.profile(profile)?;
@@ -1065,6 +1250,23 @@ impl Adapter {
     }
     pub fn dot_profile(&self, a: &Account, secret: Option<&str>, id: &str) -> Result<Profile> {
         DotHttp::new(self, a, secret)?.profile(id)
+    }
+    pub fn dot_library(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        limit: usize,
+    ) -> Result<LibraryRoster> {
+        DotHttp::new(self, a, secret)?.library(limit)
+    }
+    pub fn dot_create_page(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        draft: PageDraft,
+        cancel: &AtomicBool,
+    ) -> Result<PageReceipt> {
+        DotHttp::new(self, a, secret)?.create_page(draft, cancel)
     }
     pub fn dot_threads(&self, a: &Account, secret: Option<&str>) -> Result<ThreadRoster> {
         DotHttp::new(self, a, secret)?.threads()
@@ -1854,6 +2056,31 @@ mod tests {
         ] {
             assert!(accepted_message(&v, "room", id).is_err());
         }
+    }
+    #[test]
+    fn library_scope_and_page_explicit_receipt() {
+        let (s, id) = fixture();
+        let a = s.account(id).unwrap();
+        let list=parse_library(a,25,&json!({"nodes":[{"node_id":"libfile_1","file_id":"file-1","title":"Report","node_type":"file","download_url":"https://secret.invalid/?signature=secret"},{"page_id":"page_1","title":"Notes","layout":"document"}],"has_more":true})).unwrap();
+        assert!(list.matches(a) && list.has_more);
+        assert_eq!(list.items.len(), 2);
+        assert_eq!(list.items[0].file_id.as_deref(), Some("file-1"));
+        assert!(!serde_json::to_string(&list).unwrap().contains("signature"));
+        assert!(parse_library(a, 1, &json!({"items":[{"id":"1"},{"id":"2"}]})).is_err());
+        assert!(parse_library(a, 25, &json!({"items":[{"id":"1"},{"id":"1"}]})).is_err());
+        let draft = PageDraft::new(a, "  Meeting  ", PageLayout::Document).unwrap();
+        assert_eq!(draft.title(), "Meeting");
+        assert!(page_receipt(&draft, &json!({"title":"Meeting"})).is_err());
+        assert!(page_receipt(&draft, &json!({"id":"page-1","layout":"spatial"})).is_err());
+        assert_eq!(
+            page_receipt(
+                &draft,
+                &json!({"id":"page-1","title":"Meeting","layout":"document"})
+            )
+            .unwrap()
+            .id,
+            "page-1"
+        );
     }
     #[test]
     fn threads_never_fabricate_id_or_switch_scope() {
