@@ -694,6 +694,21 @@ struct PromptFill {
     fields: Vec<(String, Entity<InputState>)>,
     reviewed: Option<prompt_variables::Expanded>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptTransferKind {
+    Import,
+    Export,
+}
+enum PromptTransferReview {
+    Import(conclave::prompts::PromptImportReview),
+    Export(conclave::prompts::PromptExportReview),
+}
+struct PromptTransfer {
+    kind: PromptTransferKind,
+    reviewed: Option<(String, PromptTransferReview)>,
+    preview_index: usize,
+    feedback: Option<(String, bool)>,
+}
 struct View {
     // The application shortcut scope is focusable but not an extra Tab stop.
     shortcut_focus: FocusHandle,
@@ -753,6 +768,8 @@ struct View {
     prompt_category_filter: Option<String>,
     prompt_delete_review: Option<Id>,
     prompt_fill: Option<PromptFill>,
+    prompt_transfer_path: Entity<InputState>,
+    prompt_transfer: Option<PromptTransfer>,
     schedule_name: Entity<InputState>,
     schedule_delay: Entity<InputState>,
     schedule_repeat: Entity<InputState>,
@@ -969,6 +986,24 @@ impl View {
         let prompt_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search prompt library"));
         cx.observe(&prompt_query, |_, _, cx| cx.notify()).detach();
+        let prompt_transfer_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Absolute .json file path"));
+        cx.observe(&prompt_transfer_path, |this, _, cx| {
+            let current = this.prompt_transfer_path.read(cx).value().to_string();
+            if let Some(transfer) = this.prompt_transfer.as_mut() {
+                if transfer
+                    .reviewed
+                    .as_ref()
+                    .is_some_and(|(path, _)| path != &current)
+                {
+                    transfer.reviewed = None;
+                    transfer.preview_index = 0;
+                    transfer.feedback = Some(("File path changed. Review again.".into(), true));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         let prompt_title = cx.new(|cx| InputState::new(window, cx).placeholder("Template title"));
         let prompt_description =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional description"));
@@ -1140,6 +1175,8 @@ impl View {
             prompt_category_filter: None,
             prompt_delete_review: None,
             prompt_fill: None,
+            prompt_transfer_path,
+            prompt_transfer: None,
             schedule_name,
             schedule_delay,
             schedule_repeat,
@@ -8917,6 +8954,9 @@ impl View {
         }))).test_support())
     }
     fn prompt_reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_transfer = None;
+        self.prompt_transfer_path
+            .update(cx, |i, cx| i.set_value("", w, cx));
         self.prompt_edit = None;
         self.prompt_editor_open = false;
         self.prompt_editor_error = None;
@@ -8970,6 +9010,9 @@ impl View {
         cx.notify();
     }
     fn prompt_begin_edit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_transfer.is_some() {
+            return;
+        }
         if let Ok(t) = self.data.prompts.get(id) {
             let d = t.draft.clone();
             self.prompt_edit = Some(id);
@@ -9194,8 +9237,328 @@ impl View {
         };
         cx.notify();
     }
+    fn prompt_transfer_allowed(&self) -> bool {
+        self.workbench_tool
+            .is_some_and(|(_, _, page)| page == WorkbenchPage::Prompts)
+            && !self.prompt_editor_open
+            && self.prompt_fill.is_none()
+            && !self.vault_busy
+    }
+    fn prompt_transfer_begin(
+        &mut self,
+        kind: PromptTransferKind,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.prompt_transfer_allowed() || self.prompt_transfer.is_some() {
+            return;
+        }
+        self.prompt_delete_review = None;
+        self.prompt_transfer_path
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        self.prompt_transfer = Some(PromptTransfer {
+            kind,
+            reviewed: None,
+            preview_index: 0,
+            feedback: None,
+        });
+        self.prompt_transfer_path.update(cx, |i, cx| i.focus(w, cx));
+        cx.notify();
+    }
+    fn prompt_transfer_cancel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_transfer = None;
+        self.prompt_transfer_path
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        cx.notify();
+    }
+    fn prompt_transfer_prepare(&mut self, cx: &mut Context<Self>) {
+        if !self.prompt_transfer_allowed() {
+            return;
+        }
+        let Some(transfer) = self.prompt_transfer.as_mut() else {
+            return;
+        };
+        transfer.reviewed = None;
+        transfer.preview_index = 0;
+        let raw = self.prompt_transfer_path.read(cx).value().to_string();
+        let path = std::path::PathBuf::from(&raw);
+        let reviewed = match transfer.kind {
+            PromptTransferKind::Import => {
+                conclave::prompts::PromptImportReview::prepare(&self.data.prompts, &path)
+                    .map(PromptTransferReview::Import)
+            }
+            PromptTransferKind::Export => {
+                conclave::prompts::PromptExportReview::prepare(&self.data.prompts, &path)
+                    .map(PromptTransferReview::Export)
+            }
+        };
+        match reviewed {
+            Ok(review) => {
+                transfer.reviewed = Some((raw, review));
+                transfer.feedback = Some((
+                    "Exact local preview ready. Nothing committed yet.".into(),
+                    false,
+                ));
+            }
+            Err(error) => transfer.feedback = Some((format!("Preview unavailable: {error}"), true)),
+        }
+        cx.notify();
+    }
+    fn prompt_transfer_confirm(&mut self, cx: &mut Context<Self>) {
+        if !self.prompt_transfer_allowed() {
+            return;
+        }
+        let Some(transfer) = self.prompt_transfer.as_mut() else {
+            return;
+        };
+        let Some((path, review)) = transfer.reviewed.take() else {
+            return;
+        };
+        transfer.preview_index = 0;
+        if self.prompt_transfer_path.read(cx).value().as_ref() != path {
+            transfer.feedback = Some(("File path changed. Review again.".into(), true));
+            cx.notify();
+            return;
+        }
+        let result = match review {
+            PromptTransferReview::Import(review) => {
+                let approved = review.summary().approval_sha256.clone();
+                review
+                    .confirm(&self.store, &mut self.data, &approved, conclave::now_ms())
+                    .map(|count| {
+                        format!("Imported {count} local templates. No message inserted or sent.")
+                    })
+            }
+            PromptTransferReview::Export(review) => {
+                let approved = review.summary().approval_sha256.clone();
+                review.confirm(&self.data.prompts, &approved).map(|()| {
+                    "Prompt library saved to new private local JSON. Nothing uploaded.".into()
+                })
+            }
+        };
+        transfer.feedback = Some(match result {
+            Ok(message) => {
+                self.status = message.clone();
+                (message, false)
+            }
+            Err(error) => (format!("Not committed: {error}. Review again."), true),
+        });
+        cx.notify();
+    }
+    fn prompt_transfer_panel(
+        &self,
+        transfer: &PromptTransfer,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use gpui_kit::component::{
+            ActiveTheme,
+            form::{Field, Form},
+        };
+        let import = transfer.kind == PromptTransferKind::Import;
+        let muted = cx.theme().muted_foreground;
+        let mut panel=v_flex().id("prompt-transfer-panel").gap_2().min_w_0()
+            .child(h_flex().justify_between().gap_2()
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(if import {"Import JSON"} else {"Export JSON"}))
+                .child(Button::new("prompt-transfer-back").small().label("Back to library").on_click(cx.listener(|this,_,w,cx|this.prompt_transfer_cancel(w,cx)))))
+            .child(div().text_xs().text_color(muted).child(if import {
+                "Choose an existing local .json file. Conflicting titles, IDs or triggers reject the whole import. Imported text is not executed, expanded or inserted."
+            } else {
+                "Export all saved templates, not search results. Choose a new absolute .json path. Existing files are never overwritten."
+            }))
+            .child(Form::new().child(Field::new().label(if import {"Source file (absolute .json path)"} else {"New file (absolute .json path)"}).required(true)
+                .child(Input::new(&self.prompt_transfer_path).id("prompt-transfer-path")
+                    .accessibility_id("conclave.prompt-library.transfer-path").aria_label(if import {"Source file (absolute .json path)"} else {"New file (absolute .json path)"}))))
+            .child(Button::new("prompt-transfer-review").label(if import {"Review import"} else {"Review export"})
+                .disabled(!self.prompt_transfer_allowed())
+                .on_click(cx.listener(|this,_,_,cx|this.prompt_transfer_prepare(cx))));
+        if let Some((path, review)) = &transfer.reviewed {
+            let confirm_enabled = self.prompt_transfer_allowed()
+                && self.prompt_transfer_path.read(cx).value().as_ref() == path;
+            let mut summary = v_flex()
+                .id("prompt-transfer-summary")
+                .gap_1()
+                .min_w_0()
+                .p_2()
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded_md()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Exact local review"),
+                );
+            match review {
+                PromptTransferReview::Import(review) => {
+                    let s = review.summary();
+                    summary = summary
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("Source: {}", s.source.display())),
+                        )
+                        .child(div().text_sm().child(format!(
+                            "{} bytes · {} existing · {} additions · {} skipped",
+                            s.bytes, s.existing_count, s.additions, s.skipped
+                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("Source SHA-256: {}", s.source_sha256)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("Library SHA-256: {}", s.library_sha256)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("Review SHA-256: {}", s.approval_sha256)),
+                        );
+                    let count = review.drafts().len();
+                    if let Some(draft) = review.drafts().get(transfer.preview_index) {
+                        // Literal preview of at most one bounded body per frame.
+                        // Escape invisible controls/bidi switches rather than let
+                        // arbitrary imported text disguise the surrounding UI.
+                        let mut body = String::with_capacity(draft.body.len());
+                        for c in draft.body.chars() {
+                            if c != '\n'
+                                && c != '\t'
+                                && (c.is_control()
+                                    || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+                            {
+                                body.extend(c.escape_unicode());
+                            } else {
+                                body.push(c);
+                            }
+                        }
+                        summary = summary
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("prompt-transfer-previous")
+                                            .small()
+                                            .label("Previous")
+                                            .disabled(transfer.preview_index == 0)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(t) = this.prompt_transfer.as_mut() {
+                                                    t.preview_index =
+                                                        t.preview_index.saturating_sub(1);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(div().text_xs().child(format!(
+                                        "Template {} / {count}",
+                                        transfer.preview_index + 1
+                                    )))
+                                    .child(
+                                        Button::new("prompt-transfer-next")
+                                            .small()
+                                            .label("Next")
+                                            .disabled(transfer.preview_index + 1 >= count)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(t) = this.prompt_transfer.as_mut() {
+                                                    t.preview_index = (t.preview_index + 1)
+                                                        .min(count.saturating_sub(1));
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(draft.title.clone()),
+                            )
+                            .when_some(draft.trigger.as_ref(), |v, t| {
+                                v.child(div().text_xs().child(format!("Trigger: /{t}")))
+                            })
+                            .when_some(draft.category.as_ref(), |v, t| {
+                                v.child(div().text_xs().child(format!("Category: {t}")))
+                            })
+                            .when_some(draft.description.as_ref(), |v, t| {
+                                v.child(div().text_xs().child(t.clone()))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Literal source body. Invisible controls are escaped."),
+                            )
+                            .child(
+                                div()
+                                    .id("prompt-transfer-body")
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child(body)
+                                    .test_support(),
+                            );
+                    }
+                }
+                PromptTransferReview::Export(review) => {
+                    let s = review.summary();
+                    summary = summary
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("Destination: {}", s.destination.display())),
+                        )
+                        .child(div().text_sm().child(format!(
+                            "{} templates · {} bytes",
+                            s.template_count, s.bytes
+                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("Library SHA-256: {}", s.library_sha256)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("Export SHA-256: {}", s.export_sha256)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("Review SHA-256: {}", s.approval_sha256)),
+                        );
+                }
+            }
+            panel = panel.child(summary.test_support()).child(
+                Button::new("prompt-transfer-confirm")
+                    .primary()
+                    .label(if import {
+                        "Confirm local import"
+                    } else {
+                        "Save reviewed JSON once"
+                    })
+                    .disabled(!confirm_enabled)
+                    .on_click(cx.listener(|this, _, _, cx| this.prompt_transfer_confirm(cx))),
+            );
+        }
+        panel
+            .when_some(transfer.feedback.as_ref(), |p, (message, error)| {
+                p.child(
+                    div()
+                        .id("prompt-transfer-feedback")
+                        .text_sm()
+                        .text_color(if *error { cx.theme().danger } else { muted })
+                        .child(message.clone())
+                        .test_support(),
+                )
+            })
+            .test_support()
+    }
     fn prompt_library_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        if let Some(transfer) = self.prompt_transfer.as_ref() {
+            return self.prompt_transfer_panel(transfer, cx).into_any_element();
+        }
         // BotArk LibraryBody: an editor replaces the list; variable review is
         // another transient, pinned view, never stacked underneath other forms.
         if let Some(fill) = self.prompt_fill.as_ref().filter(|fill| {
@@ -9465,6 +9828,13 @@ impl View {
                         .child(Button::new(SharedString::from(format!("prompt-delete-cancel-{id}"))).small().label("Cancel").on_click(cx.listener(|this,_,_,cx|{this.prompt_delete_review=None;cx.notify();}))))
                     .test_support()
             }))))
+            .child(h_flex().gap_1().flex_wrap()
+                .child(Button::new("prompt-import-json").small().label("Import JSON")
+                    .disabled(!self.prompt_transfer_allowed())
+                    .on_click(cx.listener(|this,_,w,cx|this.prompt_transfer_begin(PromptTransferKind::Import,w,cx))))
+                .child(Button::new("prompt-export-json").small().label("Export JSON")
+                    .disabled(!self.prompt_transfer_allowed())
+                    .on_click(cx.listener(|this,_,w,cx|this.prompt_transfer_begin(PromptTransferKind::Export,w,cx)))))
             .test_support().into_any_element()
     }
     fn workbench_aux_panel(
@@ -12214,3 +12584,7 @@ mod desktop_virtual_direct_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_saved_document_smoke.rs"]
 mod desktop_saved_document_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_prompt_transfer_smoke.rs"]
+mod desktop_prompt_transfer_smoke;
