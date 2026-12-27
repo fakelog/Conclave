@@ -29,6 +29,8 @@ mod prompt_variables;
 mod quarantine;
 #[path = "conclave/room_caps.rs"]
 mod room_caps;
+#[path = "conclave/room_rename.rs"]
+mod room_rename;
 #[path = "conclave/saved_document.rs"]
 mod saved_document;
 #[path = "conclave/unsent.rs"]
@@ -1264,6 +1266,7 @@ struct View {
     artifact_open: Option<conclave::artifact_gallery::Key>,
     group_final_dialog: Option<group_reply::GroupFinalDialog>,
     room_caps_dialog: Option<room_caps::RoomCapsDialog>,
+    room_rename_dialog: Option<room_rename::RoomRenameDialog>,
     artifact_final_path: Entity<InputState>,
     artifact_final_target: Option<conclave::artifact_gallery::Key>,
     artifact_final_review: Option<conclave::artifact_gallery::FinalExportReview>,
@@ -1766,6 +1769,7 @@ impl View {
             artifact_open: None,
             group_final_dialog: None,
             room_caps_dialog: None,
+            room_rename_dialog: None,
             artifact_final_path,
             artifact_final_target: None,
             artifact_final_review: None,
@@ -8425,6 +8429,7 @@ impl View {
         self.close_workbench_tool(w, cx);
         self.close_group_final_dialog(w, cx);
         self.close_room_caps(w, cx);
+        self.close_room_rename(w, cx);
         let changed = self.selection != selection || self.group_management != management;
         self.clear_quarantine_settings();
         self.app_settings_open = false;
@@ -12351,7 +12356,8 @@ impl View {
                                         .truncate()
                                         .child(format!("Group chat · {} members", r.members.len())),
                                 ),
-                        ),
+                        )
+                        .child(self.room_rename_button(r.id, cx)),
                 )
             });
         let page = if room.is_some() && self.workbench_page == WorkbenchPage::Context {

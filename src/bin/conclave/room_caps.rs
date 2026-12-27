@@ -46,7 +46,7 @@ impl RoomCapsDialog {
     }
 }
 impl View {
-    fn room_caps_route_ok(&self, id: Id) -> bool {
+    pub(super) fn room_caps_route_ok(&self, id: Id) -> bool {
         self.selection == Selection::Room(id)
             && !self.group_management
             && !self.app_settings_open
@@ -61,7 +61,7 @@ impl View {
             && self.command_palette.is_none()
             && self.group_forward.is_none()
     }
-    fn room_caps_busy_ids(&self) -> BTreeSet<Id> {
+    pub(super) fn room_caps_busy_ids(&self) -> BTreeSet<Id> {
         let mut busy = self.ownership_busy_ids();
         // A cancellation flag is not completion. Keep exact auto/direct and
         // group leases, and their room, fenced even during unwinding.
