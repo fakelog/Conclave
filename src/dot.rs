@@ -607,10 +607,17 @@ fn normalize_message_with_role(
         // attachment category.
         msg.dot_observation.as_mut()?.attachment_caption_omitted = true;
     }
-    msg.created_at_ms = string(v, &["/created_at"])
-        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+    let native_created =
+        string(v, &["/created_at"]).and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
+    msg.created_at_ms = native_created
         .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok())
         .unwrap_or(0);
+    if verified_role.is_some()
+        && msg.created_at_ms != 0
+        && let Some(ns) = native_created.and_then(|t| u64::try_from(t.unix_timestamp_nanos()).ok())
+    {
+        crate::dot_observation::record_verified_created_at(&mut msg, room, ns).ok()?;
+    }
     Some(msg)
 }
 /// A live signal may carry a full normal row. Only an exact proven actor
@@ -3370,6 +3377,18 @@ impl Snapshot {
                 if prev.role != row.role {
                     return Err(Error::Conflict);
                 }
+                let previous_creation = crate::dot_observation::verified_created_at_ns(prev, room);
+                let incoming_creation = crate::dot_observation::verified_created_at_ns(&row, room);
+                if crate::dot_observation::has_verified_created_at(prev)
+                    && previous_creation.is_none()
+                    || crate::dot_observation::has_verified_created_at(&row)
+                        && incoming_creation.is_none()
+                    || matches!((previous_creation,incoming_creation),(Some(old),Some(new)) if old!=new)
+                {
+                    // Provider creation date is distinct from edit time.
+                    // Contradictory verified dates cannot establish chronology.
+                    return Err(Error::Conflict);
+                }
                 // Explicit native edit revision is independent of arrival
                 // order. Ignore the entire strictly older row, including
                 // attachment, reply, card and caption changes. Tombstones
@@ -3430,7 +3449,13 @@ impl Snapshot {
                     prev.text = row.text;
                     changed = true;
                 }
-                if row.created_at_ms != 0 && row.created_at_ms != prev.created_at_ms {
+                // A legacy or sparse observation cannot overwrite a proven
+                // native date. A first verified date corrects a local ACK
+                // fallback even when the display value already matched.
+                if row.created_at_ms != 0
+                    && row.created_at_ms != prev.created_at_ms
+                    && (previous_creation.is_none() || incoming_creation.is_some())
+                {
                     prev.created_at_ms = row.created_at_ms;
                     changed = true;
                 }
@@ -8984,6 +9009,15 @@ mod reply_send_tests {
             if mode == "legacy-merge" {
                 let page = parse_page(&a, None, 32, &body).unwrap();
                 state.merge_dot_page(a.id, page).unwrap();
+            } else if mode == "older-creation" {
+                // A contradictory verified creation time now rejects the
+                // entire observation, not just the correlation annotation.
+                let before = serde_json::to_vec(&state).unwrap();
+                assert!(matches!(
+                    scan.merge_direct(&mut state, &credentials),
+                    Err(Error::Conflict)
+                ));
+                assert_eq!(serde_json::to_vec(&state).unwrap(), before);
             } else {
                 scan.merge_direct(&mut state, &credentials).unwrap();
             }
@@ -9018,16 +9052,45 @@ mod reply_send_tests {
             )
             .unwrap()
         }
+        fn dated_row(a: &Account, remote: &str, text: &str, role: Role, date: &str) -> Message {
+            let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+                a,
+                "fixture-reply-token",
+                parse_profile(&profile()).unwrap(),
+                &room(),
+            )
+            .unwrap();
+            let raw = json!({"id":remote,"room_id":a.remote_room,"account_user_id":if role==Role::User{"fixture-human"}else{"fixture-dot"},"text":text,"created_at":date});
+            verified_live_message(&proof, &raw).unwrap()
+        }
         fn date_anchor(state: &mut Snapshot, a: &Account, id: Id) {
-            state
+            let existing = state
+                .messages(a.id)
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .clone();
+            let observed = dated_row(
+                a,
+                existing.remote_id.as_deref().unwrap(),
+                &existing.text,
+                existing.role,
+                ANCHOR_DATE,
+            );
+            let row = state
                 .conversations
                 .get_mut(&a.id)
                 .unwrap()
                 .messages
                 .iter_mut()
                 .find(|m| m.id == id)
-                .unwrap()
-                .created_at_ms = ms(ANCHOR_DATE);
+                .unwrap();
+            // Test-only transfer of the actual verified parser's date into
+            // the original synthetic local UUID, preserving revision metadata.
+            row.created_at_ms = observed.created_at_ms;
+            row.dot_observation
+                .get_or_insert_with(Default::default)
+                .verified_created_at = observed.dot_observation.unwrap().verified_created_at;
         }
         fn older_row() -> Value {
             json!({"id":"older-row","room_id":"reply-room","account_user_id":"fixture-dot","content":{"text":"Earlier verified row","attachments":[]},"created_at":OLDER_DATE})
@@ -9063,15 +9126,13 @@ mod reply_send_tests {
         fn older_verified_page_reads_exact_before_once_preserves_unknown_and_advances_anchor() {
             let (_dir, store, mut state, credentials, a, anchor_id) = fixture();
             date_anchor(&mut state, &a, anchor_id);
-            let mut later = Message::new(
+            let later = dated_row(
+                &a,
+                "known-later",
+                "Later existing local row",
                 Role::User,
-                "Later existing local row".into(),
-                None,
-                Delivery::Accepted,
-            )
-            .unwrap();
-            later.created_at_ms = ms(LATER_DATE);
-            later.remote_id = Some("known-later".into());
+                LATER_DATE,
+            );
             let later_id = later.id;
             state.append(a.id, later).unwrap();
             // A cached older deleted row cannot serve as the anchor.
@@ -9235,15 +9296,8 @@ mod reply_send_tests {
                 let (_dir, _store, mut state, mut credentials, a, anchor_id) = fixture();
                 date_anchor(&mut state, &a, anchor_id);
                 if mode == "contradictory-known-later" {
-                    let mut later = Message::new(
-                        Role::Assistant,
-                        "Later cache".into(),
-                        None,
-                        Delivery::Accepted,
-                    )
-                    .unwrap();
-                    later.created_at_ms = ms(LATER_DATE);
-                    later.remote_id = Some("older-row".into());
+                    let later =
+                        dated_row(&a, "older-row", "Later cache", Role::Assistant, LATER_DATE);
                     state.append(a.id, later).unwrap();
                 }
                 let (scope, _) = OlderHistoryScope::capture(&state, &credentials, a.id).unwrap();
@@ -9270,15 +9324,13 @@ mod reply_send_tests {
                             "Changed local anchor".into();
                     }
                     "new-older" => {
-                        let mut row = Message::new(
+                        let row = dated_row(
+                            &a,
+                            "new-local-older",
+                            "New prior",
                             Role::Assistant,
-                            "New prior".into(),
-                            None,
-                            Delivery::Accepted,
-                        )
-                        .unwrap();
-                        row.created_at_ms = ms(OLDER_DATE);
-                        row.remote_id = Some("new-local-older".into());
+                            OLDER_DATE,
+                        );
                         state.append(a.id, row).unwrap();
                     }
                     "deleted-anchor" => {
@@ -9507,15 +9559,13 @@ mod reply_send_tests {
                             "Changed anchor".into()
                     }
                     "new-oldest" => {
-                        let mut m = Message::new(
+                        let m = dated_row(
+                            &a,
+                            "local-prior",
+                            "Earlier observed local row",
                             Role::Assistant,
-                            "Earlier observed local row".into(),
-                            None,
-                            Delivery::Accepted,
-                        )
-                        .unwrap();
-                        m.remote_id = Some("local-prior".into());
-                        m.created_at_ms = ms(OLDER_DATE);
+                            OLDER_DATE,
+                        );
                         state.append(a.id, m).unwrap();
                     }
                     "group" => {
@@ -9534,6 +9584,226 @@ mod reply_send_tests {
                 assert!(progress.claim(&state, &credentials).is_err(), "{mode}");
                 assert_eq!(serde_json::to_vec(&state).unwrap(), durable);
             }
+        }
+        fn verified_recent(a: &Account, doc: Value) -> VerifiedHistoryPage {
+            let (root, h) = fixture_server(vec![
+                (PROFILE, profile(), None),
+                (ROOM, room(), None),
+                (HISTORY, doc, None),
+            ]);
+            let adapter = Adapter::for_account(a).unwrap();
+            let http = DotHttp {
+                adapter: &adapter,
+                account: a,
+                secret: Some("fixture-reply-token"),
+                root,
+            };
+            let page = http
+                .verified_history_page(None, 32, &AtomicBool::new(false))
+                .unwrap();
+            h.join().unwrap();
+            page
+        }
+        #[test]
+        fn actual_ack_local_date_is_not_native_older_anchor_until_verified_history() {
+            use crate::dot_history_cursor::check_direct_after_anchor;
+            use crate::dot_observation::{has_verified_created_at, verified_created_at_ns};
+            let (_dir, store, mut state, credentials, a, _target_id) = fixture();
+            state.conversations.remove(&a.id);
+            let local = Message::new(
+                Role::User,
+                "Actual one-shot text".into(),
+                None,
+                Delivery::Sending,
+            )
+            .unwrap();
+            let id = local.id;
+            assert!(local.created_at_ms > 0);
+            state.append(a.id, local.clone()).unwrap();
+            store.save(&state).unwrap();
+            let body = json!({"content":{"text":"Actual one-shot text","attachments":[]},"request_id":id.to_string(),"idempotency_token":id.to_string()});
+            let ack = json!({"id":"accepted-local","request_id":id.to_string(),"room_id":"reply-room","account_user_id":"fixture-human"});
+            let (root, h) = fixture_server(vec![
+                (PROFILE, profile(), None),
+                (ROOM, room(), None),
+                (SEND, ack, Some(body)),
+            ]);
+            let adapter = Adapter::for_account(&a).unwrap();
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("fixture-reply-token"),
+                root,
+            };
+            let result = http.send_text(&local, id, &AtomicBool::new(false)).unwrap();
+            h.join().unwrap();
+            let crate::SendOutcome::Accepted {
+                remote_id: Some(remote),
+            } = result
+            else {
+                panic!("expected exact synthetic ACK");
+            };
+            state.transition(a.id, id, Delivery::Accepted).unwrap();
+            state.conversations.get_mut(&a.id).unwrap().messages[0].remote_id = Some(remote);
+            store.save(&state).unwrap();
+            state = store.load().unwrap();
+            assert_eq!(state.messages(a.id)[0].created_at_ms, local.created_at_ms);
+            assert!(!has_verified_created_at(&state.messages(a.id)[0]));
+            assert!(OlderHistoryScope::capture(&state, &credentials, a.id).is_err());
+            assert!(check_direct_after_anchor(&state, a.id, "accepted-local").is_ok());
+            // Both omitted/invalid dates and a legacy explicit date remain
+            // unproven; legacy data may retain its display timestamp.
+            let raw = json!({"id":"accepted-local","room_id":"reply-room","account_user_id":"fixture-human","content":{"text":"Actual one-shot text","attachments":[]}});
+            for date in [None, Some("not-a-date")] {
+                let mut row = raw.clone();
+                if let Some(date) = date {
+                    row["created_at"] = json!(date);
+                }
+                verified_recent(&a, json!({"items":[row]}))
+                    .merge_direct(&mut state, &credentials)
+                    .unwrap();
+                assert!(!has_verified_created_at(&state.messages(a.id)[0]));
+                assert!(OlderHistoryScope::capture(&state, &credentials, a.id).is_err());
+            }
+            let mut legacy = raw.clone();
+            legacy["created_at"] = json!(ANCHOR_DATE);
+            let page = parse_page(&a, None, 32, &json!({"items":[legacy]})).unwrap();
+            state.merge_dot_page(a.id, page).unwrap();
+            assert_eq!(state.messages(a.id)[0].created_at_ms, ms(ANCHOR_DATE));
+            assert!(!has_verified_created_at(&state.messages(a.id)[0]));
+            assert!(OlderHistoryScope::capture(&state, &credentials, a.id).is_err());
+            // An actual verified history read stamps the identity even if
+            // the numeric display ms already equals the legacy/local value.
+            let mut dated = raw.clone();
+            dated["created_at"] = json!("2026-01-02T00:00:10.000000001Z");
+            assert_eq!(
+                verified_recent(&a, json!({"items":[dated.clone()]}))
+                    .merge_direct(&mut state, &credentials)
+                    .unwrap(),
+                Merge {
+                    added: 0,
+                    updated: 1
+                }
+            );
+            let saved = state.messages(a.id)[0].clone();
+            assert_eq!(saved.id, id);
+            assert_eq!(saved.delivery, Delivery::Accepted);
+            assert_eq!(saved.created_at_ms, ms(ANCHOR_DATE));
+            let native = verified_created_at_ns(&saved, "reply-room").unwrap();
+            assert_eq!(native, ms(ANCHOR_DATE) * 1_000_000 + 1);
+            assert!(OlderHistoryScope::capture(&state, &credentials, a.id).is_ok());
+            store.save(&state).unwrap();
+            state = store.load().unwrap();
+            assert_eq!(state.messages(a.id)[0], saved);
+            // Sparse and legacy reads cannot silently replace the witness.
+            verified_recent(&a, json!({"items":[raw.clone()]}))
+                .merge_direct(&mut state, &credentials)
+                .unwrap();
+            let mut legacy_mismatch = raw.clone();
+            legacy_mismatch["created_at"] = json!(LATER_DATE);
+            state
+                .merge_dot_page(
+                    a.id,
+                    parse_page(&a, None, 32, &json!({"items":[legacy_mismatch]})).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                verified_created_at_ns(&state.messages(a.id)[0], "reply-room"),
+                Some(native)
+            );
+            assert_eq!(state.messages(a.id)[0].created_at_ms, ms(ANCHOR_DATE));
+            // Contradictory explicit creation date, even within the same ms,
+            // rejects the whole page rather than changing the chronology.
+            let before = serde_json::to_vec(&state).unwrap();
+            dated["created_at"] = json!("2026-01-02T00:00:10.000000002Z");
+            assert!(
+                verified_recent(&a, json!({"items":[dated]}))
+                    .merge_direct(&mut state, &credentials)
+                    .is_err()
+            );
+            assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        }
+        #[test]
+        fn older_creation_witness_is_exact_remote_role_room_and_saved_session_bound() {
+            use crate::dot_observation::verified_created_at_ns;
+            let (_dir, store, mut state, credentials, a, anchor_id) = fixture();
+            date_anchor(&mut state, &a, anchor_id);
+            let original = state.messages(a.id)[0].clone();
+            assert!(verified_created_at_ns(&original, "reply-room").is_some());
+            for mode in [
+                "remote",
+                "role",
+                "display-date",
+                "wrong-room",
+                "copied-marker",
+            ] {
+                let mut bad = state.clone();
+                let row = &mut bad.conversations.get_mut(&a.id).unwrap().messages[0];
+                match mode {
+                    "remote" => row.remote_id = Some("different-row".into()),
+                    "role" => row.role = Role::User,
+                    "display-date" => row.created_at_ms += 1,
+                    "wrong-room" => {
+                        bad.account_mut(a.id).unwrap().remote_room = Some("different-room".into());
+                    }
+                    "copied-marker" => {
+                        let mut copy = original.clone();
+                        copy.id = Id::new_v4();
+                        copy.remote_id = Some("copied-row".into());
+                        bad.append(a.id, copy).unwrap();
+                    }
+                    _ => {}
+                }
+                assert!(bad.validate().is_err(), "{mode}");
+            }
+            // Profile switching preserves exact old history and marker in the
+            // saved remote session, without destructive legacy migration.
+            state.choose_dot(a.id,&parse_profile(&json!({"id":"second-profile","messaging_room_id":"second-room","display_name":"Second","status":"active"})).unwrap()).unwrap();
+            assert!(state.messages(a.id).is_empty());
+            assert!(OlderHistoryScope::capture(&state, &credentials, a.id).is_err());
+            store.save(&state).unwrap();
+            state = store.load().unwrap();
+            let saved_key = format!("{}:remote:reply-room", a.id);
+            assert_eq!(state.saved_sessions[&saved_key].messages[0], original);
+            state
+                .choose_dot(a.id, &parse_profile(&profile()).unwrap())
+                .unwrap();
+            assert_eq!(state.messages(a.id)[0], original);
+            assert!(OlderHistoryScope::capture(&state, &credentials, a.id).is_ok());
+        }
+        #[test]
+        fn older_page_rejects_newer_native_fraction_with_same_display_millisecond() {
+            let (_dir, _store, mut state, credentials, a, anchor_id) = fixture();
+            let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+                &a,
+                "fixture-reply-token",
+                parse_profile(&profile()).unwrap(),
+                &room(),
+            )
+            .unwrap();
+            let raw = json!({"id":"reply-target","room_id":"reply-room","account_user_id":"fixture-dot","text":"Exact existing text","created_at":"2026-01-02T00:00:10.000000001Z"});
+            let page =
+                parse_page_with_proof(&a, None, 32, &json!({"items":[raw]}), Some(&proof)).unwrap();
+            state.merge_dot_page(a.id, page).unwrap();
+            assert_eq!(
+                oldest_direct_history_anchor(&state, a.id).unwrap(),
+                anchor_id
+            );
+            let (scope, _) = OlderHistoryScope::capture(&state, &credentials, a.id).unwrap();
+            let before = serde_json::to_vec(&state).unwrap();
+            let mut newer = older_row();
+            newer["created_at"] = json!("2026-01-02T00:00:10.000000002Z");
+            assert!(
+                read_window(
+                    &a,
+                    scope,
+                    &credentials,
+                    BEFORE_ANCHOR,
+                    json!({"items":[newer]})
+                )
+                .is_err()
+            );
+            assert_eq!(serde_json::to_vec(&state).unwrap(), before);
         }
     }
 }

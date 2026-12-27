@@ -767,6 +767,14 @@ impl Snapshot {
             }
             validate_messages(&c.messages, &ids)?;
             let a = self.account(c.account)?;
+            if c.messages.iter().any(|m| {
+                crate::dot_observation::has_verified_created_at(m)
+                    && a.remote_room.as_deref().is_none_or(|room| {
+                        crate::dot_observation::verified_created_at_ns(m, room).is_none()
+                    })
+            }) {
+                return Err(Error::Conflict);
+            }
             if a.provider != Provider::Dot
                 && c.messages
                     .iter()
@@ -829,6 +837,15 @@ impl Snapshot {
             }
             validate_messages(&c.messages, &ids)?;
             let a = self.account(c.account)?;
+            let saved_room = key.strip_prefix(&format!("{}:remote:", c.account));
+            if c.messages.iter().any(|m| {
+                crate::dot_observation::has_verified_created_at(m)
+                    && saved_room.is_none_or(|room| {
+                        crate::dot_observation::verified_created_at_ns(m, room).is_none()
+                    })
+            }) {
+                return Err(Error::Conflict);
+            }
             if a.provider != Provider::Dot
                 && c.messages
                     .iter()
@@ -1101,6 +1118,10 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
                     || m.dot_attachments.iter().any(|a| a.validate().is_err())))
             || m.dot_observation.as_ref().is_some_and(|meta| {
                 meta.validate().is_err()
+                    || meta
+                        .verified_created_at
+                        .as_ref()
+                        .is_some_and(|d| !d.matches_display_date(m))
                     || (meta.elicitation.is_some() && m.role != Role::Assistant)
                     || m.role == Role::System
                     || m.delivery != Delivery::Accepted

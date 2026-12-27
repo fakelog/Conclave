@@ -30,6 +30,89 @@ impl NonFileAttachmentCounts {
     }
 }
 pub const NON_FILE_ATTACHMENT_NOTICE: &str = "[Non-file attachment observed]";
+
+/// Explicit native created_at from an authenticated, exact-participant
+/// room row. This local witness is not an ACK, timestamp inferred from an
+/// arrival clock, or a signature. It binds the precise remote row identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VerifiedCreatedAt {
+    ns: u64,
+    identity: [u8; 32],
+}
+fn created_identity(room: &str, remote: &str, role: crate::Role, ns: u64) -> [u8; 32] {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(b"conclave.dot-created-at.v1\0");
+    for part in [room, remote] {
+        hash.update(&(part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.update(&[match role {
+        crate::Role::User => 1,
+        crate::Role::Assistant => 2,
+        crate::Role::System => 0,
+    }]);
+    hash.update(&ns.to_be_bytes());
+    hash.finish().as_ref().try_into().expect("SHA256")
+}
+impl VerifiedCreatedAt {
+    fn valid(&self) -> bool {
+        self.ns >= 1_000_000 && self.identity != [0; 32]
+    }
+    pub(crate) fn matches_display_date(&self, message: &crate::Message) -> bool {
+        self.valid() && self.ns / 1_000_000 == message.created_at_ms
+    }
+}
+pub(crate) fn has_verified_created_at(message: &crate::Message) -> bool {
+    message
+        .dot_observation
+        .as_ref()
+        .is_some_and(|o| o.verified_created_at.is_some())
+}
+/// Return a proven date only when the exact room, remote identity, role and
+/// display milliseconds still match the captured native observation.
+pub(crate) fn verified_created_at_ns(message: &crate::Message, room: &str) -> Option<u64> {
+    let remote = message
+        .remote_id
+        .as_deref()
+        .filter(|id| crate::dot::valid_id(id))?;
+    let date = message
+        .dot_observation
+        .as_ref()?
+        .verified_created_at
+        .as_ref()?;
+    (message.delivery == crate::Delivery::Accepted
+        && matches!(message.role, crate::Role::User | crate::Role::Assistant)
+        && crate::dot::valid_id(room)
+        && date.matches_display_date(message)
+        && date.identity == created_identity(room, remote, message.role, date.ns))
+    .then_some(date.ns)
+}
+/// Called only by the normalizer after exact participant proof. Neither a
+/// local constructor nor the ordinary ACK path can supply this witness.
+pub(crate) fn record_verified_created_at(
+    message: &mut crate::Message,
+    room: &str,
+    ns: u64,
+) -> Result<()> {
+    let remote = message.remote_id.as_deref().ok_or(Error::Protocol)?;
+    if message.delivery != crate::Delivery::Accepted
+        || !matches!(message.role, crate::Role::User | crate::Role::Assistant)
+        || !crate::dot::valid_id(room)
+        || !crate::dot::valid_id(remote)
+        || ns < 1_000_000
+        || ns / 1_000_000 != message.created_at_ms
+    {
+        return Err(Error::Protocol);
+    }
+    let identity = created_identity(room, remote, message.role, ns);
+    let observation = message
+        .dot_observation
+        .get_or_insert_with(DotObservationMetadata::default);
+    observation.verified_created_at = Some(VerifiedCreatedAt { ns, identity });
+    observation.validate()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DotObservationMetadata {
@@ -54,6 +137,10 @@ pub struct DotObservationMetadata {
     /// creation time. Nanosecond precision preserves sub-millisecond ordering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_ns: Option<u64>,
+    /// Default absent for all legacy and locally generated dates; never
+    /// inferred from Message.created_at_ms or an ACK remote ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verified_created_at: Option<VerifiedCreatedAt>,
     /// Transient wire evidence only: a media observation supplied neither
     /// content.text nor fallback text (or supplied null). The local
     /// attachment-only placeholder is not a provider caption edit.
@@ -75,8 +162,13 @@ impl DotObservationMetadata {
                 && self.unsupported_widget_entries.is_none()
                 && self.elicitation.is_none()
                 && self.reply.is_none()
-                && self.updated_at_ns.is_none())
+                && self.updated_at_ns.is_none()
+                && self.verified_created_at.is_none())
             || self.updated_at_ns == Some(0)
+            || self
+                .verified_created_at
+                .as_ref()
+                .is_some_and(|d| !d.valid())
             || self.reply.as_ref().is_some_and(|r| !r.valid())
             || self
                 .elicitation
@@ -167,6 +259,11 @@ impl DotObservationMetadata {
                     .map_or(revision, |known| known.max(revision)),
             );
         }
+        // Missing or legacy unproven creation dates never erase evidence.
+        // The history merger rejects contradictory verified dates first.
+        if observed.verified_created_at.is_some() {
+            next.verified_created_at = observed.verified_created_at.clone();
+        }
         next
     }
 }
@@ -236,6 +333,7 @@ pub(crate) fn parse(
         elicitation,
         reply,
         updated_at_ns,
+        verified_created_at: None,
         attachment_caption_omitted: false,
     };
     hint.validate()?;

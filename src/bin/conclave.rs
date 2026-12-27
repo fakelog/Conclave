@@ -13583,7 +13583,7 @@ impl View {
                                     .disabled(!self.verified_dot_read_allowed(id))
                                     .on_click(cx.listener(move|this,_,_,cx|this.read_verified_dot_history(id,cx))))
                                 .child(Button::new("dot-older-history").small().label(self.older_history_label(id))
-                                    .tooltip("Read one page from the oldest live dated message, then only an observed previous cursor. Refresh history to start a new session.")
+                                    .tooltip("Read one page from the oldest live message with a verified native creation date, then only an observed previous cursor. Refresh history to verify dates and start a new session.")
                                     .disabled(!self.older_history_allowed(id))
                                     .on_click(cx.listener(move|this,_,_,cx|this.read_older_dot_history(id,cx))))
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Refresh, watch and live require verified participants. Celsius accepts only acknowledged topics."))

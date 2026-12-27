@@ -44,8 +44,9 @@ fn oldest_anchor(state: &Snapshot, account: Id) -> Result<&Message> {
     if a.provider != Provider::Dot || a.remote_profile.is_none() || a.remote_room.is_none() {
         return Err(Error::Invalid("select exact Dot room"));
     }
+    let room = a.remote_room.as_deref().ok_or(Error::Conflict)?;
     let mut remote_ids = BTreeSet::new();
-    let mut oldest: Option<&Message> = None;
+    let mut oldest: Option<(&Message, u64)> = None;
     for row in state.messages(account) {
         let Some(remote) = row.remote_id.as_deref() else {
             continue;
@@ -60,14 +61,18 @@ fn oldest_anchor(state: &Snapshot, account: Id) -> Result<&Message> {
         {
             continue;
         }
-        if !valid_id(remote) || row.created_at_ms == 0 {
+        if !valid_id(remote) {
             return Err(Error::Conflict);
         }
-        if oldest.is_none_or(|known| row.created_at_ms < known.created_at_ms) {
-            oldest = Some(row);
+        let ns =
+            crate::dot_observation::verified_created_at_ns(row, room).ok_or(Error::Invalid(
+                "older history requires verified native creation dates; refresh history",
+            ))?;
+        if oldest.is_none_or(|(_, known)| ns < known) {
+            oldest = Some((row, ns));
         }
     }
-    oldest.ok_or(Error::NotFound)
+    oldest.map(|(row, _)| row).ok_or(Error::NotFound)
 }
 
 /// UI/CLI preview only, no read or send. Returns a local UUID, not a remote
@@ -246,13 +251,13 @@ impl OlderHistoryScope {
         if page.skipped() != 0 {
             return Err(Error::Protocol);
         }
+        let room = self.account.remote_room.as_deref().ok_or(Error::Conflict)?;
+        let anchor_ns = crate::dot_observation::verified_created_at_ns(&self.anchor, room)
+            .ok_or(Error::Conflict)?;
         for row in page.messages() {
-            if row.created_at_ms == 0 {
-                return Err(Error::Protocol);
-            }
-            if row.remote_id.as_deref() == Some(anchor_id)
-                || row.created_at_ms > self.anchor.created_at_ms
-            {
+            let row_ns =
+                crate::dot_observation::verified_created_at_ns(row, room).ok_or(Error::Protocol)?;
+            if row.remote_id.as_deref() == Some(anchor_id) || row_ns > anchor_ns {
                 return Err(Error::Conflict);
             }
         }
@@ -347,11 +352,19 @@ impl OlderHistoryPage {
         // An already known later row returned in the older page would
         // contradict this local boundary even if the new payload gives an
         // earlier timestamp. Never reorder that row by guessed chronology.
+        let room = self
+            .scope
+            .account
+            .remote_room
+            .as_deref()
+            .ok_or(Error::Conflict)?;
+        let anchor_ns = crate::dot_observation::verified_created_at_ns(&self.scope.anchor, room)
+            .ok_or(Error::Conflict)?;
         for row in self.page.messages() {
             if state.messages(id).iter().any(|known| {
                 known.remote_id == row.remote_id
-                    && (known.created_at_ms == 0
-                        || known.created_at_ms > self.scope.anchor.created_at_ms)
+                    && crate::dot_observation::verified_created_at_ns(known, room)
+                        .is_none_or(|ns| ns > anchor_ns)
             }) {
                 return Err(Error::Conflict);
             }
@@ -359,7 +372,9 @@ impl OlderHistoryPage {
         let mut next = state.clone();
         let merged = next.merge_dot_page(id, self.page)?;
         let anchor = oldest_anchor(&next, id)?.clone();
-        let oldest_anchor_advanced = anchor.created_at_ms < self.scope.anchor.created_at_ms;
+        let oldest_anchor_advanced = crate::dot_observation::verified_created_at_ns(&anchor, room)
+            .ok_or(Error::Conflict)?
+            < anchor_ns;
         let progress = OlderHistoryProgress {
             account: self.scope.account,
             generation: self.scope.generation,
