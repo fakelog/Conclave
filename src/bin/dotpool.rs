@@ -13,7 +13,7 @@ use gpui_kit::{
         Sizable, Theme, ThemeMode,
         button::{Button, ButtonVariants},
         h_flex,
-        input::{Input, InputState},
+        input::{Input, InputState, Textarea, TextareaState},
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -54,7 +54,10 @@ struct View {
     secret: Entity<InputState>,
     vault_pass: Entity<InputState>,
     vault_busy: bool,
-    composer: Entity<InputState>,
+    composer: Entity<TextareaState>,
+    workspace_root: Entity<InputState>,
+    workspace_file: Entity<InputState>,
+    export_path: Entity<InputState>,
     room_name: Entity<InputState>,
     mcp_name: Entity<InputState>,
     mcp_endpoint: Entity<InputState>,
@@ -112,7 +115,13 @@ impl View {
                 .placeholder("Vault passphrase (12+ characters)")
                 .masked(true)
         });
-        let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Write a message…"));
+        let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a message…"));
+        let workspace_root =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Approved absolute folder"));
+        let workspace_file =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
+        let export_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New absolute .md export path"));
         let room_name = cx.new(|cx| InputState::new(window, cx).placeholder("Room name"));
         let mcp_name = cx.new(|cx| InputState::new(window, cx).placeholder("MCP server name"));
         let mcp_endpoint =
@@ -136,6 +145,9 @@ impl View {
             vault_pass,
             vault_busy: false,
             composer,
+            workspace_root,
+            workspace_file,
+            export_path,
             room_name,
             mcp_name,
             mcp_endpoint,
@@ -1194,6 +1206,85 @@ impl View {
                 .child(div().text_sm().child(self.mcp_result.clone())),
         )
     }
+    fn copy_export(&mut self, save: bool, cx: &mut Context<Self>) {
+        let names = self
+            .data
+            .accounts
+            .iter()
+            .map(|a| (a.id, a.name.clone()))
+            .collect();
+        let result = match self.selection {
+            Selection::Account(id) => self
+                .data
+                .account(id)
+                .and_then(|a| dotpool::export::markdown(&a.name, self.data.messages(id), &names)),
+            Selection::Room(id) => self
+                .data
+                .rooms
+                .iter()
+                .find(|r| r.id == id)
+                .ok_or(Error::NotFound)
+                .and_then(|r| dotpool::export::markdown(&r.name, &r.messages, &names)),
+            _ => Err(Error::Invalid("select an account or room")),
+        };
+        match result {
+            Ok(markdown) => {
+                if save {
+                    let path =
+                        std::path::PathBuf::from(self.export_path.read(cx).value().to_string());
+                    self.status = if !path.is_absolute() {
+                        "Export path must be absolute".into()
+                    } else {
+                        match dotpool::export::write_new(&path, &markdown) {
+                            Ok(()) => "Markdown exported (new file)".into(),
+                            Err(e) => e.to_string(),
+                        }
+                    };
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(markdown));
+                    self.status = "Transcript copied as Markdown".into();
+                }
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+        cx.notify();
+    }
+    fn read_context(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.selection, Selection::Account(_) | Selection::Room(_)) {
+            self.status = "Select an account or room first".into();
+            cx.notify();
+            return;
+        }
+        let root = std::path::PathBuf::from(self.workspace_root.read(cx).value().to_string());
+        let file = std::path::PathBuf::from(self.workspace_file.read(cx).value().to_string());
+        if !root.is_absolute() || !file.is_absolute() {
+            self.status = "Both paths must be absolute".into();
+            cx.notify();
+            return;
+        }
+        let current = self.composer.read(cx).value().to_string();
+        // This button is the user's explicit read authorization. Nothing is
+        // sent to any remote account until the separate Send action.
+        match dotpool::workspace::Scope::new(&[root]).and_then(|s| s.read_approved(&file, true)) {
+            Ok(text) => {
+                let name = file
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("attachment");
+                let content =
+                    format!("{current}\n\n[Local file: {name}]\n{text}\n[End local file]");
+                if content.len() > dotpool::MAX_TEXT {
+                    self.status = "File exceeds composer bound".into();
+                } else {
+                    self.composer
+                        .update(cx, |i, cx| i.set_value(content, w, cx));
+                    self.status = "File text loaded into composer. Review before sending.".into();
+                }
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+        cx.notify();
+    }
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accounts = self.data.accounts.clone();
         let rooms = self.data.rooms.clone();
@@ -1664,7 +1755,7 @@ impl View {
                     .gap_2()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(Input::new(&self.composer))
+                    .child(Textarea::new(&self.composer).max_h(px(150.)))
                     .child(
                         h_flex()
                             .justify_between()
@@ -1693,6 +1784,8 @@ impl View {
     fn inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = v_flex()
             .w(px(286.))
+            .id("workbench-scroll")
+            .overflow_y_scroll()
             .flex_shrink_0()
             .h_full()
             .p_4()
@@ -1986,6 +2079,39 @@ impl View {
             Selection::Workspace | Selection::Mcp => {
                 panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
             }
+        }
+        if matches!(self.selection, Selection::Account(_) | Selection::Room(_)) {
+            panel = panel
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("WORKSPACE CONTEXT"),
+                )
+                .child(Input::new(&self.workspace_root))
+                .child(Input::new(&self.workspace_file))
+                .child(
+                    Button::new("read-context")
+                        .label("Read into composer (no send)")
+                        .on_click(cx.listener(|this, _, w, cx| this.read_context(w, cx))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("TRANSCRIPT EXPORT"),
+                )
+                .child(
+                    Button::new("copy-transcript")
+                        .label("Copy Markdown")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_export(false, cx))),
+                )
+                .child(Input::new(&self.export_path))
+                .child(
+                    Button::new("save-transcript")
+                        .label("Save as new .md")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_export(true, cx))),
+                );
         }
         panel
             .child(div().flex_1())

@@ -1431,6 +1431,7 @@ dependencies = [
  "getrandom 0.4.4",
  "gpui-kit",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -35,18 +35,7 @@ impl Scope {
         if !self.roots.iter().any(|root| p.starts_with(root)) {
             return Err(Error::Invalid("file outside approved workspace"));
         }
-        // This first scope supports local, user-controlled folders only. No
-        // adversarial concurrent directory replacement guarantee is asserted.
-        if !fs::symlink_metadata(&p)
-            .map_err(|_| Error::Local)?
-            .is_file()
-        {
-            return Err(Error::Invalid("not a regular file"));
-        }
-        let f = fs::File::open(&p).map_err(|_| Error::Local)?;
-        if !f.metadata().map_err(|_| Error::Local)?.is_file() {
-            return Err(Error::Invalid("not a regular file"));
-        }
+        let f = read_pinned(&p)?;
         let mut bytes = vec![];
         f.take(MAX_ATTACHMENT + 1)
             .read_to_end(&mut bytes)
@@ -56,6 +45,55 @@ impl Scope {
         }
         String::from_utf8(bytes).map_err(|_| Error::Invalid("file is not UTF-8 text"))
     }
+}
+#[cfg(target_os = "linux")]
+fn read_pinned(path: &Path) -> Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::path::Component;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parent = open("/", flags, Mode::empty()).map_err(|_| Error::Local)?;
+    let mut names = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .peekable();
+    while let Some(name) = names.next() {
+        if names.peek().is_some() {
+            parent = openat(&parent, name, flags, Mode::empty()).map_err(|_| Error::Local)?;
+        } else {
+            let f = openat(
+                &parent,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(|_| Error::Local)?;
+            let f = fs::File::from(f);
+            if !f.metadata().map_err(|_| Error::Local)?.is_file() {
+                return Err(Error::Invalid("not a regular file"));
+            }
+            return Ok(f);
+        }
+    }
+    Err(Error::Invalid("not a file"))
+}
+#[cfg(not(target_os = "linux"))]
+fn read_pinned(path: &Path) -> Result<fs::File> {
+    // User-controlled roots only on this portable profile. Do not claim
+    // protection from adversarial concurrent ancestor replacement.
+    if !fs::symlink_metadata(path)
+        .map_err(|_| Error::Local)?
+        .is_file()
+    {
+        return Err(Error::Invalid("not a regular file"));
+    }
+    let f = fs::File::open(path).map_err(|_| Error::Local)?;
+    if !f.metadata().map_err(|_| Error::Local)?.is_file() {
+        return Err(Error::Invalid("not a regular file"));
+    }
+    Ok(f)
 }
 #[cfg(test)]
 mod tests {

@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn real_loopback_initialize_list_and_approved_call() {
         use std::{
-            io::{BufRead, BufReader},
+            io::{BufRead, BufReader, Write},
             net::TcpListener,
             thread,
         };
