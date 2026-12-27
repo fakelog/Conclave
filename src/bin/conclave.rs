@@ -6877,112 +6877,112 @@ impl View {
             .into_any_element()
     }
     fn add_form(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::{
+            ActiveTheme,
+            form::{Field, Form},
+            input::InputContentType,
+        };
+        let endpoint_label = if self.new_provider == Provider::Orca {
+            "Absolute path to local Orca executable (no shell)"
+        } else {
+            "Endpoint"
+        };
+        let model_label = if self.new_provider == Provider::Dot {
+            "Model (not applicable for Dot)"
+        } else {
+            "Model"
+        };
+        let model_required = self.new_provider.supported()
+            && !matches!(
+                self.new_provider,
+                Provider::Dot
+                    | Provider::Hark
+                    | Provider::GrokBot
+                    | Provider::DsBot
+                    | Provider::Cue
+                    | Provider::Orca
+                    | Provider::Antigravity
+                    | Provider::GeminiWeb
+            );
+        let regional_presets = conclave::regional::preset_models(self.new_provider);
+        let muted = cx.theme().muted_foreground;
+        // The upstream wizard separates provider choice, credential input and
+        // naming. Here these remain one local-only, explicit configuration
+        // form; there is no browser login, import, or auto-connection step.
         v_flex()
             .id("add-bot-dialog")
             .gap_3()
             .min_h_0()
             .max_h(max_height)
             .overflow_y_scroll()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("Choose a native adapter. Saving configures a local account only, no automatic login or connection."),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
+            .child(div().text_sm().text_color(muted)
+                .child("Choose a native adapter. Saving configures a local account only, no automatic login or connection."))
+            .child(v_flex().gap_1()
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Provider"))
+                .child(div().flex().flex_wrap().gap_2()
                     .children(Provider::ALL.into_iter().map(|p| {
                         Button::new(p.label())
-                            .label(if p.supported() {
-                                p.label().to_owned()
-                            } else {
-                                format!("{} · planned", p.label())
-                            })
+                            .accessibility_id(SharedString::from(format!("conclave.add-bot.provider.{p:?}")))
+                            .aria_selected(self.new_provider == p)
+                            .label(if p.supported() { p.label().to_owned() }
+                                else { format!("{} · planned", p.label()) })
                             .disabled(!p.supported())
                             .when(self.new_provider == p, |b| b.primary())
-                            .on_click(
-                                cx.listener(move |this, _, w, cx| this.choose_provider(p, w, cx)),
-                            )
-                    })),
-            )
-            .child(div().text_sm().child("Account label"))
-            .child(Input::new(&self.name))
-            .child(
-                div()
-                    .text_sm()
-                    .child(if self.new_provider == Provider::Orca {
-                        "Absolute path to local Orca executable (no shell)"
-                    } else {
-                        "Endpoint"
-                    }),
-            )
-            .when(self.new_provider == Provider::Qwen, |v| {
-                v.child(
-                    h_flex()
-                        .gap_2()
-                        .child(Button::new("qwen-cn").label("China").on_click(cx.listener(
-                            |this, _, w, cx| {
-                                this.endpoint.update(cx, |i, cx| {
-                                    i.set_value(conclave::regional::QWEN_CN, w, cx)
-                                });
-                                this.add_secret.update(cx, |i, cx| i.set_value("", w, cx));
-                                cx.notify();
-                            },
-                        )))
-                        .child(Button::new("qwen-intl").label("International").on_click(
-                            cx.listener(|this, _, w, cx| {
-                                this.endpoint.update(cx, |i, cx| {
-                                    i.set_value(conclave::regional::QWEN_INTL, w, cx)
-                                });
-                                this.add_secret.update(cx, |i, cx| i.set_value("", w, cx));
-                                cx.notify();
-                            }),
-                        )),
-                )
-            })
-            .child(Input::new(&self.endpoint))
-            .child(div().text_sm().child("Model (not applicable for Dot)"))
-            .child(Input::new(&self.model))
-            .when(
-                !conclave::regional::preset_models(self.new_provider).is_empty(),
-                |v| {
-                    v.child(
-                        div().flex().flex_wrap().gap_1().children(
-                            conclave::regional::preset_models(self.new_provider)
-                                .iter()
-                                .map(|(id, label)| {
-                                    let model = *id;
-                                    Button::new(SharedString::from(format!("regional-{id}")))
-                                        .label(*label)
-                                        .on_click(cx.listener(move |this, _, w, cx| {
-                                            this.model
-                                                .update(cx, |i, cx| i.set_value(model, w, cx));
-                                            cx.notify();
-                                        }))
-                                }),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Offline presets • account/model activation not verified."),
-                    )
-                },
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .child("Per-account HTTP(S) / SOCKS5(H) proxy (optional, no credentials)"),
-            )
-            .child(Input::new(&self.new_proxy))
-            .child(div().text_sm().child("Credential • masked, session-only"))
-            .child(Input::new(&self.add_secret))
+                            .on_click(cx.listener(move |this, _, w, cx| this.choose_provider(p, w, cx)))
+                    }))))
+            .child(Form::new()
+                .child(Field::new().label("Account label").required(true)
+                    .child(Input::new(&self.name).id("add-account-name")
+                        .accessibility_id("conclave.add-bot.name").aria_label("Account label")))
+                .child(Field::new().label(endpoint_label).required(true)
+                    .child(v_flex().gap_2()
+                        .when(self.new_provider == Provider::Qwen, |v| {
+                            v.child(h_flex().gap_2()
+                                .child(Button::new("qwen-cn").label("China")
+                                    .accessibility_id("conclave.add-bot.qwen-china")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.endpoint.update(cx, |i, cx| i.set_value(conclave::regional::QWEN_CN, w, cx));
+                                        this.add_secret.update(cx, |i, cx| i.set_value("", w, cx));
+                                        cx.notify();
+                                    })))
+                                .child(Button::new("qwen-intl").label("International")
+                                    .accessibility_id("conclave.add-bot.qwen-international")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.endpoint.update(cx, |i, cx| i.set_value(conclave::regional::QWEN_INTL, w, cx));
+                                        this.add_secret.update(cx, |i, cx| i.set_value("", w, cx));
+                                        cx.notify();
+                                    }))))
+                        })
+                        .child(Input::new(&self.endpoint).id("add-account-endpoint")
+                            .accessibility_id("conclave.add-bot.endpoint").aria_label(endpoint_label)
+                            .when(self.new_provider != Provider::Orca, |i| i.content_type(InputContentType::Url)))))
+                .child(Field::new().label(model_label).required(model_required)
+                    .child(v_flex().gap_2()
+                        .child(Input::new(&self.model).id("add-account-model")
+                            .accessibility_id("conclave.add-bot.model").aria_label(model_label))
+                        .when(!regional_presets.is_empty(), |v| v
+                            .child(div().flex().flex_wrap().gap_1().children(regional_presets.iter().map(|(id, label)| {
+                                let model = *id;
+                                Button::new(SharedString::from(format!("regional-{id}")))
+                                    .label(*label)
+                                    .accessibility_id(SharedString::from(format!("conclave.add-bot.regional.{id}")))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.model.update(cx, |i, cx| i.set_value(model, w, cx));
+                                        cx.notify();
+                                    }))
+                            })))
+                            .child(div().text_xs().text_color(muted).child("Offline presets • account/model activation not verified.")))))
+                .child(Field::new().label("Per-account proxy (optional)")
+                    .description("HTTP(S) / SOCKS5(H), no credentials")
+                    .child(Input::new(&self.new_proxy).id("add-account-proxy")
+                        .accessibility_id("conclave.add-bot.proxy").aria_label("Per-account proxy (optional)")))
+                .child(Field::new().label("Credential (optional)")
+                    .description("Masked, session-only. Saved only on explicit Save.")
+                    .child(Input::new(&self.add_secret).id("add-account-credential")
+                        .accessibility_id("conclave.add-bot.credential").aria_label("New account session credential (optional)")
+                        .content_type(InputContentType::Password))))
             .when_some(self.add_error.as_ref(), |panel, error| panel.child(
-                div().text_sm().text_color(rgb(0xc23838)).child(error.clone())
+                div().text_sm().text_color(cx.theme().danger).child(error.clone())
             ))
             .test_support()
     }
@@ -11429,3 +11429,7 @@ mod desktop_header_toggle_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_room_form_smoke.rs"]
 mod desktop_room_form_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_add_form_accessibility_smoke.rs"]
+mod desktop_add_form_accessibility_smoke;
