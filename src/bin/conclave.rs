@@ -9072,6 +9072,9 @@ impl View {
         };
         cx.notify();
     }
+    // Keep the established sidebar hit frames separate from Button's
+    // semantic icon scale. Sizable custom pixels also enlarge the glyph;
+    // stock Small content stays compact without reducing the click target.
     fn collapsed_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::{
             IconName,
@@ -9109,7 +9112,8 @@ impl View {
                     .child(
                         Button::new("workspace")
                             .ghost()
-                            .with_size(px(44.))
+                            .small()
+                            .size(px(44.))
                             .icon(IconName::LayoutDashboard)
                             .accessibility_label("Workspace")
                             .accessibility_id("conclave.sidebar.workspace")
@@ -9226,7 +9230,8 @@ impl View {
                     .child(
                         Button::new("sidebar-expand")
                             .ghost()
-                            .with_size(px(34.))
+                            .small()
+                            .size(px(34.))
                             .rounded(px(17.))
                             .icon(IconName::PanelLeftOpen)
                             .accessibility_label("Expand sidebar")
@@ -9242,7 +9247,8 @@ impl View {
                     .child(
                         Button::new("add")
                             .ghost()
-                            .with_size(px(34.))
+                            .small()
+                            .size(px(34.))
                             .rounded(px(17.))
                             .icon(IconName::Plus)
                             .accessibility_label("Add account")
@@ -9253,7 +9259,8 @@ impl View {
                     .child(
                         Button::new("command-palette")
                             .ghost()
-                            .with_size(px(34.))
+                            .small()
+                            .size(px(34.))
                             .rounded(px(17.))
                             .icon(IconName::Search)
                             .accessibility_label("Search")
@@ -9268,7 +9275,8 @@ impl View {
                     .child(
                         Button::new("sidebar-prompts-open")
                             .ghost()
-                            .with_size(px(34.))
+                            .small()
+                            .size(px(34.))
                             .rounded(px(17.))
                             .icon(IconName::BookOpen)
                             .accessibility_label("Prompt library")
@@ -9281,7 +9289,8 @@ impl View {
                     .child(
                         Button::new("app-settings-open")
                             .secondary()
-                            .with_size(px(34.))
+                            .small()
+                            .size(px(34.))
                             .rounded(px(17.))
                             .icon(IconName::Settings)
                             .accessibility_label("Settings & accounts")
@@ -9364,16 +9373,16 @@ impl View {
             .gap_0()
             .child(h_flex().h(px(54.)).px_3().flex_shrink_0().items_center().justify_end()
                 .child(h_flex().items_center().gap_1()
-                    .child(Button::new("sidebar-collapse").with_size(px(34.)).rounded(px(17.)).icon(IconName::PanelLeftClose)
+                    .child(Button::new("sidebar-collapse").small().size(px(34.)).rounded(px(17.)).icon(IconName::PanelLeftClose)
                         .accessibility_label("Collapse sidebar").accessibility_id("conclave.sidebar.toggle")
                         .aria_expanded(true).track_focus(&self.sidebar_toggle_focus).tooltip("Collapse sidebar")
                         .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))
-                    .child(Button::new("command-palette").with_size(px(34.)).rounded(px(17.)).icon(IconName::Search)
+                    .child(Button::new("command-palette").small().size(px(34.)).rounded(px(17.)).icon(IconName::Search)
                         .accessibility_label("Search").accessibility_id("conclave.sidebar.palette")
                         .aria_expanded(self.command_palette.is_some()).tooltip("Search commands and chats")
                         .when(self.command_palette.is_some(),|b|b.primary())
                         .on_click(cx.listener(|this,_,w,cx|this.open_command_palette(w,cx))))
-                    .child(Button::new("add").with_size(px(34.)).rounded(px(17.)).icon(IconName::Plus)
+                    .child(Button::new("add").small().size(px(34.)).rounded(px(17.)).icon(IconName::Plus)
                         .accessibility_label("Add account").accessibility_id("conclave.sidebar.add").tooltip("Add account")
                         .on_click(cx.listener(|this,_,w,cx|{
                             this.open_add_dialog(w,cx);
@@ -9490,7 +9499,7 @@ impl View {
                             .child(IconName::Settings))
                         .when(self.app_settings_open,|b|b.primary())
                         .on_click(cx.listener(|this,_,w,cx|this.open_app_settings(w,cx))))
-                    .child(Button::new("sidebar-prompts-open").ghost().with_size(px(34.)).rounded(px(17.)).icon(IconName::BookOpen)
+                    .child(Button::new("sidebar-prompts-open").ghost().small().size(px(34.)).rounded(px(17.)).icon(IconName::BookOpen)
                         .accessibility_label("Prompt library").accessibility_id("conclave.sidebar.prompts").tooltip("Prompt library")
                         .on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
                     .child(Button::new("advanced-navigation").ghost().with_size(px(34.)).rounded(px(17.)).label(if self.advanced_navigation{"▴"}else{"▾"}).accessibility_label("Additional navigation").accessibility_id("conclave.sidebar.additional")
@@ -10699,6 +10708,7 @@ impl View {
             } else {
                 IconName::PanelRightOpen
             })
+            .small()
             .ghost()
             .rounded_full()
             .w(rems(2.))
@@ -10830,13 +10840,13 @@ impl View {
                             .on_click(cx.listener(|this,_,_,cx|this.toggle_conversation_details(cx)))
                     )
                     .child(h_flex().flex_1().min_w(action_min_width).justify_end().gap_1()
-                    .when(is_dot,|bar|bar.child(Button::new("refresh-room").icon(IconName::RefreshCw).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Refresh room history").accessibility_label("Refresh room history").disabled(busy||dot_unready).on_click(cx.listener(move|this,_,_,cx|this.refresh_history(id,cx)))))
+                    .when(is_dot,|bar|bar.child(Button::new("refresh-room").icon(IconName::RefreshCw).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Refresh room history").accessibility_label("Refresh room history").disabled(busy||dot_unready).on_click(cx.listener(move|this,_,_,cx|this.refresh_history(id,cx)))))
                     .child(self.transcript_export_button(id,room,cx))
-                    .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(if search.is_some(){"Close find"}else{"Find"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
+                    .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(if search.is_some(){"Close find"}else{"Find"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
                     .when(room, |bar| {
                         bar.child(
                             Button::new("group-members-workbench")
-                                .icon(IconName::User).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Members").accessibility_label("Members")
+                                .icon(IconName::User).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Members").accessibility_label("Members")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.inspector = true;
                                     this.workbench_page = WorkbenchPage::Chat;
@@ -10846,17 +10856,17 @@ impl View {
                     })
                     .when(busy || dot_unready,|bar|bar.child(if busy && !room && self.native.has_job_for(id) {
                         Button::new("native-open-from-chat")
-                            .icon(IconName::Settings).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Native").accessibility_label("Native")
+                            .icon(IconName::Settings).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Native").accessibility_label("Native")
                             .on_click(cx.listener(move|this,_,_,cx|{
                                 if this.allow_dot_pane(id,DotPane::Native,cx){this.dot_pane=DotPane::Native;this.workbench_page=WorkbenchPage::Chat;this.inspector=true;cx.notify();}
                             }))
                     } else if busy {
                         Button::new("stop")
-                            .icon(IconName::Square).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Stop locally").accessibility_label("Stop locally")
+                            .icon(IconName::Square).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Stop locally").accessibility_label("Stop locally")
                             .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
                     } else {
                         Button::new("dot-chat-connect")
-                            .icon(IconName::Settings).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Connect").accessibility_label("Connect")
+                            .icon(IconName::Settings).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Connect").accessibility_label("Connect")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dot_pane = DotPane::Settings;
                                 this.workbench_page = WorkbenchPage::Chat;
@@ -11104,7 +11114,7 @@ impl View {
                             .when(is_dot, |bar| {
                                 bar.child(
                                     Button::new("chat-attach-image")
-                                        .icon(IconName::Plus).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Attach files or drop them onto the composer").accessibility_label("Attach files")
+                                        .icon(IconName::Plus).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Attach files or drop them onto the composer").accessibility_label("Attach files")
                                         .disabled(dot_unready || busy || self.reply_intent_pending())
                                         .on_click(cx.listener(move|this, _, w, cx| {
                                             if this.open_inspector_pane(id,DotPane::Media,cx) {
@@ -11115,8 +11125,8 @@ impl View {
                                         })),
                                 )
                             })
-                            .child(Button::new("workbench-prompts").icon(IconName::BookOpen).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Prompt library").accessibility_label("Prompt library").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
-                            .when(!room,|bar|bar.child(Button::new("workbench-context").icon(IconName::FolderOpen).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Workspace context").accessibility_label("Workspace context").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Context,w,cx)))))
+                            .child(Button::new("workbench-prompts").icon(IconName::BookOpen).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Prompt library").accessibility_label("Prompt library").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
+                            .when(!room,|bar|bar.child(Button::new("workbench-context").icon(IconName::FolderOpen).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Workspace context").accessibility_label("Workspace context").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Context,w,cx)))))
                             .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer).appearance(false).bordered(false).h(px({
                                     let draft=self.composer.read(cx).value();
                                     (32.+22.*(draft.lines().map(|line|line.chars().count().saturating_sub(1)/55+1).sum::<usize>().saturating_sub(1) as f32)).min(200.)
@@ -11124,7 +11134,7 @@ impl View {
                             .when(is_dot, |bar|bar.child(Button::new("queue-locally").small().ghost().label("Queue").disabled(self.unsent_disabled_reason(id,cx).is_some()).tooltip(self.unsent_disabled_reason(id,cx).unwrap_or(if cx.platform_info().is_mac() {"Queue text locally without sending (Cmd+Enter)"} else {"Queue text locally without sending (Ctrl+Enter)"})).on_click(cx.listener(move|this,_,w,cx|this.enqueue_unsent(id,w,cx)))))
                             .child(
                                 Button::new("send")
-                                    .primary().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")
+                                    .primary().small().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")
                                     .disabled(self.prompt_fill.is_some() || self.reply_intent_pending()||busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()||self.direct_dot_text_send_blocked(id))) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {

@@ -22,8 +22,10 @@ fn native_responsive_chat_layout() {
         .name("conclave-layout-fixture".into())
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
-            for (w, h) in [(1440, 900), (1024, 768)] {
-                exercise(w, h);
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                for (w, h) in [(1440, 900), (1024, 768)] {
+                    exercise(w, h, mode);
+                }
             }
         })
         .unwrap()
@@ -70,11 +72,27 @@ fn save_screenshot(
         output.dimensions()
     );
 }
-fn exercise(w: u32, h: u32) {
+fn exercise(w: u32, h: u32, mode: ThemeMode) {
+    use conclave::local_settings::AppearancePreference;
+    let assert_hitbox = |window: &gpui_kit::Window, id: &'static str, logical: f32| {
+        let control = window.find(id);
+        assert!(control.visible(), "hidden compact icon control {id}");
+        let bounds = control.bounds();
+        assert_eq!(
+            bounds.size,
+            size(px(logical), px(logical)),
+            "hit target changed for {id}"
+        );
+    };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspace.json");
     let store = Store::new(path.clone()).lock().unwrap();
     let mut data = Snapshot::default();
+    data.local_settings.appearance = if mode.is_dark() {
+        AppearancePreference::Dark
+    } else {
+        AppearancePreference::Light
+    };
     let direct = account("Engineering assistant", "direct");
     let research = account("Research", "research");
     let builder = account("Builder", "builder");
@@ -165,7 +183,7 @@ fn exercise(w: u32, h: u32) {
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(gpui_kit::init);
-    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    cx.update(|cx| Theme::change(mode, None, cx));
     let opening = cx.update(move |cx| {
         gpui_kit::open_window(
             WindowOptions {
@@ -195,6 +213,26 @@ fn exercise(w: u32, h: u32) {
         crate::open_inspector_section(window, "dot-pane-Chat", cx);
         assert!(view.read(cx).selection == Selection::Account(aid));
         assert!(view.read(cx).dot_pane == DotPane::Chat);
+        assert_eq!(Theme::global(cx).is_dark(),mode.is_dark());
+        // Stock glyph size is independent from the real clickable frame.
+        for id in ["sidebar-collapse","command-palette","add","sidebar-prompts-open"] {
+            assert_hitbox(window,id,34.);
+        }
+        assert_eq!(window.find("app-settings-open").bounds().size.height,px(36.));
+        window.click("sidebar-collapse",cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).sidebar_collapsed);
+        assert_hitbox(window,"workspace",44.);
+        for id in ["sidebar-expand","command-palette","add","sidebar-prompts-open","app-settings-open"] {
+            assert_hitbox(window,id,34.);
+        }
+        window.click("sidebar-expand",cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).sidebar_collapsed);
+        assert!(view.read(cx).selection==Selection::Account(aid));
+        for id in ["refresh-room","direct-search-toggle","dot-chat-connect","toggle-inspector"] {
+            assert_hitbox(window,id,32.);
+        }
         let header = window.find("conversation-header").bounds();
         let composer = window.find("conversation-composer").bounds();
         assert_eq!(header.size.height, px(52.));
@@ -206,6 +244,7 @@ fn exercise(w: u32, h: u32) {
         if w >= 1440 { assert!((identity.origin.x+identity.size.width/2.-(header.origin.x+header.size.width/2.)).abs() < px(12.)); }
         assert!(outbox.origin.y+outbox.size.height <= composer.origin.y);
         for tool in ["chat-attach-image","workbench-prompts","workbench-context","send"] {
+            assert_hitbox(window,tool,32.);
             let bounds=window.find(tool).bounds();
             assert!(bounds.origin.x>=frame.origin.x && bounds.origin.x+bounds.size.width<=frame.origin.x+frame.size.width);
             assert!(bounds.origin.y>=frame.origin.y && bounds.origin.y+bounds.size.height<=frame.origin.y+frame.size.height);
@@ -240,7 +279,17 @@ fn exercise(w: u32, h: u32) {
     })
     .unwrap();
     cx.run_until_parked();
-    save_screenshot(&mut cx, handle, "direct", w, h);
+    save_screenshot(
+        &mut cx,
+        handle,
+        if mode.is_dark() {
+            "direct-dark"
+        } else {
+            "direct"
+        },
+        w,
+        h,
+    );
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.composer.update(cx, |i, cx| i.set_value("", window, cx));
@@ -280,6 +329,14 @@ fn exercise(w: u32, h: u32) {
         });
         window.render_frame(cx);
         assert!(window.find("send").visible());
+        for id in [
+            "group-members-workbench",
+            "toggle-inspector",
+            "workbench-prompts",
+            "send",
+        ] {
+            assert_hitbox(window, id, 32.);
+        }
         let frame = window.find("conversation-composer-frame").bounds();
         let recipients = window.find("group-recipient-clear").bounds();
         assert!(recipients.origin.y + recipients.size.height <= frame.origin.y);
@@ -293,5 +350,15 @@ fn exercise(w: u32, h: u32) {
     })
     .unwrap();
     cx.run_until_parked();
-    save_screenshot(&mut cx, handle, "group", w, h);
+    save_screenshot(
+        &mut cx,
+        handle,
+        if mode.is_dark() {
+            "group-dark"
+        } else {
+            "group"
+        },
+        w,
+        h,
+    );
 }
