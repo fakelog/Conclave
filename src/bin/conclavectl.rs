@@ -1,5 +1,7 @@
 //! Scriptable smoke/administration entry point. No secrets in command arguments.
-use conclave::{Account, Adapter, Delivery, Message, Provider, Role, SendOutcome, Store};
+use conclave::{
+    Account, Delivery, Message, Provider, Role, SendOutcome, Store, active_route::RouteUse,
+};
 use std::{env, process::ExitCode, sync::atomic::AtomicBool};
 use uuid::Uuid;
 fn usage() {
@@ -28,6 +30,7 @@ fn run() -> conclave::Result<()> {
     let store = Store::configured_path()?.lock()?;
     let mut data = store.load()?;
     let native_args: Vec<_> = args.iter().map(String::as_str).collect();
+    conclave::active_route::preflight_cli_route(&data, &native_args)?;
     if conclave::dot_native_cli::handle_native_cli(&mut data, &store, &native_args)? {
         return Ok(());
     }
@@ -187,7 +190,7 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-auth-status", id, "inspect-import-stdin"] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
             let draft = conclave::dot_credentials::CredentialImport::prepare_reader(
                 a,
                 std::io::stdin().lock(),
@@ -214,12 +217,14 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-download", id, message, file, output] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
+            let a = data.active_account(id, RouteUse::Direct)?.account();
             let target = data.dot_download_target(id, message, file)?;
             let destination =
                 conclave::export::PinnedOutput::prepare(std::path::Path::new(output))?;
-            let secret = conclave::api_key_from_env();
-            let downloaded = Adapter::for_account(a)?.dot_download(
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential();
+            let downloaded = data.adapter_for_active(a, RouteUse::Direct)?.dot_download(
                 a,
                 secret.as_ref().map(|s| s.as_str()),
                 &target,
@@ -234,10 +239,13 @@ fn run() -> conclave::Result<()> {
         }
         ["dots", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
-            let rows =
-                Adapter::for_account(a)?.dot_profiles(a, secret.as_ref().map(|s| s.as_str()))?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let rows = data
+                .adapter_for_active(a, RouteUse::Management)?
+                .dot_profiles(a, secret.as_ref().map(|s| s.as_str()))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&rows).map_err(|_| conclave::Error::Local)?
@@ -251,9 +259,11 @@ fn run() -> conclave::Result<()> {
                 ));
             }
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
-            let adapter = Adapter::for_account(a)?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let cancel = AtomicBool::new(false);
             let draft = adapter.dot_preview_create_profile_color(
                 a,
@@ -296,10 +306,12 @@ fn run() -> conclave::Result<()> {
         }
         [command @ ("dot-rate-limits" | "dot-model-roster"), id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
             let secret = secret.as_ref().map(|s| s.as_str());
-            let adapter = Adapter::for_account(a)?;
+            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let cancel = AtomicBool::new(false);
             let result = if *command == "dot-rate-limits" {
                 serde_json::to_value(adapter.dot_rate_limits(a, secret, &cancel)?)
@@ -325,9 +337,11 @@ fn run() -> conclave::Result<()> {
                 _ => return Err(conclave::Error::Invalid("deletion target kind")),
             };
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
-            let adapter = Adapter::for_account(a)?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let cancel = AtomicBool::new(false);
             let draft = adapter.dot_preview_delete(
                 a,
@@ -371,9 +385,11 @@ fn run() -> conclave::Result<()> {
         ["dot-select", id, profile] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
-            let a = data.account(id)?.clone();
-            let secret = conclave::api_key_from_env();
-            let p = Adapter::for_account(&a)?.dot_profile(
+            let a = data.active_account(id, RouteUse::Direct)?.account().clone();
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential();
+            let p = data.adapter_for_active(&a, RouteUse::Direct)?.dot_profile(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),
                 profile,
@@ -387,12 +403,14 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-library-download", id, node, file, output] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
             let destination =
                 conclave::export::PinnedOutput::prepare(std::path::Path::new(output))?;
-            let secret = conclave::api_key_from_env();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
             let secret = secret.as_ref().map(|s| s.as_str());
-            let adapter = Adapter::for_account(a)?;
+            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let roster = adapter.dot_library(a, secret, 25)?;
             let target = roster.download_target(a, node, file)?;
             let item = adapter.dot_download(a, secret, &target, &AtomicBool::new(false))?;
@@ -407,8 +425,14 @@ fn run() -> conclave::Result<()> {
             let path = std::path::Path::new(output);
             let destination = conclave::export::PinnedOutput::markdown(path)?;
             let plan = conclave::dot_memory_snapshot::FastMemoryPlan::new(&data, id)?;
-            let secret = conclave::api_key_from_env();
-            let doc = plan.collect(secret.as_ref().map(|s| s.as_str()), &AtomicBool::new(false))?;
+            let secret = data
+                .active_account(id, RouteUse::Management)?
+                .cli_credential();
+            let doc = plan.collect_active(
+                &data,
+                secret.as_ref().map(|s| s.as_str()),
+                &AtomicBool::new(false),
+            )?;
             doc.save_pinned(&destination)?;
             println!(
                 "Private Markdown saved: {} global memory rows, {} local room records, root goal observed: {}. Completeness unknown.",
@@ -419,13 +443,17 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-memory-export", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
-            let observed = Adapter::for_account(a)?.dot_account_memories(
-                a,
-                secret.as_ref().map(|s| s.as_str()),
-                &AtomicBool::new(false),
-            )?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let observed = data
+                .adapter_for_active(a, RouteUse::Management)?
+                .dot_account_memories(
+                    a,
+                    secret.as_ref().map(|s| s.as_str()),
+                    &AtomicBool::new(false),
+                )?;
             // Output JSON escapes untrusted text controls; never save to the local database.
             let output = serde_json::json!({
                 "source": "chatgpt_global_memory_observation",
@@ -440,9 +468,12 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-runtime-status", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
-            let status = Adapter::for_account(a)?
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let status = data
+                .adapter_for_active(a, RouteUse::Management)?
                 .dot_runtime_status(a, secret.as_ref().map(|s| s.as_str()))?;
             println!(
                 "{}",
@@ -451,7 +482,7 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-runtime-change", id, profile, expected, desired] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
             let expected = match *expected {
                 "running" => false,
                 "paused" => true,
@@ -462,9 +493,11 @@ fn run() -> conclave::Result<()> {
                 "resume" => false,
                 _ => return Err(conclave::Error::Invalid("runtime change")),
             };
-            let secret = conclave::api_key_from_env();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
             let secret = secret.as_ref().map(|s| s.as_str());
-            let adapter = Adapter::for_account(a)?;
+            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let status = adapter.dot_runtime_status(a, secret)?;
             if status.profile != *profile || status.paused != expected {
                 return Err(conclave::Error::Conflict);
@@ -479,10 +512,13 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-library", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
-            let roster =
-                Adapter::for_account(a)?.dot_library(a, secret.as_ref().map(|s| s.as_str()), 25)?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let roster = data
+                .adapter_for_active(a, RouteUse::Management)?
+                .dot_library(a, secret.as_ref().map(|s| s.as_str()), 25)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&roster).map_err(|_| conclave::Error::Local)?
@@ -490,20 +526,24 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-page-create", id, layout, title] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
             let layout = match *layout {
                 "document" => conclave::dot::PageLayout::Document,
                 "spatial" => conclave::dot::PageLayout::Spatial,
                 _ => return Err(conclave::Error::Invalid("page layout")),
             };
             let draft = conclave::dot::PageDraft::new(a, title, layout)?;
-            let secret = conclave::api_key_from_env();
-            let receipt = Adapter::for_account(a)?.dot_create_page(
-                a,
-                secret.as_ref().map(|s| s.as_str()),
-                draft,
-                &AtomicBool::new(false),
-            )?;
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let receipt = data
+                .adapter_for_active(a, RouteUse::Management)?
+                .dot_create_page(
+                    a,
+                    secret.as_ref().map(|s| s.as_str()),
+                    draft,
+                    &AtomicBool::new(false),
+                )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&receipt).map_err(|_| conclave::Error::Local)?
@@ -511,10 +551,13 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-threads", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
-            let rows =
-                Adapter::for_account(a)?.dot_threads(a, secret.as_ref().map(|s| s.as_str()))?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let rows = data
+                .adapter_for_active(a, RouteUse::Management)?
+                .dot_threads(a, secret.as_ref().map(|s| s.as_str()))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&rows).map_err(|_| conclave::Error::Local)?
@@ -522,9 +565,11 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-goal", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
-            let goal = Adapter::for_account(a)?.dot_goal(
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let goal = data.adapter_for_active(a, RouteUse::Management)?.dot_goal(
                 a,
                 secret.as_ref().map(|s| s.as_str()),
                 &AtomicBool::new(false),
@@ -539,10 +584,12 @@ fn run() -> conclave::Result<()> {
         }
         ["dot-goal-set", id, thread, sha, _] | ["dot-goal-clear", id, thread, sha] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
             let secret = secret.as_ref().map(|s| s.as_str());
-            let adapter = Adapter::for_account(a)?;
+            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let cancel = AtomicBool::new(false);
             let prior = adapter.dot_goal(a, secret, &cancel)?;
             if prior.thread != *thread || prior.fingerprint()? != *sha {
@@ -565,9 +612,11 @@ fn run() -> conclave::Result<()> {
         ["dot-celsius", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
-            let a = data.account(id)?.clone();
-            let secret = conclave::api_key_from_env();
-            let n = Adapter::for_account(&a)?.dot_celsius(
+            let a = data.active_account(id, RouteUse::Direct)?.account().clone();
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential();
+            let n = data.adapter_for_active(&a, RouteUse::Direct)?.dot_celsius(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),
                 &AtomicBool::new(false),
@@ -592,9 +641,11 @@ fn run() -> conclave::Result<()> {
         ["dot-live", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
-            let a = data.account(id)?.clone();
-            let secret = conclave::api_key_from_env();
-            let n = Adapter::for_account(&a)?.dot_live(
+            let a = data.active_account(id, RouteUse::Direct)?.account().clone();
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential();
+            let n = data.adapter_for_active(&a, RouteUse::Direct)?.dot_live(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),
                 &AtomicBool::new(false),
@@ -621,7 +672,7 @@ fn run() -> conclave::Result<()> {
         ["dot-history", id] | ["dot-history", id, _] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
-            let a = data.account(id)?.clone();
+            let a = data.active_account(id, RouteUse::Direct)?.account().clone();
             let after = args.get(2).map(String::as_str);
             if let Some(after) = after
                 && !data
@@ -633,13 +684,12 @@ fn run() -> conclave::Result<()> {
                     "cursor not observed in this Dot room",
                 ));
             }
-            let secret = conclave::api_key_from_env();
-            let page = Adapter::for_account(&a)?.dot_history_page(
-                &a,
-                secret.as_ref().map(|s| s.as_str()),
-                after,
-                32,
-            )?;
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential();
+            let page = data
+                .adapter_for_active(&a, RouteUse::Direct)?
+                .dot_history_page(&a, secret.as_ref().map(|s| s.as_str()), after, 32)?;
             let messages = page.messages().to_vec();
             let has_more = page.has_more();
             let skipped = page.skipped();
@@ -734,7 +784,10 @@ fn run() -> conclave::Result<()> {
         ),
         ["schedule-add", id, name, delay, repeat, prompt] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let account = data.account(aid)?.clone();
+            let account = data
+                .active_account(aid, RouteUse::Direct)?
+                .account()
+                .clone();
             let delay = delay
                 .parse()
                 .map_err(|_| conclave::Error::Invalid("delay minutes"))?;
@@ -761,7 +814,10 @@ fn run() -> conclave::Result<()> {
         }
         ["schedule-calendar", id, name, rule, prompt] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let account = data.account(aid)?.clone();
+            let account = data
+                .active_account(aid, RouteUse::Direct)?
+                .account()
+                .clone();
             let calendar = conclave::schedule::CalendarRule::parse_utc(rule)?;
             let job = conclave::schedule::Schedule::new_calendar(
                 account,
@@ -824,29 +880,42 @@ fn run() -> conclave::Result<()> {
                 .ok_or(conclave::Error::NotFound)?
                 .target
                 .clone();
-            let secret = conclave::api_key_from_env().filter(|s| !s.trim().is_empty());
+            data.active_account_for(&account, RouteUse::Direct)?;
+            let secret = data
+                .active_account_for(&account, RouteUse::Direct)?
+                .cli_credential()
+                .filter(|s| !s.trim().is_empty());
             let available = secret.is_some()
                 || account.provider == Provider::Hermes
                     && account.base_url.starts_with("http://127.0.0.1:");
             let dispatch =
                 store.claim_manual(&mut data, sid, conclave::now_ms(), false, available)?;
-            let result = Adapter::for_account(&dispatch.account).and_then(|adapter| {
-                adapter.send(
-                    &dispatch.account,
-                    secret.as_ref().map(|s| s.as_str()),
-                    &[dispatch.message],
-                    dispatch.run,
-                    &AtomicBool::new(false),
-                )
-            });
+            let result = data
+                .adapter_for_active(&dispatch.account, RouteUse::Direct)
+                .and_then(|adapter| {
+                    adapter.send(
+                        &dispatch.account,
+                        secret.as_ref().map(|s| s.as_str()),
+                        &[dispatch.message],
+                        dispatch.run,
+                        &AtomicBool::new(false),
+                    )
+                });
             let outcome = data.finish_schedule(sid, dispatch.run, result, conclave::now_ms())?;
             store.save(&data)?;
             println!("{sid} {outcome:?}");
         }
         ["schedule-tick", id] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let account = data.account(aid)?.clone();
-            let secret = conclave::api_key_from_env().filter(|s| !s.trim().is_empty());
+            let active = data.active_account(aid, RouteUse::Management)?;
+            if active.owner() != conclave::room_ownership::RoomOwner::Direct {
+                return Ok(());
+            }
+            let account = active.account().clone();
+            let secret = data
+                .active_account_for(&account, RouteUse::Direct)?
+                .cli_credential()
+                .filter(|s| !s.trim().is_empty());
             let available = secret.is_some()
                 || account.provider == Provider::Hermes
                     && account.base_url.starts_with("http://127.0.0.1:");
@@ -864,15 +933,17 @@ fn run() -> conclave::Result<()> {
                     println!("{sid} skipped");
                     continue;
                 };
-                let result = Adapter::for_account(&dispatch.account).and_then(|adapter| {
-                    adapter.send(
-                        &dispatch.account,
-                        secret.as_ref().map(|s| s.as_str()),
-                        &[dispatch.message],
-                        dispatch.run,
-                        &AtomicBool::new(false),
-                    )
-                });
+                let result = data
+                    .adapter_for_active(&dispatch.account, RouteUse::Direct)
+                    .and_then(|adapter| {
+                        adapter.send(
+                            &dispatch.account,
+                            secret.as_ref().map(|s| s.as_str()),
+                            &[dispatch.message],
+                            dispatch.run,
+                            &AtomicBool::new(false),
+                        )
+                    });
                 let outcome =
                     data.finish_schedule(sid, dispatch.run, result, conclave::now_ms())?;
                 store.save(&data)?;
@@ -881,9 +952,11 @@ fn run() -> conclave::Result<()> {
         }
         [command @ ("gemweb-list" | "gemweb-history"), id] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?;
-            let secret = conclave::api_key_from_env();
-            let adapter = Adapter::for_account(a)?;
+            let a = data.active_account(aid, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let value = if *command == "gemweb-list" {
                 serde_json::to_value(
                     adapter.gemweb_conversations(a, secret.as_ref().map(|s| s.as_str()))?,
@@ -901,9 +974,15 @@ fn run() -> conclave::Result<()> {
         }
         ["gemweb-select", id, conversation] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?.clone();
-            let secret = conclave::api_key_from_env();
-            let rows = Adapter::for_account(&a)?
+            let a = data
+                .active_account(aid, RouteUse::Direct)?
+                .account()
+                .clone();
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential();
+            let rows = data
+                .adapter_for_active(&a, RouteUse::Direct)?
                 .gemweb_conversations(&a, secret.as_ref().map(|s| s.as_str()))?;
             if !rows.iter().any(|r| r.id == *conversation) {
                 return Err(conclave::Error::NotFound);
@@ -915,9 +994,11 @@ fn run() -> conclave::Result<()> {
         }
         [command @ ("agy-list" | "agy-history"), id] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?;
-            let secret = conclave::api_key_from_env();
-            let adapter = Adapter::for_account(a)?;
+            let a = data.active_account(aid, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let value = if *command == "agy-list" {
                 serde_json::to_value(
                     adapter.agy_conversations(a, secret.as_ref().map(|s| s.as_str()))?,
@@ -933,9 +1014,15 @@ fn run() -> conclave::Result<()> {
         }
         ["agy-select", id, conversation] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?.clone();
-            let secret = conclave::api_key_from_env();
-            let rows = Adapter::for_account(&a)?
+            let a = data
+                .active_account(aid, RouteUse::Direct)?
+                .account()
+                .clone();
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential();
+            let rows = data
+                .adapter_for_active(&a, RouteUse::Direct)?
                 .agy_conversations(&a, secret.as_ref().map(|s| s.as_str()))?;
             if !rows.iter().any(|r| r.id == *conversation) {
                 return Err(conclave::Error::NotFound);
@@ -947,8 +1034,8 @@ fn run() -> conclave::Result<()> {
         }
         [command @ ("orca-bots" | "orca-history"), id] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?;
-            let c = Adapter::for_account(a)?;
+            let a = data.active_account(aid, RouteUse::Management)?.account();
+            let c = data.adapter_for_active(a, RouteUse::Management)?;
             let stop = AtomicBool::new(false);
             let value = if *command == "orca-bots" {
                 serde_json::to_value(c.orca_bots(a, &stop)?)
@@ -963,8 +1050,10 @@ fn run() -> conclave::Result<()> {
         }
         ["orca-chats", id, bot] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?;
-            let chats = Adapter::for_account(a)?.orca_chats(a, bot, &AtomicBool::new(false))?;
+            let a = data.active_account(aid, RouteUse::Management)?.account();
+            let chats = data
+                .adapter_for_active(a, RouteUse::Management)?
+                .orca_chats(a, bot, &AtomicBool::new(false))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&chats).map_err(|_| conclave::Error::Local)?
@@ -972,8 +1061,15 @@ fn run() -> conclave::Result<()> {
         }
         ["orca-select", id, bot, session] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?.clone();
-            let chats = Adapter::for_account(&a)?.orca_chats(&a, bot, &AtomicBool::new(false))?;
+            let a = data
+                .active_account(aid, RouteUse::Direct)?
+                .account()
+                .clone();
+            let chats = data.adapter_for_active(&a, RouteUse::Direct)?.orca_chats(
+                &a,
+                bot,
+                &AtomicBool::new(false),
+            )?;
             let chat = chats
                 .into_iter()
                 .find(|c| c.session == *session)
@@ -987,9 +1083,11 @@ fn run() -> conclave::Result<()> {
         }
         [command @ ("cue-agents" | "cue-history" | "cue-stop"), id] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?;
-            let secret = conclave::api_key_from_env();
-            let adapter = Adapter::for_account(a)?;
+            let a = data.active_account(aid, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             if *command == "cue-stop" {
                 adapter.cue_stop(a, secret.as_ref().map(|s| s.as_str()))?;
                 println!("Cue accepted stop request");
@@ -1012,10 +1110,16 @@ fn run() -> conclave::Result<()> {
         }
         ["cue-select", id, agent_id] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?.clone();
-            let secret = conclave::api_key_from_env();
-            let agents =
-                Adapter::for_account(&a)?.cue_agents(&a, secret.as_ref().map(|s| s.as_str()))?;
+            let a = data
+                .active_account(aid, RouteUse::Direct)?
+                .account()
+                .clone();
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential();
+            let agents = data
+                .adapter_for_active(&a, RouteUse::Direct)?
+                .cue_agents(&a, secret.as_ref().map(|s| s.as_str()))?;
             let agent = agents
                 .into_iter()
                 .find(|r| r.id == *agent_id)
@@ -1029,9 +1133,11 @@ fn run() -> conclave::Result<()> {
         }
         [command @ ("ds-targets" | "ds-history"), id] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?;
-            let secret = conclave::api_key_from_env();
-            let adapter = Adapter::for_account(a)?;
+            let a = data.active_account(aid, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let adapter = data.adapter_for_active(a, RouteUse::Management)?;
             let value = if *command == "ds-targets" {
                 serde_json::to_value(adapter.ds_targets(a, secret.as_ref().map(|s| s.as_str()))?)
             } else {
@@ -1045,11 +1151,17 @@ fn run() -> conclave::Result<()> {
         }
         ["ds-select", id, key] => {
             let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(aid)?.clone();
+            let a = data
+                .active_account(aid, RouteUse::Direct)?
+                .account()
+                .clone();
             conclave::dsbot::parse_target(key)?;
-            let secret = conclave::api_key_from_env();
-            let targets =
-                Adapter::for_account(&a)?.ds_targets(&a, secret.as_ref().map(|s| s.as_str()))?;
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential();
+            let targets = data
+                .adapter_for_active(&a, RouteUse::Direct)?
+                .ds_targets(&a, secret.as_ref().map(|s| s.as_str()))?;
             if !targets
                 .iter()
                 .any(|t| t.key().ok().as_deref() == Some(*key))
@@ -1069,9 +1181,13 @@ fn run() -> conclave::Result<()> {
         }
         ["models", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
-            let a = data.account(id)?;
-            let secret = conclave::api_key_from_env();
-            let models = Adapter::for_account(a)?.models(a, secret.as_ref().map(|s| s.as_str()))?;
+            let a = data.active_account(id, RouteUse::Management)?.account();
+            let secret = data
+                .active_account_for(&a, RouteUse::Management)?
+                .cli_credential();
+            let models = data
+                .adapter_for_active(a, RouteUse::Management)?
+                .models(a, secret.as_ref().map(|s| s.as_str()))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&models).map_err(|_| conclave::Error::Local)?
@@ -1095,7 +1211,7 @@ fn run() -> conclave::Result<()> {
         ["dot-files-preview", id, root, prompt, files @ ..] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
-            let a = data.account(id)?;
+            let a = data.active_account(id, RouteUse::Direct)?.account();
             let (prepared, journal) = prepare_dot_files(a, root, prompt, files)?;
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                 "account_name":a.name, "endpoint":a.base_url,"proxy":a.proxy,
@@ -1114,12 +1230,15 @@ fn run() -> conclave::Result<()> {
         ] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
-            let a = data.account(id)?.clone();
+            let a = data.active_account(id, RouteUse::Direct)?.account().clone();
             let (prepared, journal) = prepare_dot_files(&a, root, prompt, files)?;
             if *sha != journal.approval_sha256 {
                 return Err(conclave::Error::Conflict);
             }
-            let secret = conclave::api_key_from_env().ok_or(conclave::Error::MissingCredential)?;
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential()
+                .ok_or(conclave::Error::MissingCredential)?;
             if secret.trim().is_empty()
                 || secret.len() > 16384
                 || secret.chars().any(char::is_control)
@@ -1130,7 +1249,9 @@ fn run() -> conclave::Result<()> {
             msg.dot_file_upload = Some(journal.clone());
             let approved = prepared.approve(&a, &msg, &journal.files, true)?;
             store.claim_dot_file_message(&mut data, id, msg.clone())?;
-            let result = approved.send(&a, &msg, Some(secret.as_str()), &AtomicBool::new(false));
+            let result = data.active_account_for(&a, RouteUse::Direct).and_then(|_| {
+                approved.send(&a, &msg, Some(secret.as_str()), &AtomicBool::new(false))
+            });
             match store.finish_dot_file_message(&mut data, id, &msg, result)? {
                 SendOutcome::Accepted {
                     remote_id: Some(remote_id),
@@ -1144,11 +1265,13 @@ fn run() -> conclave::Result<()> {
         ["send-image", id, root, file, sha, prompt] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
-            let a = data.account(id)?.clone();
+            let a = data.active_account(id, RouteUse::Direct)?.account().clone();
             if !conclave::attachment::supported(a.provider) {
                 return Err(conclave::Error::Unsupported);
             }
-            let secret = conclave::api_key_from_env()
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or(conclave::Error::MissingCredential)?;
             let scope = conclave::workspace::Scope::new(&[std::path::PathBuf::from(root)])?;
@@ -1158,7 +1281,7 @@ fn run() -> conclave::Result<()> {
                 true,
             )?;
             let approval = image.approve(sha)?;
-            let adapter = Adapter::for_account(&a)?;
+            let adapter = data.adapter_for_active(&a, RouteUse::Direct)?;
             let mut msg = Message::new(Role::User, (*prompt).into(), None, Delivery::Sending)?;
             msg.image = Some(image.receipt().clone());
             let mid = data.append(id, msg)?;
@@ -1211,13 +1334,15 @@ fn run() -> conclave::Result<()> {
         ["send", id, text] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
-            let a = data.account(id)?.clone();
-            let adapter = Adapter::for_account(&a)?;
+            let a = data.active_account(id, RouteUse::Direct)?.account().clone();
+            let adapter = data.adapter_for_active(&a, RouteUse::Direct)?;
             let msg = Message::new(Role::User, (*text).into(), None, Delivery::Pending)?;
             let mid = data.append(id, msg)?;
             data.transition(id, mid, Delivery::Sending)?;
             store.save(&data)?;
-            let secret = conclave::api_key_from_env();
+            let secret = data
+                .active_account_for(&a, RouteUse::Direct)?
+                .cli_credential();
             match adapter.send(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),

@@ -3,6 +3,7 @@
 //! transcript, implicit thread creation/resume, retry, or credential storage.
 use crate::{
     Account, Adapter, Delivery, Error, Id, Provider, Result, Snapshot, Store,
+    active_route::RouteUse,
     dot_native::{NativeThreadTarget, NativeTurnDraft, NativeTurnEvent, NativeTurnObservation},
     dot_native_journal::{NativeClaim, NativeMode},
     now_ms,
@@ -34,8 +35,7 @@ fn valid_option(s: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 fn account_for_native(state: &Snapshot, id: Id) -> Result<Account> {
-    state.require_direct_owner(id)?;
-    let a = state.account(id)?;
+    let a = state.active_account(id, RouteUse::Direct)?.account();
     a.validate()?;
     if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
         return Err(Error::Unsupported);
@@ -60,9 +60,9 @@ fn account_for_native(state: &Snapshot, id: Id) -> Result<Account> {
     }
     Ok(a.clone())
 }
-fn credential(a: &Account) -> Result<Zeroizing<String>> {
-    let secret = crate::api_key_from_env();
-    Adapter::cred(a, secret.as_ref().map(|s| s.as_str()))?;
+fn credential(active: &crate::active_route::ActiveAccount<'_>) -> Result<Zeroizing<String>> {
+    let secret = active.cli_credential();
+    Adapter::cred(active.account(), secret.as_ref().map(|s| s.as_str()))?;
     secret.ok_or(Error::MissingCredential)
 }
 fn confirm(action: &str, word: &str) -> Result<()> {
@@ -282,13 +282,11 @@ pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> 
         ["dot-native-thread-read", raw, thread] => {
             let a = account_for_native(state, parse_id(raw)?)?;
             let target = NativeThreadTarget::new(&a, thread)?;
-            let secret = credential(&a)?;
-            let observation = Adapter::for_account(&a)?.dot_native_thread_read(
-                &a,
-                Some(secret.as_str()),
-                &target,
-                &cancel,
-            )?;
+            let active = state.active_account_for(&a, RouteUse::Direct)?;
+            let secret = credential(&active)?;
+            let observation = state
+                .adapter_for_active(&a, RouteUse::Direct)?
+                .dot_native_thread_read(&a, Some(secret.as_str()), &target, &cancel)?;
             print_json(&observation)?;
         }
         ["dot-native-thread-start", raw, model] => {
@@ -303,8 +301,10 @@ pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> 
                 ),
                 "CREATE",
             )?;
-            let secret = credential(&a)?;
-            let observation = Adapter::for_account(&a)?
+            let active = state.active_account_for(&a, RouteUse::Direct)?;
+            let secret = credential(&active)?;
+            let observation = state
+                .adapter_for_active(&a, RouteUse::Direct)?
                 .dot_native_thread_start(&a, Some(secret.as_str()), model, &cancel)
                 .inspect_err(|_| {
                     eprintln!("Native thread creation not confirmed; do not automatically retry.")
@@ -324,14 +324,11 @@ pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> 
                 ),
                 "RESUME",
             )?;
-            let secret = credential(&a)?;
-            let observation = Adapter::for_account(&a)?.dot_native_thread_resume(
-                &a,
-                Some(secret.as_str()),
-                &target,
-                model,
-                &cancel,
-            )?;
+            let active = state.active_account_for(&a, RouteUse::Direct)?;
+            let secret = credential(&active)?;
+            let observation = state
+                .adapter_for_active(&a, RouteUse::Direct)?
+                .dot_native_thread_resume(&a, Some(secret.as_str()), &target, model, &cancel)?;
             print_json(&observation)?;
         }
         ["dot-native-turn", raw, thread, mode, model, effort, prompt] => {
@@ -343,8 +340,9 @@ pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> 
             let reviewed =
                 ReviewedTurn::new(state, parse_id(raw)?, thread, mode, model, effort, prompt)?;
             reviewed.review()?;
-            let secret = credential(&reviewed.account)?;
-            let adapter = Adapter::for_account(&reviewed.account)?;
+            let active = state.active_account_for(&reviewed.account, RouteUse::Direct)?;
+            let secret = credential(&active)?;
+            let adapter = state.adapter_for_active(&reviewed.account, RouteUse::Direct)?;
             let run = execute_turn(
                 state,
                 store,

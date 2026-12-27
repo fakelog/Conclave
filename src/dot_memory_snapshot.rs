@@ -41,8 +41,9 @@ pub struct FastMemoryPlan {
 
 impl FastMemoryPlan {
     pub fn new(state: &Snapshot, id: Id) -> Result<Self> {
-        let a = state.account(id)?;
-        a.validate()?;
+        let a = state
+            .active_account(id, crate::active_route::RouteUse::Management)?
+            .account();
         if a.provider != Provider::Dot {
             return Err(Error::Unsupported);
         }
@@ -95,6 +96,30 @@ impl FastMemoryPlan {
             return Err(Error::Cancelled);
         }
         let adapter = Adapter::for_account(&self.account)?;
+        self.collect_with_adapter(adapter, secret, cancel)
+    }
+    /// Synchronous CLI path: reacquire the exact current account before
+    /// transport under the workspace lock. GUI worker lease migration is
+    /// deliberately independent of this stage.
+    pub fn collect_active(
+        &self,
+        state: &Snapshot,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<FastMemoryDocument> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let adapter =
+            state.adapter_for_active(&self.account, crate::active_route::RouteUse::Management)?;
+        self.collect_with_adapter(adapter, secret, cancel)
+    }
+    fn collect_with_adapter(
+        &self,
+        adapter: Adapter,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<FastMemoryDocument> {
         let global = adapter.dot_account_memories(&self.account, secret, cancel)?;
         let memory_read_at_ms = now_ms();
         if cancel.load(Ordering::Acquire) {
