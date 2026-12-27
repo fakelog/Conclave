@@ -2212,6 +2212,97 @@ mod tests {
         }
     }
     #[test]
+    fn real_runtime_pause_and_stale_guard_no_resume() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            thread,
+            time::{Duration, Instant},
+        };
+        let (s, id) = fixture();
+        let a = s.account(id).unwrap().clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            for step in 0..4 {
+                let start = Instant::now();
+                let mut tcp = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(8) =>
+                        {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut tcp);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req = line.trim().to_string();
+                let (mut auth, mut len) = (false, 0usize);
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    auth |= line.eq_ignore_ascii_case("authorization: Bearer fixture-token\r\n");
+                    if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = raw.trim().parse().unwrap();
+                    }
+                }
+                assert!(auth);
+                let mut bytes = vec![0; len];
+                reader.read_exact(&mut bytes).unwrap();
+                let res = if step == 1 {
+                    assert_eq!(req, "POST /backend-api/tbo/dot-a/runtime/pause HTTP/1.1");
+                    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({}));
+                    json!({})
+                } else {
+                    assert_eq!(req, "GET /backend-api/tbo/dot-a HTTP/1.1");
+                    json!({"id":"dot-a","messaging_room_id":"room-a","is_paused":step>=2})
+                };
+                let out = res.to_string();
+                write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",out.len(),out).unwrap();
+            }
+            assert!(listener.accept().is_err());
+        });
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("fixture-token"),
+            root,
+        };
+        let before = RuntimeObservation {
+            profile: "dot-a".into(),
+            room: "room-a".into(),
+            paused: false,
+        };
+        let change = RuntimeChange::new(&a, before.clone(), true).unwrap();
+        assert!(
+            http.change_runtime(change, &AtomicBool::new(false))
+                .unwrap()
+                .paused
+        );
+        let stale = RuntimeChange::new(&a, before, true).unwrap();
+        assert!(matches!(
+            http.change_runtime(stale, &AtomicBool::new(false)),
+            Err(Error::Conflict)
+        ));
+        worker.join().unwrap();
+    }
+    #[test]
     fn runtime_observation_and_exact_review() {
         let (s, id) = fixture();
         let a = s.account(id).unwrap();

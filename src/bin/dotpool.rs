@@ -129,6 +129,8 @@ struct View {
     dot_page_title: Entity<InputState>,
     dot_page_layout: dotpool::dot::PageLayout,
     dot_page_draft: Option<dotpool::dot::PageDraft>,
+    dot_runtime_status: Option<(Account, dotpool::dot::RuntimeObservation)>,
+    dot_runtime_change: Option<dotpool::dot::RuntimeChange>,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
@@ -342,6 +344,8 @@ impl View {
             dot_page_title,
             dot_page_layout: dotpool::dot::PageLayout::Document,
             dot_page_draft: None,
+            dot_runtime_status: None,
+            dot_runtime_change: None,
             hermes_sessions: BTreeMap::new(),
             hark_projects: BTreeMap::new(),
             grok_agents: BTreeMap::new(),
@@ -540,6 +544,8 @@ impl View {
         self.dot_goal_change = None;
         self.dot_library_observed = None;
         self.dot_page_draft = None;
+        self.dot_runtime_status = None;
+        self.dot_runtime_change = None;
         let pass = self.secret.read(cx).value().to_string();
         self.status = match self.credentials.set(id, pass) {
             Ok(()) => "Session credential updated".into(),
@@ -561,6 +567,8 @@ impl View {
         self.dot_goal_change = None;
         self.dot_library_observed = None;
         self.dot_page_draft = None;
+        self.dot_runtime_status = None;
+        self.dot_runtime_change = None;
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
         let path = self.store.path().with_file_name("credentials.vault");
@@ -770,6 +778,148 @@ impl View {
                     Err(e) => format!(
                         "Profile not changed: {e}. Rediscover profiles if the room changed."
                     ),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn read_dot_runtime(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.dot_runtime_status = None;
+        self.dot_runtime_change = None;
+        self.status = "Reading selected Dot runtime…".into();
+        cx.notify();
+        let expected = a.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_runtime_status(&a, Some(secret.as_str()))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire)
+                    || this.selection != Selection::Account(id)
+                    || this.data.account(id).ok() != Some(&expected)
+                {
+                    cx.notify();
+                    return;
+                }
+                this.status = match result {
+                    Ok(observed) => {
+                        let label = if observed.paused {
+                            "Dot runtime paused"
+                        } else {
+                            "Dot runtime not paused"
+                        };
+                        this.dot_runtime_status = Some((expected, observed));
+                        label.into()
+                    }
+                    Err(e) => e.to_string(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn preview_dot_runtime(&mut self, id: Id, paused: bool, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id) else {
+            return;
+        };
+        let Some((target, before)) = &self.dot_runtime_status else {
+            return;
+        };
+        if target != a {
+            return;
+        }
+        self.status = match dotpool::dot::RuntimeChange::new(a, before.clone(), paused) {
+            Ok(change) => {
+                self.dot_runtime_change = Some(change);
+                "Review selected profile runtime change. No request sent.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn apply_dot_runtime(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(change) = self.dot_runtime_change.take() else {
+            return;
+        };
+        if !change.matches(&a)
+            || !self
+                .dot_runtime_status
+                .as_ref()
+                .is_some_and(|(target, before)| target == &a && before == change.before())
+        {
+            self.status = "Runtime review expired; refresh state".into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        self.dot_runtime_status = None;
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Rechecking runtime, then one reviewed pause/resume operation…".into();
+        cx.notify();
+        let expected = a.clone();
+        let worker_flag = flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_change_runtime(
+                &a,
+                Some(secret.as_str()),
+                change,
+                &worker_flag,
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if this.selection != Selection::Account(id)
+                    || this.data.account(id).ok() != Some(&expected)
+                {
+                    this.status = "Runtime operation ended; re-read selected state".into();
+                    cx.notify();
+                    return;
+                }
+                this.status = match result {
+                    Ok(observed) => {
+                        let label = if observed.paused {
+                            "Pause confirmed by profile read-back"
+                        } else {
+                            "Resume confirmed by profile read-back"
+                        };
+                        this.dot_runtime_status = Some((expected, observed));
+                        label.into()
+                    }
+                    Err(e) => {
+                        format!("Runtime change not confirmed: {e}. Re-read state; no retry.")
+                    }
                 };
                 cx.notify();
             });
@@ -4503,6 +4653,15 @@ impl View {
                                     Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx)))
                                 })
                             )))
+                            .child(div().text_sm().child("Selected Dot runtime"))
+                            .child(Button::new("dot-runtime-read").label("Read pause state").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_runtime(id,cx))))
+                            .when_some(self.dot_runtime_status.as_ref().filter(|(target,_)|target==a),|panel,(_,observed)|panel
+                                .child(div().text_xs().child(format!("Profile {} • {}",observed.profile,if observed.paused{"paused"}else{"not paused"})))
+                                .child(Button::new("dot-runtime-preview").label(if observed.paused{"Review resume"}else{"Review pause"}).disabled(self.proxy_locked(id)).on_click(cx.listener({let desired=!observed.paused;move|this,_,_,cx|this.preview_dot_runtime(id,desired,cx)}))))
+                            .when_some(self.dot_runtime_change.as_ref().filter(|change|change.matches(a)),|panel,change|panel
+                                .child(div().text_xs().child(format!("{} runtime of {}. Local schedules are unchanged; this is not one-turn cancellation.",if change.desired_paused(){"Pause"}else{"Resume"},change.before().profile)))
+                                .child(Button::new("dot-runtime-confirm").primary().label("Apply reviewed runtime change once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_runtime(id,cx))))
+                                .child(Button::new("dot-runtime-cancel").label("Discard runtime review").on_click(cx.listener(|this,_,_,cx|{this.dot_runtime_change=None;cx.notify();}))))
                             .child(div().text_sm().child("Account Pages and Files"))
                             .child(div().text_xs().child("Library is workspace-wide, not restricted to the selected Dot room."))
                             .child(Button::new("dot-library-read").label("Refresh account library").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_library(id,cx))))
