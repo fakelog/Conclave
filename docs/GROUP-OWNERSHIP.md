@@ -18,3 +18,29 @@ member+remote IDs, exact route and membership epoch. ACK, activity events,
 and uncorrelated assistant observations never finish a turn or start a relay.
 The projected rows do not authorize arbitrary cross-account forwarding.
 The following stages wire membership UI, durable sends, and observation.
+
+## Stage 78 integration
+
+The native UI routes a grouped account to the group instead of displaying a
+second direct conversation. Member settings remain explicitly reachable;
+a pinned remote conversation cannot be switched while owned. Current account
+history is rendered locally in the group with a separate retained-history
+label, with projected records and per-member dispatch journals filtered from
+that section. All data remains available on leave. Membership and schedule
+pause are persisted in the same snapshot; a blocked legacy owner is never
+silently picked, and schedules must be manually re-enabled after leave.
+
+For Dot members, the exact user-selected group prompt is durably journaled in
+the canonical account before send. Only a validated remote user-message ID
+becomes Accepted; that is not an assistant turn. Group-local, read-only
+history observation follows the selected group and exact member epochs.
+When an accepted group dispatch supplies an observed after cursor, even an
+otherwise undated new row can be shown. Incoming assistant rows are associated
+with the group owner once by stable member and remote ID. No unsolicited
+observation triggers an automatic relay. Other explicitly queued user targets
+can be sent with a separate Continue action. An automatic Dot-to-Dot causal
+handoff still requires a verified reply relationship from the provider; this
+stage does not invent one. No actual user account was contacted by the tests.
+
+Native AppServer journal is persisted separately from the existing Calpico
+conversation; UI/CLI integration is a later stage.

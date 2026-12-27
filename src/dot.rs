@@ -2002,6 +2002,7 @@ pub struct Merge {
 }
 impl Snapshot {
     pub fn choose_dot(&mut self, id: Id, p: &Profile) -> Result<()> {
+        self.require_direct_owner(id)?;
         p.validate()?;
         let a = self.account(id)?;
         if a.provider != Provider::Dot {

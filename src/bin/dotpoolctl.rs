@@ -249,6 +249,7 @@ fn run() -> dotpool::Result<()> {
         }
         ["dot-select", id, profile] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
             let secret = env::var("DOTPOOL_API_KEY")
                 .ok()
@@ -469,6 +470,7 @@ fn run() -> dotpool::Result<()> {
         }
         ["dot-celsius", id] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
             let secret = env::var("DOTPOOL_API_KEY")
                 .ok()
@@ -497,6 +499,7 @@ fn run() -> dotpool::Result<()> {
         }
         ["dot-live", id] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
             let secret = env::var("DOTPOOL_API_KEY")
                 .ok()
@@ -527,6 +530,7 @@ fn run() -> dotpool::Result<()> {
         }
         ["dot-history", id] | ["dot-history", id, _] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
             let after = args.get(2).map(String::as_str);
             if let Some(after) = after
@@ -1021,6 +1025,7 @@ fn run() -> dotpool::Result<()> {
         }
         ["dot-files-preview", id, root, prompt, files @ ..] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            data.require_direct_owner(id)?;
             let a = data.account(id)?;
             let (prepared, journal) = prepare_dot_files(a, root, prompt, files)?;
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
@@ -1039,6 +1044,7 @@ fn run() -> dotpool::Result<()> {
             files @ ..,
         ] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
             let (prepared, journal) = prepare_dot_files(&a, root, prompt, files)?;
             if *sha != journal.approval_sha256 {
@@ -1071,6 +1077,7 @@ fn run() -> dotpool::Result<()> {
         }
         ["send-image", id, root, file, sha, prompt] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
             if !dotpool::attachment::supported(a.provider) {
                 return Err(dotpool::Error::Unsupported);
@@ -1136,6 +1143,7 @@ fn run() -> dotpool::Result<()> {
         }
         ["send", id, text] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
             let adapter = Adapter::for_account(&a)?;
             let msg = Message::new(Role::User, (*text).into(), None, Delivery::Pending)?;

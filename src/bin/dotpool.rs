@@ -3,7 +3,7 @@ extern crate gpui_kit as gpui;
 #[path = "dotpool/markdown.rs"]
 mod dotpool_markdown;
 use dotpool::{
-    Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role, Room,
+    Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role,
     RoomMode, SendOutcome, Snapshot, Store,
     cue::Agent as CueAgent,
     dsbot::Target as DsTarget,
@@ -51,6 +51,46 @@ enum Selection {
     Palette,
     Schedules,
     Slack,
+}
+fn route_chat_selection(data: &Snapshot, selection: Selection) -> dotpool::Result<Selection> {
+    match selection {
+        Selection::Account(account) => match data.room_owner(account)? {
+            dotpool::room_ownership::RoomOwner::Direct => Ok(selection),
+            dotpool::room_ownership::RoomOwner::Group(room) => Ok(Selection::Room(room)),
+        },
+        _ => Ok(selection),
+    }
+}
+#[cfg(test)]
+mod group_navigation_tests {
+    use super::{Selection, route_chat_selection};
+    use dotpool::{Account, Provider, RoomMode, Snapshot};
+    #[test]
+    fn group_owned_route_resolves_and_restores() {
+        let mut data = Snapshot::default();
+        let a = Account::new(
+            "Fixture Dot",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let id = a.id;
+        data.add_account(a).unwrap();
+        assert!(
+            route_chat_selection(&data, Selection::Account(id)).unwrap() == Selection::Account(id)
+        );
+        let room = data
+            .create_owned_room("Fixture group", vec![id], RoomMode::Manual)
+            .unwrap();
+        assert!(
+            route_chat_selection(&data, Selection::Account(id)).unwrap() == Selection::Room(room)
+        );
+        data.remove_owned_member(room, id).unwrap();
+        assert!(
+            route_chat_selection(&data, Selection::Account(id)).unwrap() == Selection::Account(id)
+        );
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DotPane {
@@ -119,6 +159,8 @@ struct View {
     data: Snapshot,
     credentials: Credentials,
     selection: Selection,
+    group_management: bool,
+    room_history_member: Option<Id>,
     dot_pane: DotPane,
     advanced_navigation: bool,
     adding: bool,
@@ -191,6 +233,7 @@ struct View {
     dot_image: Option<DotImageDraft>,
     dot_saved_text: Option<DotSavedText>,
     dot_watch: Option<dotpool::dot::Watch>,
+    group_watch: Option<(Id, u64, usize)>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
     dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
@@ -309,6 +352,7 @@ impl View {
                     .update(cx, |this, cx| {
                         this.schedule_tick(cx);
                         this.dot_watch_tick(cx);
+                        this.group_watch_tick(cx);
                     })
                     .is_err()
                 {
@@ -364,6 +408,8 @@ impl View {
             data,
             credentials: Credentials::default(),
             selection: Selection::Workspace,
+            group_management: false,
+            room_history_member: None,
             dot_pane: DotPane::Chat,
             advanced_navigation: false,
             adding: false,
@@ -436,6 +482,7 @@ impl View {
             dot_image: None,
             dot_saved_text: None,
             dot_watch: None,
+            group_watch: None,
             dot_live: None,
             dot_live_mode: DotLiveMode::Sse,
             dot_threads_observed: None,
@@ -508,6 +555,8 @@ impl View {
         }) {
             Ok(id) => {
                 self.selection = Selection::Account(id);
+                self.group_management = false;
+                self.room_history_member = None;
                 self.dot_pane = if self.credentials.contains(id) {
                     DotPane::Profiles
                 } else {
@@ -946,6 +995,12 @@ impl View {
         .detach();
     }
     fn set_dot(&mut self, id: Id, d: RemoteDot, cx: &mut Context<Self>) {
+        if self.data.require_direct_owner(id).is_err() {
+            self.status =
+                "Leave the group before switching this bot’s remote profile or room.".into();
+            cx.notify();
+            return;
+        }
         if self.proxy_locked(id)
             || self.selection != Selection::Account(id)
             || !self.composer.read(cx).value().trim().is_empty()
@@ -1800,6 +1855,11 @@ impl View {
         .detach();
     }
     fn toggle_dot_live(&mut self, id: Id, mode: DotLiveMode, cx: &mut Context<Self>) {
+        if self.data.require_direct_owner(id).is_err() {
+            self.status = "This bot has no direct chat route while it belongs to a group.".into();
+            cx.notify();
+            return;
+        }
         if let Some((target, flag)) = &self.dot_live {
             if target.id == id && self.dot_live_mode == mode {
                 flag.store(true, Ordering::Release);
@@ -1978,6 +2038,11 @@ impl View {
         .detach();
     }
     fn toggle_dot_watch(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.data.require_direct_owner(id).is_err() {
+            self.status = "This bot has no direct chat route while it belongs to a group.".into();
+            cx.notify();
+            return;
+        }
         if self.dot_live.is_some() {
             return;
         }
@@ -2048,7 +2113,7 @@ impl View {
         auto: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.proxy_locked(id) {
+        if self.data.require_direct_owner(id).is_err() || self.proxy_locked(id) {
             return;
         }
         let Ok(a) = self.data.account(id).cloned() else {
@@ -2097,7 +2162,9 @@ impl View {
                 }
                 let merged = (|| -> dotpool::Result<(dotpool::dot::Merge, bool, usize)> {
                     let page = result?;
-                    if this.data.account(id)? != &expected {
+                    if this.data.require_direct_owner(id).is_err()
+                        || this.data.account(id)? != &expected
+                    {
                         return Err(Error::Conflict);
                     }
                     let more = page.has_more();
@@ -2126,6 +2193,11 @@ impl View {
         .detach();
     }
     fn refresh_history(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.data.require_direct_owner(id).is_err() {
+            self.status = "This bot has no direct chat route while it belongs to a group.".into();
+            cx.notify();
+            return;
+        }
         if self
             .data
             .account(id)
@@ -3070,6 +3142,11 @@ impl View {
         .detach();
     }
     fn send_dot_image(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.data.require_direct_owner(id).is_err() {
+            self.status = "This bot has no direct chat route while it belongs to a group.".into();
+            cx.notify();
+            return;
+        }
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
             return;
         }
@@ -3173,6 +3250,11 @@ impl View {
         .detach();
     }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if self.data.require_direct_owner(id).is_err() {
+            self.status = "This bot has no direct chat route while it belongs to a group.".into();
+            cx.notify();
+            return;
+        }
         if self.vault_busy {
             return;
         }
@@ -3383,31 +3465,88 @@ impl View {
         })
         .detach();
     }
+    fn group_member_available(&self, id: Id) -> bool {
+        self.data.require_direct_owner(id).is_ok()
+            && self.data.account(id).is_ok_and(|a| {
+                a.provider.supported()
+                    && (!a.provider.asynchronous()
+                        || (a.provider == Provider::Dot
+                            && a.remote_profile.is_some()
+                            && a.remote_room.is_some()))
+            })
+            && !self.proxy_locked(id)
+    }
     fn create_room(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.vault_busy {
             return;
         }
-
         if !self.composer.read(cx).value().trim().is_empty() {
-            self.status = "Finish or copy the current chat draft before creating a room.".into();
+            self.status = "Finish or copy the current chat draft before creating a group.".into();
             cx.notify();
             return;
         }
         let name = self.room_name.read(cx).value().to_string();
-        let ids = self.room_members.iter().copied().collect();
-        match Room::new(&name, ids, self.room_mode) {
-            Ok(room) => {
-                let id = room.id;
-                self.data.rooms.push(room);
-                self.selection = Selection::Room(id);
+        let ids: Vec<_> = self.room_members.iter().copied().collect();
+        let result = (|| -> dotpool::Result<Id> {
+            if ids.iter().any(|id| !self.group_member_available(*id)) {
+                return Err(Error::Conflict);
+            }
+            let mut next = self.data.clone();
+            let busy = self.busy.keys().copied().collect();
+            dotpool::room_dispatch_fence::prepare_acquisition(&mut next, None, &ids, &busy)?;
+            let id = next.create_owned_room(&name, ids, self.room_mode)?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(id)
+        })();
+        self.status = match result {
+            Ok(id) => {
+                self.navigate(Selection::Room(id), w, cx);
                 self.room_creating = false;
                 self.room_members.clear();
                 self.room_name.update(cx, |i, cx| i.set_value("", w, cx));
-                self.status = "Room created".into();
-                self.save();
+                "Group created. Members’ direct routes are now group-only; private histories remain local.".into()
             }
-            Err(e) => self.status = e.to_string(),
+            Err(e) => format!("Group not created: {e}"),
+        };
+        cx.notify();
+    }
+    fn change_group_member(&mut self, room: Id, member: Id, add: bool, cx: &mut Context<Self>) {
+        if self.selection != Selection::Room(room)
+            || self.vault_busy
+            || self.busy.contains_key(&room)
+            || self.busy.contains_key(&member)
+        {
+            return;
         }
+        let result = (|| -> dotpool::Result<()> {
+            if add && !self.group_member_available(member) {
+                return Err(Error::Conflict);
+            }
+            let mut next = self.data.clone();
+            let busy = self.busy.keys().copied().collect();
+            if add {
+                dotpool::room_dispatch_fence::prepare_acquisition(
+                    &mut next,
+                    Some(room),
+                    &[member],
+                    &busy,
+                )?;
+                next.add_owned_member(room, member)?;
+            } else {
+                dotpool::room_dispatch_fence::prepare_release(&mut next, room, &[member], &busy)?;
+                next.remove_owned_member(room, member)?;
+            }
+            self.store.save(&next)?;
+            self.data = next;
+            self.room_history_member = None;
+            Ok(())
+        })();
+        self.status=match result{
+            Ok(()) if add=>"Member joined. Separate direct chat is now routed to this group; old messages are not sent.".into(),
+            Ok(())=>"Member removed. Direct chat is visible again if no other group owns it; all histories retained.".into(),
+            Err(e)=>format!("Membership unchanged: {e}"),
+        };
         cx.notify();
     }
     fn send_room(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
@@ -3419,7 +3558,7 @@ impl View {
             return;
         }
         let text = self.composer.read(cx).value().to_string();
-        let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) else {
+        let Some(room) = self.data.rooms.iter().find(|r| r.id == id) else {
             return;
         };
         let names: BTreeMap<String, Id> = self
@@ -3433,17 +3572,227 @@ impl View {
         if targets.is_empty() {
             targets = room.members.first().copied().into_iter().collect();
         }
-        if let Err(e) = room.submit(text, &targets) {
+        let result = (|| -> dotpool::Result<()> {
+            for target in &targets {
+                self.data.require_group_owner(id, *target)?;
+                if self.busy.contains_key(target) {
+                    return Err(Error::Conflict);
+                }
+            }
+            let mut next = self.data.clone();
+            next.rooms
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or(Error::NotFound)?
+                .submit(text, &targets)?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        if let Err(e) = result {
             self.status = e.to_string();
             cx.notify();
             return;
         }
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
-        self.save();
+        self.group_watch = Some((id, 0, 0));
         self.drive_room(id, cx);
+    }
+    /// Only the selected owning group is observed; no separate DM route.
+    fn group_watch_tick(&mut self, cx: &mut Context<Self>) {
+        let Some((room, due, offset)) = self.group_watch else {
+            return;
+        };
+        if self.selection != Selection::Room(room) {
+            self.group_watch = None;
+            return;
+        }
+        let now = dotpool::now_ms();
+        if self.vault_busy || now < due {
+            return;
+        }
+        let Some(r) = self.data.rooms.iter().find(|r| r.id == room) else {
+            self.group_watch = None;
+            return;
+        };
+        let members: Vec<_> = r
+            .members
+            .iter()
+            .copied()
+            .filter(|member| {
+                self.data
+                    .account(*member)
+                    .is_ok_and(|a| a.provider == Provider::Dot)
+            })
+            .collect();
+        if members.is_empty() {
+            self.group_watch = Some((room, now.saturating_add(10_000), 0));
+            return;
+        }
+        let count = members.len().min(4);
+        self.group_watch = Some((
+            room,
+            now.saturating_add(10_000),
+            (offset + count) % members.len(),
+        ));
+        for i in 0..count {
+            self.refresh_group_dot_member(room, members[(offset + i) % members.len()], cx);
+        }
+    }
+    fn toggle_group_watch(&mut self, room: Id, cx: &mut Context<Self>) {
+        if self.group_watch.is_some_and(|(id, _, _)| id == room) {
+            self.group_watch = None;
+            self.status = "Group observation stopped (read only).".into();
+        } else {
+            self.group_watch = Some((room, 0, 0));
+            self.group_watch_tick(cx);
+            self.status = "Observing Dot members in this group (read only).".into();
+        }
+        cx.notify();
+    }
+    fn refresh_group_dot_member(&mut self, room: Id, member: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Room(room)
+            || self.vault_busy
+            || self.busy.contains_key(&room)
+            || self.busy.contains_key(&member)
+        {
+            return;
+        }
+        let Ok(a) = self.data.account(member).cloned() else {
+            return;
+        };
+        let Some(r) = self.data.rooms.iter().find(|r| r.id == room) else {
+            return;
+        };
+        let Ok(epoch) = r.member_epoch(member) else {
+            return;
+        };
+        let Ok(pin) = dotpool::room_async_projection::RoomProjection::capture(
+            &self.data,
+            member,
+            room,
+            epoch.joined_at_ms,
+        ) else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(member) else {
+            return;
+        };
+        // Prefer the exact accepted group-send cursor so even replies lacking
+        // timestamps can be placed in the group. Never infer causal reply IDs.
+        let after = self
+            .data
+            .messages(member)
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == Role::User
+                    && m.member == Some(member)
+                    && m.delivery == Delivery::Accepted
+                    && m.created_at_ms >= epoch.joined_at_ms
+                    && m.remote_id.is_some()
+            })
+            .and_then(|m| m.remote_id.clone());
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(member, flag.clone());
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_history_page(
+                &a,
+                Some(secret.as_str()),
+                after.as_deref(),
+                32,
+            )
+        });
+        cx.spawn(async move|weak,cx|{
+            let result=task.await;
+            let _=weak.update(cx,|this,cx|{
+                this.busy.remove(&member);
+                if flag.load(Ordering::Acquire) || this.selection!=Selection::Room(room) {cx.notify();return;}
+                let merged=(||->dotpool::Result<_>{
+                    let mut next=this.data.clone();
+                    let changed=pin.merge_page(&mut next,result?)?;
+                    if changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0{this.store.save(&next)?;this.data=next;}
+                    Ok(changed)
+                })();
+                match merged{
+                    Ok(count) if count.group.added>0||count.group.updated>0=>this.status=format!("Group observation: {} new, {} updated; remote messages, not inferred turn replies.",count.group.added,count.group.updated),
+                    Err(e)=>{this.status=format!("Group member observation stopped: {e}");this.group_watch=None;},
+                    _=>{}
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+    fn drive_dot_room(&mut self, id: Id, member: Id, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) || self.busy.contains_key(&member) {
+            return;
+        }
+        let secret = self.credentials.get(member);
+        let dispatch = match self
+            .store
+            .claim_dot_room_turn(&mut self.data, id, secret.is_some())
+        {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.status = format!("Group Dot dispatch not sent: {e}");
+                cx.notify();
+                return;
+            }
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.busy.insert(member, flag.clone());
+        self.status = "Sending exact group prompt to Dot…".into();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { dispatch.send(secret.as_ref().map(|s| s.as_str()), &flag) });
+        cx.spawn(async move|weak,cx|{
+            let completion=task.await;
+            let _=weak.update(cx,|this,cx|{
+                this.busy.remove(&id);
+                this.busy.remove(&member);
+                this.status=match this.store.finish_dot_room_dispatch(&mut this.data,completion){
+                    Ok(_)=>"Dot accepted group message; observing actual incoming responses. ACK is not a reply.".into(),
+                    Err(e)=>format!("Dot group delivery uncertain: {e}. No retry."),
+                };
+                if this.selection==Selection::Room(id){
+                    this.group_watch=Some((id,0,0));
+                    this.group_watch_tick(cx);
+                }
+                cx.notify();
+            });
+        }).detach();
     }
     fn drive_room(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.busy.contains_key(&id) {
+            return;
+        }
+        let Some(member) = self
+            .data
+            .rooms
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.queue.front())
+            .map(|t| t.member)
+        else {
+            return;
+        };
+        if self.data.require_group_owner(id, member).is_err() || self.busy.contains_key(&member) {
+            self.status = "Group ownership conflict or member busy.".into();
+            cx.notify();
+            return;
+        }
+        if self
+            .data
+            .account(member)
+            .is_ok_and(|a| a.provider == Provider::Dot)
+        {
+            self.drive_dot_room(id, member, cx);
             return;
         }
         let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) else {
@@ -3568,6 +3917,7 @@ impl View {
             .detach();
         }
         if let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) {
+            self.group_watch = None;
             room.stop();
             self.save();
         }
@@ -4457,7 +4807,42 @@ impl View {
             }))))
     }
     fn navigate(&mut self, selection: Selection, w: &mut Window, cx: &mut Context<Self>) {
-        if self.selection != selection {
+        let selection = match route_chat_selection(&self.data, selection) {
+            Ok(selection) => selection,
+            Err(e) => {
+                self.status = format!(
+                    "Conflicting group ownership; resolve group membership before opening direct chat: {e}"
+                );
+                cx.notify();
+                return;
+            }
+        };
+        self.navigate_inner(selection, false, w, cx);
+    }
+    fn manage_group_account(
+        &mut self,
+        room: Id,
+        account: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection != Selection::Room(room)
+            || self.data.require_group_owner(room, account).is_err()
+        {
+            self.status = "Group ownership changed; reopen the group.".into();
+            cx.notify();
+            return;
+        }
+        self.navigate_inner(Selection::Account(account), true, w, cx);
+    }
+    fn navigate_inner(
+        &mut self,
+        selection: Selection,
+        management: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection != selection || self.group_management != management {
             if !self.composer.read(cx).value().trim().is_empty() {
                 self.status =
                     "Finish or copy the current draft before changing the selected target.".into();
@@ -4509,6 +4894,16 @@ impl View {
             }
         }
         self.selection = selection;
+        self.group_management = management;
+        self.group_watch = match selection {
+            Selection::Room(id) => Some((id, 0, 0)),
+            _ => None,
+        };
+        self.room_history_member = None;
+        if management {
+            self.dot_pane = DotPane::Settings;
+            self.inspector = true;
+        }
         self.adding = false;
         self.room_creating = false;
         if selection == Selection::Palette {
@@ -4530,12 +4925,18 @@ impl View {
             ("Prompt schedules".to_owned(), Selection::Schedules),
             ("Slack Socket Mode".to_owned(), Selection::Slack),
         ];
-        items.extend(self.data.accounts.iter().map(|a| {
-            (
-                format!("Account: {} • {}", a.name, a.provider.label()),
-                Selection::Account(a.id),
-            )
-        }));
+        items.extend(
+            self.data
+                .accounts
+                .iter()
+                .filter(|a| self.data.require_direct_owner(a.id).is_ok())
+                .map(|a| {
+                    (
+                        format!("Account: {} • {}", a.name, a.provider.label()),
+                        Selection::Account(a.id),
+                    )
+                }),
+        );
         items.extend(
             self.data
                 .rooms
@@ -4739,7 +5140,13 @@ impl View {
         )
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let accounts = self.data.accounts.clone();
+        let accounts: Vec<_> = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| self.data.require_direct_owner(a.id).is_ok())
+            .cloned()
+            .collect();
         let rooms = self.data.rooms.clone();
         v_flex()
             .w(px(252.))
@@ -4847,7 +5254,7 @@ impl View {
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("ACCOUNTS"),
+                    .child("DIRECT CHATS"),
             )
             .child(v_flex().gap_1().children(accounts.into_iter().map(|a| {
                 let id = a.id;
@@ -4877,7 +5284,7 @@ impl View {
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("COLLABORATION ROOMS"),
+                            .child("GROUP CHATS"),
                     )
                     .child(
                         Button::new("new-room")
@@ -4885,6 +5292,7 @@ impl View {
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.room_creating = true;
+                                this.room_members.clear();
                                 this.adding = false;
                                 cx.notify()
                             })),
@@ -4894,7 +5302,7 @@ impl View {
                 let id = r.id;
                 let selected = self.selection == Selection::Room(id);
                 Button::new(SharedString::from(format!("room-{id}")))
-                    .label(format!("# {}", r.name))
+                    .label(format!("# {} ({})", r.name, r.members.len()))
                     .when(selected, |b| b.primary())
                     .on_click(
                         cx.listener(move |this, _, w, cx| {
@@ -5047,7 +5455,7 @@ impl View {
                 div()
                     .text_2xl()
                     .font_weight(FontWeight::BOLD)
-                    .child("New collaboration room"),
+                    .child("New group chat"),
             )
             .child(Input::new(&self.room_name))
             .child(
@@ -5072,11 +5480,11 @@ impl View {
                             })),
                     ),
             )
-            .child(div().text_sm().child("Select room participants"))
+            .child(div().text_sm().child("Select unowned bots. A bot belongs to only one group. Private histories stay local and are not relayed."))
             .child(
                 v_flex()
                     .gap_2()
-                    .children(self.data.accounts.iter().map(|a| {
+                    .children(self.data.accounts.iter().filter(|a|self.data.require_direct_owner(a.id).is_ok()).map(|a| {
                         let id = a.id;
                         let selected = self.room_members.contains(&id);
                         Button::new(SharedString::from(format!("pick-room-{id}")))
@@ -5086,9 +5494,9 @@ impl View {
                                 a.name,
                                 a.name.replace(' ', "_")
                             ))
-                            .disabled(a.provider.asynchronous() || !a.provider.supported())
+                            .disabled(!self.group_member_available(id))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.room_members.remove(&id) {
+                                if !this.room_members.remove(&id) && this.group_member_available(id) {
                                     this.room_members.insert(id);
                                 }
                                 cx.notify()
@@ -5098,7 +5506,7 @@ impl View {
             .child(
                 Button::new("create-room")
                     .primary()
-                    .label("Create room")
+                    .label("Create group").disabled(self.room_members.is_empty())
                     .on_click(cx.listener(|this, _, w, cx| this.create_room(w, cx))),
             )
     }
@@ -5209,6 +5617,13 @@ impl View {
                     .data
                     .account(id)
                     .is_ok_and(|a| a.remote_room.is_none() || a.remote_profile.is_none()));
+        let group_unready = room
+            && self.data.rooms.iter().find(|r| r.id == id).is_none_or(|r| {
+                r.members.is_empty()
+                    || r.members
+                        .iter()
+                        .any(|member| self.data.require_group_owner(id, *member).is_err())
+            });
         v_flex()
             .size_full()
             .min_h_0()
@@ -5230,11 +5645,21 @@ impl View {
                                     .child(title),
                             )
                             .child(div().text_xs().text_color(rgb(MUTED)).child(if room {
-                                "COLLABORATION ROOM"
+                                "GROUP CHAT"
                             } else {
                                 "DIRECT CHAT"
                             })),
                     )
+                    .when(room, |bar| {
+                        bar.child(
+                            Button::new("group-members-workbench")
+                                .label("Members / settings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.inspector = true;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(if busy {
                         Button::new("stop")
                             .label("Stop locally")
@@ -5258,7 +5683,29 @@ impl View {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_5()
-                    .child(v_flex().gap_4().children(messages.iter().enumerate().map(
+                    .child(v_flex().gap_4()
+                        .when(room,|list|{
+                            let room_data=self.data.rooms.iter().find(|r|r.id==id);
+                            list.children(room_data.into_iter().flat_map(|r|r.members.iter()).filter_map(|member|{
+                                let account=self.data.account(*member).ok()?;
+                                let history=self.data.group_private_history(id,*member).ok()?;
+                                let mut rows:Vec<_>=history.iter().filter(|m|{
+                                    !(m.role==Role::User && m.member==Some(*member))
+                                    && !m.remote_id.as_ref().is_some_and(|remote|messages.iter().any(|projected|projected.member==Some(*member)&&projected.remote_id.as_ref()==Some(remote)))
+                                }).rev().take(20).collect();
+                                rows.reverse();
+                                if rows.is_empty(){return None;}
+                                Some(v_flex().gap_2().p_3().border_1().border_color(rgb(LINE)).rounded_lg()
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} · retained conversation",account.name)))
+                                    .child(div().text_xs().text_color(rgb(MUTED)).child("Local-only history (last 20); not sent to other bots. More in Members / settings."))
+                                    .children(rows.into_iter().map(|m|{
+                                        v_flex().gap_1()
+                                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{:?} · {:?}",m.role,m.delivery)))
+                                            .child(div().text_sm().child(m.text.clone()))
+                                    })))
+                            }))
+                        })
+                        .children(messages.iter().enumerate().map(
                         |(index, m)| {
                             let author = match m.role {
                                 Role::User => "You".into(),
@@ -5382,7 +5829,7 @@ impl View {
                                 Button::new("send")
                                     .primary()
                                     .label("Send")
-                                    .disabled(busy || dot_unready)
+                                    .disabled(busy || dot_unready || group_unready)
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)
@@ -5582,7 +6029,7 @@ impl View {
                                     ),
                             );
                     }
-                    if dotpool::sessions::supported(a.provider) {
+                    if !self.group_management && dotpool::sessions::supported(a.provider) {
                         let locked = self.proxy_locked(id);
                         panel=panel.child(div().text_sm().child(format!("Local chat: {}",self.data.local_title(id).unwrap_or("Unknown"))))
                             .child(Button::new("local-default").label("Default chat").disabled(locked || a.local_session.is_none()).on_click(cx.listener(move |this,_,w,cx|this.change_local_session(id,None,false,w,cx))))
@@ -5679,35 +6126,50 @@ impl View {
                                     .enumerate()
                                     .map(|(n, row)| {
                                         let count = if n == 2 { 2 } else { 3 };
-                                        h_flex().gap_1().children(row.into_iter().take(count).map(
-                                            |pane| {
-                                                let b = Button::new(SharedString::from(format!(
-                                                    "dot-pane-{}",
-                                                    pane.label()
-                                                )))
-                                                .label(pane.label())
-                                                .small();
-                                                let b = if self.dot_pane == pane {
-                                                    b.primary()
-                                                } else {
-                                                    b
-                                                };
-                                                b.on_click(cx.listener(move |this, _, _, cx| {
-                                                    if pane != DotPane::Chat {
-                                                        if let Some((_, flag)) = &this.dot_live {
-                                                            flag.store(true, Ordering::Release);
-                                                        }
-                                                        this.dot_watch = None;
-                                                    }
-                                                    if this.dot_pane != pane {
-                                                        this.dot_delete_draft = None;
-                                                        this.dot_saved_text = None;
-                                                    }
-                                                    this.dot_pane = pane;
-                                                    cx.notify();
-                                                }))
-                                            },
-                                        ))
+                                        h_flex().gap_1().children(
+                                            row.into_iter()
+                                                .take(count)
+                                                .filter(|pane| {
+                                                    !self.group_management
+                                                        || !matches!(
+                                                            pane,
+                                                            DotPane::Chat | DotPane::Media
+                                                        )
+                                                })
+                                                .map(|pane| {
+                                                    let b = Button::new(SharedString::from(
+                                                        format!("dot-pane-{}", pane.label()),
+                                                    ))
+                                                    .label(pane.label())
+                                                    .small();
+                                                    let b = if self.dot_pane == pane {
+                                                        b.primary()
+                                                    } else {
+                                                        b
+                                                    };
+                                                    b.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if pane != DotPane::Chat {
+                                                                if let Some((_, flag)) =
+                                                                    &this.dot_live
+                                                                {
+                                                                    flag.store(
+                                                                        true,
+                                                                        Ordering::Release,
+                                                                    );
+                                                                }
+                                                                this.dot_watch = None;
+                                                            }
+                                                            if this.dot_pane != pane {
+                                                                this.dot_delete_draft = None;
+                                                                this.dot_saved_text = None;
+                                                            }
+                                                            this.dot_pane = pane;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                }),
+                                        )
                                     }),
                                 ),
                             );
@@ -5721,6 +6183,7 @@ impl View {
                                             this.refresh_dots(id, cx)
                                         })),
                                 )
+                                .when(self.group_management,|p|p.child(div().text_xs().child("Remote profile selection is pinned while grouped; leave the group before changing it.")))
                                 .child(v_flex().gap_2().children(
                                     self.dots.get(&id).into_iter().flatten().cloned().map(|d| {
                                         let label = format!(
@@ -5736,6 +6199,7 @@ impl View {
                                         let elem = d.id.clone();
                                         Button::new(SharedString::from(format!("dot-{elem}")))
                                             .label(label)
+                                            .disabled(self.group_management)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.set_dot(id, d.clone(), cx)
                                             }))
@@ -6048,7 +6512,7 @@ impl View {
                                 .child(Button::new("cancel-dot-goal").label("Discard goal preview").on_click(cx.listener(|this,_,_,cx|{this.dot_goal_change=None;cx.notify();}))));
                         }
                     }
-                    if a.provider == Provider::Hermes {
+                    if !self.group_management && a.provider == Provider::Hermes {
                         panel = panel
                             .child(
                                 Button::new("list-hermes")
@@ -6153,7 +6617,7 @@ impl View {
                             }
                         }
                     }
-                    if a.provider == Provider::Hark {
+                    if !self.group_management && a.provider == Provider::Hark {
                         panel =
                             panel
                                 .child(div().text_xs().text_color(rgb(MUTED)).child(
@@ -6206,7 +6670,7 @@ impl View {
                                     ),
                                 );
                     }
-                    if a.provider == Provider::GeminiWeb {
+                    if !self.group_management && a.provider == Provider::GeminiWeb {
                         panel=panel.child(div().text_xs().text_color(rgb(MUTED)).child("Experimental Gemini Web • own credential JSON {cookie, at, build_label, session_id, auth_user}; explicit values only"))
                             .child(Button::new("gemweb-list").label("Discover Gemini Web conversations").disabled(self.proxy_locked(id)).on_click(cx.listener(move |this,_,_,cx|this.discover_gemweb(id,cx))))
                             .child(Button::new("gemweb-history").label("Refresh selected conversation").disabled(self.proxy_locked(id)||a.gemini_web_conversation.is_none()).on_click(cx.listener(move |this,_,_,cx|this.refresh_history(id,cx))))
@@ -6214,7 +6678,7 @@ impl View {
                                 Button::new(SharedString::from(format!("gemweb-{i}"))).label(row.title.clone()).disabled(self.proxy_locked(id)).on_click(cx.listener(move |this,_,_,cx|this.select_gemweb(id,row.clone(),cx)))
                             })));
                     }
-                    if a.provider == Provider::Antigravity {
+                    if !self.group_management && a.provider == Provider::Antigravity {
                         panel=panel.child(div().text_xs().text_color(rgb(MUTED)).child("Experimental Antigravity • credential JSON {cookie, api_key, auth_user}; provide your own authorized key"))
                             .child(Button::new("agy-list").label("Discover Antigravity conversations").disabled(self.proxy_locked(id)).on_click(cx.listener(move |this,_,_,cx|this.discover_agy(id,cx))))
                             .child(Button::new("agy-history").label("Refresh selected conversation").disabled(self.proxy_locked(id)||a.antigravity_conversation.is_none()).on_click(cx.listener(move |this,_,_,cx|this.refresh_history(id,cx))))
@@ -6222,7 +6686,7 @@ impl View {
                                 Button::new(SharedString::from(format!("agy-{i}"))).label(row.title.clone()).disabled(self.proxy_locked(id)).on_click(cx.listener(move |this,_,_,cx|this.select_agy(id,row.clone(),cx)))
                             })));
                     }
-                    if a.provider == Provider::Orca {
+                    if !self.group_management && a.provider == Provider::Orca {
                         panel = panel
                             .child(
                                 div()
@@ -6300,7 +6764,7 @@ impl View {
                                     )),
                             );
                     }
-                    if a.provider == Provider::Cue {
+                    if !self.group_management && a.provider == Provider::Cue {
                         panel = panel
                             .child(
                                 div()
@@ -6356,7 +6820,7 @@ impl View {
                                 ),
                             );
                     }
-                    if a.provider == Provider::DsBot {
+                    if !self.group_management && a.provider == Provider::DsBot {
                         panel =
                             panel
                                 .child(div().text_xs().text_color(rgb(MUTED)).child(
@@ -6401,7 +6865,7 @@ impl View {
                                     ),
                                 );
                     }
-                    if a.provider == Provider::GrokBot {
+                    if !self.group_management && a.provider == Provider::GrokBot {
                         panel = panel
                             .child(
                                 div()
@@ -6465,7 +6929,60 @@ impl View {
                             "Relay cap {} • revisits {} • max turns {}",
                             r.caps.max_hops, r.caps.max_revisits, r.caps.max_turns
                         )))
-                        .child(div().text_sm().child(format!("Pause: {:?}", r.paused)));
+                        .child(div().text_sm().child(format!("Pause: {:?}", r.paused)))
+                        .child(
+                            Button::new("observe-group")
+                                .label(if self.group_watch.is_some_and(|(room, _, _)| room == id) {
+                                    "Stop group observation"
+                                } else {
+                                    "Observe group replies"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_group_watch(id, cx)
+                                })),
+                        )
+                        .when(
+                            !r.queue.is_empty() && r.active.is_none() && r.paused.is_none(),
+                            |p| {
+                                p.child(
+                                    Button::new("next-group-target")
+                                        .label("Send next queued target")
+                                        .disabled(self.busy.contains_key(&id))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.drive_room(id, cx)
+                                        })),
+                                )
+                            },
+                        );
+                    let locked = self.busy.contains_key(&id)
+                        || r.active.is_some()
+                        || !r.queue.is_empty()
+                        || self.vault_busy;
+                    panel=panel.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("GROUP MEMBERS"))
+                        .child(div().text_xs().child("Owned bots have no separate direct chat. Leaving restores the direct route; previous private history stays local."))
+                        .children(r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|{
+                            let member=a.id;
+                            let exact=self.data.require_group_owner(id,member).is_ok();
+                            v_flex().gap_1().border_1().border_color(rgb(LINE)).p_1()
+                                .child(div().text_sm().child(a.name.clone()))
+                                .when_some(self.data.messages(member).iter().rev().find(|m|m.role==Role::User&&m.member==Some(member)),|p,m|p.child(div().text_xs().text_color(rgb(MUTED)).child(format!("Latest member delivery: {:?} (not a reply)",m.delivery))))
+                                .when(!exact,|p|p.child(div().text_xs().child("Ownership conflict: remove from one group to resolve.")))
+                                .child(Button::new(SharedString::from(format!("manage-member-{member}"))).label("Manage bot settings").disabled(!exact||locked).on_click(cx.listener(move|this,_,w,cx|this.manage_group_account(id,member,w,cx))))
+                                .child(Button::new(SharedString::from(format!("history-member-{member}"))).label("View retained direct history (local)").disabled(!exact).on_click(cx.listener(move|this,_,_,cx|{this.room_history_member=if this.room_history_member==Some(member){None}else{Some(member)};cx.notify();})))
+                                .child(Button::new(SharedString::from(format!("leave-member-{member}"))).label("Remove from group / restore DM").disabled(locked||self.busy.contains_key(&member)).on_click(cx.listener(move|this,_,_,cx|this.change_group_member(id,member,false,cx))))
+                        }))
+                        .when_some(self.room_history_member.and_then(|member|self.data.group_private_history(id,member).ok()),|p,rows|p
+                            .child(div().text_xs().child("Retained private history • display only, not group context"))
+                            .child(div().id("group-private-history").max_h(px(220.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.iter().filter(|m|{
+                                let Some(member)=self.room_history_member else{return false;};
+                                if m.role==Role::User && m.member==Some(member){return false;}
+                                !m.remote_id.as_ref().is_some_and(|remote|r.messages.iter().any(|projected|projected.member==Some(member)&&projected.remote_id.as_ref()==Some(remote)))
+                            }).rev().take(50).collect::<Vec<_>>().into_iter().rev().map(|m|div().text_xs().child(format!("{:?}: {}",m.role,m.text)))))))
+                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("ADD UNOWNED BOT"))
+                        .children(self.data.accounts.iter().filter(|a|self.data.require_direct_owner(a.id).is_ok()).map(|a|{
+                            let member=a.id;
+                            Button::new(SharedString::from(format!("join-member-{member}"))).label(format!("Add {}",a.name)).disabled(locked||!self.group_member_available(member)).on_click(cx.listener(move|this,_,_,cx|this.change_group_member(id,member,true,cx)))
+                        }));
                 }
             }
             Selection::Workspace
@@ -6477,7 +6994,9 @@ impl View {
                 panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
             }
         }
-        if matches!(self.selection, Selection::Account(_) | Selection::Room(_)) {
+        if !self.group_management
+            && matches!(self.selection, Selection::Account(_) | Selection::Room(_))
+        {
             panel = panel.child(self.prompt_library_panel(cx));
             panel = panel
                 .child(
@@ -6578,6 +7097,24 @@ impl Render for View {
             self.add_form(cx).into_any_element()
         } else if self.room_creating {
             self.room_form(cx).into_any_element()
+        } else if self.group_management {
+            let account = match self.selection {
+                Selection::Account(id) => Some(id),
+                _ => None,
+            };
+            let label = account
+                .and_then(|id| self.data.account(id).ok())
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            let room = account.and_then(|id| match self.data.room_owner(id) {
+                Ok(dotpool::room_ownership::RoomOwner::Group(room)) => Some(room),
+                _ => None,
+            });
+            v_flex().p_8().gap_4().size_full()
+                .child(div().text_2xl().font_weight(FontWeight::BOLD).child(format!("Manage {label}")))
+                .child(div().text_sm().child("This bot belongs to a group. The workbench contains settings only; no separate direct conversation or send action."))
+                .when_some(room,|p,room|p.child(Button::new("return-to-owned-group").label("Return to group chat").on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Room(room),w,cx)))))
+                .into_any_element()
         } else {
             match self.selection {
                 Selection::Workspace => self.dashboard(cx).into_any_element(),
@@ -6620,7 +7157,9 @@ impl Render for View {
                     .min_h_0()
                     .child(self.sidebar(cx))
                     .child(div().flex_1().min_w_0().h_full().child(center))
-                    .when(self.inspector, |d| d.child(self.inspector_panel(cx))),
+                    .when(self.inspector || self.group_management, |d| {
+                        d.child(self.inspector_panel(cx))
+                    }),
             )
             .child(
                 h_flex()

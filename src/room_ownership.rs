@@ -129,6 +129,9 @@ impl Snapshot {
 
     fn require_owner_idle(&self, account: Id) -> Result<()> {
         self.account(account)?;
+        if self.native_journal.active_account(account) {
+            return Err(Error::Conflict);
+        }
         let active_message =
             |m: &Message| matches!(m.delivery, Delivery::Pending | Delivery::Sending);
         if self.messages(account).iter().any(active_message)

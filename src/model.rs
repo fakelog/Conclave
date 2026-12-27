@@ -527,6 +527,11 @@ pub struct Snapshot {
         skip_serializing_if = "crate::prompts::PromptLibrary::is_empty"
     )]
     pub prompts: crate::prompts::PromptLibrary,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::dot_native_journal::NativeJournal::is_empty"
+    )]
+    pub native_journal: crate::dot_native_journal::NativeJournal,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -541,6 +546,7 @@ impl Default for Snapshot {
             schedules: vec![],
             slack: Default::default(),
             prompts: Default::default(),
+            native_journal: Default::default(),
         }
     }
 }
@@ -637,11 +643,29 @@ impl Snapshot {
         }
         self.slack.validate(&room_ids)?;
         self.prompts.validate()?;
+        self.native_journal.validate()?;
+        if self
+            .native_journal
+            .records()
+            .iter()
+            .any(|r| !ids.contains(&r.account()))
+        {
+            return Err(Error::Conflict);
+        }
         Ok(())
     }
     pub fn add_account(&mut self, a: Account) -> Result<()> {
         a.validate()?;
         if self.accounts.len() >= 512 || self.accounts.iter().any(|x| x.id == a.id) {
+            return Err(Error::Conflict);
+        }
+        if self.accounts.iter().any(|b| {
+            crate::room_dispatch_fence::dot_alias(&a, b)
+                && !matches!(
+                    self.room_owner(b.id),
+                    Ok(crate::room_ownership::RoomOwner::Direct)
+                )
+        }) {
             return Err(Error::Conflict);
         }
         self.accounts.push(a);
@@ -662,6 +686,7 @@ impl Snapshot {
     /// Preserve a local conversation when selecting a different remote session.
     /// The old and new session identifiers are scoped to one account.
     pub fn switch_remote(&mut self, id: Id, old: Option<&str>, new: &str) -> Result<()> {
+        self.require_direct_owner(id)?;
         if crate::sessions::supported(self.account(id)?.provider) {
             return Err(Error::Unsupported);
         }
@@ -771,6 +796,7 @@ impl crate::Store {
         id: Id,
         message: Message,
     ) -> Result<()> {
+        state.require_direct_owner(id)?;
         let account = state.account(id)?;
         let journal = message.dot_file_upload.as_ref().ok_or(Error::Conflict)?;
         if message.delivery != Delivery::Sending

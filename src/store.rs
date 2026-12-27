@@ -113,6 +113,8 @@ impl Store {
         for r in &mut s.rooms {
             r.recover_after_restart();
         }
+        crate::room_dispatch_fence::pause_group_owned_schedules(&mut s);
+        s.native_journal.recover_after_restart(crate::now_ms());
         Ok(s)
     }
     /// Commit the claim and the Sending transcript in one durable snapshot.

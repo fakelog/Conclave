@@ -521,6 +521,7 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let original = self.schedules[index].clone();
+        self.require_direct_owner(original.target.id)?;
         let next = original.next_at_ms.ok_or(Error::Conflict)?;
         if busy
             || original.pending()
@@ -559,6 +560,7 @@ impl Snapshot {
     }
     pub fn add_schedule(&mut self, schedule: Schedule) -> Result<Id> {
         schedule.validate()?;
+        self.require_direct_owner(schedule.target.id)?;
         if self.schedules.len() >= MAX_SCHEDULES
             || self.schedules.iter().any(|s| s.id == schedule.id)
             || self.account(schedule.target.id)? != &schedule.target
@@ -614,6 +616,7 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let original = &self.schedules[i];
+        self.require_direct_owner(original.target.id)?;
         if self.account(original.target.id)? != &original.target {
             return Err(Error::Conflict);
         }
@@ -636,6 +639,7 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let original = &self.schedules[i];
+        self.require_direct_owner(original.target.id)?;
         if original.is_recurring()
             || original.next_at_ms.is_some()
             || !original.history.is_empty()
@@ -682,6 +686,10 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let target = self.schedules[i].target.clone();
+        if self.require_direct_owner(target.id).is_err() {
+            self.schedules[i].pause();
+            return Ok(None);
+        }
         let decision = if self.account(target.id).ok() != Some(&target) {
             Outcome::TargetChanged
         } else if busy {

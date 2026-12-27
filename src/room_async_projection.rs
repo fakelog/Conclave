@@ -92,7 +92,21 @@ impl RoomProjection {
     /// Caller persists the resulting snapshot only once, then replaces its UI
     /// state. A failed validation leaves the caller's state untouched.
     pub fn merge_page(&self, state: &mut Snapshot, page: HistoryPage) -> Result<ProjectionMerge> {
-        self.transaction(state, |next| next.merge_dot_page(self.member(), page))
+        // An exact after cursor corresponding to a group-owned, accepted
+        // user dispatch establishes ordering even when an incoming timestamp
+        // is unavailable. It is not causal reply correlation.
+        let after_owned_boundary = page.after().is_some_and(|after| {
+            state.messages(self.member()).iter().any(|m| {
+                m.remote_id.as_deref() == Some(after)
+                    && m.role == Role::User
+                    && m.member == Some(self.member())
+                    && m.delivery == Delivery::Accepted
+                    && m.created_at_ms >= self.ownership_start_ms
+            })
+        });
+        self.transaction(state, after_owned_boundary, |next| {
+            next.merge_dot_page(self.member(), page)
+        })
     }
     /// Same transaction for a scoped Celsius observation. Activity never
     /// changes a transcript or the active/queued turn state.
@@ -101,25 +115,31 @@ impl RoomProjection {
         state: &mut Snapshot,
         observation: CelsiusObservation,
     ) -> Result<ProjectionMerge> {
-        self.transaction(state, |next| {
+        self.transaction(state, false, |next| {
             next.merge_celsius_observation(self.member(), observation)
         })
     }
     fn transaction(
         &self,
         state: &mut Snapshot,
+        after_owned_boundary: bool,
         merge: impl FnOnce(&mut Snapshot) -> Result<Merge>,
     ) -> Result<ProjectionMerge> {
         self.owner_index(state)?;
         let mut next = state.clone();
         let history = merge(&mut next)?;
-        let group = self.project_verified_merge(state, &mut next)?;
+        let group = self.project_verified_merge(state, &mut next, after_owned_boundary)?;
         next.validate()?;
         *state = next;
         Ok(ProjectionMerge { history, group })
     }
 
-    fn project_verified_merge(&self, before: &Snapshot, after: &mut Snapshot) -> Result<Merge> {
+    fn project_verified_merge(
+        &self,
+        before: &Snapshot,
+        after: &mut Snapshot,
+        after_owned_boundary: bool,
+    ) -> Result<Merge> {
         self.owner_index(before)?;
         let index = self.owner_index(after)?;
         let prior = remote_map(before.messages(self.member()))?;
@@ -179,7 +199,10 @@ impl RoomProjection {
             // Known-before-merge rows are private prior history unless they
             // were already projected. Unknown or exactly-equal timestamps
             // don't prove that an unobserved old remote row is post-join.
-            if old.is_some() || current.created_at_ms <= self.ownership_start_ms {
+            if old.is_some()
+                || (current.created_at_ms <= self.ownership_start_ms
+                    && !(after_owned_boundary && current.created_at_ms == 0))
+            {
                 continue;
             }
             if room.messages.len() >= 10_000 {
