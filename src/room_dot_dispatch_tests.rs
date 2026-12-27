@@ -94,6 +94,11 @@ fn durable_claim_and_ack_are_not_an_assistant_reply_or_relay() {
     assert_eq!(r.messages[0].role, Role::User);
     assert!(!r.messages[0].final_deliverable);
     assert_eq!(r.turns, 1);
+    assert_eq!(r.member_deliveries[&member].remote_id, "ack-1");
+    assert_eq!(
+        r.member_deliveries[&member].epoch,
+        r.member_epoch(member).unwrap().id
+    );
     let recovered = store.load().unwrap();
     let journal = recovered
         .messages(member)

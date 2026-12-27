@@ -68,6 +68,14 @@ pub struct MemberEpoch {
     pub id: Id,
     pub joined_at_ms: u64,
 }
+/// Last validated user delivery for one exact membership, not an assistant reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberDelivery {
+    pub epoch: Id,
+    pub turn: Id,
+    pub remote_id: String,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Room {
@@ -76,6 +84,8 @@ pub struct Room {
     pub members: Vec<Id>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_epochs: BTreeMap<Id, MemberEpoch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_deliveries: BTreeMap<Id, MemberDelivery>,
     pub mode: RoomMode,
     pub caps: RelayCaps,
     pub messages: Vec<Message>,
@@ -97,6 +107,7 @@ impl Room {
             name: name.trim().into(),
             members,
             member_epochs: BTreeMap::new(),
+            member_deliveries: BTreeMap::new(),
             mode,
             caps: RelayCaps::default(),
             messages: vec![],
@@ -116,6 +127,11 @@ impl Room {
     /// Never promote archived or removed memberships.
     pub fn reconcile_member_epochs(&mut self, now: u64) {
         self.member_epochs.retain(|id, _| self.members.contains(id));
+        self.member_deliveries.retain(|id, delivery| {
+            self.member_epochs
+                .get(id)
+                .is_some_and(|epoch| epoch.id == delivery.epoch)
+        });
         for id in &self.members {
             self.member_epochs
                 .entry(*id)
@@ -139,6 +155,13 @@ impl Room {
             || self.name.len() > 100
             || (self.members.is_empty()
                 && (self.active.is_some() || !self.queue.is_empty() || !self.visits.is_empty()))
+            || self.member_deliveries.iter().any(|(id, d)| {
+                self.member_epochs
+                    .get(id)
+                    .is_none_or(|epoch| epoch.id != d.epoch)
+                    || d.turn.is_nil()
+                    || !crate::dot::valid_id(&d.remote_id)
+            })
             || self.member_epochs.iter().any(|(id, epoch)| {
                 !members.contains(id) || epoch.id.is_nil() || epoch.joined_at_ms == 0
             })

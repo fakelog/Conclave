@@ -44,3 +44,11 @@ stage does not invent one. No actual user account was contacted by the tests.
 
 Native AppServer journal is persisted separately from the existing Calpico
 conversation; UI/CLI integration is a later stage.
+
+Stage 79 pins the last accepted member delivery to its durable membership
+epoch and canonical journal ID, instead of deriving the cursor from wall
+clock time. Observation workers carry a per-activation generation: Stop or
+navigation invalidates late callbacks, and a send ACK cannot restart a
+stopped watcher. A paged or skipped history result is explicitly shown as
+incomplete; no unproven continuation cursor is fabricated. Added real
+subprocess route-fence tests and a native offscreen membership regression.

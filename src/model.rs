@@ -637,6 +637,17 @@ impl Snapshot {
             if room.messages.iter().any(|m| m.dot_file_upload.is_some()) {
                 return Err(Error::Conflict);
             }
+            for (member, delivery) in &room.member_deliveries {
+                if !self.messages(*member).iter().any(|m| {
+                    m.id == delivery.turn
+                        && m.role == Role::User
+                        && m.member == Some(*member)
+                        && m.delivery == Delivery::Accepted
+                        && m.remote_id.as_deref() == Some(delivery.remote_id.as_str())
+                }) {
+                    return Err(Error::Conflict);
+                }
+            }
             if !room_ids.insert(room.id) {
                 return Err(Error::Conflict);
             }

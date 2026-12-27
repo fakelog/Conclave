@@ -96,13 +96,22 @@ impl RoomProjection {
         // user dispatch establishes ordering even when an incoming timestamp
         // is unavailable. It is not causal reply correlation.
         let after_owned_boundary = page.after().is_some_and(|after| {
-            state.messages(self.member()).iter().any(|m| {
-                m.remote_id.as_deref() == Some(after)
-                    && m.role == Role::User
-                    && m.member == Some(self.member())
-                    && m.delivery == Delivery::Accepted
-                    && m.created_at_ms >= self.ownership_start_ms
-            })
+            state
+                .rooms
+                .iter()
+                .find(|room| room.id == self.owner)
+                .and_then(|room| room.member_deliveries.get(&self.member()))
+                .is_some_and(|delivery| {
+                    delivery.epoch == self.epoch.id
+                        && delivery.remote_id == after
+                        && state.messages(self.member()).iter().any(|m| {
+                            m.id == delivery.turn
+                                && m.remote_id.as_deref() == Some(after)
+                                && m.role == Role::User
+                                && m.member == Some(self.member())
+                                && m.delivery == Delivery::Accepted
+                        })
+                })
         });
         self.transaction(state, after_owned_boundary, |next| {
             next.merge_dot_page(self.member(), page)

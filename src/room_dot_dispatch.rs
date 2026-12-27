@@ -230,6 +230,14 @@ impl Store {
                 row.remote_id = Some(remote_id.clone());
                 let r = room_at_mut(&mut next, d.room)?;
                 r.active = None;
+                r.member_deliveries.insert(
+                    d.account.id,
+                    crate::MemberDelivery {
+                        epoch: d.epoch.id,
+                        turn: d.turn.id,
+                        remote_id: remote_id.clone(),
+                    },
+                );
                 // A dispatched/accepted turn consumes the bounded turn count,
                 // but no assistant reply/final status or relay is fabricated.
                 r.turns = r.turns.checked_add(1).ok_or(Error::Limit)?;

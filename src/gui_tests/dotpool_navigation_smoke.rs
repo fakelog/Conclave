@@ -163,3 +163,304 @@ fn exercise_navigation() {
         "Native UI navigation: two synthetic accounts, target draft protection, cleared masked input, tabs and disconnected state"
     );
 }
+
+// Exercise real native group widgets, then inject only an in-process synthetic
+// observation (same projection code as the real transport). Never install a
+// credential or invoke Send, Refresh, or Observe.
+#[test]
+fn native_group_membership_offscreen_window() {
+    std::thread::Builder::new()
+        .name("dotpool-group-navigation-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_group_membership)
+        .expect("group navigation test thread")
+        .join()
+        .expect("group navigation fixture completed");
+}
+
+fn exercise_group_membership() {
+    use dotpool::{
+        Delivery, Message, Role, RoomMode,
+        dot_celsius::{CelsiusEvent, CelsiusObservation},
+        room_async_projection::RoomProjection,
+        room_ownership::RoomOwner,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for suffix in ["group anchor", "joining bot"] {
+        let a = Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let id = a.id;
+        ids.push(id);
+        data.add_account(a).unwrap();
+        let profile = dotpool::dot::parse_profile(&serde_json::json!({
+            "id":format!("fixture-profile-{id}"),
+            "display_name":suffix,
+            "messaging_room_id":format!("fixture-room-{id}"),
+            "active_root_thread_id":format!("fixture-thread-{id}"),
+            "is_primary":true
+        }))
+        .unwrap();
+        data.choose_dot(id, &profile).unwrap();
+    }
+    let anchor = ids[0];
+    let joining = ids[1];
+    let mut private = Message::new(
+        Role::Assistant,
+        "Original private answer (local only)".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    private.remote_id = Some("fixture-old-private".into());
+    private.created_at_ms = 1;
+    let old_id = data.append(joining, private.clone()).unwrap();
+    let owner = data
+        .create_owned_room("Synthetic group", vec![anchor], RoomMode::Manual)
+        .unwrap();
+    store.save(&data).unwrap();
+    let view_cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let view_capture = view_cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1400.), px(1000.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *view_capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = view_cell.borrow_mut().take().unwrap();
+    let button = |prefix: &str, id| SharedString::from(format!("{prefix}-{id}"));
+    let mut observed_id = None;
+    let mut projected_id = None;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(button("account", anchor)).is_none(),
+            "group anchor must not appear in DMs"
+        );
+        window.click(button("account", joining), cx);
+        assert!(view.read(cx).selection == Selection::Account(joining));
+        assert!(window.try_find(button("chat-message", old_id)).is_some());
+        window.click(button("room", owner), cx);
+        assert!(view.read(cx).selection == Selection::Room(owner));
+        window.click("group-members-workbench", cx);
+        assert!(window.try_find(button("join-member", joining)).is_some());
+        window.click(button("join-member", joining), cx);
+        assert_eq!(
+            view.read(cx).data.room_owner(joining).unwrap(),
+            RoomOwner::Group(owner)
+        );
+        assert!(
+            window.try_find(button("account", joining)).is_none(),
+            "joined DM must disappear"
+        );
+        assert!(
+            window.try_find(button("join-member", joining)).is_none(),
+            "member cannot join twice"
+        );
+        assert!(
+            window
+                .try_find(button("group-retained-row", old_id))
+                .is_some(),
+            "private history is visible locally in group"
+        );
+        assert!(
+            view.read(cx).data.rooms[0].messages.is_empty(),
+            "joining must not copy private history into group context"
+        );
+
+        // Synthetic remote observation is projected exactly once through the
+        // same core routine, with no real HTTP or WebSocket calls.
+        view.update(cx, |v, cx| {
+            let joined = v.data.rooms[0].member_epoch(joining).unwrap().joined_at_ms;
+            let a = v.data.account(joining).unwrap().clone();
+            let pin = RoomProjection::capture(&v.data, joining, owner, joined).unwrap();
+            let mut incoming = Message::new(
+                Role::Assistant,
+                "New group observation (synthetic)".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            incoming.remote_id = Some("fixture-new-group".into());
+            incoming.created_at_ms = joined.checked_add(1).unwrap();
+            let event = CelsiusObservation {
+                account: joining,
+                profile: a.remote_profile.unwrap(),
+                room: a.remote_room.unwrap(),
+                event: CelsiusEvent::Message {
+                    message: Box::new(incoming),
+                    update: false,
+                },
+            };
+            let merge = pin.merge_celsius(&mut v.data, event.clone()).unwrap();
+            assert_eq!(merge.group.added, 1);
+            assert_eq!(
+                pin.merge_celsius(&mut v.data, event).unwrap().group.added,
+                0
+            );
+            observed_id = Some(
+                v.data
+                    .messages(joining)
+                    .iter()
+                    .find(|m| m.remote_id.as_deref() == Some("fixture-new-group"))
+                    .unwrap()
+                    .id,
+            );
+            projected_id = Some(v.data.rooms[0].messages[0].id);
+            v.store.save(&v.data).unwrap();
+            cx.notify();
+        });
+        let observed = observed_id.unwrap();
+        let projected = projected_id.unwrap();
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(button("group-retained-row", old_id))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(button("group-retained-row", observed))
+                .is_none(),
+            "projected reply not repeated in retained section"
+        );
+        assert_eq!(
+            window.find_all(button("chat-message", projected)).len(),
+            1,
+            "one rendered canonical group observation"
+        );
+        window.click(button("history-member", joining), cx);
+        assert!(window.try_find("group-private-history").is_some());
+        assert!(
+            window
+                .try_find(button("group-private-row", old_id))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(button("group-private-row", observed))
+                .is_none(),
+            "projected reply not repeated in inspector"
+        );
+        assert!(view.read(cx).busy.is_empty());
+        assert!(!view.read(cx).credentials.contains(joining));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let output = cx
+        .capture_screenshot(handle)
+        .expect("actual offscreen group frame");
+    assert!(output.pixels().any(|p| p.0 != output.get_pixel(0, 0).0));
+    if let Some(path) = std::env::var_os("DOTPOOL_GROUP_SMOKE_SCREENSHOT") {
+        output.save(path).unwrap();
+    }
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(button("manage-member", joining), cx);
+        assert!(view.read(cx).selection == Selection::Account(joining));
+        assert!(view.read(cx).group_management);
+        assert!(view.read(cx).dot_pane == DotPane::Settings);
+        assert!(
+            window.try_find("unlock").is_some(),
+            "credential settings accessible"
+        );
+        assert!(
+            window.try_find("send").is_none(),
+            "management cannot become direct chat"
+        );
+        assert!(window.try_find("dot-pane-Chat").is_none());
+        assert!(window.try_find("dot-pane-Media").is_none());
+        window.click("return-to-owned-group", cx);
+        assert!(view.read(cx).selection == Selection::Room(owner));
+        assert!(!view.read(cx).group_management);
+        window.click(button("leave-member", joining), cx);
+        assert_eq!(
+            view.read(cx).data.room_owner(joining).unwrap(),
+            RoomOwner::Direct
+        );
+        assert!(
+            window.try_find(button("account", joining)).is_some(),
+            "left member's DM restored"
+        );
+        assert!(window.try_find(button("manage-member", joining)).is_none());
+        assert!(
+            window
+                .try_find(button("group-retained-row", old_id))
+                .is_none(),
+            "departed private history no longer displayed in group"
+        );
+        assert!(
+            window
+                .try_find(button("chat-message", projected_id.unwrap()))
+                .is_some(),
+            "group observation retained"
+        );
+        window.click(button("account", joining), cx);
+        assert!(view.read(cx).selection == Selection::Account(joining));
+        assert!(
+            window.try_find(button("chat-message", old_id)).is_some(),
+            "private DM history preserved"
+        );
+        assert!(
+            window
+                .try_find(button("chat-message", observed_id.unwrap()))
+                .is_some(),
+            "canonical observed reply preserved"
+        );
+        assert!(
+            view.read(cx)
+                .data
+                .messages(joining)
+                .iter()
+                .any(|m| m == &private)
+        );
+        assert_eq!(view.read(cx).data.rooms[0].messages.len(), 1);
+        assert!(view.read(cx).busy.is_empty());
+        assert!(view.read(cx).dot_live.is_none());
+        assert!(view.read(cx).dot_watch.is_none());
+        assert!(!view.read(cx).credentials.contains(anchor));
+        assert!(!view.read(cx).credentials.contains(joining));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let final_output = cx
+        .capture_screenshot(handle)
+        .expect("actual offscreen restored DM frame");
+    assert!(
+        final_output
+            .pixels()
+            .any(|p| p.0 != final_output.get_pixel(0, 0).0)
+    );
+    if let Some(path) = std::env::var_os("DOTPOOL_GROUP_RESTORED_SCREENSHOT") {
+        final_output.save(path).unwrap();
+    }
+    println!(
+        "Native group UI: pointer join, group history projection dedup, management only, pointer leave and DM restored. No credentials/network."
+    );
+}

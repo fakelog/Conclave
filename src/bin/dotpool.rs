@@ -233,7 +233,7 @@ struct View {
     dot_image: Option<DotImageDraft>,
     dot_saved_text: Option<DotSavedText>,
     dot_watch: Option<dotpool::dot::Watch>,
-    group_watch: Option<(Id, u64, usize)>,
+    group_watch: Option<(Id, u64, usize, Id)>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
     dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
@@ -3595,12 +3595,12 @@ impl View {
             return;
         }
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
-        self.group_watch = Some((id, 0, 0));
+        self.group_watch = Some((id, 0, 0, Id::new_v4()));
         self.drive_room(id, cx);
     }
     /// Only the selected owning group is observed; no separate DM route.
     fn group_watch_tick(&mut self, cx: &mut Context<Self>) {
-        let Some((room, due, offset)) = self.group_watch else {
+        let Some((room, due, offset, generation)) = self.group_watch else {
             return;
         };
         if self.selection != Selection::Room(room) {
@@ -3626,7 +3626,7 @@ impl View {
             })
             .collect();
         if members.is_empty() {
-            self.group_watch = Some((room, now.saturating_add(10_000), 0));
+            self.group_watch = Some((room, now.saturating_add(10_000), 0, generation));
             return;
         }
         let count = members.len().min(4);
@@ -3634,23 +3634,35 @@ impl View {
             room,
             now.saturating_add(10_000),
             (offset + count) % members.len(),
+            generation,
         ));
         for i in 0..count {
-            self.refresh_group_dot_member(room, members[(offset + i) % members.len()], cx);
+            self.refresh_group_dot_member(
+                room,
+                members[(offset + i) % members.len()],
+                generation,
+                cx,
+            );
         }
     }
     fn toggle_group_watch(&mut self, room: Id, cx: &mut Context<Self>) {
-        if self.group_watch.is_some_and(|(id, _, _)| id == room) {
+        if self.group_watch.is_some_and(|(id, _, _, _)| id == room) {
             self.group_watch = None;
             self.status = "Group observation stopped (read only).".into();
         } else {
-            self.group_watch = Some((room, 0, 0));
+            self.group_watch = Some((room, 0, 0, Id::new_v4()));
             self.group_watch_tick(cx);
             self.status = "Observing Dot members in this group (read only).".into();
         }
         cx.notify();
     }
-    fn refresh_group_dot_member(&mut self, room: Id, member: Id, cx: &mut Context<Self>) {
+    fn refresh_group_dot_member(
+        &mut self,
+        room: Id,
+        member: Id,
+        generation: Id,
+        cx: &mut Context<Self>,
+    ) {
         if self.selection != Selection::Room(room)
             || self.vault_busy
             || self.busy.contains_key(&room)
@@ -3680,17 +3692,16 @@ impl View {
         };
         // Prefer the exact accepted group-send cursor so even replies lacking
         // timestamps can be placed in the group. Never infer causal reply IDs.
-        let after = self
-            .data
-            .messages(member)
-            .iter()
-            .rev()
-            .find(|m| {
-                m.role == Role::User
-                    && m.member == Some(member)
-                    && m.delivery == Delivery::Accepted
-                    && m.created_at_ms >= epoch.joined_at_ms
-                    && m.remote_id.is_some()
+        let after = r
+            .member_deliveries
+            .get(&member)
+            .filter(|d| d.epoch == epoch.id)
+            .and_then(|d| {
+                self.data.messages(member).iter().find(|m| {
+                    m.id == d.turn
+                        && m.delivery == Delivery::Accepted
+                        && m.remote_id.as_deref() == Some(d.remote_id.as_str())
+                })
             })
             .and_then(|m| m.remote_id.clone());
         let flag = Arc::new(AtomicBool::new(false));
@@ -3706,16 +3717,20 @@ impl View {
         cx.spawn(async move|weak,cx|{
             let result=task.await;
             let _=weak.update(cx,|this,cx|{
+                if !this.busy.get(&member).is_some_and(|current|Arc::ptr_eq(current,&flag)){return;}
                 this.busy.remove(&member);
-                if flag.load(Ordering::Acquire) || this.selection!=Selection::Room(room) {cx.notify();return;}
+                if flag.load(Ordering::Acquire) || this.selection!=Selection::Room(room) || !this.group_watch.is_some_and(|(id,_,_,g)|id==room&&g==generation) {cx.notify();return;}
                 let merged=(||->dotpool::Result<_>{
                     let mut next=this.data.clone();
-                    let changed=pin.merge_page(&mut next,result?)?;
+                    let page=result?;
+                    let incomplete=page.has_more()||page.skipped()>0;
+                    let changed=pin.merge_page(&mut next,page)?;
                     if changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0{this.store.save(&next)?;this.data=next;}
-                    Ok(changed)
+                    Ok((changed,incomplete))
                 })();
                 match merged{
-                    Ok(count) if count.group.added>0||count.group.updated>0=>this.status=format!("Group observation: {} new, {} updated; remote messages, not inferred turn replies.",count.group.added,count.group.updated),
+                    Ok((count,true))=>this.status=format!("Group history window incomplete: {} new, {} updated; more or skipped rows remain.",count.group.added,count.group.updated),
+                    Ok((count,false)) if count.group.added>0||count.group.updated>0=>this.status=format!("Group observation: {} new, {} updated; remote messages, not inferred turn replies.",count.group.added,count.group.updated),
                     Err(e)=>{this.status=format!("Group member observation stopped: {e}");this.group_watch=None;},
                     _=>{}
                 }
@@ -3760,8 +3775,8 @@ impl View {
                     Ok(_)=>"Dot accepted group message; observing actual incoming responses. ACK is not a reply.".into(),
                     Err(e)=>format!("Dot group delivery uncertain: {e}. No retry."),
                 };
-                if this.selection==Selection::Room(id){
-                    this.group_watch=Some((id,0,0));
+                if this.selection==Selection::Room(id)&&let Some((room,_,offset,generation))=this.group_watch&&room==id {
+                    this.group_watch=Some((id,0,offset,generation));
                     this.group_watch_tick(cx);
                 }
                 cx.notify();
@@ -4893,12 +4908,15 @@ impl View {
                 };
             }
         }
+        let changed = self.selection != selection || self.group_management != management;
         self.selection = selection;
         self.group_management = management;
-        self.group_watch = match selection {
-            Selection::Room(id) => Some((id, 0, 0)),
-            _ => None,
-        };
+        if changed {
+            self.group_watch = match selection {
+                Selection::Room(id) => Some((id, 0, 0, Id::new_v4())),
+                _ => None,
+            };
+        }
         self.room_history_member = None;
         if management {
             self.dot_pane = DotPane::Settings;
@@ -5699,7 +5717,7 @@ impl View {
                                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} · retained conversation",account.name)))
                                     .child(div().text_xs().text_color(rgb(MUTED)).child("Local-only history (last 20); not sent to other bots. More in Members / settings."))
                                     .children(rows.into_iter().map(|m|{
-                                        v_flex().gap_1()
+                                        v_flex().id(SharedString::from(format!("group-retained-row-{}",m.id))).gap_1()
                                             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{:?} · {:?}",m.role,m.delivery)))
                                             .child(div().text_sm().child(m.text.clone()))
                                     })))
@@ -5722,6 +5740,7 @@ impl View {
                                     .unwrap_or_else(|| "Agent".into()),
                             };
                             v_flex()
+                                .id(SharedString::from(format!("chat-message-{}",m.id)))
                                 .p_4()
                                 .max_w(px(800.))
                                 .rounded_lg()
@@ -6932,11 +6951,13 @@ impl View {
                         .child(div().text_sm().child(format!("Pause: {:?}", r.paused)))
                         .child(
                             Button::new("observe-group")
-                                .label(if self.group_watch.is_some_and(|(room, _, _)| room == id) {
-                                    "Stop group observation"
-                                } else {
-                                    "Observe group replies"
-                                })
+                                .label(
+                                    if self.group_watch.is_some_and(|(room, _, _, _)| room == id) {
+                                        "Stop group observation"
+                                    } else {
+                                        "Observe group replies"
+                                    },
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_group_watch(id, cx)
                                 })),
@@ -6977,7 +6998,7 @@ impl View {
                                 let Some(member)=self.room_history_member else{return false;};
                                 if m.role==Role::User && m.member==Some(member){return false;}
                                 !m.remote_id.as_ref().is_some_and(|remote|r.messages.iter().any(|projected|projected.member==Some(member)&&projected.remote_id.as_ref()==Some(remote)))
-                            }).rev().take(50).collect::<Vec<_>>().into_iter().rev().map(|m|div().text_xs().child(format!("{:?}: {}",m.role,m.text)))))))
+                            }).rev().take(50).collect::<Vec<_>>().into_iter().rev().map(|m|div().id(SharedString::from(format!("group-private-row-{}",m.id))).text_xs().child(format!("{:?}: {}",m.role,m.text)))))))
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("ADD UNOWNED BOT"))
                         .children(self.data.accounts.iter().filter(|a|self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                             let member=a.id;
