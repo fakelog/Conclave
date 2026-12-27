@@ -268,30 +268,59 @@ fn exercise(width: f32, height: f32) {
         assert!(view.read(cx).dot_pane == DotPane::Chat);
         assert!(view.read(cx).selection == Selection::Account(local_id));
         assert_eq!(view.read(cx).workbench_page, WorkbenchPage::Chat);
+        // Modal opens above the unchanged Settings surface, not instead of it.
         w.click("app-settings-open", cx);
-        w.click("add", cx);
-        assert!(!view.read(cx).app_settings_open && view.read(cx).adding);
+        w.click("app-settings-manage", cx);
+        w.click("app-settings-new-bot", cx);
+        assert!(view.read(cx).app_settings_open && view.read(cx).adding);
+        assert!(w.find("add-bot-dialog").visible());
         assert!(w.find("cancel-add").visible());
-        assert!(
-            w.try_find("unlock").is_none(),
-            "previous credential target hidden"
-        );
+        let unchanged = std::fs::read(view.read(cx).store.path()).unwrap();
+        let account_count = view.read(cx).data.accounts.len();
         view.update(cx, |v, cx| {
-            v.secret.update(cx, |i, cx| {
+            v.add_secret.update(cx, |i, cx| {
                 i.set_value("synthetic new-account draft", w, cx)
-            })
+            });
         });
         w.click("cancel-add", cx);
-        assert!(view.read(cx).secret.read(cx).value().is_empty());
-        // A same-selection sidebar click also cancels and sanitizes the form.
+        assert!(!view.read(cx).adding && view.read(cx).add_dialog.is_none());
+        assert!(view.read(cx).app_settings_open);
+        assert!(view.read(cx).add_secret.read(cx).value().is_empty());
+        w.click("app-settings-back", cx);
+        // Sidebar entry enters the same dialog. Escape and actual close-X
+        // clear the isolated credential without modifying prior account.
         w.click("add", cx);
         view.update(cx, |v, cx| {
-            v.secret
-                .update(cx, |i, cx| i.set_value("synthetic draft two", w, cx))
+            v.add_secret
+                .update(cx, |i, cx| i.set_value("synthetic escape", w, cx));
         });
-        w.click(SharedString::from(format!("account-{local_id}")), cx);
-        assert!(!view.read(cx).adding);
+        w.press("escape", cx);
+        assert!(!view.read(cx).adding && view.read(cx).add_dialog.is_none());
+        assert!(view.read(cx).add_secret.read(cx).value().is_empty());
+        w.click("add", cx);
+        view.update(cx, |v, cx| {
+            v.add_secret
+                .update(cx, |i, cx| i.set_value("synthetic close X", w, cx));
+        });
+        w.click("close", cx);
+        assert!(!view.read(cx).adding && view.read(cx).add_dialog.is_none());
+        assert!(view.read(cx).add_secret.read(cx).value().is_empty());
+        // An explicit keyboard navigation / direct route change may close
+        // the dialog; normal pointer clicks underneath cannot select targets.
+        w.click("add", cx);
+        view.update(cx, |v, cx| {
+            v.add_secret
+                .update(cx, |i, cx| i.set_value("synthetic same route", w, cx));
+            v.navigate(Selection::Account(local_id), w, cx);
+        });
+        assert!(!view.read(cx).adding && view.read(cx).add_dialog.is_none());
+        assert!(view.read(cx).add_secret.read(cx).value().is_empty());
         assert!(view.read(cx).secret.read(cx).value().is_empty());
+        assert_eq!(view.read(cx).data.accounts.len(), account_count);
+        assert_eq!(
+            std::fs::read(view.read(cx).store.path()).unwrap(),
+            unchanged
+        );
         w.click("app-settings-open", cx);
         w.click("new-room", cx);
         assert!(!view.read(cx).app_settings_open && view.read(cx).room_creating);
@@ -306,6 +335,19 @@ fn exercise(width: f32, height: f32) {
             v.inspector = false;
             cx.notify();
         });
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |i, cx| i.set_value("keep draft", w, cx))
+        });
+        w.click("add", cx);
+        assert!(!view.read(cx).adding);
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "keep draft"
+        );
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |i, cx| i.set_value("", w, cx))
+        });
         w.click("add", cx);
         view.update(cx, |v, cx| {
             v.choose_provider(Provider::Dot, w, cx);
@@ -318,6 +360,9 @@ fn exercise(width: f32, height: f32) {
         assert!(view.read(cx).dot_pane == DotPane::Settings);
         assert!(view.read(cx).busy.is_empty());
         assert!(view.read(cx).secret.read(cx).value().is_empty());
+        assert!(view.read(cx).add_secret.read(cx).value().is_empty());
+        assert_eq!(view.read(cx).data.accounts.len(), account_count + 1);
+        assert!(view.read(cx).add_dialog.is_none());
     })
     .unwrap();
 }

@@ -613,6 +613,10 @@ struct View {
     native: conclave_native::NativeViewState,
     advanced_navigation: bool,
     adding: bool,
+    add_dialog: Option<gpui_kit::component::dialog::DialogId>,
+    add_origin: Option<(Selection, bool, bool)>,
+    add_error: Option<String>,
+    add_secret: Entity<InputState>,
     new_provider: Provider,
     name: Entity<InputState>,
     endpoint: Entity<InputState>,
@@ -878,6 +882,11 @@ impl View {
                 .placeholder("Session credential")
                 .masked(true)
         });
+        let add_secret = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("New account session credential")
+                .masked(true)
+        });
         let vault_pass = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Vault passphrase (12+ characters)")
@@ -941,6 +950,10 @@ impl View {
             native: conclave_native::NativeViewState::new(window, cx),
             advanced_navigation: false,
             adding: false,
+            add_dialog: None,
+            add_origin: None,
+            add_error: None,
+            add_secret,
             new_provider: Provider::Dot,
             name,
             endpoint,
@@ -1112,43 +1125,141 @@ impl View {
             .update(cx, |i, cx| i.set_value(p.default_url(), w, cx));
         self.model
             .update(cx, |i, cx| i.set_value(p.default_model(), w, cx));
-        self.secret.update(cx, |i, cx| i.set_value("", w, cx));
+        self.add_secret.update(cx, |i, cx| i.set_value("", w, cx));
+        self.add_error = None;
         cx.notify();
     }
-    fn add_account(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.vault_busy {
+    fn clean_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.adding = false;
+        self.add_origin = None;
+        self.add_error = None;
+        self.name.update(cx, |i, cx| i.set_value("", w, cx));
+        self.new_proxy.update(cx, |i, cx| i.set_value("", w, cx));
+        self.add_secret.update(cx, |i, cx| i.set_value("", w, cx));
+        self.choose_provider(Provider::Dot, w, cx);
+        cx.notify();
+    }
+    fn close_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        if let Some(id) = self.add_dialog.take() {
+            self.clean_add_dialog(w, cx);
+            w.close_dialog_by_id(id, cx);
+        }
+    }
+    fn open_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        if self.add_dialog.is_some() || self.vault_busy {
             return;
         }
-
-        if !self.composer.read(cx).value().trim().is_empty() || self.native.has_draft(cx) {
-            self.status = "Finish or copy the current chat draft before adding an account.".into();
+        if self.app_settings_has_draft(cx) {
+            self.status = "Finish or copy the current draft before adding an account.".into();
             cx.notify();
             return;
         }
-        let n = self.name.read(cx).value().to_string();
-        let e = self.endpoint.read(cx).value().to_string();
-        let m = self.model.read(cx).value().to_string();
-        match Account::new(&n, self.new_provider, &e, &m).and_then(|mut a| {
+        self.close_workbench_tool(w, cx);
+        self.clean_add_dialog(w, cx);
+        self.adding = true;
+        self.add_origin = Some((
+            self.selection,
+            self.group_management,
+            self.app_settings_open,
+        ));
+        self.room_creating = false;
+        let weak = cx.weak_entity();
+        let opening_id = std::rc::Rc::new(std::cell::Cell::new(None));
+        let opening_id_for_dialog = opening_id.clone();
+        let handle = w.open_dialog(cx, move |dialog, window, app| {
+            let body = weak.upgrade().map(|entity| {
+                entity.update(app, |view, cx| {
+                    view.add_form(window.viewport_size().height * 0.60, cx)
+                        .into_any_element()
+                })
+            });
+            let footer = weak.upgrade().map(|entity| {
+                entity.update(app, |view, cx| {
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-add").label("Cancel").on_click(
+                                cx.listener(|this, _, w, cx| this.close_add_dialog(w, cx)),
+                            ),
+                        )
+                        .child(
+                            Button::new("save-account")
+                                .primary()
+                                .label("Save local account")
+                                .disabled(view.vault_busy)
+                                .on_click(cx.listener(|this, _, w, cx| this.add_account(w, cx))),
+                        )
+                        .into_any_element()
+                })
+            });
+            let on_close = weak.clone();
+            let close_id = opening_id_for_dialog.clone();
+            dialog
+                .title("New bot")
+                .width(px(560.))
+                .overlay_closable(false)
+                .footer(footer.unwrap_or_else(|| div().into_any_element()))
+                .child(body.unwrap_or_else(|| div().into_any_element()))
+                .on_close(move |_, w, app| {
+                    if let Some(entity) = on_close.upgrade() {
+                        entity.update(app, |view, cx| {
+                            if view.add_dialog.is_some() && view.add_dialog == close_id.get() {
+                                view.add_dialog = None;
+                                view.clean_add_dialog(w, cx);
+                            }
+                        });
+                    }
+                })
+        });
+        opening_id.set(Some(handle));
+        self.add_dialog = Some(handle);
+        cx.notify();
+    }
+    fn add_account(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_busy || !self.adding || self.add_dialog.is_none() {
+            return;
+        }
+        let result = (|| -> conclave::Result<Id> {
+            if self.add_origin
+                != Some((
+                    self.selection,
+                    self.group_management,
+                    self.app_settings_open,
+                ))
+                || self.app_settings_has_draft(cx)
+            {
+                return Err(Error::Conflict);
+            }
+            let n = self.name.read(cx).value().to_string();
+            let e = self.endpoint.read(cx).value().to_string();
+            let m = self.model.read(cx).value().to_string();
+            let mut a = Account::new(&n, self.new_provider, &e, &m)?;
             a.set_proxy(self.new_proxy.read(cx).value().as_ref())?;
             let id = a.id;
-            self.credentials
-                .set(id, self.secret.read(cx).value().to_string())?;
-            self.data.add_account(a)?;
+            // Validate credential and metadata in scratch state, then save
+            // exactly once before exposing the account. No network is opened.
+            let mut credentials = Credentials::default();
+            credentials.set(id, self.add_secret.read(cx).value().to_string())?;
+            let mut next = self.data.clone();
+            next.add_account(a)?;
+            self.store.save(&next)?;
+            self.data = next;
+            self.credentials.merge(credentials);
             Ok(id)
-        }) {
+        })();
+        match result {
             Ok(id) => {
-                // Use the same target-change fence as sidebar navigation;
-                // no prior account review, route observation or tab survives.
+                self.close_add_dialog(w, cx);
                 self.navigate_inner(Selection::Account(id), false, w, cx);
                 self.inspector = true;
-                self.status = "Account added. Credentials are kept only for this session.".into();
-                self.save();
-                self.name.update(cx, |i, cx| i.set_value("", w, cx));
-                self.new_proxy.update(cx, |i, cx| i.set_value("", w, cx));
-                self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
-                self.secret.update(cx, |i, cx| i.set_value("", w, cx));
+                self.status = "Account added locally. Credentials remain session-only.".into();
             }
-            Err(e) => self.status = e.to_string(),
+            Err(e) => {
+                self.add_error = Some(format!("Account not saved: {e}"));
+                self.status = "Account not saved. Review the local form.".into();
+            }
         }
         cx.notify();
     }
@@ -5944,10 +6055,7 @@ impl View {
             self.workbench_page = WorkbenchPage::Chat;
             self.inspector = true;
         }
-        if self.adding {
-            self.secret.update(cx, |i, cx| i.set_value("", w, cx));
-        }
-        self.adding = false;
+        self.close_add_dialog(w, cx);
         self.room_creating = false;
         if selection == Selection::Palette {
             self.palette_query
@@ -6251,9 +6359,7 @@ impl View {
                     .child(Button::new("add").with_size(px(34.)).rounded(px(17.)).icon(IconName::Plus)
                         .accessibility_label("Add account").tooltip("Add account")
                         .on_click(cx.listener(|this,_,w,cx|{
-                            if !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx){this.status="Finish or copy the current draft before adding an account.".into();cx.notify();return;}
-                            this.secret.update(cx,|i,cx|i.set_value("",w,cx));
-                            this.app_settings_open=false;this.adding=true;this.room_creating=false;cx.notify();
+                            this.open_add_dialog(w,cx);
                         })))))
             .child(v_flex().px_2().pb_2().gap_1().flex_1().min_h_0()
                 .child(Button::new("workspace").ghost().w_full().small().px_2()
@@ -6292,7 +6398,7 @@ impl View {
                                 if !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx) {
                                     this.status="Finish or copy the current draft before creating a group.".into();cx.notify();return;
                                 }
-                                if this.adding {this.secret.update(cx,|i,cx|i.set_value("",w,cx));}
+                                this.close_add_dialog(w,cx);
                                 this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
                             }))))
                     .when(group_count==0,|s|s.child(div().text_xs().text_color(rgb(MUTED)).child("No group chats")))
@@ -6345,22 +6451,18 @@ impl View {
                         .on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
                     .child(Button::new("advanced-navigation").ghost().with_size(px(34.)).rounded(px(17.)).label(if self.advanced_navigation{"▴"}else{"▾"}).accessibility_label("Additional navigation").tooltip("Workspace, commands, schedules and tools").on_click(cx.listener(|this,_,_,cx|{this.advanced_navigation=!this.advanced_navigation;cx.notify();})))))
     }
-    fn add_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn add_form(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .gap_4()
-            .p_8()
-            .size_full()
-            .child(
-                div()
-                    .text_2xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Connect an account"),
-            )
+            .id("add-bot-dialog")
+            .gap_3()
+            .min_h_0()
+            .max_h(max_height)
+            .overflow_y_scroll()
             .child(
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Choose a native adapter. Unported providers remain clearly marked."),
+                    .child("Choose a native adapter. Saving configures a local account only, no automatic login or connection."),
             )
             .child(
                 div()
@@ -6401,7 +6503,7 @@ impl View {
                                 this.endpoint.update(cx, |i, cx| {
                                     i.set_value(conclave::regional::QWEN_CN, w, cx)
                                 });
-                                this.secret.update(cx, |i, cx| i.set_value("", w, cx));
+                                this.add_secret.update(cx, |i, cx| i.set_value("", w, cx));
                                 cx.notify();
                             },
                         )))
@@ -6410,7 +6512,7 @@ impl View {
                                 this.endpoint.update(cx, |i, cx| {
                                     i.set_value(conclave::regional::QWEN_INTL, w, cx)
                                 });
-                                this.secret.update(cx, |i, cx| i.set_value("", w, cx));
+                                this.add_secret.update(cx, |i, cx| i.set_value("", w, cx));
                                 cx.notify();
                             }),
                         )),
@@ -6453,26 +6555,11 @@ impl View {
             )
             .child(Input::new(&self.new_proxy))
             .child(div().text_sm().child("Credential • masked, session-only"))
-            .child(Input::new(&self.secret))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("save-account")
-                            .primary()
-                            .label("Connect account")
-                            .on_click(cx.listener(|this, _, w, cx| this.add_account(w, cx))),
-                    )
-                    .child(
-                        Button::new("cancel-add")
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.secret.update(cx, |i, cx| i.set_value("", w, cx));
-                                this.adding = false;
-                                cx.notify()
-                            })),
-                    ),
-            )
+            .child(Input::new(&self.add_secret))
+            .when_some(self.add_error.as_ref(), |panel, error| panel.child(
+                div().text_sm().text_color(rgb(0xc23838)).child(error.clone())
+            ))
+            .test_support()
     }
     fn room_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
@@ -6744,10 +6831,7 @@ impl View {
                             .primary()
                             .small()
                             .label("Connect provider")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.adding = true;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, w, cx| this.open_add_dialog(w, cx))),
                     ),
             )
             .child(
@@ -8376,9 +8460,7 @@ impl View {
                     h_flex().justify_between().gap_2()
                       .when(page == AppSettingsPage::DotAccounts,|p|p.child(Button::new("app-settings-provider-back").small().label("Bot Connections").on_click(cx.listener(|this,_,_,cx|{this.app_settings_page=AppSettingsPage::Connections;cx.notify();}))))
                       .child(Button::new("app-settings-new-bot").small().primary().label("New bot").disabled(self.vault_busy).on_click(cx.listener(|this,_,w,cx|{
-                        if this.app_settings_has_draft(cx) {this.status="Finish or copy the current draft before adding an account.".into();cx.notify();return;}
-                        this.secret.update(cx,|i,cx|i.set_value("",w,cx));
-                        this.app_settings_open=false;this.adding=true;this.room_creating=false;cx.notify();
+                        this.open_add_dialog(w,cx);
                       })))
                 ))
                 .when(page == AppSettingsPage::Overview || page == AppSettingsPage::Connections, |p| {
@@ -8434,7 +8516,7 @@ impl View {
                     .child(div().text_sm().child(format!("Multi-agent collaboration · {} groups", self.data.rooms.len())))
                     .child(Button::new("app-settings-create-group").small().label("Create group").disabled(self.vault_busy).on_click(cx.listener(|this,_,w,cx|{
                         if this.app_settings_has_draft(cx) {this.status="Finish or copy the current draft before creating a group.".into();cx.notify();return;}
-                        if this.adding {this.secret.update(cx,|i,cx|i.set_value("",w,cx));}
+                        this.close_add_dialog(w,cx);
                         this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
                     })))
                 ))
@@ -10088,8 +10170,6 @@ impl Render for View {
         let center = if self.app_settings_open {
             self.app_settings_view(workbench_narrow, cx)
                 .into_any_element()
-        } else if self.adding {
-            self.add_form(cx).into_any_element()
         } else if self.room_creating {
             self.room_form(cx).into_any_element()
         } else if self.group_management {
@@ -10157,7 +10237,6 @@ impl Render for View {
                     .child(div().flex_1().min_w_0().h_full().child(center))
                     .when(
                         !self.app_settings_open
-                            && !self.adding
                             && !self.room_creating
                             && (self.inspector || self.group_management),
                         |d| d.child(self.inspector_panel(workbench_narrow, cx)),
@@ -10178,10 +10257,7 @@ impl Render for View {
                             .child(self.status.clone()),
                     )
                     .when(
-                        !self.app_settings_open
-                            && !self.adding
-                            && !self.room_creating
-                            && !self.group_management,
+                        !self.app_settings_open && !self.room_creating && !self.group_management,
                         |footer| {
                             footer.child(
                                 Button::new("toggle-inspector")
