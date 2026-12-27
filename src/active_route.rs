@@ -202,6 +202,101 @@ impl WorkerRoutePin {
         Some(result)
     }
 }
+/// Session-only selected runtime readback tied to the exact completed
+/// management worker and one unique local observation. A second identical
+/// read cannot resurrect an earlier review; credentials are never retained.
+pub struct SelectedRuntimeObservation {
+    route: WorkerRoutePin,
+    observation_id: Id,
+    observed: crate::dot::RuntimeObservation,
+}
+/// Exact explicit review of one observed state. Neither serializable nor
+/// Clone. Consuming it prepares a fresh worker, not permission to skip the
+/// provider's before-state check or readback.
+pub struct SelectedRuntimeReview {
+    observation_id: Id,
+    change: crate::dot::RuntimeChange,
+}
+impl SelectedRuntimeReview {
+    pub fn account_id(&self) -> Id {
+        self.change.account_id()
+    }
+    pub fn change(&self) -> &crate::dot::RuntimeChange {
+        &self.change
+    }
+}
+impl SelectedRuntimeObservation {
+    /// Called only after the owner retires the exact worker lease and
+    /// verifies the result. The actual transport validates profile+room.
+    pub fn from_worker(
+        route: WorkerRoutePin,
+        state: &Snapshot,
+        credentials: &Credentials,
+        observed: crate::dot::RuntimeObservation,
+    ) -> Result<Self> {
+        if route.purpose != RouteUse::Management || route.credential_generation.is_none() {
+            return Err(Error::Conflict);
+        }
+        route.require_current(state, credentials)?;
+        // Independently bind the exact selected profile and room.
+        crate::dot::RuntimeChange::new(route.account(), observed.clone(), !observed.paused)?;
+        Ok(Self {
+            route,
+            observation_id: Id::new_v4(),
+            observed,
+        })
+    }
+    pub fn account_id(&self) -> Id {
+        self.route.account.id
+    }
+    pub fn observed(&self) -> &crate::dot::RuntimeObservation {
+        &self.observed
+    }
+    pub fn is_current(&self, state: &Snapshot, credentials: &Credentials) -> bool {
+        self.route.require_current(state, credentials).is_ok()
+    }
+    pub fn review(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        desired_paused: bool,
+    ) -> Result<SelectedRuntimeReview> {
+        self.route.require_current(state, credentials)?;
+        Ok(SelectedRuntimeReview {
+            observation_id: self.observation_id,
+            change: crate::dot::RuntimeChange::new(
+                self.route.account(),
+                self.observed.clone(),
+                desired_paused,
+            )?,
+        })
+    }
+    pub fn review_current(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        review: &SelectedRuntimeReview,
+    ) -> bool {
+        self.observation_id == review.observation_id
+            && review.change.matches(self.route.account())
+            && review.change.before() == &self.observed
+            && self.is_current(state, credentials)
+    }
+    pub fn confirm(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        review: SelectedRuntimeReview,
+    ) -> Result<(WorkerRoutePin, crate::dot::RuntimeChange)> {
+        if !self.review_current(state, credentials, &review) {
+            return Err(Error::Conflict);
+        }
+        let worker =
+            WorkerRoutePin::capture(state, credentials, self.account_id(), RouteUse::Management)?;
+        Ok((worker, review.change))
+    }
+}
+
 fn worker_member_epoch(state: &Snapshot, id: Id, owner: RoomOwner) -> Result<Option<MemberEpoch>> {
     match owner {
         RoomOwner::Direct => Ok(None),
@@ -520,6 +615,105 @@ mod tests {
             Some(Err(Error::Cancelled))
         ));
         assert!(leases.is_empty());
+    }
+
+    fn runtime_fixture_observation(
+        state: &Snapshot,
+        credentials: &Credentials,
+        id: Id,
+    ) -> SelectedRuntimeObservation {
+        let worker = WorkerRoutePin::capture(state, credentials, id, RouteUse::Management).unwrap();
+        let observed = crate::dot::RuntimeObservation {
+            profile: worker.account().remote_profile.clone().unwrap(),
+            room: worker.account().remote_room.clone().unwrap(),
+            paused: false,
+        };
+        let mut leases = BTreeMap::from([(id, worker.cancellation())]);
+        assert!(matches!(
+            worker.retire_callback(state, credentials, &mut leases),
+            Some(Ok(()))
+        ));
+        assert!(leases.is_empty());
+        SelectedRuntimeObservation::from_worker(worker, state, credentials, observed).unwrap()
+    }
+
+    #[test]
+    fn runtime_review_exact_observation_and_credential_generation() {
+        let mut state = Snapshot::default();
+        let id = account(&mut state, "runtime");
+        let mut credentials = Credentials::default();
+        credentials.set(id, "fixture-one".into()).unwrap();
+        let observed = runtime_fixture_observation(&state, &credentials, id);
+        let review = observed.review(&state, &credentials, true).unwrap();
+        assert_eq!(review.account_id(), id);
+        assert!(review.change().desired_paused());
+        assert!(observed.review_current(&state, &credentials, &review));
+        assert!(observed.review(&state, &credentials, false).is_err());
+        let identical = runtime_fixture_observation(&state, &credentials, id);
+        assert_eq!(identical.observed(), observed.observed());
+        assert!(!identical.review_current(&state, &credentials, &review));
+        assert!(identical.confirm(&state, &credentials, review).is_err());
+        let review = observed.review(&state, &credentials, true).unwrap();
+        let (worker, change) = observed.confirm(&state, &credentials, review).unwrap();
+        assert!(change.matches(worker.account()));
+        assert_eq!(worker.purpose, RouteUse::Management);
+        assert!(!observed.route.owns_lease(Some(&worker.cancellation())));
+
+        let reviewed = observed.review(&state, &credentials, true).unwrap();
+        credentials.set(id, "fixture-two".into()).unwrap();
+        credentials.set(id, "fixture-one".into()).unwrap();
+        assert!(!observed.is_current(&state, &credentials));
+        assert!(!observed.review_current(&state, &credentials, &reviewed));
+        assert!(observed.confirm(&state, &credentials, reviewed).is_err());
+        let mut leases = BTreeMap::from([(id, worker.cancellation())]);
+        assert!(matches!(
+            worker.retire_callback(&state, &credentials, &mut leases),
+            Some(Err(Error::Conflict))
+        ));
+        assert!(leases.is_empty());
+    }
+
+    #[test]
+    fn runtime_management_review_requires_exact_profile_and_continuous_group_epoch() {
+        let mut state = Snapshot::default();
+        let id = account(&mut state, "runtime");
+        let other = account(&mut state, "other");
+        let mut credentials = Credentials::default();
+        let route =
+            WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Management).unwrap();
+        let valid = crate::dot::RuntimeObservation {
+            profile: route.account().remote_profile.clone().unwrap(),
+            room: route.account().remote_room.clone().unwrap(),
+            paused: false,
+        };
+        assert!(
+            SelectedRuntimeObservation::from_worker(route, &state, &credentials, valid.clone())
+                .is_err()
+        );
+        credentials.set(id, "fixture".into()).unwrap();
+        let wrong = crate::dot::RuntimeObservation {
+            room: "wrong".into(),
+            ..valid.clone()
+        };
+        let worker =
+            WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Management).unwrap();
+        assert!(
+            SelectedRuntimeObservation::from_worker(worker, &state, &credentials, wrong).is_err()
+        );
+        let direct = WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Direct).unwrap();
+        assert!(
+            SelectedRuntimeObservation::from_worker(direct, &state, &credentials, valid).is_err()
+        );
+        let group = state
+            .create_owned_room("group", vec![id, other], RoomMode::Manual)
+            .unwrap();
+        let observed = runtime_fixture_observation(&state, &credentials, id);
+        let review = observed.review(&state, &credentials, true).unwrap();
+        assert!(observed.review_current(&state, &credentials, &review));
+        state.remove_owned_member(group, id).unwrap();
+        state.add_owned_member(group, id).unwrap();
+        assert!(!observed.is_current(&state, &credentials));
+        assert!(observed.confirm(&state, &credentials, review).is_err());
     }
 
     #[test]

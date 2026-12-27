@@ -4768,7 +4768,10 @@ mod tests {
             time::{Duration, Instant},
         };
         let (s, id) = fixture();
-        let a = s.account(id).unwrap().clone();
+        let mut credentials = crate::Credentials::default();
+        credentials.set(id, "fixture-token".into()).unwrap();
+        use crate::active_route::{RouteUse, SelectedRuntimeObservation, WorkerRoutePin};
+        use std::collections::BTreeMap;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let root = url::Url::parse(&format!(
@@ -4777,7 +4780,7 @@ mod tests {
         ))
         .unwrap();
         let worker = thread::spawn(move || {
-            for step in 0..4 {
+            for step in 0..5 {
                 let start = Instant::now();
                 let mut tcp = loop {
                     match listener.accept() {
@@ -4812,38 +4815,74 @@ mod tests {
                 assert!(auth);
                 let mut bytes = vec![0; len];
                 reader.read_exact(&mut bytes).unwrap();
-                let res = if step == 1 {
+                let res = if step == 2 {
                     assert_eq!(req, "POST /backend-api/tbo/dot-a/runtime/pause HTTP/1.1");
                     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({}));
                     json!({})
                 } else {
                     assert_eq!(req, "GET /backend-api/tbo/dot-a HTTP/1.1");
-                    json!({"id":"dot-a","messaging_room_id":"room-a","is_paused":step>=2})
+                    json!({"id":"dot-a","messaging_room_id":"room-a","is_paused":step>=3})
                 };
                 let out = res.to_string();
                 write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",out.len(),out).unwrap();
             }
             assert!(listener.accept().is_err());
         });
-        let adapter = Adapter::for_account(&a).unwrap();
+        // Exercise the exact GUI worker lifecycle using a private test-only
+        // loopback root, never overriding a production provider endpoint.
+        let read = WorkerRoutePin::capture(&s, &credentials, id, RouteUse::Management).unwrap();
+        let mut leases = BTreeMap::from([(id, read.cancellation())]);
+        let read_secret = read.credential(&s, &credentials).unwrap().unwrap();
+        let read_adapter = read.adapter().unwrap();
+        let observed = DotHttp {
+            adapter: &read_adapter,
+            account: read.account(),
+            secret: Some(read_secret.as_str()),
+            root: root.clone(),
+        }
+        .runtime_status()
+        .unwrap();
+        assert!(matches!(
+            read.retire_callback(&s, &credentials, &mut leases),
+            Some(Ok(()))
+        ));
+        let observed =
+            SelectedRuntimeObservation::from_worker(read, &s, &credentials, observed).unwrap();
+        let before = observed.observed().clone();
+        assert!(!before.paused);
+        let review = observed.review(&s, &credentials, true).unwrap();
+        let (pin, change) = observed.confirm(&s, &credentials, review).unwrap();
+        leases.insert(id, pin.cancellation());
+        let secret = pin.credential(&s, &credentials).unwrap().unwrap();
+        let adapter = pin.adapter().unwrap();
+        let result = DotHttp {
+            adapter: &adapter,
+            account: pin.account(),
+            secret: Some(secret.as_str()),
+            root: root.clone(),
+        }
+        .change_runtime(change, &pin.cancellation())
+        .unwrap();
+        assert!(matches!(
+            pin.retire_callback(&s, &credentials, &mut leases),
+            Some(Ok(()))
+        ));
+        let confirmed =
+            SelectedRuntimeObservation::from_worker(pin, &s, &credentials, result).unwrap();
+        assert!(confirmed.observed().paused);
+        assert!(leases.is_empty());
+
+        // The lower transport guard still independently rejects an old
+        // before-state before a second POST. Exactly five requests total.
+        let a = s.account(id).unwrap();
+        let adapter = Adapter::for_account(a).unwrap();
         let http = DotHttp {
             adapter: &adapter,
-            account: &a,
+            account: a,
             secret: Some("fixture-token"),
             root,
         };
-        let before = RuntimeObservation {
-            profile: "dot-a".into(),
-            room: "room-a".into(),
-            paused: false,
-        };
-        let change = RuntimeChange::new(&a, before.clone(), true).unwrap();
-        assert!(
-            http.change_runtime(change, &AtomicBool::new(false))
-                .unwrap()
-                .paused
-        );
-        let stale = RuntimeChange::new(&a, before, true).unwrap();
+        let stale = RuntimeChange::new(a, before, true).unwrap();
         assert!(matches!(
             http.change_runtime(stale, &AtomicBool::new(false)),
             Err(Error::Conflict)

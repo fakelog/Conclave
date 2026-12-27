@@ -203,7 +203,7 @@ impl View {
         invalidate!(dot_usage_limits, |(a, _)| a.id == id);
         invalidate!(dot_usage_models, |(a, _)| a.id == id);
         invalidate!(dot_goal_change, |(a, _)| a.id == id);
-        invalidate!(dot_runtime_status, |(a, _)| a.id == id);
+        invalidate!(dot_runtime_status, |o| o.account_id() == id);
         invalidate!(dot_outbox_review, |(a, _)| a.id == id);
         invalidate!(dot_library_observed, |d| d.account_id() == id);
         invalidate!(dot_page_draft, |d| d.account_id() == id);

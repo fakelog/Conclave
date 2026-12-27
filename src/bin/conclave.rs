@@ -1384,8 +1384,8 @@ struct View {
     dot_page_title: Entity<InputState>,
     dot_page_layout: conclave::dot::PageLayout,
     dot_page_draft: Option<conclave::dot::PageDraft>,
-    dot_runtime_status: Option<(Account, conclave::dot::RuntimeObservation)>,
-    dot_runtime_change: Option<conclave::dot::RuntimeChange>,
+    dot_runtime_status: Option<conclave::active_route::SelectedRuntimeObservation>,
+    dot_runtime_change: Option<conclave::active_route::SelectedRuntimeReview>,
     other_profile_runtime_draft: Option<conclave::dot::OtherProfileRuntimeDraft>,
     other_profile_runtime_generation: Option<Id>,
     other_profile_runtime_in_flight: bool,
@@ -3546,37 +3546,48 @@ impl View {
         else {
             return;
         };
-        let Ok(account) = self.data.account(id).cloned() else {
+        let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
             return;
         };
-        let Some(secret) = self.credentials.get(id) else {
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             return;
         };
         let state = self.data.clone();
-        let generation = self.credentials.generation(id);
-        let flag = Arc::new(AtomicBool::new(false));
-        let worker_flag = flag.clone();
         self.other_profile_runtime_in_flight = true;
-        self.busy.insert(id, flag);
+        self.busy.insert(id, pin.cancellation());
         self.status = "Rechecking exact profile, then applying one reviewed runtime change…".into();
         cx.notify();
-        let expected = account.clone();
         let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&account)?.dot_change_other_profile_runtime(
-                &state,
-                secret.as_str(),
-                draft,
-                &worker_flag,
-            )
+            let result = pin.adapter().and_then(|adapter| {
+                adapter.dot_change_other_profile_runtime(
+                    &state,
+                    secret.as_str(),
+                    draft,
+                    &pin.cancellation(),
+                )
+            });
+            (pin, result)
         });
         cx.spawn(async move|weak,cx|{
-            let result=task.await;
+            let (pin,result)=task.await;
             let _=weak.update(cx,|this,cx|{
+                let Some(current)=pin.retire_callback(&this.data,&this.credentials,&mut this.busy) else{return;};
                 this.other_profile_runtime_in_flight=false;
-                this.busy.remove(&id);
-                if !this.other_profile_runtime_route(id)||this.data.account(id).ok()!=Some(&expected)||this.credentials.generation(id)!=generation{
+                if let Err(error)=current{
+                    // Cancellation may occur after one POST. Invalidate its
+                    // own roster but never publish a stale readback/retry.
+                    if matches!(error,Error::Cancelled){this.dots.remove(&id);}
+                    this.status="Profile runtime not confirmed; refresh the original account roster. No automatic retry.".into();
+                    cx.notify();return;
+                }
+                if !this.other_profile_runtime_route(id){
                     this.dots.remove(&id);
-                    this.status="Profile runtime operation finished; refresh the original account roster.".into();
+                    this.status="Profile runtime operation finished; refresh the original account roster. No automatic retry.".into();
                     cx.notify();return;
                 }
                 this.status=match result{
@@ -3623,43 +3634,58 @@ impl View {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
             return;
         }
-        let Ok(a) = self.data.account(id).cloned() else {
+        let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Management,
+        ) else {
             return;
         };
-        let Some(secret) = self.credentials.get(id) else {
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             self.status = "Enter session credential first".into();
             cx.notify();
             return;
         };
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
+        self.busy.insert(id, pin.cancellation());
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
         self.status = "Reading selected Dot runtime…".into();
         cx.notify();
-        let expected = a.clone();
         let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_runtime_status(&a, Some(secret.as_str()))
+            let result = pin.adapter().and_then(|adapter| {
+                adapter.dot_runtime_status(pin.account(), Some(secret.as_str()))
+            });
+            (pin, result)
         });
         cx.spawn(async move |weak, cx| {
-            let result = task.await;
+            let (pin, result) = task.await;
             let _ = weak.update(cx, |this, cx| {
-                this.busy.remove(&id);
-                if flag.load(Ordering::Acquire)
-                    || this.selection != Selection::Account(id)
-                    || this.data.account(id).ok() != Some(&expected)
-                {
+                let Some(current) =
+                    pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
+                else {
+                    return;
+                };
+                if this.selection != Selection::Account(id) || current.is_err() {
                     cx.notify();
                     return;
                 }
+                let result = result.and_then(|observed| {
+                    conclave::active_route::SelectedRuntimeObservation::from_worker(
+                        pin,
+                        &this.data,
+                        &this.credentials,
+                        observed,
+                    )
+                });
                 this.status = match result {
                     Ok(observed) => {
-                        let label = if observed.paused {
+                        let label = if observed.observed().paused {
                             "Dot runtime paused"
                         } else {
                             "Dot runtime not paused"
                         };
-                        this.dot_runtime_status = Some((expected, observed));
+                        this.dot_runtime_status = Some(observed);
                         label.into()
                     }
                     Err(e) => e.to_string(),
@@ -3673,16 +3699,15 @@ impl View {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
             return;
         }
-        let Ok(a) = self.data.account(id) else {
+        let Some(observed) = self
+            .dot_runtime_status
+            .as_ref()
+            .filter(|o| o.account_id() == id)
+        else {
             return;
         };
-        let Some((target, before)) = &self.dot_runtime_status else {
-            return;
-        };
-        if target != a {
-            return;
-        }
-        self.status = match conclave::dot::RuntimeChange::new(a, before.clone(), paused) {
+        self.dot_runtime_change = None;
+        self.status = match observed.review(&self.data, &self.credentials, paused) {
             Ok(change) => {
                 self.dot_runtime_change = Some(change);
                 "Review selected profile runtime change. No request sent.".into()
@@ -3695,61 +3720,72 @@ impl View {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
             return;
         }
-        let Ok(a) = self.data.account(id).cloned() else {
+        let Some(review) = self.dot_runtime_change.take() else {
             return;
         };
-        let Some(change) = self.dot_runtime_change.take() else {
+        let Some(observed) = self
+            .dot_runtime_status
+            .as_ref()
+            .filter(|o| o.account_id() == id)
+        else {
             return;
         };
-        if !change.matches(&a)
-            || !self
-                .dot_runtime_status
-                .as_ref()
-                .is_some_and(|(target, before)| target == &a && before == change.before())
-        {
+        let Ok((pin, change)) = observed.confirm(&self.data, &self.credentials, review) else {
             self.status = "Runtime review expired; refresh state".into();
             cx.notify();
             return;
-        }
-        let Some(secret) = self.credentials.get(id) else {
+        };
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             self.status = "Enter session credential first".into();
             cx.notify();
             return;
         };
         self.dot_runtime_status = None;
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
+        self.busy.insert(id, pin.cancellation());
         self.status = "Rechecking runtime, then one reviewed pause/resume operation…".into();
         cx.notify();
-        let expected = a.clone();
-        let worker_flag = flag.clone();
         let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_change_runtime(
-                &a,
-                Some(secret.as_str()),
-                change,
-                &worker_flag,
-            )
+            let result = pin.adapter().and_then(|adapter| {
+                adapter.dot_change_runtime(
+                    pin.account(),
+                    Some(secret.as_str()),
+                    change,
+                    &pin.cancellation(),
+                )
+            });
+            (pin, result)
         });
         cx.spawn(async move |weak, cx| {
-            let result = task.await;
+            let (pin, result) = task.await;
             let _ = weak.update(cx, |this, cx| {
-                this.busy.remove(&id);
-                if this.selection != Selection::Account(id)
-                    || this.data.account(id).ok() != Some(&expected)
-                {
-                    this.status = "Runtime operation ended; re-read selected state".into();
+                let Some(current) =
+                    pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
+                else {
+                    return;
+                };
+                if this.selection != Selection::Account(id) || current.is_err() {
+                    this.status =
+                        "Runtime change not confirmed; re-read selected state. No automatic retry."
+                            .into();
                     cx.notify();
                     return;
                 }
+                let result = result.and_then(|observed| {
+                    conclave::active_route::SelectedRuntimeObservation::from_worker(
+                        pin,
+                        &this.data,
+                        &this.credentials,
+                        observed,
+                    )
+                });
                 this.status = match result {
                     Ok(observed) => {
-                        let label = if observed.paused {
+                        let label = if observed.observed().paused {
                             "Pause confirmed by profile read-back"
                         } else {
                             "Resume confirmed by profile read-back"
                         };
-                        this.dot_runtime_status = Some((expected, observed));
+                        this.dot_runtime_status = Some(observed);
                         label.into()
                     }
                     Err(e) => {
@@ -13226,10 +13262,10 @@ impl View {
                             panel=panel
                             .child(div().text_sm().child("Selected Dot runtime"))
                             .child(Button::new("dot-runtime-read").small().label("Read pause state").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_runtime(id,cx))))
-                            .when_some(self.dot_runtime_status.as_ref().filter(|(target,_)|target==a),|panel,(_,observed)|panel
+                            .when_some(self.dot_runtime_status.as_ref().filter(|o|o.account_id()==id&&o.is_current(&self.data,&self.credentials)).map(|o|o.observed()),|panel,observed|panel
                                 .child(div().text_xs().child(format!("Profile {} • {}",observed.profile,if observed.paused{"paused"}else{"not paused"})))
                                 .child(Button::new("dot-runtime-preview").label(if observed.paused{"Review resume"}else{"Review pause"}).disabled(self.proxy_locked(id)).on_click(cx.listener({let desired=!observed.paused;move|this,_,_,cx|this.preview_dot_runtime(id,desired,cx)}))))
-                            .when_some(self.dot_runtime_change.as_ref().filter(|change|change.matches(a)),|panel,change|panel
+                            .when_some(self.dot_runtime_change.as_ref().filter(|review|self.dot_runtime_status.as_ref().is_some_and(|o|o.account_id()==id&&o.review_current(&self.data,&self.credentials,review))).map(|review|review.change()),|panel,change|panel
                                 .child(div().text_xs().child(format!("{} runtime of {}. Local schedules are unchanged; this is not one-turn cancellation.",if change.desired_paused(){"Pause"}else{"Resume"},change.before().profile)))
                                 .child(Button::new("dot-runtime-confirm").primary().label("Apply reviewed runtime change once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_runtime(id,cx))))
                                 .child(Button::new("dot-runtime-cancel").label("Discard runtime review").on_click(cx.listener(|this,_,_,cx|{this.dot_runtime_change=None;cx.notify();}))));
