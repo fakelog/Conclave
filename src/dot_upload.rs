@@ -1,10 +1,19 @@
-//! Explicit generic Dot file upload, adapted from BotArk MIT
-//! uploadDotRoomAttachment (dotClient.ts). Files are raw, not sanitized; the
+//! Explicit generic Dot room attachment upload. The room multipart wire
+//! shape is independently documented by Beeper chatgpt-dots media.go and
+//! also matches our sanitized-image route. The previous BotArk signed
+//! storage implementation is test-only, never a fallback. Raw files: the
 //! caller must review their exact bytes/recipient/name before authorizing.
 //! No network requests are made by preparation or approval.
+#[cfg(test)]
+use crate::Id;
 use crate::provider::{path, validate_endpoint, validate_proxy};
-use crate::{Account, Delivery, Error, Id, MAX_TEXT, Message, Provider, Result, Role, SendOutcome};
-use reqwest::blocking::{Body, Client, Response};
+use crate::{Account, Delivery, Error, MAX_TEXT, Message, Provider, Result, Role, SendOutcome};
+#[cfg(test)]
+use reqwest::blocking::Body;
+use reqwest::blocking::{
+    Client, RequestBuilder, Response,
+    multipart::{Form, Part},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -223,15 +232,71 @@ impl ApprovedFiles {
         cancel: &AtomicBool,
     ) -> Result<SendOutcome> {
         let root = validate_endpoint(account.provider, &account.base_url)?;
-        self.send_inner(
-            account,
-            latest,
-            secret,
-            cancel,
-            root,
-            StoragePolicy::Production,
-        )
+        self.send_room_inner(account, latest, secret, cancel, root)
     }
+    /// One reviewed room multipart upload per selected file, then one POST
+    /// containing all returned IDs. A partial batch, invalid upload receipt,
+    /// cancellation or transport failure never sends text-only/partial data.
+    /// Uploaded or registered files may remain remotely; no delete/retry.
+    fn send_room_inner(
+        self,
+        account: &Account,
+        latest: &Message,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+        root: Url,
+    ) -> Result<SendOutcome> {
+        let room = target(account)?;
+        if account != &self.prepared.account || latest != &self.message {
+            return Err(Error::Conflict);
+        }
+        let key = crate::Adapter::cred(account, secret)?;
+        cancelled(cancel)?;
+        let client = client(account)?;
+        let upload = path(&root, &["messaging", "rooms", room, "files"])?;
+        let send = path(&root, &["messaging", "rooms", room, "messages"])?;
+        let mut ids = BTreeSet::new();
+        let mut attachments = Vec::new();
+        for (receipt, bytes) in self
+            .prepared
+            .receipts
+            .into_iter()
+            .zip(self.prepared.contents)
+        {
+            cancelled(cancel)?;
+            let part = Part::reader_with_length(Cursor::new(bytes), receipt.bytes)
+                .file_name(receipt.name)
+                .mime_str(&receipt.mime_type)
+                .map_err(|_| Error::Invalid("Dot file MIME"))?;
+            let request = authenticated_post(&client, account, key, upload.clone())
+                .multipart(Form::new().part("file", part));
+            cancelled(cancel)?;
+            let response = read_response(checked(request.send())?)?;
+            let id = room_file_id(&response, room)?;
+            if !ids.insert(id.clone()) {
+                return Err(Error::Protocol);
+            }
+            attachments.push(json!({"type":"file","file_id":id}));
+        }
+        cancelled(cancel)?;
+        let rid = latest.id.to_string();
+        let result = post(
+            &client,
+            account,
+            key,
+            send,
+            json!({"content":{"text":latest.text,"attachments":attachments},
+                "request_id":rid,"idempotency_token":rid}),
+        )?;
+        let remote = crate::dot::accepted_message(&result, room, latest.id)?;
+        Ok(SendOutcome::Accepted {
+            remote_id: Some(remote),
+        })
+    }
+    // Historical BotArk signed-storage path preserved solely as a local
+    // fixture/oracle until an independently explicit transport protocol is
+    // introduced. Production must never fall back after an ambiguous write.
+    #[cfg(test)]
     fn send_inner(
         self,
         account: &Account,
@@ -328,6 +393,26 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
         Ok(())
     }
 }
+fn room_file_id(v: &Value, room: &str) -> Result<String> {
+    if v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
+        return Err(Error::Protocol);
+    }
+    // Backend route is pinned by URL and credential. An omitted room_id is
+    // not independent remote room attestation; an explicit mismatch fails.
+    let id = v
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| crate::dot::valid_id(id))
+        .ok_or(Error::Protocol)?;
+    // Do not accept a contradictory ID alias if one is present.
+    if v.get("file_id")
+        .is_some_and(|other| other.as_str() != Some(id))
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(id.to_owned())
+}
+#[cfg(test)]
 fn valid_file_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
@@ -357,18 +442,31 @@ fn checked(result: std::result::Result<Response, reqwest::Error>) -> Result<Resp
     }
     Ok(r)
 }
-fn post(client: &Client, account: &Account, secret: &str, url: Url, body: Value) -> Result<Value> {
+fn authenticated_post(
+    client: &Client,
+    account: &Account,
+    secret: &str,
+    url: Url,
+) -> RequestBuilder {
     let mut req = client
         .post(url)
         .bearer_auth(secret)
         .header("Accept", "application/json")
         .header("Origin", "https://chatgpt.com")
-        .header("Referer", "https://chatgpt.com/dots")
-        .json(&body);
+        .header("Referer", "https://chatgpt.com/dots");
     if let Some(workspace) = &account.dot_account_id {
         req = req.header("chatgpt-account-id", workspace);
     }
-    let r = checked(req.send())?;
+    req
+}
+fn post(client: &Client, account: &Account, secret: &str, url: Url, body: Value) -> Result<Value> {
+    read_response(checked(
+        authenticated_post(client, account, secret, url)
+            .json(&body)
+            .send(),
+    )?)
+}
+fn read_response(r: Response) -> Result<Value> {
     if r.content_length().is_some_and(|n| n > MAX_RESPONSE) {
         return Err(Error::Limit);
     }
@@ -384,11 +482,13 @@ fn post(client: &Client, account: &Account, secret: &str, url: Url, body: Value)
     }
     serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)
 }
+#[cfg(test)]
 enum StoragePolicy {
     Production,
     #[cfg(test)]
     Fixture(Url),
 }
+#[cfg(test)]
 fn signed_url(raw: &str, policy: &StoragePolicy) -> Result<(Url, bool)> {
     if raw.is_empty()
         || raw.len() > 8192

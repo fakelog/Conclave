@@ -137,6 +137,271 @@ fn fixture(
     });
     (root, join)
 }
+#[derive(Clone, Copy)]
+enum RoomFixture {
+    Success,
+    FirstHttp,
+    SecondHttp,
+    SecondForeignRoom,
+    SecondDuplicate,
+    MissingFileId,
+    MissingRequestEcho,
+    WrongRequestEcho,
+}
+fn room_fixture(mode: RoomFixture) -> (Url, thread::JoinHandle<Vec<Request>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let root = Url::parse(&format!(
+        "http://{}/backend-api",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let worker = thread::spawn(move || {
+        let count = match mode {
+            RoomFixture::FirstHttp | RoomFixture::MissingFileId => 1,
+            RoomFixture::SecondHttp
+            | RoomFixture::SecondForeignRoom
+            | RoomFixture::SecondDuplicate => 2,
+            _ => 3,
+        };
+        let mut observed = Vec::new();
+        for step in 0..count {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("room fixture {step}: {e}"),
+                }
+            };
+            let req = read(&mut socket);
+            assert!(
+                req.headers
+                    .contains("authorization: bearer fixture-room-token")
+            );
+            assert!(
+                req.headers
+                    .contains("chatgpt-account-id: workspace-fixture")
+            );
+            assert!(req.headers.contains("origin: https://chatgpt.com"));
+            if step < 2 {
+                assert_eq!(
+                    req.line,
+                    "POST /backend-api/messaging/rooms/room-fixture/files HTTP/1.1"
+                );
+                assert!(
+                    req.headers
+                        .contains("content-type: multipart/form-data; boundary=")
+                );
+                let bytes = &req.body;
+                let (name, mime, content) = if step == 0 {
+                    ("reviewed.txt", "text/plain", b"fixture one".as_slice())
+                } else {
+                    ("table.csv", "text/csv", b"a,b\n1,2\n".as_slice())
+                };
+                let header = String::from_utf8_lossy(bytes);
+                assert!(header.contains(&format!("name=\"file\"; filename=\"{name}\"")));
+                assert!(
+                    header
+                        .to_ascii_lowercase()
+                        .contains(&format!("content-type: {mime}"))
+                );
+                assert!(bytes.windows(content.len()).any(|p| p == content));
+                assert!(
+                    !header.contains("private-original")
+                        && !header.contains("second-private")
+                        && !header.contains("changed after review")
+                );
+                let failed = matches!(mode, RoomFixture::FirstHttp) && step == 0
+                    || matches!(mode, RoomFixture::SecondHttp) && step == 1;
+                if failed {
+                    response(&mut socket, "500 Bad", None);
+                } else {
+                    let mut ack = if step == 0 {
+                        json!({"id":"file-1","upload_url":"https://unused.invalid/never-request"})
+                    } else {
+                        json!({"id":"file-2","room_id":"room-fixture"})
+                    };
+                    match mode {
+                        RoomFixture::MissingFileId => {
+                            ack.as_object_mut().unwrap().remove("id");
+                        }
+                        RoomFixture::SecondForeignRoom if step == 1 => {
+                            ack["room_id"] = json!("other-room")
+                        }
+                        RoomFixture::SecondDuplicate if step == 1 => ack["id"] = json!("file-1"),
+                        _ => {}
+                    }
+                    response(&mut socket, "200 OK", Some(ack));
+                }
+            } else {
+                assert_eq!(
+                    req.line,
+                    "POST /backend-api/messaging/rooms/room-fixture/messages HTTP/1.1"
+                );
+                let sent: Value = serde_json::from_slice(&req.body).unwrap();
+                let rid = sent["request_id"].as_str().unwrap();
+                assert_eq!(
+                    sent,
+                    json!({"content":{"text":"review this","attachments":[{"type":"file","file_id":"file-1"},{"type":"file","file_id":"file-2"}]},"request_id":rid,"idempotency_token":rid})
+                );
+                let mut ack = json!({"id":"room-message","room_id":"room-fixture","role":"user","request_id":rid});
+                if matches!(mode, RoomFixture::WrongRequestEcho) {
+                    ack["request_id"] = json!("other-request");
+                }
+                if matches!(mode, RoomFixture::MissingRequestEcho) {
+                    ack.as_object_mut().unwrap().remove("request_id");
+                    ack["idempotency_token"] = json!(rid);
+                }
+                response(&mut socket, "200 OK", Some(ack));
+            }
+            observed.push(req);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                listener.accept().is_err(),
+                "unexpected fallback, retry or partial message"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        observed
+    });
+    (root, worker)
+}
+#[test]
+fn room_multipart_exact_reviewed_bytes_and_one_message() {
+    let a = account();
+    let dir = tempfile::tempdir().unwrap();
+    let p = draft(&a, &dir);
+    let receipts = p.receipts().to_vec();
+    std::fs::write(
+        dir.path().join("private-original.txt"),
+        b"changed after review",
+    )
+    .unwrap();
+    let mut m = message();
+    m.dot_file_upload = Some(crate::DotFileJournal::new(&a, &m.text, &receipts).unwrap());
+    let mut state = crate::Snapshot::default();
+    state.add_account(a.clone()).unwrap();
+    let store = crate::Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    store
+        .claim_dot_file_message(&mut state, a.id, m.clone())
+        .unwrap();
+    let (root, worker) = room_fixture(RoomFixture::Success);
+    let result = p.approve(&a, &m, &receipts, true).unwrap().send_room_inner(
+        &a,
+        &m,
+        Some("fixture-room-token"),
+        &AtomicBool::new(false),
+        root,
+    );
+    assert!(matches!(&result,Ok(SendOutcome::Accepted{remote_id:Some(id)}) if id=="room-message"));
+    store
+        .finish_dot_file_message(&mut state, a.id, &m, result)
+        .unwrap();
+    assert_eq!(state.messages(a.id)[0].delivery, Delivery::Accepted);
+    let requests = worker.join().unwrap();
+    let sent: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(sent["request_id"], m.id.to_string());
+    assert_eq!(requests.len(), 3);
+}
+#[test]
+fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
+    for (mode, count) in [
+        (RoomFixture::FirstHttp, 1),
+        (RoomFixture::MissingFileId, 1),
+        (RoomFixture::SecondHttp, 2),
+        (RoomFixture::SecondForeignRoom, 2),
+        (RoomFixture::SecondDuplicate, 2),
+        (RoomFixture::MissingRequestEcho, 3),
+        (RoomFixture::WrongRequestEcho, 3),
+    ] {
+        let a = account();
+        let dir = tempfile::tempdir().unwrap();
+        let p = draft(&a, &dir);
+        let receipts = p.receipts().to_vec();
+        let mut m = message();
+        m.dot_file_upload = Some(crate::DotFileJournal::new(&a, &m.text, &receipts).unwrap());
+        let mut state = crate::Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let store = crate::Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store
+            .claim_dot_file_message(&mut state, a.id, m.clone())
+            .unwrap();
+        let (root, worker) = room_fixture(mode);
+        let result = p.approve(&a, &m, &receipts, true).unwrap().send_room_inner(
+            &a,
+            &m,
+            Some("fixture-room-token"),
+            &AtomicBool::new(false),
+            root,
+        );
+        assert!(result.is_err());
+        assert!(
+            store
+                .finish_dot_file_message(&mut state, a.id, &m, result)
+                .is_err()
+        );
+        assert_eq!(state.messages(a.id)[0].delivery, Delivery::Unknown);
+        assert!(state.messages(a.id)[0].remote_id.is_none());
+        assert_eq!(worker.join().unwrap().len(), count);
+    }
+}
+#[test]
+fn room_upload_stale_target_and_cancel_before_io() {
+    let a = account();
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let root = Url::parse(&format!(
+        "http://{}/backend-api",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    for stale in [false, true] {
+        let p = draft(&a, &dir);
+        let receipts = p.receipts().to_vec();
+        let mut m = message();
+        m.dot_file_upload = Some(crate::DotFileJournal::new(&a, &m.text, &receipts).unwrap());
+        let approved = p.approve(&a, &m, &receipts, true).unwrap();
+        let mut target = a.clone();
+        if stale {
+            target.remote_room = Some("changed-room".into());
+        }
+        let result = approved.send_room_inner(
+            &target,
+            &m,
+            Some("fixture-room-token"),
+            &AtomicBool::new(!stale),
+            root.clone(),
+        );
+        if stale {
+            assert!(matches!(result, Err(Error::Conflict)));
+        } else {
+            assert!(matches!(result, Err(Error::Cancelled)));
+        }
+        assert!(listener.accept().is_err());
+    }
+    for invalid in [
+        json!({"id":"x","room_id":"other"}),
+        json!({"file_id":"x"}),
+        json!({"id":"x","file_id":"other"}),
+        json!({"id":"../invalid"}),
+        json!({"id":null}),
+    ] {
+        assert!(room_file_id(&invalid, "room-fixture").is_err());
+    }
+}
 #[test]
 fn exact_multi_file_protocol_over_localhost() {
     let a = account();
