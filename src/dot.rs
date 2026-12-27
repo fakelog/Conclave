@@ -857,12 +857,12 @@ fn fetch_file(
             .bearer_auth(Adapter::cred(http.account, http.secret)?)
             .header("Origin", "https://chatgpt.com")
             .header("Referer", "https://chatgpt.com/dots");
-        if let Some(id) = &http.account.dot_account_id {
-            req = req.header("chatgpt-account-id", id);
-        }
+        req = Adapter::dot_workspace_headers(req, http.account);
     }
     let response = req.send().map_err(|_| Error::Transport)?;
-    if !response.status().is_success() {
+    if url.send_bearer {
+        Adapter::dot_status(&response)?;
+    } else if !response.status().is_success() {
         return Err(Error::Http(response.status().as_u16()));
     }
     if response.content_length().is_some_and(|n| n > MAX_DOWNLOAD) {
@@ -1610,13 +1610,11 @@ impl<'a> DotHttp<'a> {
             .header("Origin", "https://chatgpt.com")
             .header("Referer", "https://chatgpt.com/dots")
             .multipart(form);
-        if let Some(id) = &self.account.dot_account_id {
-            request = request.header("chatgpt-account-id", id);
-        }
+        request = Adapter::dot_workspace_headers(request, self.account);
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let v = Adapter::json(Adapter::checked(request.send())?)?;
+        let v = Adapter::json(Adapter::checked_dot(request.send())?)?;
         let att = room_attachment(&v, room)?;
         // Cancellation after upload does not send a message and cannot undo a
         // possibly registered orphan; never auto-delete or retry.
@@ -1691,13 +1689,9 @@ impl<'a> DotHttp<'a> {
             .header("Origin", "https://chatgpt.com")
             .header("Referer", "https://chatgpt.com/dots")
             .timeout(std::time::Duration::from_secs(20));
-        if let Some(id) = &self.account.dot_account_id {
-            request = request.header("chatgpt-account-id", id);
-        }
+        request = Adapter::dot_workspace_headers(request, self.account);
         let response = request.send().map_err(|_| Error::Transport)?;
-        if !response.status().is_success() {
-            return Err(Error::Http(response.status().as_u16()));
-        }
+        Adapter::dot_status(&response)?;
         if !response
             .headers()
             .get("content-type")
@@ -3553,6 +3547,7 @@ mod tests {
                 assert!(
                     !lower.starts_with("authorization:")
                         && !lower.starts_with("chatgpt-account-id:")
+                        && !lower.starts_with("x-openai-expected-account-id:")
                 );
             }
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nfixture").unwrap();

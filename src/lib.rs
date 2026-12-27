@@ -79,6 +79,37 @@ pub fn api_key_from_env() -> Option<zeroize::Zeroizing<String>> {
         .map(zeroize::Zeroizing::new)
 }
 
+/// Redacted, status-only diagnostic. Authentication rejection does not
+/// establish why credentials are invalid; no class authorizes retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpFailureClass {
+    AuthenticationRejected,
+    AccessDenied,
+    ChallengeBlocked,
+    RateLimited,
+    ServerError,
+    Other,
+}
+fn http_class(status: u16) -> HttpFailureClass {
+    match status {
+        401 => HttpFailureClass::AuthenticationRejected,
+        403 => HttpFailureClass::AccessDenied,
+        429 => HttpFailureClass::RateLimited,
+        500..=599 => HttpFailureClass::ServerError,
+        _ => HttpFailureClass::Other,
+    }
+}
+fn http_error_message(status: u16) -> String {
+    let detail = match http_class(status) {
+        HttpFailureClass::AuthenticationRejected => "; authentication rejected or expired",
+        HttpFailureClass::AccessDenied => "; access denied",
+        HttpFailureClass::RateLimited => "; rate limited",
+        HttpFailureClass::ServerError => "; provider unavailable, operation outcome may be unknown",
+        _ => "",
+    };
+    format!("provider returned HTTP {status}{detail}")
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("invalid input: {0}")]
@@ -87,8 +118,10 @@ pub enum Error {
     Unsupported,
     #[error("credential is missing; enter it for this session")]
     MissingCredential,
-    #[error("provider returned HTTP {0}")]
+    #[error("{}", http_error_message(*.0))]
     Http(u16),
+    #[error("provider returned HTTP 403; access blocked by a reported challenge")]
+    DotChallenge,
     #[error("transport failed or timed out; delivery may be ambiguous")]
     Transport,
     #[error("provider response has an unsupported structure")]
@@ -105,5 +138,21 @@ pub enum Error {
     WorkspaceLocked,
     #[error("local data could not be read or written")]
     Local,
+}
+impl Error {
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Http(status) => Some(*status),
+            Self::DotChallenge => Some(403),
+            _ => None,
+        }
+    }
+    pub fn http_failure_class(&self) -> Option<HttpFailureClass> {
+        match self {
+            Self::DotChallenge => Some(HttpFailureClass::ChallengeBlocked),
+            Self::Http(status) => Some(http_class(*status)),
+            _ => None,
+        }
+    }
 }
 pub type Result<T> = std::result::Result<T, Error>;

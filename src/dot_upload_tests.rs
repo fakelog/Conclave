@@ -141,6 +141,7 @@ fn fixture(
 enum RoomFixture {
     Success,
     FirstHttp,
+    CancelAfterFirst,
     SecondHttp,
     SecondForeignRoom,
     SecondDuplicate,
@@ -148,7 +149,10 @@ enum RoomFixture {
     MissingRequestEcho,
     WrongRequestEcho,
 }
-fn room_fixture(mode: RoomFixture) -> (Url, thread::JoinHandle<Vec<Request>>) {
+fn room_fixture(
+    mode: RoomFixture,
+    cancel: std::sync::Arc<AtomicBool>,
+) -> (Url, thread::JoinHandle<Vec<Request>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let root = Url::parse(&format!(
@@ -158,7 +162,9 @@ fn room_fixture(mode: RoomFixture) -> (Url, thread::JoinHandle<Vec<Request>>) {
     .unwrap();
     let worker = thread::spawn(move || {
         let count = match mode {
-            RoomFixture::FirstHttp | RoomFixture::MissingFileId => 1,
+            RoomFixture::FirstHttp | RoomFixture::MissingFileId | RoomFixture::CancelAfterFirst => {
+                1
+            }
             RoomFixture::SecondHttp
             | RoomFixture::SecondForeignRoom
             | RoomFixture::SecondDuplicate => 2,
@@ -211,7 +217,13 @@ fn room_fixture(mode: RoomFixture) -> (Url, thread::JoinHandle<Vec<Request>>) {
                         .to_ascii_lowercase()
                         .contains(&format!("content-type: {mime}"))
                 );
-                assert!(bytes.windows(content.len()).any(|p| p == content));
+                let first_line = bytes.windows(2).position(|b| b == b"\r\n").unwrap();
+                let body_at = bytes.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
+                let mut tail = b"\r\n".to_vec();
+                tail.extend_from_slice(&bytes[..first_line]);
+                tail.extend_from_slice(b"--\r\n");
+                assert_eq!(&bytes[body_at..bytes.len() - tail.len()], content);
+                assert_eq!(&bytes[bytes.len() - tail.len()..], tail.as_slice());
                 assert!(
                     !header.contains("private-original")
                         && !header.contains("second-private")
@@ -236,6 +248,9 @@ fn room_fixture(mode: RoomFixture) -> (Url, thread::JoinHandle<Vec<Request>>) {
                         }
                         RoomFixture::SecondDuplicate if step == 1 => ack["id"] = json!("file-1"),
                         _ => {}
+                    }
+                    if matches!(mode, RoomFixture::CancelAfterFirst) {
+                        cancel.store(true, Ordering::Release);
                     }
                     response(&mut socket, "200 OK", Some(ack));
                 }
@@ -295,12 +310,13 @@ fn room_multipart_exact_reviewed_bytes_and_one_message() {
     store
         .claim_dot_file_message(&mut state, a.id, m.clone())
         .unwrap();
-    let (root, worker) = room_fixture(RoomFixture::Success);
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let (root, worker) = room_fixture(RoomFixture::Success, cancel.clone());
     let result = p.approve(&a, &m, &receipts, true).unwrap().send_room_inner(
         &a,
         &m,
         Some("fixture-room-token"),
-        &AtomicBool::new(false),
+        &cancel,
         root,
     );
     assert!(matches!(&result,Ok(SendOutcome::Accepted{remote_id:Some(id)}) if id=="room-message"));
@@ -317,6 +333,7 @@ fn room_multipart_exact_reviewed_bytes_and_one_message() {
 fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
     for (mode, count) in [
         (RoomFixture::FirstHttp, 1),
+        (RoomFixture::CancelAfterFirst, 1),
         (RoomFixture::MissingFileId, 1),
         (RoomFixture::SecondHttp, 2),
         (RoomFixture::SecondForeignRoom, 2),
@@ -338,15 +355,19 @@ fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
         store
             .claim_dot_file_message(&mut state, a.id, m.clone())
             .unwrap();
-        let (root, worker) = room_fixture(mode);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let (root, worker) = room_fixture(mode, cancel.clone());
         let result = p.approve(&a, &m, &receipts, true).unwrap().send_room_inner(
             &a,
             &m,
             Some("fixture-room-token"),
-            &AtomicBool::new(false),
+            &cancel,
             root,
         );
         assert!(result.is_err());
+        if matches!(mode, RoomFixture::CancelAfterFirst) {
+            assert!(matches!(result, Err(Error::Cancelled)));
+        }
         assert!(
             store
                 .finish_dot_file_message(&mut state, a.id, &m, result)
@@ -455,6 +476,7 @@ fn exact_multi_file_protocol_over_localhost() {
         for header in [
             "authorization:",
             "chatgpt-account-id:",
+            "x-openai-expected-account-id:",
             "cookie:",
             "referer:",
             "origin:",
@@ -479,6 +501,11 @@ fn exact_multi_file_protocol_over_localhost() {
             requests[i]
                 .headers
                 .contains("chatgpt-account-id: workspace-fixture")
+        );
+        assert!(
+            requests[i]
+                .headers
+                .contains("x-openai-expected-account-id: workspace-fixture")
         );
     }
     let sent = &requests[6];

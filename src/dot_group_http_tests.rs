@@ -138,6 +138,10 @@ fn assert_scope(req: &Request, suffix: &str) {
         req.headers["chatgpt-account-id"],
         format!("workspace-{suffix}")
     );
+    assert_eq!(
+        req.headers["x-openai-expected-account-id"],
+        format!("workspace-{suffix}")
+    );
     assert_eq!(req.headers["origin"], "https://chatgpt.com");
     assert_eq!(req.headers["referer"], "https://chatgpt.com/dots");
     assert!(!req.headers.contains_key("cookie"));

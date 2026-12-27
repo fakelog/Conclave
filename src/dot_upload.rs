@@ -271,7 +271,7 @@ impl ApprovedFiles {
             let request = authenticated_post(&client, account, key, upload.clone())
                 .multipart(Form::new().part("file", part));
             cancelled(cancel)?;
-            let response = read_response(checked(request.send())?)?;
+            let response = read_response(crate::Adapter::checked_dot(request.send())?)?;
             let id = room_file_id(&response, room)?;
             if !ids.insert(id.clone()) {
                 return Err(Error::Protocol);
@@ -435,6 +435,7 @@ fn client(a: &Account) -> Result<Client> {
     }
     builder.build().map_err(|_| Error::Transport)
 }
+#[cfg(test)]
 fn checked(result: std::result::Result<Response, reqwest::Error>) -> Result<Response> {
     let r = result.map_err(|_| Error::Transport)?;
     if !r.status().is_success() {
@@ -448,19 +449,18 @@ fn authenticated_post(
     secret: &str,
     url: Url,
 ) -> RequestBuilder {
-    let mut req = client
-        .post(url)
-        .bearer_auth(secret)
-        .header("Accept", "application/json")
-        .header("Origin", "https://chatgpt.com")
-        .header("Referer", "https://chatgpt.com/dots");
-    if let Some(workspace) = &account.dot_account_id {
-        req = req.header("chatgpt-account-id", workspace);
-    }
-    req
+    crate::Adapter::dot_workspace_headers(
+        client
+            .post(url)
+            .bearer_auth(secret)
+            .header("Accept", "application/json")
+            .header("Origin", "https://chatgpt.com")
+            .header("Referer", "https://chatgpt.com/dots"),
+        account,
+    )
 }
 fn post(client: &Client, account: &Account, secret: &str, url: Url, body: Value) -> Result<Value> {
-    read_response(checked(
+    read_response(crate::Adapter::checked_dot(
         authenticated_post(client, account, secret, url)
             .json(&body)
             .send(),

@@ -166,6 +166,44 @@ impl Adapter {
         }
         Ok(())
     }
+    /// Known first-party Dot HTTP only. The expected-account header is the
+    /// same explicit local workspace, not a JWT-derived guess or identity proof.
+    pub(crate) fn dot_workspace_headers(
+        mut req: reqwest::blocking::RequestBuilder,
+        a: &Account,
+    ) -> reqwest::blocking::RequestBuilder {
+        if let Some(id) = &a.dot_account_id {
+            req = req
+                .header("chatgpt-account-id", id)
+                .header("x-openai-expected-account-id", id);
+        }
+        req
+    }
+    /// Response status only; no provider body, URL, token or challenge payload
+    /// is retained. Only an exact single first-party challenge marker permits
+    /// the distinct diagnostic; all other 403s stay generic access denied.
+    pub(crate) fn dot_status(res: &Response) -> Result<()> {
+        if res.status().is_success() {
+            return Ok(());
+        }
+        if res.status().as_u16() == 403 {
+            let all = res.headers().get_all("cf-mitigated");
+            let mut fields = all.iter();
+            if fields.next().is_some_and(|v| v.as_bytes() == b"challenge")
+                && fields.next().is_none()
+            {
+                return Err(Error::DotChallenge);
+            }
+        }
+        Err(Error::Http(res.status().as_u16()))
+    }
+    pub(crate) fn checked_dot(
+        r: std::result::Result<Response, reqwest::Error>,
+    ) -> Result<Response> {
+        let response = r.map_err(|_| Error::Transport)?;
+        Self::dot_status(&response)?;
+        Self::checked(Ok(response))
+    }
     pub(crate) fn checked(r: std::result::Result<Response, reqwest::Error>) -> Result<Response> {
         let res = r.map_err(|_| Error::Transport)?;
         if !res.status().is_success() {
@@ -226,14 +264,16 @@ impl Adapter {
             req = req
                 .header("Origin", "https://chatgpt.com")
                 .header("Referer", "https://chatgpt.com/dots");
-            if let Some(id) = &a.dot_account_id {
-                req = req.header("chatgpt-account-id", id);
-            }
+            req = Self::dot_workspace_headers(req, a);
         }
         if let Some(body) = body {
             req = req.json(&body)
         }
-        Self::checked(req.send())
+        if a.provider == Provider::Dot {
+            Self::checked_dot(req.send())
+        } else {
+            Self::checked(req.send())
+        }
     }
     pub fn dots(&self, a: &Account, secret: Option<&str>) -> Result<Vec<RemoteDot>> {
         self.dot_profiles(a, secret)
@@ -847,5 +887,119 @@ mod tests {
         assert_eq!(all, "one two");
         assert!(terminal);
         assert_eq!(seen, ["one ", "two"]);
+    }
+}
+
+#[cfg(test)]
+mod dot_diagnostics_tests {
+    use super::*;
+    use crate::HttpFailureClass::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn dot_http_status_classes_redaction_and_explicit_workspace() {
+        for (status, fields, workspace, expected) in [
+            (401, "", Some("workspace-fixture"), AuthenticationRejected),
+            (403, "", Some("workspace-fixture"), AccessDenied),
+            (
+                403,
+                "cf-mitigated: challenge\r\n",
+                Some("workspace-fixture"),
+                ChallengeBlocked,
+            ),
+            (403, "cf-mitigated: other\r\n", None, AccessDenied),
+            (
+                403,
+                "cf-mitigated: challenge\r\ncf-mitigated: other\r\n",
+                None,
+                AccessDenied,
+            ),
+            (429, "Retry-After: 10\r\n", None, RateLimited),
+            (503, "", Some("workspace-fixture"), ServerError),
+            (404, "", None, Other),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!(
+                "http://{}/backend-api/fixture",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let worker = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line, "GET /backend-api/fixture HTTP/1.1\r\n");
+                let mut seen_scope = false;
+                let mut seen_expected = false;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    let lower = line.to_ascii_lowercase();
+                    if lower.starts_with("chatgpt-account-id:") {
+                        assert_eq!(
+                            line.trim().split_once(':').unwrap().1.trim(),
+                            workspace.unwrap()
+                        );
+                        seen_scope = true;
+                    }
+                    if lower.starts_with("x-openai-expected-account-id:") {
+                        assert_eq!(
+                            line.trim().split_once(':').unwrap().1.trim(),
+                            workspace.unwrap()
+                        );
+                        seen_expected = true;
+                    }
+                }
+                assert_eq!(seen_scope, workspace.is_some());
+                assert_eq!(seen_expected, workspace.is_some());
+                let body = "untrusted-private-response-token-cookie-url";
+                write!(stream,"HTTP/1.1 {status} fixture\r\n{fields}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                thread::sleep(Duration::from_millis(40));
+                assert!(listener.accept().is_err(), "unexpected retry");
+            });
+            let mut a =
+                Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            if let Some(workspace) = workspace {
+                a.set_dot_account_id(workspace).unwrap();
+            }
+            let adapter = Adapter::for_account(&a).unwrap();
+            let error = adapter
+                .request(
+                    &a,
+                    Some("synthetic-bearer"),
+                    url,
+                    reqwest::Method::GET,
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(error.http_status(), Some(status));
+            assert_eq!(error.http_failure_class(), Some(expected));
+            let message = format!("{error} {error:?}");
+            assert!(
+                !message.contains("synthetic-bearer")
+                    && !message.contains("untrusted-private")
+                    && !message.contains("workspace-fixture")
+            );
+            if expected == ChallengeBlocked {
+                assert!(matches!(error, Error::DotChallenge));
+            } else {
+                assert!(matches!(error,Error::Http(s) if s==status));
+            }
+            worker.join().unwrap();
+        }
     }
 }
