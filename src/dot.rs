@@ -124,6 +124,70 @@ pub fn parse_roster(v: &Value) -> Result<Vec<Profile>> {
     }
     Ok(out)
 }
+/// Explicit thread listing scoped to the freshly verified Dot profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DotThread {
+    pub id: String,
+    pub title: String,
+    pub updated_at_ms: Option<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThreadRoster {
+    pub profile: String,
+    pub room: String,
+    pub active_root_thread: Option<String>,
+    pub items: Vec<DotThread>,
+}
+fn parse_threads(p: &Profile, v: &Value) -> Result<ThreadRoster> {
+    if v.get("dot_id").is_some_and(|x| x.as_str() != Some(&p.id))
+        || v.get("room_id")
+            .is_some_and(|x| x.as_str() != Some(&p.room))
+    {
+        return Err(Error::Conflict);
+    }
+    let rows = v
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or(Error::Protocol)?;
+    if rows.len() > 200 {
+        return Err(Error::Limit);
+    }
+    let mut seen = BTreeSet::new();
+    let mut items = Vec::new();
+    for row in rows {
+        if row.get("dot_id").is_some_and(|x| x.as_str() != Some(&p.id))
+            || row
+                .get("room_id")
+                .is_some_and(|x| x.as_str() != Some(&p.room))
+        {
+            return Err(Error::Conflict);
+        }
+        let id = string(row, &["/thread_id", "/id"])
+            .filter(|id| valid_id(id))
+            .ok_or(Error::Protocol)?;
+        if !seen.insert(id.to_owned()) {
+            return Err(Error::Conflict);
+        }
+        let title = string(row, &["/title", "/summary"])
+            .filter(|s| !s.trim().is_empty() && clean(s, 512))
+            .unwrap_or("Untitled thread")
+            .to_owned();
+        let updated_at_ms = string(row, &["/updated_at"])
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+            .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok());
+        items.push(DotThread {
+            id: id.into(),
+            title,
+            updated_at_ms,
+        });
+    }
+    Ok(ThreadRoster {
+        profile: p.id.clone(),
+        room: p.room.clone(),
+        active_root_thread: p.thread.clone(),
+        items,
+    })
+}
 fn target(a: &Account) -> Result<(&str, &str)> {
     if a.provider != Provider::Dot {
         return Err(Error::Unsupported);
@@ -913,6 +977,24 @@ impl<'a> DotHttp<'a> {
         }
         Ok(p)
     }
+    fn threads(&self) -> Result<ThreadRoster> {
+        let (profile, room) = target(self.account)?;
+        let p = self.profile(profile)?;
+        if p.room != room {
+            return Err(Error::Conflict);
+        }
+        let u = path(&self.root, &["tbo", profile, "threads"])?;
+        parse_threads(
+            &p,
+            &Adapter::json(self.adapter.request(
+                self.account,
+                self.secret,
+                u,
+                reqwest::Method::GET,
+                None,
+            )?)?,
+        )
+    }
     fn history_page(&self, after: Option<&str>, limit: usize) -> Result<HistoryPage> {
         let (_, room) = target(self.account)?;
         if !(1..=MAX_PAGE).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
@@ -983,6 +1065,9 @@ impl Adapter {
     }
     pub fn dot_profile(&self, a: &Account, secret: Option<&str>, id: &str) -> Result<Profile> {
         DotHttp::new(self, a, secret)?.profile(id)
+    }
+    pub fn dot_threads(&self, a: &Account, secret: Option<&str>) -> Result<ThreadRoster> {
+        DotHttp::new(self, a, secret)?.threads()
     }
     pub fn dot_history_page(
         &self,
@@ -1661,6 +1746,23 @@ mod tests {
             json!({"id":"x","account_user_id":"calpico-member-other"}),
         ] {
             assert!(accepted_message(&v, "room", id).is_err());
+        }
+    }
+    #[test]
+    fn threads_never_fabricate_id_or_switch_scope() {
+        let mut p = profile("dot-a", "room-a");
+        p.thread = Some("root-1".into());
+        let roster=parse_threads(&p,&json!({"dot_id":"dot-a","items":[{"thread_id":"root-1","title":"Current","updated_at":"2026-01-01T00:00:00Z"},{"id":"thread-2","summary":"Other"}]})).unwrap();
+        assert_eq!(roster.active_root_thread.as_deref(), Some("root-1"));
+        assert_eq!(roster.items[1].id, "thread-2");
+        assert!(roster.items[0].updated_at_ms.is_some());
+        for v in [
+            json!({"dot_id":"dot-b","items":[]}),
+            json!({"items":[{"title":"No ID"}]}),
+            json!({"items":[{"id":"t"},{"id":"t"}]}),
+            json!({"items":[{"id":"t","room_id":"other"}]}),
+        ] {
+            assert!(parse_threads(&p, &v).is_err());
         }
     }
     #[test]

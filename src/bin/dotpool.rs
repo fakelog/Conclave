@@ -121,6 +121,8 @@ struct View {
     dot_image: Option<DotImageDraft>,
     dot_watch: Option<dotpool::dot::Watch>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
+    dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
+    dot_goal_observed: Option<(Account, dotpool::dot_goal::GoalObservation)>,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
@@ -322,6 +324,8 @@ impl View {
             dot_image: None,
             dot_watch: None,
             dot_live: None,
+            dot_threads_observed: None,
+            dot_goal_observed: None,
             hermes_sessions: BTreeMap::new(),
             hark_projects: BTreeMap::new(),
             grok_agents: BTreeMap::new(),
@@ -515,6 +519,8 @@ impl View {
         {
             flag.store(true, Ordering::Release);
         }
+        self.dot_threads_observed = None;
+        self.dot_goal_observed = None;
         let pass = self.secret.read(cx).value().to_string();
         self.status = match self.credentials.set(id, pass) {
             Ok(()) => "Session credential updated".into(),
@@ -531,6 +537,8 @@ impl View {
         if let Some((_, flag)) = &self.dot_live {
             flag.store(true, Ordering::Release);
         }
+        self.dot_threads_observed = None;
+        self.dot_goal_observed = None;
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
         let path = self.store.path().with_file_name("credentials.vault");
@@ -740,6 +748,101 @@ impl View {
                     Err(e) => format!(
                         "Profile not changed: {e}. Rediscover profiles if the room changed."
                     ),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn read_dot_threads(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.dot_threads_observed = None;
+        self.status = "Reading exact Dot thread roster…".into();
+        cx.notify();
+        let expected = a.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { Adapter::for_account(&a)?.dot_threads(&a, Some(secret.as_str())) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire)
+                    || this.selection != Selection::Account(id)
+                    || this.data.account(id).ok() != Some(&expected)
+                {
+                    cx.notify();
+                    return;
+                }
+                this.status = match result {
+                    Ok(roster) => {
+                        let n = roster.items.len();
+                        this.dot_threads_observed = Some((expected, roster));
+                        format!("{n} observed Dot threads")
+                    }
+                    Err(e) => e.to_string(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn read_dot_goal(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        if a.proxy.is_some() || a.dot_account_id.is_some() {
+            self.status="Goal app-server route for explicit proxy/workspace is not yet verified; no fallback".into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.dot_goal_observed = None;
+        self.status = "Reading goal of freshly verified root thread…".into();
+        cx.notify();
+        let expected = a.clone();
+        let worker_flag = flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_goal(&a, Some(secret.as_str()), &worker_flag)
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire)
+                    || this.selection != Selection::Account(id)
+                    || this.data.account(id).ok() != Some(&expected)
+                {
+                    cx.notify();
+                    return;
+                }
+                this.status = match result {
+                    Ok(goal) => {
+                        this.dot_goal_observed = Some((expected, goal));
+                        "Goal read from exact root thread".into()
+                    }
+                    Err(e) => e.to_string(),
                 };
                 cx.notify();
             });
@@ -4118,6 +4221,16 @@ impl View {
                                     Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx)))
                                 })
                             )))
+                            .child(div().text_sm().child("Dot threads and active goal"))
+                            .child(Button::new("dot-threads-read").label("Read threads").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_threads(id,cx))))
+                            .when_some(self.dot_threads_observed.as_ref().filter(|(target,_)|target==a),|panel,(_,roster)|panel
+                                .child(div().text_xs().child(format!("Active root: {}",roster.active_root_thread.as_deref().unwrap_or("unknown"))))
+                                .child(div().id("dot-thread-roster").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().map(|thread|div().text_xs().child(format!("{} • {}",thread.title,thread.id)))))))
+                            .child(Button::new("dot-goal-read").label("Read active root goal").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.proxy.is_some()||a.dot_account_id.is_some()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_goal(id,cx))))
+                            .when(a.proxy.is_some()||a.dot_account_id.is_some(),|panel|panel.child(div().text_xs().child("Goal WS workspace/proxy routing is not yet supported; no direct fallback.")))
+                            .when_some(self.dot_goal_observed.as_ref().filter(|(target,_)|target==a),|panel,(_,goal)|panel
+                                .child(div().text_xs().child(format!("Thread: {}",goal.thread)))
+                                .child(div().id("dot-goal-observation").max_h(px(140.)).overflow_y_scroll().child(div().text_sm().child(goal.goal.as_deref().unwrap_or("No goal").to_string()))))
                             .child(div().text_sm().child("Attach a local image (PNG/JPEG)"))
                             .child(Input::new(&self.workspace_root))
                             .child(Input::new(&self.workspace_file))
