@@ -74,6 +74,74 @@ impl View {
             .map(|active| active.account())
             .filter(|a| a.provider == Provider::Dot)
     }
+    /// The composer accepts external paths only while an exact direct Dot
+    /// draft destination is visible and there is no existing attachment grant
+    /// or review to replace. A file-manager drop grants the listed paths,
+    /// never their parent directory.
+    pub(super) fn composer_drop_pin(
+        &self,
+        id: Id,
+        cx: &App,
+    ) -> Option<conclave::local_drafts::RoutePin> {
+        self.composer_attachment_route(id)?;
+        if self.proxy_locked(id)
+            || self.generic_files_pending(cx)
+            || self.dot_image.is_some()
+            || self.restored_draft_stale()
+            || self.rename_dialog.is_some()
+            || self.command_palette.is_some()
+            || self.memory_migration_dialog.is_some()
+            || self.saved_document.is_some()
+        {
+            return None;
+        }
+        self.current_draft_pin().ok()
+    }
+
+    pub(super) fn drop_composer_paths(
+        &mut self,
+        id: Id,
+        expected: &conclave::local_drafts::RoutePin,
+        paths: &ExternalPaths,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_drop_pin(id, cx).as_ref() != Some(expected) {
+            return;
+        }
+        // Bound the incoming payload before cloning. The existing classifier
+        // validates exact path/name/MIME and sanitized-image eligibility;
+        // it does not stat, read, decode or upload any file.
+        if paths.paths().is_empty()
+            || paths.paths().len() > conclave::dot_upload::MAX_FILES
+            || paths
+                .paths()
+                .iter()
+                .any(|path| path.as_os_str().len() > 4096)
+        {
+            self.status = "No files selected: invalid attachment count or path length.".into();
+            cx.notify();
+            return;
+        }
+        let Some(account) = self.composer_attachment_route(id).cloned() else {
+            return;
+        };
+        self.status = match PickedDotFiles::classify(account, paths.paths().to_vec()) {
+            Ok(PickedDotSelection::Generic(picked, rows)) => {
+                self.picked_dot_files = Some(picked);
+                self.dot_files_input
+                    .update(cx, |input, cx| input.set_value(rows, w, cx));
+                "Files dropped. Review selected files before sending; nothing read or uploaded."
+                    .into()
+            }
+            Ok(PickedDotSelection::Image(picked)) => {
+                self.picked_dot_files = Some(picked);
+                "Image dropped. Preview the sanitized image before sending; nothing read or uploaded.".into()
+            }
+            Err(e) => format!("No files selected: {e}. Choose supported files and try again."),
+        };
+        cx.notify();
+    }
     fn composer_attachment_chips(&self, id: Id, cx: &App) -> conclave::Result<Vec<FileChip>> {
         let account = self.composer_attachment_route(id).ok_or(Error::Conflict)?;
         let rows = chips(&self.dot_files_input.read(cx).value())?;

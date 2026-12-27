@@ -601,6 +601,28 @@ fn native_composer_attachment_chips_standard_and_compact() {
             .unwrap();
     }
 }
+// Deliver the actual GPUI platform file-drop sequence to the composer
+// hitbox. These are synthetic paths, not an OS drag or a live account.
+fn platform_composer_drop(
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+    paths: Vec<std::path::PathBuf>,
+) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, PlatformInput};
+    let position = window.find("conversation-composer-frame").bounds().center();
+    for event in [
+        FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths(paths.into_iter().collect()),
+        },
+        FileDropEvent::Pending { position },
+        FileDropEvent::Submit { position },
+        FileDropEvent::Ended,
+    ] {
+        window.dispatch_event(PlatformInput::FileDrop(event), cx);
+    }
+}
+
 fn exercise_composer_attachment_chips(width: f32, height: f32) {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("one.txt");
@@ -698,13 +720,31 @@ fn exercise_composer_attachment_chips(width: f32, height: f32) {
             v.inspector = false;
             v.composer
                 .update(cx, |input, cx| input.set_value("literal caption", w, cx));
-            let (picked, rows) =
-                super::PickedDotFiles::prepare(a.clone(), vec![p.clone(), q.clone()]).unwrap();
-            v.picked_dot_files = Some(picked);
-            v.dot_files_input
-                .update(cx, |input, cx| input.set_value(rows, w, cx));
             cx.notify();
         });
+        w.render_frame(cx);
+        // Mixed image and generic path selection is rejected as a whole.
+        platform_composer_drop(w, cx, vec![p.clone(), photo.clone()]);
+        assert!(view.read(cx).picked_dot_files.is_none());
+        assert!(view.read(cx).status.contains("do not mix"));
+        w.render_frame(cx);
+        // Drop is an explicit local grant only, not a read or send.
+        platform_composer_drop(w, cx, vec![p.clone(), q.clone()]);
+        let v = view.read(cx);
+        assert_eq!(
+            v.picked_dot_files.as_ref().unwrap().paths,
+            vec![p.clone(), q.clone()]
+        );
+        assert!(v.dot_files.is_none() && v.dot_image.is_none() && v.busy.is_empty());
+        assert_eq!(v.data.account(id).unwrap(), &a);
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        w.render_frame(cx);
+        // Pending selection cannot silently be replaced by another drop.
+        platform_composer_drop(w, cx, vec![photo.clone()]);
+        assert_eq!(
+            view.read(cx).picked_dot_files.as_ref().unwrap().paths,
+            vec![p.clone(), q.clone()]
+        );
         w.render_frame(cx);
         assert!(w.find("composer-attachments").visible());
         assert!(
@@ -769,15 +809,30 @@ fn exercise_composer_attachment_chips(width: f32, height: f32) {
         assert!(w.try_find("composer-attachments").is_none());
         // Selected image uses the existing sanitized preview, without a second
         // chooser or new path grant. Composer route is local and explicit.
+        // Credential-generation ABA invalidates a stale rendered target.
         view.update(cx, |v, cx| {
-            let super::PickedDotSelection::Image(picked) =
-                super::PickedDotFiles::classify(a.clone(), vec![photo.clone()]).unwrap()
-            else {
-                panic!("image selection")
-            };
-            v.picked_dot_files = Some(picked);
+            let old_pin = v.composer_drop_pin(id, cx).unwrap();
+            v.credentials.remove(id);
+            v.credentials
+                .set(id, "synthetic-composer-fixture-only".into())
+                .unwrap();
+            v.drop_composer_paths(
+                id,
+                &old_pin,
+                &gpui_kit::ExternalPaths([photo.clone()].into_iter().collect()),
+                w,
+                cx,
+            );
+            assert!(v.picked_dot_files.is_none());
             cx.notify();
         });
+        w.render_frame(cx);
+        platform_composer_drop(w, cx, vec![photo.clone()]);
+        assert_eq!(
+            view.read(cx).picked_image().unwrap().paths,
+            vec![photo.clone()]
+        );
+        assert!(view.read(cx).dot_image.is_none());
         w.render_frame(cx);
         assert!(w.find("composer-image-chip").visible());
         assert!(

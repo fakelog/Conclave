@@ -10459,7 +10459,7 @@ impl View {
         room: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use gpui_kit::assets::IconName;
+        use gpui_kit::{assets::IconName, component::ActiveTheme as _};
         let target = if room {
             conclave::export_html::TranscriptTarget::Group(id)
         } else {
@@ -10822,10 +10822,15 @@ impl View {
                         h_flex().id("conversation-composer-frame")
                             .gap(px(4.)).p(px(7.)).rounded(px(22.)).border_1().border_color(rgb(LINE)).shadow_sm()
                             .bg(rgb(if self.dark {0x30332e} else {WHITE})).items_end()
+                            .when_some(self.composer_drop_pin(id,cx), |frame,pin| {
+                                frame
+                                    .drag_over::<ExternalPaths>(|style,_,_,cx|style.bg(cx.theme().tokens.drop_target))
+                                    .on_drop(cx.listener(move |this,paths: &ExternalPaths,w,cx|this.drop_composer_paths(id,&pin,paths,w,cx)))
+                            })
                             .when(is_dot, |bar| {
                                 bar.child(
                                     Button::new("chat-attach-image")
-                                        .icon(IconName::Plus).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Attach files").accessibility_label("Attach files")
+                                        .icon(IconName::Plus).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Attach files or drop them onto the composer").accessibility_label("Attach files")
                                         .disabled(dot_unready || busy)
                                         .on_click(cx.listener(move|this, _, w, cx| {
                                             if this.open_inspector_pane(id,DotPane::Media,cx) {
