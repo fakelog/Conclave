@@ -252,3 +252,157 @@ fn clearing_full_session_durably_pauses_schedules_and_same_key_restore_does_not_
     assert!(current.contains(a.id) && current.contains(b.id));
     assert!(s.schedules.iter().all(|x| x.next_at_ms.is_none()));
 }
+
+#[test]
+fn grouped_key_change_renews_epoch_and_discards_old_cursor_and_pending_provenance() {
+    use crate::{
+        Message, Role, RoomMode,
+        dot_celsius::{CelsiusEvent, CelsiusObservation},
+    };
+    let mut s = Snapshot::default();
+    let mut a = Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    a.remote_profile = Some("profile-fixture".into());
+    a.remote_room = Some("room-fixture".into());
+    s.add_account(a.clone()).unwrap();
+    let owner = s
+        .create_owned_room("group", vec![a.id], RoomMode::Manual)
+        .unwrap();
+    let epoch = s.rooms[0].member_epoch(a.id).unwrap();
+    let mut unknown = Message::new(
+        Role::Assistant,
+        "private ambiguous fixture".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    unknown.remote_id = Some("pending-old-id".into());
+    unknown.created_at_ms = 0;
+    let event = |m: Message| CelsiusObservation {
+        account: a.id,
+        profile: "profile-fixture".into(),
+        room: "room-fixture".into(),
+        event: CelsiusEvent::Message {
+            message: Box::new(m),
+            update: false,
+        },
+    };
+    let mut pending = std::mem::take(&mut s.group_pending);
+    pending
+        .merge_celsius(
+            &mut s,
+            a.id,
+            owner,
+            event(unknown.clone()),
+            epoch.joined_at_ms,
+        )
+        .unwrap();
+    s.group_pending = pending;
+    assert_eq!(s.group_pending.len(), 1);
+    assert!(s.rooms[0].messages.is_empty());
+    let source_id = s.messages(a.id)[0].id;
+    let mut sent = Message::new(
+        Role::User,
+        "old acknowledged group send".into(),
+        Some(a.id),
+        Delivery::Accepted,
+    )
+    .unwrap();
+    sent.remote_id = Some("old-anchor".into());
+    let turn = sent.id;
+    s.append(a.id, sent).unwrap();
+    s.rooms[0].member_deliveries.insert(
+        a.id,
+        crate::MemberDelivery {
+            epoch: epoch.id,
+            turn,
+            remote_id: "old-anchor".into(),
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &s);
+    let mut current = Credentials::default();
+    current.set(a.id, "fixture-old".into()).unwrap();
+    let same = current.clone();
+    store
+        .replace_credentials_fenced(
+            &mut s,
+            &mut current,
+            same,
+            std::slice::from_ref(&a),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(s.rooms[0].member_epoch(a.id).unwrap(), epoch);
+    assert_eq!(s.group_pending.len(), 1);
+    let mut next = current.clone();
+    next.set(a.id, "fixture-new".into()).unwrap();
+    let report = store
+        .replace_credentials_fenced(
+            &mut s,
+            &mut current,
+            next,
+            std::slice::from_ref(&a),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        report.paused_schedules, 0,
+        "identity change itself requires durable commit"
+    );
+    let new_epoch = s.rooms[0].member_epoch(a.id).unwrap();
+    assert_ne!(new_epoch.id, epoch.id);
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.rooms[0].member_epoch(a.id).unwrap(), new_epoch);
+    assert!(loaded.group_pending.is_empty());
+    assert!(loaded.rooms[0].member_deliveries.is_empty());
+    assert_eq!(loaded.messages(a.id).len(), 2);
+    assert!(loaded.messages(a.id).iter().any(|m| m.id == source_id));
+    assert!(loaded.messages(a.id).iter().any(|m| m.id == turn));
+    // Even corrected time cannot revive old observation provenance.
+    unknown.created_at_ms = new_epoch.joined_at_ms.saturating_add(1);
+    let mut pending = std::mem::take(&mut s.group_pending);
+    let merged = pending
+        .merge_celsius(
+            &mut s,
+            a.id,
+            owner,
+            event(unknown),
+            new_epoch.joined_at_ms.saturating_add(1),
+        )
+        .unwrap();
+    s.group_pending = pending;
+    assert_eq!(merged.promoted, 0);
+    assert_eq!(merged.newly_pending, 0);
+    assert!(s.rooms[0].messages.is_empty());
+    assert_eq!(s.messages(a.id).len(), 2);
+}
+
+#[test]
+fn grouped_credential_replacement_cannot_bypass_active_or_queued_work() {
+    use crate::RoomMode;
+    let mut s = Snapshot::default();
+    let mut a = Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    a.remote_profile = Some("profile-fixture".into());
+    a.remote_room = Some("room-fixture".into());
+    s.add_account(a.clone()).unwrap();
+    s.create_owned_room("group", vec![a.id], RoomMode::Manual)
+        .unwrap();
+    s.rooms[0].submit("queued fixture".into(), &[a.id]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &s);
+    let mut current = Credentials::default();
+    current.set(a.id, "fixture-old".into()).unwrap();
+    let before = serde_json::to_vec(&s).unwrap();
+    let mut next = current.clone();
+    next.set(a.id, "fixture-new".into()).unwrap();
+    assert!(
+        store
+            .replace_credentials_fenced(&mut s, &mut current, next, &[a], &BTreeSet::new())
+            .is_err()
+    );
+    assert_eq!(serde_json::to_vec(&s).unwrap(), before);
+    assert_eq!(
+        current.get(s.accounts[0].id).unwrap().as_str(),
+        "fixture-old"
+    );
+}

@@ -3588,6 +3588,41 @@ mod tests {
         }
     }
     #[test]
+    fn outbox_review_survives_later_exact_remote_timestamp_correction() {
+        let (mut s, id) = fixture();
+        let mut old = Message::new(
+            Role::User,
+            "legacy uncertain".into(),
+            None,
+            Delivery::Unknown,
+        )
+        .unwrap();
+        old.remote_id = Some("legacy-unknown".into());
+        old.created_at_ms = 1;
+        let mid = old.id;
+        s.append(id, old).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::new(dir.path().join("state.json"))
+            .lock()
+            .unwrap();
+        store.save(&s).unwrap();
+        let reviewed = store.archive_dot_unknown(&mut s, id, mid, true).unwrap();
+        let page = parse_page(s.account(id).unwrap(),None,32,&json!({"items":[
+            {"id":"legacy-unknown","role":"user","text":"legacy uncertain","created_at":"2099-01-01T00:00:00Z"}
+        ]})).unwrap();
+        assert_eq!(s.merge_dot_page(id, page).unwrap().updated, 1);
+        let row = &s.messages(id)[0];
+        assert!(row.created_at_ms > reviewed);
+        assert_eq!(row.outbox_reviewed_at_ms, Some(reviewed));
+        assert_eq!(row.delivery, Delivery::Unknown);
+        store.save(&s).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.dot_outbox(id, 0, 1, true).unwrap().records[0].state,
+            crate::dot_outbox::OutboxState::ArchivedUnknown
+        );
+    }
+    #[test]
     fn profiles_exact_scope_and_no_implicit_selection() {
         assert!(parse_roster(&json!({"items":[{"id":"a","messaging_room_id":"r"},{"id":"b","messaging_room_id":"r"}]})).is_err());
         let list=parse_roster(&json!({"items":[{"id":"a","messagingRoomId":"r","displayName":"Ada","activeRootThreadId":"t","is_paused":true},{"id":"new"},{"id":"old","status":"deleting"}]})).unwrap();

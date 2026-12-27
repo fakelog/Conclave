@@ -820,8 +820,9 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
                     || m.role == Role::System
                     || m.dot_attachments.iter().any(|a| a.validate().is_err())))
             || m.outbox_reviewed_at_ms.is_some_and(|at| {
+                // Local review time is not a remote timestamp. An exact
+                // history read may correct created_at after this review.
                 at == 0
-                    || at < m.created_at_ms
                     || m.role != Role::User
                     || m.member.is_some()
                     || m.delivery != Delivery::Unknown

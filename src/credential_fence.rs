@@ -54,6 +54,11 @@ impl Store {
             if expected.next() != Some(account)
                 || expected.next().is_some()
                 || blocked_accounts.contains(id)
+                || state
+                    .rooms
+                    .iter()
+                    .any(|r| r.members.contains(id) && (r.active.is_some() || !r.queue.is_empty()))
+                || state.native_journal.active_account(*id)
             {
                 return Err(Error::Conflict);
             }
@@ -82,7 +87,38 @@ impl Store {
                 report.paused_schedules += 1;
             }
         }
-        if report.paused_schedules != 0 {
+        // The exact account row cannot establish credential identity.
+        // Renew continuous membership observation boundaries for affected
+        // grouped accounts, and retire their old accepted cursor and pending
+        // metadata. Historical private/group messages remain untouched.
+        // A different epoch also invalidates stale recipient/review pins.
+        let now = crate::now_ms().max(1);
+        let mut memberships_changed = false;
+        for room in &mut next.rooms {
+            for member in &room.members {
+                if report.changed_accounts.contains(member) {
+                    let floor = room
+                        .member_epochs
+                        .get(member)
+                        .map_or(now, |old| old.joined_at_ms.max(now));
+                    room.member_epochs.insert(
+                        *member,
+                        crate::MemberEpoch {
+                            id: Id::new_v4(),
+                            joined_at_ms: floor,
+                        },
+                    );
+                    room.member_deliveries.remove(member);
+                    memberships_changed = true;
+                }
+            }
+        }
+        let retired = if memberships_changed {
+            next.reconcile_group_observations()?
+        } else {
+            0
+        };
+        if report.paused_schedules != 0 || memberships_changed || retired != 0 {
             self.save(&next)?;
             *state = next;
         }
