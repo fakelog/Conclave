@@ -22,6 +22,8 @@ mod conclave_native;
 mod prompt_variables;
 #[path = "conclave/quarantine.rs"]
 mod quarantine;
+#[path = "conclave/room_caps.rs"]
+mod room_caps;
 #[path = "conclave/saved_document.rs"]
 mod saved_document;
 #[path = "conclave/unsent.rs"]
@@ -1170,6 +1172,7 @@ struct View {
     artifact_kind: Option<conclave::artifact_gallery::Kind>,
     artifact_open: Option<conclave::artifact_gallery::Key>,
     group_final_dialog: Option<group_reply::GroupFinalDialog>,
+    room_caps_dialog: Option<room_caps::RoomCapsDialog>,
     artifact_final_path: Entity<InputState>,
     artifact_final_target: Option<conclave::artifact_gallery::Key>,
     artifact_final_review: Option<conclave::artifact_gallery::FinalExportReview>,
@@ -1661,6 +1664,7 @@ impl View {
             artifact_kind: None,
             artifact_open: None,
             group_final_dialog: None,
+            room_caps_dialog: None,
             artifact_final_path,
             artifact_final_target: None,
             artifact_final_review: None,
@@ -8214,6 +8218,7 @@ impl View {
         }
         self.close_workbench_tool(w, cx);
         self.close_group_final_dialog(w, cx);
+        self.close_room_caps(w, cx);
         let changed = self.selection != selection || self.group_management != management;
         self.clear_quarantine_settings();
         self.app_settings_open = false;
@@ -12892,6 +12897,7 @@ impl View {
                 r.caps.max_hops, r.caps.max_revisits, r.caps.max_turns
             )))
             .child(div().text_sm().child(format!("Pause: {:?}", r.paused)))
+            .child(self.room_caps_edit_button(id, cx))
             .child(
                 Button::new("observe-group")
                     .small()

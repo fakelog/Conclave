@@ -50,6 +50,7 @@ pub mod provider;
 pub mod regional;
 pub mod room;
 pub mod room_async_projection;
+pub mod room_caps_edit;
 pub mod room_dispatch_fence;
 pub mod room_dot_dispatch;
 pub mod room_forward;
