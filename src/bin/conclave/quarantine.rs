@@ -9,8 +9,7 @@ struct GroupPin {
     account: Account,
     group: Id,
     epoch: Id,
-    page: AppSettingsPage,
-    query: String,
+    scope: app_settings::SettingsScopePin,
 }
 #[derive(Default)]
 pub(super) struct QuarantineSettings {
@@ -21,20 +20,10 @@ impl View {
     pub(super) fn clear_quarantine_settings(&mut self) {
         self.quarantine_settings = QuarantineSettings::default();
     }
-    pub(super) fn quarantine_query_changed(&mut self, query: &str) {
-        if self
-            .quarantine_settings
-            .open
-            .as_ref()
-            .is_some_and(|pin| pin.query != query)
-        {
-            self.clear_quarantine_settings();
-        }
-    }
     fn quarantine_pin(&self, id: Id, cx: &App) -> Option<GroupPin> {
-        if !self.app_settings_open
+        if !self.app_settings_account_visible(id, cx)
             || !matches!(
-                self.app_settings_page,
+                self.app_settings_page(cx),
                 AppSettingsPage::Connections | AppSettingsPage::DotAccounts
             )
             || self.vault_busy
@@ -66,8 +55,7 @@ impl View {
             account,
             group,
             epoch,
-            page: self.app_settings_page,
-            query: self.app_settings_query.read(cx).value().to_string(),
+            scope: self.app_settings_scope_pin(cx),
         })
     }
     fn quarantined_item(&self, id: Id, item: Id, cx: &App) -> Option<&UnsentItem> {
@@ -127,7 +115,8 @@ impl View {
     pub(super) fn quarantine_settings_panel(
         &self,
         id: Id,
-        cx: &mut Context<Self>,
+        weak: &WeakEntity<View>,
+        cx: &App,
     ) -> Option<AnyElement> {
         // A grouped account has no direct-chat entry point, but its prior
         // permanently invalidated text remains under that exact local ID.
@@ -154,7 +143,7 @@ impl View {
             items.len()
         );
         Some(v_flex().id(SharedString::from(format!("settings-quarantine-{id}"))).gap_2().p_2().border_1().border_color(cx.theme().border).rounded_md().w_full()
-            .child(Button::new(SharedString::from(format!("settings-quarantine-toggle-{id}"))).small().ghost().label(label).aria_expanded(open).disabled(pin.is_none()).on_click(cx.listener(move|v,_,_,cx|v.toggle_quarantine_settings(id,cx))))
+            .child(Button::new(SharedString::from(format!("settings-quarantine-toggle-{id}"))).small().ghost().label(label).aria_expanded(open).disabled(pin.is_none()).on_click(app_settings::settings_click(weak,move|v,_,cx|v.toggle_quarantine_settings(id,cx))))
             .when(open,|p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("These texts belonged to the old direct route. They cannot be sent or moved into the group. Copy or remove them locally.")))
             .when(open,|p|p.child(div().id(SharedString::from(format!("settings-quarantine-scroll-{id}"))).max_h(rems(12.)).overflow_y_scroll().child(v_flex().gap_2().children(items.into_iter().map(|item|{
                 let key=item.id();
@@ -166,14 +155,14 @@ impl View {
                     .child(div().text_xs().child("Quarantined • never sent"))
                     .child(div().text_sm().child(excerpt))
                     .child(h_flex().gap_1().flex_wrap()
-                        .child(Button::new(SharedString::from(format!("settings-quarantine-copy-{key}"))).small().label("Copy exact text").on_click(cx.listener(move|v,_,_,cx|v.copy_quarantined_settings(id,key,cx))))
-                        .when(!reviewed,|r|r.child(Button::new(SharedString::from(format!("settings-quarantine-remove-{key}"))).small().ghost().label("Review removal").on_click(cx.listener(move|v,_,_,cx|v.review_remove_quarantined(id,key,cx))))))
+                        .child(Button::new(SharedString::from(format!("settings-quarantine-copy-{key}"))).small().label("Copy exact text").on_click(app_settings::settings_click(weak,move|v,_,cx|v.copy_quarantined_settings(id,key,cx))))
+                        .when(!reviewed,|r|r.child(Button::new(SharedString::from(format!("settings-quarantine-remove-{key}"))).small().ghost().label("Review removal").on_click(app_settings::settings_click(weak,move|v,_,cx|v.review_remove_quarantined(id,key,cx))))))
                     .when(reviewed,|r|r.child(v_flex().gap_1()
                         .child(div().text_xs().child("Remove this unsent text only? This does not delete any conversation or group history."))
                         .child(div().id(SharedString::from(format!("settings-quarantine-exact-{key}"))).max_h(rems(5.)).overflow_y_scroll().child(div().text_sm().child(full.clone()).test_text(full)).test_support())
                         .child(h_flex().flex_wrap().gap_1()
-                            .child(Button::new(SharedString::from(format!("settings-quarantine-keep-{key}"))).small().label("Keep text").on_click(cx.listener(|v,_,_,cx|{v.quarantine_settings.remove=None;cx.notify();})))
-                            .child(Button::new(SharedString::from(format!("settings-quarantine-confirm-{key}"))).small().danger().label("Remove unsent text").on_click(cx.listener(move|v,_,_,cx|v.confirm_remove_quarantined(id,key,cx)))))))
+                            .child(Button::new(SharedString::from(format!("settings-quarantine-keep-{key}"))).small().label("Keep text").on_click(app_settings::settings_click(weak,|v,_,cx|{v.quarantine_settings.remove=None;cx.notify();})))
+                            .child(Button::new(SharedString::from(format!("settings-quarantine-confirm-{key}"))).small().danger().label("Remove unsent text").on_click(app_settings::settings_click(weak,move|v,_,cx|v.confirm_remove_quarantined(id,key,cx)))))))
                     .test_support()
             }))).test_support()))
             .test_support().into_any_element())
@@ -332,14 +321,54 @@ mod tests {
             w.click(review.clone(), cx);
             assert!(w.try_find(confirm.clone()).is_some());
             assert_eq!(std::fs::read(&path).unwrap(), original);
-            w.click("app-settings-general", cx);
-            w.click("app-settings-connections", cx);
+            crate::app_settings::click_settings_page(w, "General & Security", cx);
+        })
+        .unwrap();
+        // Native SettingsState notifications are delivered at the end of an
+        // app event. Separate actual navigation events, as a user does.
+        cx.run_until_parked();
+        let toggle = button("settings-quarantine-toggle", member);
+        let review = button("settings-quarantine-remove", item);
+        let confirm = button("settings-quarantine-confirm", item);
+        cx.update_window(handle, |_, w, cx| {
+            crate::app_settings::click_settings_page(w, "Bot Connections", cx);
+            assert!(w.try_find(confirm.clone()).is_none());
+            v.update(cx, |v, cx| v.confirm_remove_quarantined(member, item, cx));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            // Native search can temporarily hide an account. Clearing that
+            // query must never revive an old destructive local review.
+            w.click(toggle.clone(), cx);
+            w.click(review.clone(), cx);
+            let state = v.read(cx).app_settings_state.clone();
+            state.read(cx).focus_handle(cx).focus(w, cx);
+            w.input(&v.read(cx).data.account(direct).unwrap().name.clone(), cx);
+            w.render_frame(cx);
+            assert!(w.try_find(confirm.clone()).is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.press("escape", cx);
+            w.render_frame(cx);
+            assert!(v.read(cx).app_settings_state.read(cx).query(cx).is_empty());
             assert!(w.try_find(confirm.clone()).is_none());
             v.update(cx, |v, cx| v.confirm_remove_quarantined(member, item, cx));
             assert_eq!(std::fs::read(&path).unwrap(), original);
             w.click(toggle, cx);
             w.click(review, cx);
-            for _ in 0..4 {
+            // The native page virtual list also scrolls, independently of
+            // the bounded quarantine excerpt. Move the owning account group
+            // first, then scroll the inner reviewed text if needed.
+            let account_row = button("app-account-row", member);
+            if !w.find(confirm.clone()).visible() && w.find(account_row.clone()).visible() {
+                w.scroll(
+                    account_row,
+                    ScrollDelta::Pixels(point(px(0.), px(-260.))),
+                    cx,
+                );
+                w.render_frame(cx);
+            }
+            for _ in 0..6 {
                 if w.find(confirm.clone()).visible() {
                     break;
                 }
@@ -348,6 +377,7 @@ mod tests {
                     ScrollDelta::Pixels(point(px(0.), px(-110.))),
                     cx,
                 );
+                w.render_frame(cx);
             }
             assert!(w.find(confirm.clone()).visible());
             w.click(confirm, cx);

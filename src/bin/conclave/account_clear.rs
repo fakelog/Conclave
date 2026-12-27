@@ -5,15 +5,15 @@ use gpui_kit::component::{WindowExt as _, dialog::DialogId};
 
 pub(super) struct ClearAccountDialog {
     handle: DialogId,
-    origin: (Selection, bool, AppSettingsPage),
+    origin: (Selection, bool, app_settings::SettingsScopePin),
     review: ClearSessionReview,
 }
 
 impl View {
-    pub(super) fn clear_account_route_idle(&self, id: Id, cx: &Context<Self>) -> bool {
-        self.app_settings_open
+    pub(super) fn clear_account_route_idle(&self, id: Id, cx: &App) -> bool {
+        self.app_settings_account_visible(id, cx)
             && matches!(
-                self.app_settings_page,
+                self.app_settings_page(cx),
                 AppSettingsPage::Connections | AppSettingsPage::DotAccounts
             )
             && !self.proxy_locked(id)
@@ -52,7 +52,7 @@ impl View {
         let origin = (
             self.selection,
             self.group_management,
-            self.app_settings_page,
+            self.app_settings_scope_pin(cx),
         );
         let title = format!("Clear session credential for {}?", review.account().name);
         let label = match review.owner() {
@@ -133,7 +133,7 @@ impl View {
                     == (
                         self.selection,
                         self.group_management,
-                        self.app_settings_page,
+                        self.app_settings_scope_pin(cx),
                     )
                 && self.clear_account_route_idle(d.review.account().id, cx)
                 && d.review.matches(&self.data, &self.credentials)

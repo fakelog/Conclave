@@ -2368,7 +2368,7 @@ fn exercise_appshell_scope(width: f32, height: f32) {
         w.render_frame(cx);
         assert!(view.read(cx).app_settings_open);
         assert!(w.find("app-settings-back").visible());
-        assert!(w.find("app-settings-overview").visible());
+        assert!(crate::app_settings::has_settings_page(w, "Overview"));
         // Actual rendered UI removal, not mere application-state flags:
         // neither composer, transcript, old inspector heading nor its body
         // and controls are reachable while settings replaces the center.

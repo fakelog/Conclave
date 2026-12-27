@@ -5,7 +5,7 @@ use gpui_kit::component::{ActiveTheme, WindowExt as _, dialog::DialogId, form::F
 
 pub(super) struct RenameDialog {
     handle: DialogId,
-    origin: (Selection, bool, AppSettingsPage),
+    origin: (Selection, bool, app_settings::SettingsScopePin),
     account: Account,
     input: Entity<InputState>,
     review: Option<AccountRenameReview>,
@@ -23,9 +23,9 @@ impl RenameDialog {
 
 impl View {
     fn rename_route_idle(&self, id: Id, cx: &Context<Self>) -> bool {
-        self.app_settings_open
+        self.app_settings_account_visible(id, cx)
             && matches!(
-                self.app_settings_page,
+                self.app_settings_page(cx),
                 AppSettingsPage::Connections | AppSettingsPage::DotAccounts
             )
             && !self.proxy_locked(id)
@@ -71,7 +71,7 @@ impl View {
         let origin = (
             self.selection,
             self.group_management,
-            self.app_settings_page,
+            self.app_settings_scope_pin(cx),
         );
         let input = cx.new(|cx| InputState::new(w, cx).default_value(account.name.clone()));
         cx.observe(&input, |this, observed, cx| {
@@ -214,7 +214,7 @@ impl View {
             != (
                 self.selection,
                 self.group_management,
-                self.app_settings_page,
+                self.app_settings_scope_pin(cx),
             )
             || self.data.account(d.account.id)? != &d.account
             || !self.rename_route_idle(d.account.id, cx)
@@ -443,7 +443,7 @@ mod tests {
             w.render_frame(cx);
             w.click("app-settings-open", cx);
             w.render_frame(cx);
-            w.click("app-settings-connections", cx);
+            crate::app_settings::click_settings_page(w, "Bot Connections", cx);
             w.render_frame(cx);
             // A pending composer draft never opens the dialog or changes the account.
             view.update(cx, |v, cx| {

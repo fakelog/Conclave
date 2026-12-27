@@ -371,7 +371,7 @@ impl NativeViewState {
     pub(super) fn has_job_for(&self, id: Id) -> bool {
         self.jobs.contains_key(&id)
     }
-    pub(super) fn has_draft(&self, cx: &Context<View>) -> bool {
+    pub(super) fn has_draft(&self, cx: &App) -> bool {
         !self.prompt.read(cx).value().trim().is_empty()
     }
     pub(super) fn reset(&mut self, w: &mut Window, cx: &mut Context<View>) {

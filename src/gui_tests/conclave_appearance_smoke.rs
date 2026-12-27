@@ -78,7 +78,7 @@ fn exercise() {
             AppearancePreference::Dark
         );
         window.click("app-settings-open", cx);
-        window.click("app-settings-general", cx);
+        crate::app_settings::click_settings_page(window, "General & Security", cx);
         for button in ["appearance-light", "appearance-dark", "appearance-system"] {
             assert!(window.find(button).visible(), "appearance button {button}");
         }

@@ -450,9 +450,9 @@ fn exercise(width: f32, height: f32) {
         w.render_frame(cx);
         assert!(w.try_find("confirm-transcript-json").is_none());
         w.click("app-settings-open", cx);
-        w.click("app-settings-vault", cx);
+        crate::app_settings::click_settings_page(w, "Password Vault", cx);
         assert!(w.find("vault-open").visible());
-        w.click("app-settings-general", cx);
+        crate::app_settings::click_settings_page(w, "General & Security", cx);
         assert!(w.find("appearance-dark").visible());
         assert!(w.try_find("review-transcript-html").is_none());
     })

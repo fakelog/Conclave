@@ -3,8 +3,8 @@
 use super::{DotPane, Selection, View};
 use conclave::{Account, Provider, RoomMode, Snapshot, Store, room_ownership::RoomOwner};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions, px, size,
-    test::TestWindowExt,
+    AppContext as _, Bounds, Entity, Focusable as _, SharedString, WindowBounds, WindowOptions, px,
+    size, test::TestWindowExt,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -107,14 +107,16 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         // group-owned one that intentionally has no separate sidebar DM.
         let first = w.find(button("app-account-row", member));
         let second = w.find(button("app-account-row", direct));
-        let third = w.find(button("app-account-row", gateway));
-        assert!(first.visible() && second.visible() && third.visible());
-        assert!(
-            first.bounds().origin.y < second.bounds().origin.y
-                && second.bounds().origin.y < third.bounds().origin.y
-        );
+        assert!(first.visible() && second.visible());
+        assert!(first.bounds().origin.y < second.bounds().origin.y);
+        // Native Settings virtualizes group rows; not every account has to
+        // be rendered in a compact viewport. Scroll via the real list or
+        // use native search before selecting an offscreen account.
+        if let Some(third) = w.try_find(button("app-account-row", gateway)) {
+            assert!(second.bounds().origin.y < third.bounds().origin.y);
+        }
         assert!(w.try_find(button("account", member)).is_none());
-        for id in [direct, gateway, member] {
+        for id in [direct, member] {
             assert!(w.find(button("app-account-open", id)).visible());
             assert!(w.find(button("app-account-settings", id)).visible());
         }
@@ -142,22 +144,32 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
     let dimensions = output.dimensions();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
+        let state = view.read(cx).app_settings_state.clone();
+        state.read(cx).focus_handle(cx).focus(w, cx);
+        w.input("Local gateway", cx);
+        w.render_frame(cx);
+        assert_eq!(state.read(cx).query(cx).as_ref(), "Local gateway");
+        assert!(w.find(button("app-account-row", gateway)).visible());
+        assert!(w.try_find(button("app-account-row", member)).is_none());
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(state.read(cx).query(cx).is_empty());
         w.click("app-settings-dot", cx);
         w.render_frame(cx);
         assert!(w.find(button("app-account-row", member)).visible());
         assert!(w.try_find(button("app-account-row", gateway)).is_none());
         w.click("app-settings-provider-back", cx);
-        w.click("app-settings-vault", cx);
+        crate::app_settings::click_settings_page(w, "Password Vault", cx);
         for id in ["vault-open", "vault-save", "vault-lock"] {
             assert!(w.find(id).visible());
         }
         assert!(w.try_find("appearance-light").is_none());
-        w.click("app-settings-general", cx);
+        crate::app_settings::click_settings_page(w, "General & Security", cx);
         for id in ["appearance-light", "appearance-dark", "appearance-system"] {
             assert!(w.find(id).visible());
         }
         assert!(w.try_find("vault-open").is_none());
-        w.click("app-settings-connections", cx);
+        crate::app_settings::click_settings_page(w, "Bot Connections", cx);
         w.render_frame(cx);
         w.click(button("app-account-open", direct), cx);
         w.render_frame(cx);
@@ -166,7 +178,7 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert!(view.read(cx).dot_pane == DotPane::Chat);
         w.click("app-settings-open", cx);
         w.render_frame(cx);
-        w.click("app-settings-connections", cx);
+        crate::app_settings::click_settings_page(w, "Bot Connections", cx);
         w.render_frame(cx);
         // Account Settings is not a send or implicit sign-in action.
         w.click(button("app-account-settings", direct), cx);
@@ -185,7 +197,7 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         w.render_frame(cx);
         w.click("app-settings-open", cx);
         w.render_frame(cx);
-        w.click("app-settings-connections", cx);
+        crate::app_settings::click_settings_page(w, "Bot Connections", cx);
         w.render_frame(cx);
         w.click(button("app-account-settings", member), cx);
         w.render_frame(cx);
@@ -205,7 +217,7 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         w.render_frame(cx);
         w.click("app-settings-open", cx);
         w.render_frame(cx);
-        w.click("app-settings-connections", cx);
+        crate::app_settings::click_settings_page(w, "Bot Connections", cx);
         w.render_frame(cx);
         w.click(button("app-account-settings", member), cx);
         w.render_frame(cx);
@@ -223,7 +235,7 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert!(view.read(cx).selection == Selection::Room(group));
         w.click("app-settings-open", cx);
         w.render_frame(cx);
-        w.click("app-settings-connections", cx);
+        crate::app_settings::click_settings_page(w, "Bot Connections", cx);
         w.render_frame(cx);
         w.click(button("app-account-open", member), cx);
         w.render_frame(cx);
@@ -231,7 +243,11 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert!(!view.read(cx).group_management);
         w.click("app-settings-open", cx);
         w.render_frame(cx);
-        w.click("app-settings-connections", cx);
+        crate::app_settings::click_settings_page(w, "Bot Connections", cx);
+        w.render_frame(cx);
+        let state = view.read(cx).app_settings_state.clone();
+        state.read(cx).focus_handle(cx).focus(w, cx);
+        w.input("Local gateway", cx);
         w.render_frame(cx);
         w.click(button("app-account-settings", gateway), cx);
         w.render_frame(cx);
@@ -259,6 +275,34 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
     })
     .unwrap();
+    // Optional actual screenshots of each native Settings page. Keep the
+    // interactive fixture and capture together so no mock UI is substituted.
+    if let Some(path) = std::env::var_os(screenshot) {
+        let path = std::path::PathBuf::from(path);
+        let stem = path.file_stem().unwrap().to_string_lossy();
+        for (page, suffix) in [
+            ("Overview", "overview"),
+            ("ChatGPT Dot accounts", "dot"),
+            ("Password Vault", "vault"),
+            ("General & Security", "general"),
+        ] {
+            cx.update_window(handle, |_, w, app| {
+                w.render_frame(app);
+                if !view.read(app).app_settings_open {
+                    w.click("app-settings-open", app);
+                    w.render_frame(app);
+                }
+                crate::app_settings::click_settings_page(w, page, app);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let image = cx.capture_screenshot(handle).unwrap();
+            assert_eq!(image.dimensions(), dimensions);
+            image
+                .save(path.with_file_name(format!("{stem}-{suffix}.png")))
+                .unwrap();
+        }
+    }
     println!(
         "Settings accounts: actual sorted local list, group/direct Open and settings-only management, draft fence, vault/appearance reachable, sidebar Back/Workspace; physical {dimensions:?}; no credentials/network/persisted mutation"
     );

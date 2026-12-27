@@ -3,6 +3,9 @@ extern crate gpui_kit as gpui;
 #[path = "conclave/account_install.rs"]
 mod account_install;
 
+#[path = "conclave/app_settings.rs"]
+mod app_settings;
+
 #[path = "conclave/account_clear.rs"]
 mod account_clear;
 
@@ -1412,8 +1415,9 @@ struct View {
     room_dispatch_closed: Option<Id>,
     room_members_closed: Option<Id>,
     app_settings_open: bool,
-    app_settings_page: AppSettingsPage,
-    app_settings_query: Entity<InputState>,
+    app_settings_state: Entity<gpui_kit::component::setting::SettingsState>,
+    app_settings_scope_observed: (AppSettingsPage, SharedString),
+    app_settings_scope_generation: Id,
     rename_dialog: Option<account_rename::RenameDialog>,
     clear_account_dialog: Option<account_clear::ClearAccountDialog>,
     install_account_dialog: Option<account_install::InstallAccountDialog>,
@@ -1594,11 +1598,20 @@ impl View {
             cx.notify();
         })
         .detach();
-        let app_settings_query = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Search bots, names or account IDs"));
-        cx.observe(&app_settings_query, |this, input, cx| {
-            this.quarantine_query_changed(&input.read(cx).value());
-            cx.notify();
+        let app_settings_state =
+            cx.new(|cx| gpui_kit::component::setting::SettingsState::new(window, cx));
+        cx.observe(&app_settings_state, |this, state, cx| {
+            let current = state.read(cx);
+            let scope = (
+                AppSettingsPage::from_index(current.selected_index().page_ix),
+                current.query(cx),
+            );
+            if this.app_settings_scope_observed != scope {
+                this.app_settings_scope_observed = scope;
+                this.app_settings_scope_generation = Id::new_v4();
+                this.clear_quarantine_settings();
+                cx.notify();
+            }
         })
         .detach();
         let direct_search_query =
@@ -1897,8 +1910,9 @@ impl View {
             room_dispatch_closed: None,
             room_members_closed: None,
             app_settings_open: false,
-            app_settings_page: AppSettingsPage::Overview,
-            app_settings_query,
+            app_settings_state,
+            app_settings_scope_observed: (AppSettingsPage::Overview, SharedString::default()),
+            app_settings_scope_generation: Id::new_v4(),
             rename_dialog: None,
             clear_account_dialog: None,
             install_account_dialog: None,
@@ -8971,7 +8985,7 @@ impl View {
                             .aria_selected(self.app_settings_open)
                             .tooltip("Settings & accounts")
                             .when(self.app_settings_open, |b| b.primary())
-                            .on_click(cx.listener(|this, _, _, cx| this.open_app_settings(cx))),
+                            .on_click(cx.listener(|this, _, w, cx| this.open_app_settings(w, cx))),
                     ),
             )
     }
@@ -9171,7 +9185,7 @@ impl View {
                             .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child("Settings & accounts"))
                             .child(IconName::Settings))
                         .when(self.app_settings_open,|b|b.primary())
-                        .on_click(cx.listener(|this,_,_,cx|this.open_app_settings(cx))))
+                        .on_click(cx.listener(|this,_,w,cx|this.open_app_settings(w,cx))))
                     .child(Button::new("sidebar-prompts-open").ghost().with_size(px(34.)).rounded(px(17.)).icon(IconName::BookOpen)
                         .accessibility_label("Prompt library").accessibility_id("conclave.sidebar.prompts").tooltip("Prompt library")
                         .on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
@@ -11992,20 +12006,10 @@ impl View {
         self.workbench_tool = Some((handle, selection, page));
         cx.notify();
     }
-    fn open_app_settings(&mut self, cx: &mut Context<Self>) {
-        self.stop_dot_watch();
-        self.artifact_open = None;
-        if !self.app_settings_open {
-            self.clear_quarantine_settings();
-            self.app_settings_page = AppSettingsPage::Overview;
-        }
-        self.app_settings_open = true;
-        cx.notify();
-    }
     // Settings overview actions use the same exact local ownership and
     // navigation fences as the sidebar. Choosing a grouped account never
     // opens a parallel direct chat; management shows settings only.
-    fn app_settings_has_draft(&self, cx: &Context<Self>) -> bool {
+    fn app_settings_has_draft(&self, cx: &App) -> bool {
         !self.composer.read(cx).value().trim().is_empty()
             || self.native.has_draft(cx)
             || self.dot_image.is_some()
@@ -12020,7 +12024,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         use conclave::room_ownership::RoomOwner;
-        if !self.app_settings_open || self.vault_busy {
+        if !self.app_settings_account_visible(id, cx) || self.vault_busy {
             return;
         }
         let owner = match self.data.room_owner(id) {
@@ -12091,410 +12095,6 @@ impl View {
             }
         }
         cx.notify();
-    }
-    fn app_settings_view(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        use conclave::room_ownership::RoomOwner;
-        use gpui_kit::component::avatar::Avatar;
-        let page = self.app_settings_page;
-        let dot_count = self
-            .data
-            .accounts
-            .iter()
-            .filter(|a| a.provider == Provider::Dot)
-            .count();
-        let mut accounts: Vec<_> = self
-            .data
-            .accounts
-            .iter()
-            .filter(|a| page != AppSettingsPage::DotAccounts || a.provider == Provider::Dot)
-            .collect();
-        accounts.sort_by(|a, b| {
-            a.provider
-                .label()
-                .cmp(b.provider.label())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then(a.id.cmp(&b.id))
-        });
-        let group_owned = accounts
-            .iter()
-            .filter(|a| matches!(self.data.room_owner(a.id), Ok(RoomOwner::Group(_))))
-            .count();
-        let conflicts = accounts
-            .iter()
-            .filter(|a| self.data.room_owner(a.id).is_err())
-            .count();
-        let session_credentials = accounts
-            .iter()
-            .filter(|a| self.credentials.contains(a.id))
-            .count();
-        let mut providers: BTreeMap<&str, usize> = BTreeMap::new();
-        for a in &accounts {
-            *providers.entry(a.provider.label()).or_default() += 1;
-        }
-        providers.entry(Provider::Dot.label()).or_insert(dot_count);
-        let query = self
-            .app_settings_query
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        let line = rgb(if self.dark { 0x3d403a } else { LINE });
-        let navigation = v_flex()
-            .id("app-settings-nav")
-            .w(px(if narrow { 154. } else { 200. }))
-            .h_full()
-            .flex_shrink_0()
-            .min_h_0()
-            .border_r_1()
-            .border_color(line)
-            .p_2()
-            .gap_1()
-            .children(
-                [
-                    (
-                        AppSettingsPage::Overview,
-                        "app-settings-overview",
-                        format!("Overview · {}", self.data.accounts.len()),
-                    ),
-                    (
-                        AppSettingsPage::Connections,
-                        "app-settings-connections",
-                        format!("Bot Connections · {}", self.data.accounts.len()),
-                    ),
-                    (
-                        AppSettingsPage::Vault,
-                        "app-settings-vault",
-                        "Password Vault".into(),
-                    ),
-                    (
-                        AppSettingsPage::General,
-                        "app-settings-general",
-                        "General & Security".into(),
-                    ),
-                ]
-                .into_iter()
-                .map(|(target, id, label)| {
-                    let button = Button::new(id).small().w_full().label(label);
-                    let button = if page == target
-                        || (target == AppSettingsPage::Connections
-                            && page == AppSettingsPage::DotAccounts)
-                    {
-                        button.primary()
-                    } else {
-                        button.ghost()
-                    };
-                    button.on_click(cx.listener(move |this, _, _, cx| {
-                        this.clear_quarantine_settings();
-                        this.app_settings_page = target;
-                        cx.notify();
-                    }))
-                }),
-            );
-        let scroll_id = match page {
-            AppSettingsPage::Overview => "app-settings-scroll-overview",
-            AppSettingsPage::Connections => "app-settings-scroll-connections",
-            AppSettingsPage::DotAccounts => "app-settings-scroll-dot",
-            AppSettingsPage::Vault => "app-settings-scroll-vault",
-            AppSettingsPage::General => "app-settings-scroll-general",
-        };
-        let mut content = v_flex()
-            .id(scroll_id)
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .overflow_y_scroll()
-            .px(px(if narrow { 16. } else { 60. }))
-            .py_4()
-            .gap_4();
-        if matches!(page, AppSettingsPage::Vault | AppSettingsPage::General) {
-            content=content
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(if page == AppSettingsPage::Vault { "Password Vault" } else { "General & Security" }))
-                .child(div().text_xs().text_color(rgb(MUTED)).child("Local preferences and encrypted credentials. No remote connection is attempted here."))
-                .when(page == AppSettingsPage::Vault, |p| p.child(v_flex().w_full().gap_2().p_3().border_1().rounded_md().border_color(line)
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Credential vault"))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Encrypted local vault. Unlock or save only when you choose."))
-                    .child(Input::new(&self.vault_pass))
-                    .child(h_flex().gap_2().flex_wrap()
-                        .child(Button::new("vault-open").label("Unlock").disabled(self.vault_busy)
-                            .on_click(cx.listener(|this,_,w,cx|this.vault_action(false,w,cx))))
-                        .child(Button::new("vault-save").label("Save").disabled(self.vault_busy)
-                            .on_click(cx.listener(|this,_,w,cx|this.vault_action(true,w,cx))))
-                        .child(Button::new("vault-lock").label("Clear session credentials").disabled(self.clear_credentials_blocked())
-                            .on_click(cx.listener(|this,_,_,cx|this.clear_session_credentials(cx)))))))
-                .when(page == AppSettingsPage::General, |p| p.child(v_flex().w_full().gap_2().p_3().border_1().rounded_md().border_color(line)
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Appearance"))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Saved: {} • showing {}",self.data.local_settings.appearance.label(),if self.dark{"Dark"}else{"Light"})))
-                    .child(h_flex().gap_1().flex_wrap().children(AppearancePreference::ALL.into_iter().map(|appearance|{
-                        let selected=self.data.local_settings.appearance==appearance;
-                        let button=Button::new(SharedString::from(format!("appearance-{}",appearance.label().to_ascii_lowercase())))
-                            .small().label(appearance.label()).disabled(self.vault_busy)
-                            .on_click(cx.listener(move|this,_,w,cx|this.set_appearance(appearance,w,cx)));
-                        if selected {button.primary()} else {button}
-                    })))));
-        } else {
-            let mut metrics = vec![
-                ("ACCOUNTS", accounts.len()),
-                ("SESSION CREDENTIALS", session_credentials),
-            ];
-            if page == AppSettingsPage::Overview {
-                metrics.push(("GROUPS", self.data.rooms.len()));
-            }
-            metrics.push(("GROUP-OWNED", group_owned));
-            content = content
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
-                    if page == AppSettingsPage::Overview {
-                        "Overview"
-                    } else if page == AppSettingsPage::Connections { "Bot Connections" } else { "ChatGPT Dot accounts" },
-                ))
-                .when(page == AppSettingsPage::Overview, |p| p.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(metrics.into_iter().map(|(label, count)| {
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(if narrow { 100. } else { 130. }))
-                                .gap_1()
-                                .p_3()
-                                .border_1()
-                                .rounded_md()
-                                .border_color(line)
-                                .child(div().text_xs().text_color(rgb(MUTED)).child(label))
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(count.to_string()),
-                                )
-                        })),
-                ))
-                .child(div().text_xs().text_color(rgb(MUTED)).child(
-                    "Session credential presence is not a verified login or remote bot status.",
-                ))
-                .when(conflicts > 0, |p| {
-                    p.child(
-                        div()
-                            .text_sm()
-                            .child(format!("{conflicts} accounts need local ownership review.")),
-                    )
-                })
-                .when(page == AppSettingsPage::Overview, |p| p.child(
-                    h_flex().gap_2().p_3().border_1().rounded_md().border_color(line).justify_between()
-                        .child(v_flex().flex_1().min_w_0().child(div().font_weight(FontWeight::SEMIBOLD).child("Bot Connections")).child(div().text_xs().text_color(rgb(MUTED)).child("Manage locally configured accounts.")))
-                        .child(Button::new("app-settings-manage").small().label("Manage all bots").on_click(cx.listener(|this,_,_,cx|{this.clear_quarantine_settings();this.app_settings_page=AppSettingsPage::Connections;cx.notify();})))
-                ))
-                .when(page == AppSettingsPage::Connections || page == AppSettingsPage::DotAccounts, |p| p.child(
-                    h_flex().justify_between().gap_2()
-                      .when(page == AppSettingsPage::DotAccounts,|p|p.child(Button::new("app-settings-provider-back").small().label("Bot Connections").on_click(cx.listener(|this,_,_,cx|{this.clear_quarantine_settings();this.app_settings_page=AppSettingsPage::Connections;cx.notify();}))))
-                      .child(Button::new("app-settings-new-bot").small().primary().label("New bot").disabled(self.vault_busy).on_click(cx.listener(|this,_,w,cx|{
-                        this.open_add_dialog(w,cx);
-                      })))
-                ))
-                .when(page == AppSettingsPage::Overview || page == AppSettingsPage::Connections, |p| {
-                    p.child(
-                        v_flex()
-                            .gap_2()
-                            .child(h_flex().flex_wrap().gap_2().children(
-                                providers.into_iter().map(|(provider, count)| {
-                                    h_flex()
-                                        .min_w(px(if narrow { 130. } else { 180. }))
-                                        .gap_2()
-                                        .p_3()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(line)
-                                        .child(
-                                            Avatar::new()
-                                                .name(provider.to_owned())
-                                                .small()
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .child(provider),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(MUTED))
-                                                        .child("Local accounts"),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(rgb(MUTED))
-                                                 .child(count.to_string()),
-                                        )
-                                        .when(provider == Provider::Dot.label(), |p| p.child(Button::new("app-settings-dot").small().label("Manage").on_click(cx.listener(|this,_,_,cx|{this.clear_quarantine_settings();this.app_settings_page=AppSettingsPage::DotAccounts;cx.notify();}))))
-                                }),
-                            )),
-                    )
-                })
-                .when(page == AppSettingsPage::Overview, |p| p.child(
-                    h_flex().gap_2().p_3().border_1().rounded_md().border_color(line).justify_between()
-                    .child(div().text_sm().child(format!("Multi-agent collaboration · {} groups", self.data.rooms.len())))
-                    .child(Button::new("app-settings-create-group").small().label("Create group").disabled(self.vault_busy).on_click(cx.listener(|this,_,w,cx|{
-                        if this.app_settings_has_draft(cx) {this.status="Finish or copy the current draft before creating a group.".into();cx.notify();return;}
-                        this.close_add_dialog(w,cx);
-                        this.stop_dot_watch();this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
-                    })))
-                ))
-                .when(page != AppSettingsPage::Overview, |p| p.child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(if page == AppSettingsPage::Connections {"All bots"} else {"Local accounts"}),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(MUTED))
-                                        .child(format!("{} total", accounts.len())),
-                                ),
-                        )
-                        .child(Input::new(&self.app_settings_query))
-                        .when(accounts.is_empty(), |p| {
-                            p.child(div().text_sm().text_color(rgb(MUTED)).child(
-                                "No accounts in this view. Use + in the sidebar to add an account.",
-                            ))
-                        })
-                        .children(accounts.into_iter().filter(|a| query.is_empty() || a.name.to_lowercase().contains(&query) || a.id.to_string().contains(&query) || a.provider.label().to_lowercase().contains(&query)).map(|a| {
-                            let id = a.id;
-                            let owner = self.data.room_owner(id);
-                            let conflict = owner.is_err();
-                            let grouped = matches!(owner, Ok(RoomOwner::Group(_)));
-                            let owner_label = match owner {
-                                Ok(RoomOwner::Direct) => "Direct account".into(),
-                                Ok(RoomOwner::Group(room)) => format!(
-                                    "Group-owned · {}",
-                                    self.data
-                                        .rooms
-                                        .iter()
-                                        .find(|r| r.id == room)
-                                        .map(|r| r.name.as_str())
-                                        .unwrap_or("Unknown group")
-                                ),
-                                Err(_) => "Ownership conflict — routing blocked".into(),
-                            };
-                            let mut state = if self.credentials.contains(id) {
-                                "Session credential present".to_string()
-                            } else {
-                                "No session credential".to_string()
-                            };
-                            if self.proxy_locked(id) && !self.vault_busy {
-                                state.push_str(" · Local work pinned");
-                            }
-                            if !a.provider.supported() {
-                                state.push_str(" · Adapter unavailable");
-                            }
-                            v_flex().gap_1().w_full().min_w_0().child(h_flex()
-                                .id(SharedString::from(format!("app-account-row-{id}")))
-                                .w_full()
-                                .min_w_0()
-                                .gap_2()
-                                .items_center()
-                                .p_2()
-                                .border_1()
-                                .rounded_md()
-                                .border_color(line)
-                                .child(Avatar::new().name(a.name.clone()).small().flex_shrink_0())
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .truncate()
-                                                .child(a.name.clone()),
-                                        )
-                                        .child(div().text_xs().text_color(rgb(MUTED)).child(
-                                            format!("{} · {owner_label}", a.provider.label()),
-                                        ))
-                                        .child(div().text_xs().child(state))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(MUTED))
-                                                .truncate()
-                                                .child(format!("Local ID: {id}")),
-                                        ),
-                                )
-                                .child(
-                                    v_flex()
-                                        .flex_shrink_0()
-                                        .gap_1()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "app-account-open-{id}"
-                                            )))
-                                            .small()
-                                            .label(if grouped { "Open group" } else { "Open chat" })
-                                            .disabled(conflict || self.vault_busy)
-                                            .on_click(cx.listener(move |this, _, w, cx| {
-                                                this.app_settings_account_route(id, false, w, cx)
-                                            })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "app-account-settings-{id}"
-                                            )))
-                                            .small()
-                                            .label("Settings")
-                                            .disabled(conflict || self.vault_busy)
-                                            .on_click(cx.listener(move |this, _, w, cx| {
-                                                this.app_settings_account_route(id, true, w, cx)
-                                            })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!("app-account-rename-{id}")))
-                                                .small().ghost().label("Rename locally")
-                                                .disabled(conflict || self.proxy_locked(id))
-                                                .on_click(cx.listener(move |this, _, w, cx| this.open_account_rename(id,w,cx))),
-                                        )
-                                        .when(a.provider == Provider::Dot && self.credentials.contains(id), |p| p.child(
-                                            Button::new(SharedString::from(format!("app-account-clear-{id}")))
-                                                .small().ghost().label("Clear session credential")
-                                                .disabled(!self.clear_account_route_idle(id, cx))
-                                                .on_click(cx.listener(move |this, _, w, cx| this.open_account_clear(id,w,cx))),
-                                        )),
-                                )
-                                .test_support())
-                                .when_some(self.quarantine_settings_panel(id,cx), |p, panel|p.child(panel))
-                        })),
-                ));
-        }
-        v_flex().id("app-settings-page").size_full().min_h_0().min_w_0().gap_0()
-            .child(h_flex().flex_shrink_0().px_4().py_3().gap_3().items_center().border_b_1().border_color(line)
-                .child(Button::new("app-settings-back").small().label("Back").on_click(cx.listener(|this,_,_,cx|{this.clear_quarantine_settings();this.app_settings_open=false;cx.notify();})))
-                .child(v_flex().flex_1().min_w_0().gap_1()
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings & accounts")))
-                .child(Button::new("app-settings-accounts").small().label("Workspace overview")
-                    .disabled(self.vault_busy)
-                    .on_click(cx.listener(|this,_,w,cx|{
-                        if this.app_settings_has_draft(cx) && (this.selection!=Selection::Workspace || this.group_management) {
-                            this.status="Finish or copy the current draft and attachments before changing targets.".into();cx.notify();return;
-                        }
-                        this.navigate(Selection::Workspace,w,cx);
-                    }))))
-            .child(h_flex().flex_1().min_h_0().min_w_0().items_start().child(navigation).child(content.test_support()))
     }
     fn open_inspector_pane(&mut self, id: Id, pane: DotPane, cx: &mut Context<Self>) -> bool {
         if !self.allow_dot_pane(id, pane, cx) {

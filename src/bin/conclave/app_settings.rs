@@ -1,0 +1,778 @@
+//! The actual GPUI Kit Settings component owns navigation, search, resize and
+//! group scrolling. Domain action handlers and exact account pins remain ours.
+use super::*;
+use conclave::room_ownership::RoomOwner;
+use gpui_kit::component::{
+    ActiveTheme as _,
+    avatar::Avatar,
+    group_box::GroupBoxVariant,
+    setting::{
+        RenderOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
+        SettingSection, Settings,
+    },
+};
+
+impl AppSettingsPage {
+    const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Connections,
+        Self::DotAccounts,
+        Self::Vault,
+        Self::General,
+    ];
+    pub(super) fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(Self::Overview)
+    }
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|p| *p == self)
+            .unwrap_or_default()
+    }
+    fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Connections => "Bot Connections",
+            Self::DotAccounts => "ChatGPT Dot accounts",
+            Self::Vault => "Password Vault",
+            Self::General => "General & Security",
+        }
+    }
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Connections => "connections",
+            Self::DotAccounts => "dot",
+            Self::Vault => "vault",
+            Self::General => "general",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct SettingsScopePin {
+    page: AppSettingsPage,
+    query: SharedString,
+    generation: Id,
+}
+
+/// Event callback for a Kit setting row. Render closures read the owner
+/// immutably; this update runs only after actual activation.
+pub(super) fn settings_click(
+    weak: &WeakEntity<View>,
+    action: impl Fn(&mut View, &mut Window, &mut Context<View>) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let weak = weak.clone();
+    move |_, window, app| {
+        let _ = weak.update(app, |view, cx| action(view, window, cx));
+    }
+}
+
+fn account_words(a: &Account, page: AppSettingsPage) -> Vec<SharedString> {
+    vec![
+        a.name.clone().into(),
+        a.id.to_string().into(),
+        a.provider.label().into(),
+        page.title().into(),
+        "local accounts".into(),
+    ]
+}
+
+impl View {
+    pub(super) fn app_settings_page(&self, cx: &App) -> AppSettingsPage {
+        AppSettingsPage::from_index(self.app_settings_state.read(cx).selected_index().page_ix)
+    }
+    pub(super) fn app_settings_scope_pin(&self, cx: &App) -> SettingsScopePin {
+        SettingsScopePin {
+            page: self.app_settings_page(cx),
+            query: self.app_settings_state.read(cx).query(cx),
+            generation: self.app_settings_scope_generation,
+        }
+    }
+    pub(super) fn app_settings_account_visible(&self, id: Id, cx: &App) -> bool {
+        let page = self.app_settings_page(cx);
+        self.app_settings_open
+            && matches!(
+                page,
+                AppSettingsPage::Connections | AppSettingsPage::DotAccounts
+            )
+            && self.data.account(id).is_ok_and(|a| {
+                (page != AppSettingsPage::DotAccounts || a.provider == Provider::Dot) && {
+                    let query = self.app_settings_state.read(cx).query(cx).to_lowercase();
+                    query.is_empty()
+                        || account_words(a, page)
+                            .iter()
+                            .any(|word| word.to_lowercase().contains(&query))
+                }
+            })
+    }
+    pub(super) fn open_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.stop_dot_watch();
+        self.artifact_open = None;
+        if !self.app_settings_open {
+            self.clear_quarantine_settings();
+            self.app_settings_scope_generation = Id::new_v4();
+            self.app_settings_state.update(cx, |state, cx| {
+                state.set_query("", w, cx);
+                state.set_selected_index(SelectIndex::default(), cx);
+            });
+        }
+        self.app_settings_open = true;
+        self.app_settings_state
+            .read(cx)
+            .focus_handle(cx)
+            .focus(w, cx);
+        cx.notify();
+    }
+    fn select_app_settings(
+        &mut self,
+        page: AppSettingsPage,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_quarantine_settings();
+        self.app_settings_scope_generation = Id::new_v4();
+        self.app_settings_state.update(cx, |state, cx| {
+            state.set_query("", w, cx);
+            state.set_selected_index(
+                SelectIndex {
+                    page_ix: page.index(),
+                    group_ix: None,
+                },
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn settings_count(label: &'static str, count: usize) -> SettingItem {
+        SettingItem::new(
+            label,
+            SettingField::render(move |_, _, _| div().text_sm().child(count.to_string())),
+        )
+        .id(SharedString::from(format!("settings-metric-{label}")))
+        .keywords(["Overview", "Workspace"])
+    }
+
+    fn settings_action(
+        title: &'static str,
+        description: &'static str,
+        id: &'static str,
+        label: &'static str,
+        weak: &WeakEntity<View>,
+        action: impl Fn(&mut View, &mut Window, &mut Context<View>) + 'static,
+    ) -> SettingItem {
+        let click = settings_click(weak, action);
+        // SettingField::render is a Fn called repeatedly, so share the click
+        // handler instead of consuming it at a measurement/render pass.
+        let click = std::rc::Rc::new(click);
+        SettingItem::new(
+            title,
+            SettingField::render(move |_, _, _| {
+                let click = click.clone();
+                Button::new(id)
+                    .small()
+                    .label(label)
+                    .on_click(move |e, w, cx| click(e, w, cx))
+            }),
+        )
+        .id(SharedString::from(format!("settings-field-{id}")))
+        .description(description)
+    }
+
+    fn settings_providers(&self, page: AppSettingsPage, weak: &WeakEntity<View>) -> SettingGroup {
+        let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for a in &self.data.accounts {
+            *counts.entry(a.provider.label()).or_default() += 1;
+        }
+        counts.entry(Provider::Dot.label()).or_default();
+        SettingGroup::new()
+            .title("Providers")
+            .items(counts.into_iter().map(|(provider, count)| {
+                let weak = weak.clone();
+                SettingItem::new(
+                    provider,
+                    SettingField::render(move |_, _, app| {
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(app.theme().muted_foreground)
+                                    .child(format!("{count} local accounts")),
+                            )
+                            .when(provider == Provider::Dot.label(), |p| {
+                                p.child(
+                                    Button::new("app-settings-dot")
+                                        .small()
+                                        .label("Manage")
+                                        .on_click(settings_click(&weak, |this, w, cx| {
+                                            this.select_app_settings(
+                                                AppSettingsPage::DotAccounts,
+                                                w,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                            })
+                    }),
+                )
+                .id(SharedString::from(format!(
+                    "settings-provider-{}-{provider}",
+                    page.slug()
+                )))
+                .keywords([page.title(), "Providers", "local accounts", provider])
+            }))
+    }
+
+    fn settings_overview(&self, weak: &WeakEntity<View>) -> SettingPage {
+        let grouped = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| matches!(self.data.room_owner(a.id), Ok(RoomOwner::Group(_))))
+            .count();
+        let conflicts = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| self.data.room_owner(a.id).is_err())
+            .count();
+        let count = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| self.credentials.contains(a.id))
+            .count();
+        let mut workspace = SettingGroup::new().title("Workspace").items([
+            Self::settings_count("Accounts", self.data.accounts.len()),
+            Self::settings_count("Session credentials", count),
+            Self::settings_count("Groups", self.data.rooms.len()),
+            Self::settings_count("Group-owned accounts", grouped),
+        ]);
+        if conflicts > 0 {
+            workspace = workspace.item(Self::settings_count("Ownership conflicts", conflicts));
+        }
+        let create_weak = weak.clone();
+        let actions = SettingGroup::new()
+            .title("Actions")
+            .item(Self::settings_action(
+                "Bot Connections",
+                "Manage locally configured accounts.",
+                "app-settings-manage",
+                "Manage all bots",
+                weak,
+                |this, w, cx| this.select_app_settings(AppSettingsPage::Connections, w, cx),
+            ))
+            .item(
+                SettingItem::new(
+                    "Multi-agent collaboration",
+                    SettingField::render(move |_, _, app| {
+                        let disabled = create_weak
+                            .upgrade()
+                            .is_none_or(|entity| entity.read(app).vault_busy);
+                        Button::new("app-settings-create-group")
+                            .small()
+                            .label("Create group")
+                            .disabled(disabled)
+                            .on_click(settings_click(&create_weak, |this, w, cx| {
+                                if this.app_settings_has_draft(cx) {
+                                    this.status =
+                                        "Finish or copy the current draft before creating a group."
+                                            .into();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.close_add_dialog(w, cx);
+                                this.stop_dot_watch();
+                                this.app_settings_open = false;
+                                this.room_creating = true;
+                                this.room_members.clear();
+                                this.adding = false;
+                                cx.notify();
+                            }))
+                    }),
+                )
+                .id("settings-create-group")
+                .keywords(["Overview", "Groups", "Collaboration"]),
+            );
+        SettingPage::new(AppSettingsPage::Overview.title())
+            .resettable(false)
+            .description("Credential presence is not verified login or remote bot status.")
+            .group(workspace)
+            .group(actions)
+            .group(self.settings_providers(AppSettingsPage::Overview, weak))
+    }
+
+    fn settings_account_row(
+        &self,
+        id: Id,
+        page: AppSettingsPage,
+        options: &RenderOptions,
+        weak: &WeakEntity<View>,
+        app: &App,
+    ) -> AnyElement {
+        if !self.app_settings_account_visible(id, app) || self.app_settings_page(app) != page {
+            return div().into_any_element();
+        }
+        let Ok(a) = self.data.account(id) else {
+            return div().into_any_element();
+        };
+        let owner = self.data.room_owner(id);
+        let conflict = owner.is_err();
+        let grouped = matches!(owner, Ok(RoomOwner::Group(_)));
+        let owner_label = match owner {
+            Ok(RoomOwner::Direct) => "Direct account".into(),
+            Ok(RoomOwner::Group(room)) => format!(
+                "Group-owned · {}",
+                self.data
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == room)
+                    .map_or("Unknown group", |r| r.name.as_str())
+            ),
+            Err(_) => "Ownership conflict — routing blocked".into(),
+        };
+        let mut state = if self.credentials.contains(id) {
+            "Session credential present".to_owned()
+        } else {
+            "No session credential".to_owned()
+        };
+        if self.proxy_locked(id) && !self.vault_busy {
+            state.push_str(" · Local work pinned");
+        }
+        if !a.provider.supported() {
+            state.push_str(" · Adapter unavailable");
+        }
+        let disabled = conflict || self.vault_busy || options.is_disabled();
+        let information = h_flex()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .child(Avatar::new().name(a.name.clone()).small().flex_shrink_0())
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(a.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(app.theme().muted_foreground)
+                            .child(format!("{} · {owner_label}", a.provider.label())),
+                    )
+                    .child(div().text_xs().child(state))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(app.theme().muted_foreground)
+                            .truncate()
+                            .child(format!("Local ID: {id}")),
+                    ),
+            );
+        let actions = div()
+            .flex()
+            .flex_shrink_0()
+            .gap_1()
+            .map(|p| {
+                if matches!(options.layout(), Axis::Vertical) {
+                    p.flex_row().flex_wrap().items_center()
+                } else {
+                    p.flex_col().items_end()
+                }
+            })
+            .child(
+                Button::new(SharedString::from(format!("app-account-open-{id}")))
+                    .small()
+                    .label(if grouped { "Open group" } else { "Open chat" })
+                    .disabled(disabled)
+                    .on_click(settings_click(weak, move |this, w, cx| {
+                        this.app_settings_account_route(id, false, w, cx)
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("app-account-settings-{id}")))
+                    .small()
+                    .label("Settings")
+                    .disabled(disabled)
+                    .on_click(settings_click(weak, move |this, w, cx| {
+                        this.app_settings_account_route(id, true, w, cx)
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("app-account-rename-{id}")))
+                    .small()
+                    .ghost()
+                    .label("Rename locally")
+                    .disabled(conflict || self.proxy_locked(id) || options.is_disabled())
+                    .on_click(settings_click(weak, move |this, w, cx| {
+                        this.open_account_rename(id, w, cx)
+                    })),
+            )
+            .when(
+                a.provider == Provider::Dot && self.credentials.contains(id),
+                |p| {
+                    p.child(
+                        Button::new(SharedString::from(format!("app-account-clear-{id}")))
+                            .small()
+                            .ghost()
+                            .label("Clear session credential")
+                            .disabled(
+                                !self.clear_account_route_idle(id, app) || options.is_disabled(),
+                            )
+                            .on_click(settings_click(weak, move |this, w, cx| {
+                                this.open_account_clear(id, w, cx)
+                            })),
+                    )
+                },
+            );
+        // A long account name or narrow page keeps the actions on their own
+        // line. The Kit owns scrolling and card/group composition.
+        v_flex()
+            .gap_1()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .id(SharedString::from(format!("app-account-row-{id}")))
+                    .map(|p| {
+                        if matches!(options.layout(), Axis::Vertical) {
+                            p.flex_col()
+                        } else {
+                            p.flex_row().items_center()
+                        }
+                    })
+                    .gap_2()
+                    .w_full()
+                    .min_w_0()
+                    .p_2()
+                    .child(information)
+                    .child(actions)
+                    .test_support(),
+            )
+            .when_some(self.quarantine_settings_panel(id, weak, app), |p, panel| {
+                p.child(panel)
+            })
+            .into_any_element()
+    }
+
+    fn settings_accounts_page(
+        &self,
+        page: AppSettingsPage,
+        weak: &WeakEntity<View>,
+    ) -> SettingPage {
+        let mut accounts: Vec<_> = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| page != AppSettingsPage::DotAccounts || a.provider == Provider::Dot)
+            .collect();
+        accounts.sort_by(|a, b| {
+            a.provider
+                .label()
+                .cmp(b.provider.label())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then(a.id.cmp(&b.id))
+        });
+        let new_weak = weak.clone();
+        let mut header = SettingGroup::new()
+            .title(if page == AppSettingsPage::DotAccounts {
+                "Local accounts"
+            } else {
+                "All bots"
+            })
+            .item(
+                SettingItem::new(
+                    "Local accounts",
+                    SettingField::render({
+                        let count = accounts.len();
+                        move |_, _, app| {
+                            let disabled = new_weak
+                                .upgrade()
+                                .is_none_or(|entity| entity.read(app).vault_busy);
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().text_sm().child(format!("{count} total")))
+                                .child(
+                                    Button::new("app-settings-new-bot")
+                                        .small()
+                                        .primary()
+                                        .label("New bot")
+                                        .disabled(disabled)
+                                        .on_click(settings_click(&new_weak, |this, w, cx| {
+                                            this.open_add_dialog(w, cx)
+                                        })),
+                                )
+                        }
+                    }),
+                )
+                .id(SharedString::from(format!(
+                    "settings-new-bot-{}",
+                    page.slug()
+                )))
+                .keywords([page.title(), "new bot", "local accounts"]),
+            );
+        if page == AppSettingsPage::DotAccounts {
+            header = header.item(Self::settings_action(
+                "Bot Connections",
+                "Return to all locally configured bots.",
+                "app-settings-provider-back",
+                "Bot Connections",
+                weak,
+                |this, w, cx| this.select_app_settings(AppSettingsPage::Connections, w, cx),
+            ));
+        }
+        if accounts.is_empty() {
+            header = header.item(
+                SettingItem::render(|_, _, app| {
+                    div()
+                        .text_sm()
+                        .text_color(app.theme().muted_foreground)
+                        .child("No accounts in this view. Add a new bot.")
+                })
+                .id(SharedString::from(format!(
+                    "settings-empty-{}",
+                    page.slug()
+                )))
+                .keywords([page.title(), "local accounts"]),
+            );
+        }
+        let mut p = SettingPage::new(page.title())
+            .resettable(false)
+            .description("Local account configuration; no remote sign-in is attempted here.");
+        if page == AppSettingsPage::Connections {
+            p = p.group(self.settings_providers(page, weak));
+        }
+        p = p.group(header);
+        // One native group per account keeps the Kit's group list virtualized.
+        // Each page has distinct Settings item IDs; existing action IDs are
+        // stable because only the active page's row is rendered.
+        p.groups(accounts.into_iter().map(|a| {
+            let id = a.id;
+            let weak = weak.clone();
+            SettingGroup::new().item(
+                SettingItem::render(move |options, _, app| {
+                    weak.upgrade().map_or_else(
+                        || div().into_any_element(),
+                        |entity| {
+                            entity
+                                .read(app)
+                                .settings_account_row(id, page, options, &weak, app)
+                        },
+                    )
+                })
+                .id(SharedString::from(format!(
+                    "settings-account-{}-{id}",
+                    page.slug()
+                )))
+                .keywords(account_words(a, page)),
+            )
+        }))
+    }
+
+    fn settings_vault_page(&self, weak: &WeakEntity<View>) -> SettingPage {
+        let input = self.vault_pass.clone();
+        let actions_weak = weak.clone();
+        SettingPage::new(AppSettingsPage::Vault.title())
+            .resettable(false)
+            .description("Encrypted local vault. Unlock or save only when you choose.")
+            .group(
+                SettingGroup::new()
+                    .title("Credential vault")
+                    .item(
+                        SettingItem::new(
+                            "Passphrase",
+                            SettingField::render(move |_, _, _| Input::new(&input)),
+                        )
+                        .layout(Axis::Vertical)
+                        .id("settings-vault-passphrase")
+                        .keywords([
+                            "Password Vault",
+                            "Passphrase",
+                            "credentials",
+                            "session credentials",
+                            "unlock",
+                            "save",
+                            "clear credentials",
+                        ]),
+                    )
+                    .item(
+                        SettingItem::new(
+                            "Session credentials",
+                            SettingField::render(move |_, _, app| {
+                                let state = actions_weak
+                                    .upgrade()
+                                    .map(|e| {
+                                        let v = e.read(app);
+                                        (v.vault_busy, v.clear_credentials_blocked())
+                                    })
+                                    .unwrap_or((true, true));
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("vault-open")
+                                            .label("Unlock")
+                                            .disabled(state.0)
+                                            .on_click(settings_click(
+                                                &actions_weak,
+                                                |this, w, cx| this.vault_action(false, w, cx),
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("vault-save")
+                                            .label("Save")
+                                            .disabled(state.0)
+                                            .on_click(settings_click(
+                                                &actions_weak,
+                                                |this, w, cx| this.vault_action(true, w, cx),
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("vault-lock")
+                                            .label("Clear session credentials")
+                                            .disabled(state.1)
+                                            .on_click(settings_click(
+                                                &actions_weak,
+                                                |this, _, cx| this.clear_session_credentials(cx),
+                                            )),
+                                    )
+                            }),
+                        )
+                        .layout(Axis::Vertical)
+                        .id("settings-vault-actions")
+                        .keywords([
+                            "Password Vault",
+                            "Passphrase",
+                            "credentials",
+                            "session credentials",
+                            "unlock",
+                            "save",
+                            "clear credentials",
+                        ]),
+                    ),
+            )
+    }
+    fn settings_general_page(&self, weak: &WeakEntity<View>) -> SettingPage {
+        let weak = weak.clone();
+        SettingPage::new(AppSettingsPage::General.title())
+            .resettable(false)
+            .description("Local preferences. No remote connection is attempted here.")
+            .group(
+                SettingGroup::new().title("Appearance").item(
+                    SettingItem::new(
+                        "Theme",
+                        SettingField::render(move |_, _, app| {
+                            let (appearance, busy) = weak
+                                .upgrade()
+                                .map(|e| {
+                                    let v = e.read(app);
+                                    (v.data.local_settings.appearance, v.vault_busy)
+                                })
+                                .unwrap_or((AppearancePreference::Light, true));
+                            h_flex().gap_1().flex_wrap().children(
+                                AppearancePreference::ALL.into_iter().map(|value| {
+                                    let selected = appearance == value;
+                                    let button = Button::new(SharedString::from(format!(
+                                        "appearance-{}",
+                                        value.label().to_ascii_lowercase()
+                                    )))
+                                    .small()
+                                    .label(value.label())
+                                    .disabled(busy)
+                                    .aria_selected(selected)
+                                    .on_click(
+                                        settings_click(&weak, move |this, w, cx| {
+                                            this.set_appearance(value, w, cx)
+                                        }),
+                                    );
+                                    if selected { button.primary() } else { button }
+                                }),
+                            )
+                        }),
+                    )
+                    .id("settings-theme")
+                    .description(format!(
+                        "Saved: {} · showing {}",
+                        self.data.local_settings.appearance.label(),
+                        if self.dark { "Dark" } else { "Light" }
+                    ))
+                    .keywords([
+                        "General & Security",
+                        "Appearance",
+                        "Light",
+                        "Dark",
+                        "System",
+                        "Theme",
+                    ]),
+                ),
+            )
+    }
+
+    pub(super) fn app_settings_view(
+        &self,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let weak = cx.weak_entity();
+        let native = Settings::new("conclave-native-settings")
+            .state(&self.app_settings_state)
+            .sidebar_width(px(if narrow { 155. } else { 200. }))
+            .sidebar_size_range(px(140.)..px(320.))
+            .with_group_variant(GroupBoxVariant::Outline)
+            .page(self.settings_overview(&weak))
+            .section(
+                SettingSection::new("Bots")
+                    .page(self.settings_accounts_page(AppSettingsPage::Connections, &weak))
+                    .page(self.settings_accounts_page(AppSettingsPage::DotAccounts, &weak)),
+            )
+            .section(
+                SettingSection::new("Preferences")
+                    .page(self.settings_vault_page(&weak))
+                    .page(self.settings_general_page(&weak)),
+            );
+        v_flex().id("app-settings-page").size_full().min_h_0().min_w_0().gap_0()
+            .child(h_flex().flex_shrink_0().px_4().py_3().gap_3().items_center().border_b_1().border_color(cx.theme().border)
+                .child(Button::new("app-settings-back").small().label("Back").on_click(settings_click(&weak,|this,_,cx|{this.clear_quarantine_settings();this.app_settings_open=false;cx.notify();})))
+                .child(div().flex_1().min_w_0().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings & accounts"))
+                .child(Button::new("app-settings-accounts").small().label("Workspace overview").disabled(self.vault_busy)
+                    .on_click(settings_click(&weak,|this,w,cx|{
+                        if this.app_settings_has_draft(cx)&&(this.selection!=Selection::Workspace||this.group_management){this.status="Finish or copy the current draft and attachments before changing targets.".into();cx.notify();return;}
+                        this.navigate(Selection::Workspace,w,cx);
+                    }))))
+            .child(div().flex_1().min_h_0().min_w_0().child(native))
+            .test_support()
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+pub(super) fn has_settings_page(window: &Window, label: &str) -> bool {
+    use gpui_kit::test::TestQueryExt as _;
+    window
+        .find_all_by_role(gpui_kit::Role::TreeItem)
+        .iter()
+        .any(|row| row.label() == Some(label) && row.visible())
+}
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+pub(super) fn click_settings_page(window: &mut Window, label: &str, cx: &mut App) {
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    let row = window
+        .find_all_by_role(gpui_kit::Role::TreeItem)
+        .into_iter()
+        .find(|row| row.label() == Some(label) && row.visible())
+        .unwrap_or_else(|| panic!("Missing native settings page {label}"));
+    let path = row.path();
+    window.click(path[path.len() - 2].clone(), cx);
+    window.render_frame(cx);
+}
