@@ -979,6 +979,47 @@ impl View {
             });
         }).detach();
     }
+    fn read_dot_memory_count(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Counting account-wide ChatGPT global memories…".into();
+        cx.notify();
+        let expected = a.clone();
+        let cancel = flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            let observed = Adapter::for_account(&a)?.dot_account_memories(
+                &a,
+                Some(secret.as_str()),
+                &cancel,
+            )?;
+            // The UI intentionally keeps no private memory content.
+            Ok::<usize, dotpool::Error>(observed.contents().len())
+        });
+        cx.spawn(async move |weak,cx| {
+            let result=task.await;
+            let _=weak.update(cx, |this,cx| {
+                this.busy.remove(&id);
+                if !flag.load(Ordering::Acquire) && this.selection==Selection::Account(id) && this.data.account(id).ok()==Some(&expected) {
+                    this.status=match result {
+                        Ok(count)=>format!("Observed {count} global memories (account/workspace, not profile; completeness unknown)"),
+                        Err(e)=>e.to_string(),
+                    };
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
     fn read_dot_runtime(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
             return;
@@ -5104,6 +5145,8 @@ impl View {
                         }
                         if self.dot_pane == DotPane::Settings {
                             panel = panel
+                                .child(div().text_xs().child("Global ChatGPT memory (whole account/workspace, not selected Dot). Explicit read; only count displayed. No automatic import or storage."))
+                                .child(Button::new("dot-memory-count").label("Read memories and show count").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_memory_count(id,cx))))
                                 .child(div().text_xs().child("Optional: paste reviewed access-token JSON into masked credential field above. No browser extraction."))
                                 .child(Button::new("dot-json-import").label("Import reviewed JSON (session only)").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.import_dot_credentials(id,w,cx))))
 

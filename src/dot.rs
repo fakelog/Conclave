@@ -1092,6 +1092,70 @@ fn page_receipt(draft: &PageDraft, v: &Value) -> Result<PageReceipt> {
         requested_layout: draft.layout,
     })
 }
+/// Account-wide ChatGPT global memories returned by BotArk's GET /memories
+/// (dotClient.ts exportDotMemorySnapshot, dotNormalizers.ts formatDotMemorySnapshot).
+/// Not the selected profile's private memory, goals, or room transcripts. This
+/// intentionally does not claim that every server-side memory was returned.
+pub const MAX_MEMORY_ROWS: usize = 256;
+pub const MAX_MEMORY_TEXT: usize = 16 * 1024;
+pub struct AccountMemoryObservation {
+    account_id: Id,
+    workspace_id: Option<String>,
+    // Never Debug, Serialize, store in Snapshot, import or inject as instructions.
+    contents: Vec<zeroize::Zeroizing<String>>,
+}
+impl AccountMemoryObservation {
+    pub fn account_id(&self) -> Id {
+        self.account_id
+    }
+    pub fn workspace_id(&self) -> Option<&str> {
+        self.workspace_id.as_deref()
+    }
+    pub fn contents(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.contents.iter().map(|s| s.as_str())
+    }
+}
+fn parse_account_memories(a: &Account, v: &Value) -> Result<AccountMemoryObservation> {
+    if a.provider != Provider::Dot {
+        return Err(Error::Unsupported);
+    }
+    let rows = v
+        .get("memories")
+        .and_then(Value::as_array)
+        .ok_or(Error::Protocol)?;
+    if rows.len() > MAX_MEMORY_ROWS {
+        return Err(Error::Limit);
+    }
+    let mut total = 0usize;
+    let mut contents = Vec::with_capacity(rows.len());
+    for row in rows {
+        let content = row
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or(Error::Protocol)?;
+        if content.len() > MAX_MEMORY_TEXT {
+            return Err(Error::Limit);
+        }
+        let content = content.trim();
+        if content.is_empty()
+            || content
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err(Error::Protocol);
+        }
+        total += content.len();
+        if total > MAX_TEXT {
+            return Err(Error::Limit);
+        }
+        contents.push(zeroize::Zeroizing::new(content.to_owned()));
+    }
+    Ok(AccountMemoryObservation {
+        account_id: a.id,
+        workspace_id: a.dot_account_id.clone(),
+        contents,
+    })
+}
 /// Private transport capability. Production construction is fixed to the
 /// validated Dot origin; unit tests can exercise the same methods with a local
 /// fixture. No environment variable or public endpoint override exists.
@@ -1275,6 +1339,23 @@ impl<'a> DotHttp<'a> {
                 .ok_or(Error::Protocol)?,
         )?;
         fetch_file(self, target, resolved, cancel)
+    }
+    fn account_memories(&self, cancel: &AtomicBool) -> Result<AccountMemoryObservation> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let url = path(&self.root, &["memories"])?;
+        let v = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::GET,
+            None,
+        )?)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        parse_account_memories(self.account, &v)
     }
     fn profiles(&self) -> Result<Vec<Profile>> {
         let mut u = path(&self.root, &["tbo"])?;
@@ -1547,6 +1628,16 @@ impl Adapter {
     ) -> Result<Downloaded> {
         DotHttp::new(self, a, secret)?.download(target, cancel)
     }
+    /// Explicit read only; no profile or room request, no automatic persistence.
+    /// The credential default workspace is used only when the caller selected it.
+    pub fn dot_account_memories(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<AccountMemoryObservation> {
+        DotHttp::new(self, a, secret)?.account_memories(cancel)
+    }
     pub fn dot_profiles(&self, a: &Account, secret: Option<&str>) -> Result<Vec<Profile>> {
         DotHttp::new(self, a, secret)?.profiles()
     }
@@ -1746,6 +1837,110 @@ mod tests {
         s.add_account(a).unwrap();
         s.choose_dot(id, &profile("dot-a", "room-a")).unwrap();
         (s, id)
+    }
+    #[test]
+    fn account_memory_bounds_and_schema() {
+        let a = Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        for value in [
+            json!({}),
+            json!({"memories":null}),
+            json!({"memories":[{}]}),
+            json!({"memories":[{"content":" " }]}),
+            json!({"memories":[{"content":"bad\u{001b}"}]}),
+        ] {
+            assert!(parse_account_memories(&a, &value).is_err());
+        }
+        let item = json!({"content":"x".repeat(MAX_MEMORY_TEXT)});
+        assert!(matches!(
+            parse_account_memories(&a, &json!({"memories":vec![item;17]})),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            parse_account_memories(
+                &a,
+                &json!({"memories":vec![json!({"content":"x"});MAX_MEMORY_ROWS+1]})
+            ),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            parse_account_memories(
+                &a,
+                &json!({"memories":[{"content":"x".repeat(MAX_MEMORY_TEXT+1)}]})
+            ),
+            Err(Error::Limit)
+        ));
+        assert_eq!(
+            parse_account_memories(&a, &json!({"memories":[]}))
+                .unwrap()
+                .contents()
+                .len(),
+            0
+        );
+    }
+    #[test]
+    fn account_memory_explicit_get_only() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /backend-api/memories HTTP/1.1\r\n");
+            let mut auth = false;
+            let mut workspace = false;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+                auth |= line.eq_ignore_ascii_case("Authorization: Bearer memory-fixture\r\n");
+                workspace |= line.eq_ignore_ascii_case("chatgpt-account-id: team-fixture\r\n");
+            }
+            assert!(auth && workspace);
+            let body=json!({"memories":[{"content":"  synthetic preference  ","download_url":"https://invalid.invalid/private"},{"content":"another\nline"}]}).to_string();
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert!(listener.accept().is_err());
+        });
+        let mut a =
+            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.set_dot_account_id("team-fixture").unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("memory-fixture"),
+            root,
+        };
+        assert!(matches!(
+            http.account_memories(&AtomicBool::new(true)),
+            Err(Error::Cancelled)
+        ));
+        let observed = http.account_memories(&AtomicBool::new(false)).unwrap();
+        assert_eq!(observed.account_id(), a.id);
+        assert_eq!(observed.workspace_id(), Some("team-fixture"));
+        assert_eq!(
+            observed.contents().collect::<Vec<_>>(),
+            vec!["synthetic preference", "another\nline"]
+        );
+        worker.join().unwrap();
     }
     #[test]
     fn profile_creation_fresh_review_and_exact_post() {
