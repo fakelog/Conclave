@@ -3361,7 +3361,7 @@ impl View {
                             );
                     if dotpool::sessions::supported(a.provider) {
                         let locked = self.proxy_locked(id);
-                        panel=panel.child(div().font_semibold().child(format!("Local chat: {}",self.data.local_title(id).unwrap_or("Unknown"))))
+                        panel=panel.child(div().font_bold().child(format!("Local chat: {}",self.data.local_title(id).unwrap_or("Unknown"))))
                             .child(Button::new("local-default").label("Default chat").disabled(locked || a.local_session.is_none()).on_click(cx.listener(move |this,_,w,cx|this.change_local_session(id,None,false,w,cx))))
                             .child(div().id("local-chat-list").max_h(px(200.)).overflow_y_scroll().child(v_flex().gap_1().children(
                                 self.data.local_sessions.iter().filter(|r|r.account==id).map(|r| {

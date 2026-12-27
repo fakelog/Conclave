@@ -142,20 +142,29 @@ pub fn search(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results>
         }
     };
     for (id, c) in &snapshot.conversations {
-        visit(
-            Source::Account(*id),
-            names.get(id).copied().unwrap_or("Account"),
-            &c.messages,
-        );
+        let name = names.get(id).copied().unwrap_or("Account");
+        let title = snapshot
+            .local_title(*id)
+            .map_or_else(|_| name.to_owned(), |chat| format!("{name} • {chat}"));
+        visit(Source::Account(*id), &title, &c.messages);
     }
     for r in &snapshot.rooms {
         visit(Source::Room(r.id), &r.name, &r.messages);
     }
     for (key, c) in &snapshot.saved_sessions {
-        let title = format!(
-            "{} • archived session",
-            names.get(&c.account).copied().unwrap_or("Account")
-        );
+        let name = names.get(&c.account).copied().unwrap_or("Account");
+        let chat = if *key == crate::sessions::key(c.account, None) {
+            "Default chat"
+        } else {
+            snapshot
+                .local_sessions
+                .iter()
+                .find(|r| {
+                    r.account == c.account && crate::sessions::key(c.account, Some(r.id)) == *key
+                })
+                .map_or("archived session", |r| r.title.as_str())
+        };
+        let title = format!("{name} • {chat}");
         visit(Source::Archived(key.clone()), &title, &c.messages);
     }
     Ok(Results {
