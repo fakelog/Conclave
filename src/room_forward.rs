@@ -86,6 +86,7 @@ impl ForwardDraft {
             || source.delivery != Delivery::Accepted
             || source.text.trim().is_empty()
             || (source.text == "[Attachment only]" && !source.dot_attachments.is_empty())
+            || source.text == crate::dot_observation::NON_FILE_ATTACHMENT_NOTICE
         {
             return Err(Error::Conflict);
         }

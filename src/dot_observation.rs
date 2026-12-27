@@ -11,6 +11,25 @@ use serde_json::Value;
 /// Five known attachment categories, each limited to MAX_ATTACHMENTS by the
 /// room parser. Count wire entries, not a fabricated set of unique widgets.
 pub const MAX_WIDGET_ENTRIES: u8 = (crate::dot::MAX_ATTACHMENTS * 5) as u8;
+/// Known native non-file discriminators. These are only passive counts,
+/// not a URI, a task identifier, a media/file reference or a capability.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NonFileAttachmentCounts {
+    pub links: u8,
+    pub threads: u8,
+}
+impl NonFileAttachmentCounts {
+    pub fn has_entries(self) -> bool {
+        self.links != 0 || self.threads != 0
+    }
+    fn within_bound(self, widgets: u8) -> bool {
+        self.has_entries()
+            && u16::from(self.links) + u16::from(self.threads) + u16::from(widgets)
+                <= u16::from(MAX_WIDGET_ENTRIES)
+    }
+}
+pub const NON_FILE_ATTACHMENT_NOTICE: &str = "[Non-file attachment observed]";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DotObservationMetadata {
@@ -21,6 +40,9 @@ pub struct DotObservationMetadata {
     /// None means attachment categories were absent in this observation.
     /// Some(0) is an explicit observation with no widget entries.
     pub unsupported_widget_entries: Option<u8>,
+    /// Only exact type=link/thread entries, never their contents or IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_file_attachments: Option<NonFileAttachmentCounts>,
     /// Strict proven assistant observation only. Omitted components preserve
     /// prior observations; explicit Cleared hides the old passive card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +93,10 @@ impl DotObservationMetadata {
             || self
                 .unsupported_widget_entries
                 .is_some_and(|n| n > MAX_WIDGET_ENTRIES)
+            || self.non_file_attachments.is_some_and(|counts| {
+                self.unsupported_widget_entries
+                    .is_none_or(|widgets| !counts.within_bound(widgets))
+            })
         {
             return Err(Error::Protocol);
         }
@@ -94,6 +120,20 @@ impl DotObservationMetadata {
                 "Unsupported widget attachment entries: {n} (not rendered)"
             ));
         }
+        if let Some(counts) = self.non_file_attachments {
+            if counts.links > 0 {
+                out.push(format!(
+                    "Native link entries observed: {} (not opened)",
+                    counts.links
+                ));
+            }
+            if counts.threads > 0 {
+                out.push(format!(
+                    "Native thread entries observed: {} (details not loaded)",
+                    counts.threads
+                ));
+            }
+        }
         out
     }
     /// Merge only components actually observed in the incoming page/live
@@ -109,6 +149,9 @@ impl DotObservationMetadata {
         }
         if observed.unsupported_widget_entries.is_some() {
             next.unsupported_widget_entries = observed.unsupported_widget_entries;
+            // The known attachment arrays were observed. A non-file count
+            // is cleared when absent in an explicitly observed collection.
+            next.non_file_attachments = observed.non_file_attachments;
         }
         if observed.elicitation.is_some() {
             next.elicitation = observed.elicitation.clone();
@@ -189,6 +232,7 @@ pub(crate) fn parse(
             .filter(|s| safe_token(s, 256))
             .map(str::to_owned),
         unsupported_widget_entries: widgets,
+        non_file_attachments: None,
         elicitation,
         reply,
         updated_at_ns,

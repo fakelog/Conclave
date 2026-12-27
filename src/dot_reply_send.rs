@@ -232,15 +232,17 @@ pub fn text_target(message: &Message) -> bool {
                 | "[Interactive request]"
                 | "[Interactive request no longer observed]"
                 | "[Reply relation observed]"
+                | crate::dot_observation::NON_FILE_ATTACHMENT_NOTICE
         )
         && message.image.is_none()
         && message.dot_image_approval.is_none()
         && message.dot_file_upload.is_none()
         && message.dot_attachments.is_empty()
         && !message.dot_observation.as_ref().is_some_and(|o| {
-            o.elicitation
-                .as_ref()
-                .is_some_and(|e| !matches!(e, crate::dot_elicitation::PassiveElicitation::Cleared))
+            o.non_file_attachments.is_some()
+                || o.elicitation.as_ref().is_some_and(|e| {
+                    !matches!(e, crate::dot_elicitation::PassiveElicitation::Cleared)
+                })
         })
 }
 fn exact_target<'a>(state: &'a Snapshot, account: &Account, id: Id) -> Result<&'a Message> {

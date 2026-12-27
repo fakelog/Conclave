@@ -415,10 +415,17 @@ fn retain_attachment_details(
     }
     current
 }
-fn attachments(v: &Value) -> Result<(Vec<RemoteAttachment>, Option<u8>)> {
+fn attachments(
+    v: &Value,
+) -> Result<(
+    Vec<RemoteAttachment>,
+    Option<u8>,
+    Option<crate::dot_observation::NonFileAttachmentCounts>,
+)> {
     let mut seen: BTreeMap<AttachmentIdentity, usize> = BTreeMap::new();
     let mut out: Vec<RemoteAttachment> = Vec::new();
     let mut widget_entries: Option<u8> = None;
+    let mut non_files = crate::dot_observation::NonFileAttachmentCounts::default();
     for key in ["attachments", "images", "videos", "media", "files"] {
         let loc = format!("/content/{key}");
         let Some(rows) = v.pointer(&loc) else {
@@ -435,11 +442,23 @@ fn attachments(v: &Value) -> Result<(Vec<RemoteAttachment>, Option<u8>)> {
             return Err(Error::Limit);
         }
         for row in rows {
-            // Upstream direct Dot explicitly excludes widget attachments from
-            // media. Never treat a widget's file ID as a download capability.
-            if row.get("type").and_then(Value::as_str) == Some("widget") {
-                *widget_count = widget_count.checked_add(1).ok_or(Error::Limit)?;
-                continue;
+            // Native discriminators keep non-file link/thread/widget parts
+            // out of the file domain, even if malformed payloads also carry
+            // attachment_id or file_id fields. Do not retain raw contents.
+            match row.get("type").and_then(Value::as_str) {
+                Some("widget") => {
+                    *widget_count = widget_count.checked_add(1).ok_or(Error::Limit)?;
+                    continue;
+                }
+                Some("link") => {
+                    non_files.links = non_files.links.checked_add(1).ok_or(Error::Limit)?;
+                    continue;
+                }
+                Some("thread") => {
+                    non_files.threads = non_files.threads.checked_add(1).ok_or(Error::Limit)?;
+                    continue;
+                }
+                _ => {}
             }
             let file_id = string(row, &["/file_id", "/file/id"])
                 .filter(|s| valid_id(s))
@@ -483,7 +502,11 @@ fn attachments(v: &Value) -> Result<(Vec<RemoteAttachment>, Option<u8>)> {
             }
         }
     }
-    Ok((out, widget_entries))
+    Ok((
+        out,
+        widget_entries,
+        non_files.has_entries().then_some(non_files),
+    ))
 }
 #[cfg(any(test, feature = "desktop-smoke"))]
 pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
@@ -498,7 +521,9 @@ fn normalize_message_with_role(
         return None;
     }
     let id = message_id(v)?;
-    let (attachments, widget_entries) = attachments(v).ok()?;
+    let (attachments, widget_entries, non_file_attachments) = attachments(v).ok()?;
+    let has_non_file = non_file_attachments.is_some();
+    let has_attachment = !attachments.is_empty() || has_non_file;
     // Never parse card data from heuristic/legacy attribution or user rows.
     let elicitation = if verified_role == Some(Role::Assistant) {
         crate::dot_elicitation::parse(v)
@@ -515,12 +540,12 @@ fn normalize_message_with_role(
     // A missing/null caption in a sparse attachment observation is not an
     // explicit provider edit to empty text. Keep that distinction before
     // introducing the local media-only display placeholder.
-    let attachment_caption_omitted = !attachments.is_empty()
+    let attachment_caption_omitted = has_attachment
         && raw_text.is_none()
         && ["/content/text", "/text"]
             .iter()
             .all(|field| v.pointer(field).is_none_or(Value::is_null));
-    if !attachments.is_empty() && raw_text.is_none() && !attachment_caption_omitted {
+    if has_attachment && raw_text.is_none() && !attachment_caption_omitted {
         // A present malformed text value is not omission evidence; never
         // convert it into an explicit caption clear.
         return None;
@@ -528,7 +553,7 @@ fn normalize_message_with_role(
     let text = raw_text.unwrap_or_default();
     if text.len() > MAX_TEXT
         || (text.trim().is_empty()
-            && attachments.is_empty()
+            && !has_attachment
             && !card_only
             && elicitation.is_none()
             && reply.is_none())
@@ -540,6 +565,8 @@ fn normalize_message_with_role(
             "[Attachment only]"
         } else if card_only {
             "[Interactive request]"
+        } else if has_non_file {
+            crate::dot_observation::NON_FILE_ATTACHMENT_NOTICE
         } else if elicitation.is_some() {
             "[Interactive request no longer observed]"
         } else {
@@ -570,8 +597,14 @@ fn normalize_message_with_role(
     msg.dot_attachments = attachments;
     msg.dot_observation =
         crate::dot_observation::parse(v, widget_entries, elicitation, reply).ok()?;
+    if let Some(counts) = non_file_attachments {
+        let observation = msg.dot_observation.as_mut()?;
+        observation.non_file_attachments = Some(counts);
+        observation.validate().ok()?;
+    }
     if attachment_caption_omitted {
-        // Real media entries always provide an observed attachment category.
+        // Real media and known non-file entries always provide an observed
+        // attachment category.
         msg.dot_observation.as_mut()?.attachment_caption_omitted = true;
     }
     msg.created_at_ms = string(v, &["/created_at"])
@@ -6314,6 +6347,237 @@ mod verified_history_tests {
             assert!(http.primary_observation(&AtomicBool::new(false)).is_err());
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn native_link_thread_parts_remain_passive_and_never_grant_file_capability() {
+        use crate::dot_observation::{NON_FILE_ATTACHMENT_NOTICE, NonFileAttachmentCounts};
+        let (a, p, r) = fixture();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let link = json!({"type":"link","attachment_id":"PRIVATE_LINK_PART","file_id":"CalpicoFile_forged_link","url":"https://invalid.invalid/PRIVATE_QUERY?sig=private","title":"<PRIVATE_MARKUP>","description":"PRIVATE_DESCRIPTION","thumbnail_url":"https://invalid.invalid/PRIVATE_THUMBNAIL"});
+        let thread = json!({"type":"thread","attachment_id":"PRIVATE_THREAD_PART","file_id":"CalpicoFile_forged_thread","thread_id":"PRIVATE_THREAD_ID","name":"PRIVATE_TASK_NAME"});
+        let rows = json!({"items":[
+            {"id":"link-only","account_user_id":"opaque-dot-member","content":{"attachments":[link.clone()]}},
+            {"id":"thread-only","account_user_id":"opaque-dot-member","content":{"attachments":[thread.clone()]}},
+            {"id":"caption","account_user_id":"opaque-dot-member","content":{"text":"Actual caption","attachments":[link.clone()]}},
+            {"id":"mixed","account_user_id":"opaque-dot-member","content":{"text":"Actual files","attachments":[
+                {"type":"file","file_id":"CalpicoFile_legitimate","name":"fixture.txt","mime_type":"text/plain"},
+                {"type":"link","file_id":"CalpicoFile_legitimate","url":"https://invalid.invalid/PRIVATE_QUERY"},
+                thread.clone()],
+                "images":[{"type":"image","file_id":"CalpicoFile_legacy_image","mime_type":"image/png"}],
+                "videos":[{"type":"video","file_id":"CalpicoFile_legacy_video","mime_type":"video/mp4"}]}}
+        ]});
+        let (root, h) = server(vec![(PROFILE, p), (ROOM, r), (HISTORY, rows)]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        assert_eq!(
+            state
+                .merge_dot_page(a.id, http.history_page(None, 32).unwrap())
+                .unwrap()
+                .added,
+            4
+        );
+        h.join().unwrap();
+        let find = |s: &Snapshot, id: &str| {
+            s.messages(a.id)
+                .iter()
+                .find(|m| m.remote_id.as_deref() == Some(id))
+                .unwrap()
+                .clone()
+        };
+        for (id, expected) in [
+            (
+                "link-only",
+                NonFileAttachmentCounts {
+                    links: 1,
+                    threads: 0,
+                },
+            ),
+            (
+                "thread-only",
+                NonFileAttachmentCounts {
+                    links: 0,
+                    threads: 1,
+                },
+            ),
+        ] {
+            let message = find(&state, id);
+            assert_eq!(message.text, NON_FILE_ATTACHMENT_NOTICE);
+            assert!(message.dot_attachments.is_empty());
+            assert_eq!(
+                message
+                    .dot_observation
+                    .as_ref()
+                    .unwrap()
+                    .non_file_attachments,
+                Some(expected)
+            );
+            assert!(!crate::dot_reply_send::text_target(&message));
+            assert_eq!(
+                message
+                    .dot_observation
+                    .as_ref()
+                    .unwrap()
+                    .display_lines()
+                    .len(),
+                1
+            );
+            for file in ["CalpicoFile_forged_link", "CalpicoFile_forged_thread"] {
+                assert!(state.dot_download_target(a.id, id, file).is_err());
+            }
+            assert!(
+                crate::artifact_gallery::collect(&state)
+                    .items
+                    .iter()
+                    .all(|item| item.key.message != message.id)
+            );
+        }
+        let mixed = find(&state, "mixed");
+        assert_eq!(mixed.dot_attachments.len(), 3);
+        for file in [
+            "CalpicoFile_legitimate",
+            "CalpicoFile_legacy_image",
+            "CalpicoFile_legacy_video",
+        ] {
+            assert!(state.dot_download_target(a.id, "mixed", file).is_ok());
+        }
+        assert!(
+            state
+                .dot_download_target(a.id, "mixed", "CalpicoFile_forged_thread")
+                .is_err()
+        );
+        assert!(!crate::dot_reply_send::text_target(&find(
+            &state, "caption"
+        )));
+        // No raw link/thread/thumbnail/part/file IDs or markup persist.
+        let encoded = serde_json::to_string(&state).unwrap();
+        for forbidden in [
+            "PRIVATE_LINK_PART",
+            "PRIVATE_THREAD_PART",
+            "PRIVATE_THREAD_ID",
+            "PRIVATE_QUERY",
+            "PRIVATE_MARKUP",
+            "PRIVATE_DESCRIPTION",
+            "PRIVATE_THUMBNAIL",
+            "PRIVATE_TASK_NAME",
+            "CalpicoFile_forged_link",
+            "CalpicoFile_forged_thread",
+            "invalid.invalid",
+        ] {
+            assert!(!encoded.contains(forbidden), "{forbidden}");
+        }
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::new(store_dir.path().join("state.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let mut state = store.load().unwrap();
+        let row = find(&state, "caption");
+        assert_eq!(row.text, "Actual caption");
+        let page = |r: Value| {
+            parse_page_with_proof(&a, None, 32, &json!({"items":[r]}), Some(&proof)).unwrap()
+        };
+        // A sparse non-file-only observation does not erase the existing
+        // caption and the exact current counts supersede previous counts.
+        state.merge_dot_page(a.id,page(json!({"id":"caption","account_user_id":"opaque-dot-member","content":{"attachments":[thread.clone()]}}))).unwrap();
+        let row = find(&state, "caption");
+        assert_eq!(row.text, "Actual caption");
+        assert_eq!(
+            row.dot_observation.as_ref().unwrap().non_file_attachments,
+            Some(NonFileAttachmentCounts {
+                links: 0,
+                threads: 1
+            })
+        );
+        state.merge_dot_page(a.id,page(json!({"id":"caption","account_user_id":"opaque-dot-member","content":{"text":"New actual caption","attachments":null}}))).unwrap();
+        assert_eq!(
+            find(&state, "caption")
+                .dot_observation
+                .unwrap()
+                .non_file_attachments,
+            Some(NonFileAttachmentCounts {
+                links: 0,
+                threads: 1
+            })
+        );
+        state.merge_dot_page(a.id,page(json!({"id":"caption","account_user_id":"opaque-dot-member","content":{"text":"New actual caption","attachments":[]}}))).unwrap();
+        assert!(
+            find(&state, "caption")
+                .dot_observation
+                .unwrap()
+                .non_file_attachments
+                .is_none()
+        );
+        assert!(crate::dot_reply_send::text_target(&find(&state, "caption")));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn native_non_file_notice_cannot_be_forwarded_from_group() {
+        use crate::dot_observation::NON_FILE_ATTACHMENT_NOTICE;
+        let (a, p, r) = fixture();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let mut peer =
+            Account::new("peer", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        peer.remote_profile = Some("peer-profile".into());
+        peer.remote_room = Some("peer-room".into());
+        let peer_id = peer.id;
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        state.add_account(peer).unwrap();
+        let owner = state
+            .create_owned_room(
+                "fixture group",
+                vec![a.id, peer_id],
+                crate::RoomMode::Manual,
+            )
+            .unwrap();
+        let joined = state.rooms[0].member_epoch(a.id).unwrap().joined_at_ms;
+        let pin =
+            crate::room_async_projection::RoomProjection::capture(&state, a.id, owner, joined)
+                .unwrap();
+        let mut message=verified_live_message(&proof,&json!({"id":"group-thread","room_id":"fixture-room","account_user_id":"opaque-dot-member","content":{"attachments":[{"type":"thread","thread_id":"PRIVATE_TASK","file_id":"CalpicoFile_invalid"}]}})).unwrap();
+        message.created_at_ms = joined + 1;
+        let event = crate::dot_celsius::CelsiusObservation {
+            account: a.id,
+            profile: "fixture-aeon".into(),
+            room: "fixture-room".into(),
+            event: crate::dot_celsius::CelsiusEvent::Message {
+                message: Box::new(message),
+                update: false,
+            },
+        };
+        assert_eq!(pin.merge_celsius(&mut state, event).unwrap().group.added, 1);
+        let m = &state.rooms[0].messages[0];
+        assert_eq!(m.text, NON_FILE_ATTACHMENT_NOTICE);
+        assert!(m.dot_attachments.is_empty() && m.dot_observation.is_none());
+        assert!(crate::room_forward::ForwardDraft::prepare(&state, owner, m.id, peer_id).is_err());
+        assert!(state.rooms[0].queue.is_empty());
+        assert!(
+            !serde_json::to_string(&state)
+                .unwrap()
+                .contains("PRIVATE_TASK")
+        );
+        state.validate().unwrap();
     }
 
     #[test]
