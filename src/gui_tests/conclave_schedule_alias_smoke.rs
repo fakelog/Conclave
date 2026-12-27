@@ -2,7 +2,6 @@
 //! scheduled provider call is installed by this fixture.
 use super::{Selection, View};
 use conclave::{Account, Provider, Snapshot, Store};
-use gpui_kit::AppContext as _;
 use std::sync::{Arc, atomic::AtomicBool};
 
 #[test]
