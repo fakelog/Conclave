@@ -9,6 +9,8 @@ mod conclave_markdown;
 mod conclave_native;
 #[path = "conclave/prompt_variables.rs"]
 mod prompt_variables;
+#[path = "conclave/quarantine.rs"]
+mod quarantine;
 #[path = "conclave/saved_document.rs"]
 mod saved_document;
 #[path = "conclave/unsent.rs"]
@@ -856,6 +858,7 @@ struct View {
     dot_goal_observed: Option<(Account, conclave::dot_goal::GoalObservation)>,
     dot_auth_hints_open: bool,
     unsent_ui: unsent::UnsentUi,
+    quarantine_settings: quarantine::QuarantineSettings,
     unsent_dispatches: BTreeMap<Id, Account>,
     dot_outbox_open: bool,
     dot_outbox_offset: usize,
@@ -1083,8 +1086,11 @@ impl View {
         .detach();
         let app_settings_query = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search bots, names or account IDs"));
-        cx.observe(&app_settings_query, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&app_settings_query, |this, input, cx| {
+            this.quarantine_query_changed(&input.read(cx).value());
+            cx.notify();
+        })
+        .detach();
         let direct_search_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find in this conversation"));
         cx.observe(&direct_search_query, |this, _, cx| {
@@ -1324,6 +1330,7 @@ impl View {
             dot_goal_observed: None,
             dot_auth_hints_open: false,
             unsent_ui: unsent::UnsentUi::default(),
+            quarantine_settings: quarantine::QuarantineSettings::default(),
             unsent_dispatches: BTreeMap::new(),
             dot_outbox_open: false,
             dot_outbox_offset: 0,
@@ -7187,6 +7194,7 @@ impl View {
         }
         self.close_workbench_tool(w, cx);
         let changed = self.selection != selection || self.group_management != management;
+        self.clear_quarantine_settings();
         self.app_settings_open = false;
         self.selection = selection;
         self.group_management = management;
@@ -10784,6 +10792,7 @@ impl View {
     fn open_app_settings(&mut self, cx: &mut Context<Self>) {
         self.artifact_open = None;
         if !self.app_settings_open {
+            self.clear_quarantine_settings();
             self.app_settings_page = AppSettingsPage::Overview;
         }
         self.app_settings_open = true;
@@ -10971,6 +10980,7 @@ impl View {
                         button.ghost()
                     };
                     button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.clear_quarantine_settings();
                         this.app_settings_page = target;
                         cx.notify();
                     }))
@@ -11067,11 +11077,11 @@ impl View {
                 .when(page == AppSettingsPage::Overview, |p| p.child(
                     h_flex().gap_2().p_3().border_1().rounded_md().border_color(line).justify_between()
                         .child(v_flex().flex_1().min_w_0().child(div().font_weight(FontWeight::SEMIBOLD).child("Bot Connections")).child(div().text_xs().text_color(rgb(MUTED)).child("Manage locally configured accounts.")))
-                        .child(Button::new("app-settings-manage").small().label("Manage all bots").on_click(cx.listener(|this,_,_,cx|{this.app_settings_page=AppSettingsPage::Connections;cx.notify();})))
+                        .child(Button::new("app-settings-manage").small().label("Manage all bots").on_click(cx.listener(|this,_,_,cx|{this.clear_quarantine_settings();this.app_settings_page=AppSettingsPage::Connections;cx.notify();})))
                 ))
                 .when(page == AppSettingsPage::Connections || page == AppSettingsPage::DotAccounts, |p| p.child(
                     h_flex().justify_between().gap_2()
-                      .when(page == AppSettingsPage::DotAccounts,|p|p.child(Button::new("app-settings-provider-back").small().label("Bot Connections").on_click(cx.listener(|this,_,_,cx|{this.app_settings_page=AppSettingsPage::Connections;cx.notify();}))))
+                      .when(page == AppSettingsPage::DotAccounts,|p|p.child(Button::new("app-settings-provider-back").small().label("Bot Connections").on_click(cx.listener(|this,_,_,cx|{this.clear_quarantine_settings();this.app_settings_page=AppSettingsPage::Connections;cx.notify();}))))
                       .child(Button::new("app-settings-new-bot").small().primary().label("New bot").disabled(self.vault_busy).on_click(cx.listener(|this,_,w,cx|{
                         this.open_add_dialog(w,cx);
                       })))
@@ -11119,7 +11129,7 @@ impl View {
                                                 .text_color(rgb(MUTED))
                                                  .child(count.to_string()),
                                         )
-                                        .when(provider == Provider::Dot.label(), |p| p.child(Button::new("app-settings-dot").small().label("Manage").on_click(cx.listener(|this,_,_,cx|{this.app_settings_page=AppSettingsPage::DotAccounts;cx.notify();}))))
+                                        .when(provider == Provider::Dot.label(), |p| p.child(Button::new("app-settings-dot").small().label("Manage").on_click(cx.listener(|this,_,_,cx|{this.clear_quarantine_settings();this.app_settings_page=AppSettingsPage::DotAccounts;cx.notify();}))))
                                 }),
                             )),
                     )
@@ -11188,7 +11198,7 @@ impl View {
                             if !a.provider.supported() {
                                 state.push_str(" · Adapter unavailable");
                             }
-                            h_flex()
+                            v_flex().gap_1().w_full().min_w_0().child(h_flex()
                                 .id(SharedString::from(format!("app-account-row-{id}")))
                                 .w_full()
                                 .min_w_0()
@@ -11256,13 +11266,14 @@ impl View {
                                                 .on_click(cx.listener(move |this, _, w, cx| this.open_account_rename(id,w,cx))),
                                         ),
                                 )
-                                .test_support()
+                                .test_support())
+                                .when_some(self.quarantine_settings_panel(id,cx), |p, panel|p.child(panel))
                         })),
                 ));
         }
         v_flex().id("app-settings-page").size_full().min_h_0().min_w_0().gap_0()
             .child(h_flex().flex_shrink_0().px_4().py_3().gap_3().items_center().border_b_1().border_color(line)
-                .child(Button::new("app-settings-back").small().label("Back").on_click(cx.listener(|this,_,_,cx|{this.app_settings_open=false;cx.notify();})))
+                .child(Button::new("app-settings-back").small().label("Back").on_click(cx.listener(|this,_,_,cx|{this.clear_quarantine_settings();this.app_settings_open=false;cx.notify();})))
                 .child(v_flex().flex_1().min_w_0().gap_1()
                     .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings & accounts")))
                 .child(Button::new("app-settings-accounts").small().label("Workspace overview")
