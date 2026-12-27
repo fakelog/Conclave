@@ -1,6 +1,7 @@
 //! Native Conclave workspace. Portions of the designs and protocols are adapted
 //! from BotArk (MIT, Copyright (c) 2026 BotHub contributors).
 #![forbid(unsafe_code)]
+pub mod account_rename;
 pub mod antigravity;
 pub mod attachment;
 pub mod credential_fence;
