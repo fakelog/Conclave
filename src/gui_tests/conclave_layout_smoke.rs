@@ -139,9 +139,11 @@ fn exercise(width: f32, height: f32) {
         assert_eq!(view.read(cx).workbench_page, WorkbenchPage::Chat);
         for id in [
             "dot-pane-Chat",
-            "workbench-prompts",
-            "workbench-context",
-            "workbench-export",
+            "workbench-category-Overview",
+            "workbench-category-Memory",
+            "workbench-category-Pages",
+            "workbench-category-Workspace",
+            "workbench-category-Advanced",
             "app-settings-open",
             "dot-chat-connect",
             "direct-search-toggle",
@@ -150,6 +152,9 @@ fn exercise(width: f32, height: f32) {
             assert!(w.find(id).visible(), "{width}: {id}");
         }
         for id in [
+            "workbench-prompts",
+            "workbench-context",
+            "workbench-export",
             "read-context",
             "review-transcript-html",
             "vault-open",
@@ -161,11 +166,34 @@ fn exercise(width: f32, height: f32) {
     .unwrap();
     capture_frame(&mut cx, "chat");
     cx.update_window(handle, |_, w, cx| {
+        w.click("collapse-workbench-section", cx);
+        assert!(w.try_find("refresh-room").is_none());
+        w.click("collapse-workbench-section", cx);
+        assert!(w.find("refresh-room").visible());
+        w.click("workbench-category-Memory", cx);
+        assert!(w.find("dot-memory-count").visible());
+        assert!(w.try_find("refresh-room").is_none());
+        w.click("workbench-category-Pages", cx);
+        assert!(w.find("dot-library-read").visible());
+        w.click("workbench-category-Advanced", cx);
+        assert!(w.find("dot-prepare-image").visible());
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        if w.try_find("workbench-prompts").is_none() {
+            w.click("workbench-category-Workspace", cx);
+        }
         w.click("workbench-prompts", cx);
         assert!(w.find("prompt-save-local").visible());
         assert!(w.try_find("vault-open").is_none());
+        if w.try_find("workbench-context").is_none() {
+            w.click("workbench-category-Workspace", cx);
+        }
         w.click("workbench-context", cx);
         assert!(w.find("read-context").visible());
+        if w.try_find("workbench-export").is_none() {
+            w.click("workbench-category-Workspace", cx);
+        }
         w.click("workbench-export", cx);
         assert!(w.find("review-transcript-html").visible());
         assert!(w.try_find("read-context").is_none());
@@ -187,6 +215,8 @@ fn exercise(width: f32, height: f32) {
         assert_eq!(view.read(cx).workbench_page, WorkbenchPage::Chat);
         assert!(w.find("group-members-workbench").visible());
         assert!(w.find("observe-group").visible());
+        assert!(w.try_find("workbench-category-Memory").is_none());
+        assert!(w.try_find("workbench-category-Advanced").is_none());
         assert!(w.try_find("vault-open").is_none());
         assert!(view.read(cx).busy.is_empty());
         assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), before);

@@ -2352,6 +2352,9 @@ mod tests {
             w.render_frame(cx);
             w.click(SharedString::from(format!("account-{one}")), cx);
             w.render_frame(cx);
+            if w.try_find("dot-pane-Native").is_none() {
+                w.click("workbench-category-Advanced", cx);
+            }
             w.click("dot-pane-Native", cx);
             w.render_frame(cx);
             assert!(w.try_find("native-thread-index-0").is_some());
@@ -2560,6 +2563,9 @@ mod tests {
             w.render_frame(cx);
             w.click(SharedString::from(format!("account-{one}")), cx);
             w.render_frame(cx);
+            if w.try_find("dot-pane-Native").is_none() {
+                w.click("workbench-category-Advanced", cx);
+            }
             w.click("dot-pane-Native", cx);
             w.render_frame(cx);
             assert!(
@@ -2697,6 +2703,9 @@ mod tests {
             // Return, select same exact source anew, explicitly confirm.
             w.click(SharedString::from(format!("account-{one}")), cx);
             w.render_frame(cx);
+            if w.try_find("dot-pane-Native").is_none() {
+                w.click("workbench-category-Advanced", cx);
+            }
             w.click("dot-pane-Native", cx);
             w.render_frame(cx);
             w.click("native-index-select-0", cx);
@@ -3074,6 +3083,9 @@ mod tests {
             w.render_frame(cx);
             w.click(SharedString::from(format!("account-{one}")), cx);
             w.render_frame(cx);
+            if w.try_find("dot-pane-Native").is_none() {
+                w.click("workbench-category-Advanced", cx);
+            }
             w.click("dot-pane-Native", cx);
             w.render_frame(cx);
             assert!(view.read(cx).dot_pane == DotPane::Native);

@@ -136,6 +136,21 @@ fn exercise_navigation() {
             ("Dots", DotPane::Profiles, "list-dots"),
             ("Settings", DotPane::Settings, "unlock"),
         ] {
+            let category = match tab {
+                "Media" | "Runtime" => "Advanced",
+                "Goals" => "Memory",
+                "Library" => "Pages",
+                _ => "Overview",
+            };
+            if window
+                .try_find(SharedString::from(format!("dot-pane-{tab}")))
+                .is_none()
+            {
+                window.click(
+                    SharedString::from(format!("workbench-category-{category}")),
+                    cx,
+                );
+            }
             window.click(SharedString::from(format!("dot-pane-{tab}")), cx);
             assert!(view.read(cx).dot_pane == pane, "tab {tab}");
             assert!(
@@ -145,10 +160,17 @@ fn exercise_navigation() {
         }
         // Newer versions may add an account usage pane. Exercise its
         // navigation when present without referencing a future enum variant.
+        window.click("workbench-category-Overview", cx);
         if window.try_find("dot-pane-Usage").is_some() {
+            if window.try_find("dot-pane-Usage").is_none() {
+                window.click("workbench-category-Overview", cx);
+            }
             window.click("dot-pane-Usage", cx);
             assert!(view.read(cx).dot_pane.label() == "Usage");
             assert!(window.try_find("unlock").is_none());
+        }
+        if window.try_find("dot-pane-Chat").is_none() {
+            window.click("workbench-category-Overview", cx);
         }
         window.click("dot-pane-Chat", cx);
         assert!(view.read(cx).dot_pane == DotPane::Chat);
@@ -915,7 +937,13 @@ fn exercise_prompt_variable_fill() {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click(button("account", first), cx);
+        if window.try_find("dot-pane-Chat").is_none() {
+            window.click("workbench-category-Overview", cx);
+        }
         window.click("dot-pane-Chat", cx);
+        if window.try_find("workbench-prompts").is_none() {
+            window.click("workbench-category-Workspace", cx);
+        }
         window.click("workbench-prompts", cx);
         assert!(window.find(template_button.clone()).visible());
         window.click(template_button.clone(), cx);
@@ -1052,7 +1080,13 @@ fn exercise_prompt_variable_fill() {
         assert!(view.read(cx).prompt_fill.is_none());
         assert!(view.read(cx).composer.read(cx).value().is_empty());
         window.click(button("account", first), cx);
+        if window.try_find("dot-pane-Chat").is_none() {
+            window.click("workbench-category-Overview", cx);
+        }
         window.click("dot-pane-Chat", cx);
+        if window.try_find("workbench-prompts").is_none() {
+            window.click("workbench-category-Workspace", cx);
+        }
         window.click("workbench-prompts", cx);
         window.click(template_button.clone(), cx);
         assert!(view.read(cx).prompt_fill.is_some());
@@ -1264,6 +1298,9 @@ fn exercise_local_auth_hints() {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click(button(first), cx);
+        if window.try_find("dot-pane-Settings").is_none() {
+            window.click("workbench-category-Overview", cx);
+        }
         window.click("dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         assert!(!visible(window, "Synthetic Claimed Name"));
@@ -1302,6 +1339,9 @@ fn exercise_local_auth_hints() {
         // Every account switch closes the previous claims before a new
         // explicit inspect. Missing and opaque are never interpreted as a plan.
         window.click(button(missing), cx);
+        if window.try_find("dot-pane-Settings").is_none() {
+            window.click("workbench-category-Overview", cx);
+        }
         window.click("dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         assert!(!visible(window, "Synthetic Claimed Name"));
@@ -1317,6 +1357,9 @@ fn exercise_local_auth_hints() {
         ));
         assert!(!visible(window, "Claimed name:") && !visible(window, "Claimed plan:"));
         window.click(button(opaque_id), cx);
+        if window.try_find("dot-pane-Settings").is_none() {
+            window.click("workbench-category-Overview", cx);
+        }
         window.click("dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         window.click("local-auth-hints", cx);
@@ -1333,6 +1376,9 @@ fn exercise_local_auth_hints() {
         assert_no_secret(window);
 
         window.click(button(expired_id), cx);
+        if window.try_find("dot-pane-Settings").is_none() {
+            window.click("workbench-category-Overview", cx);
+        }
         window.click("dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         window.click("local-auth-hints", cx);
@@ -1354,6 +1400,9 @@ fn exercise_local_auth_hints() {
         assert!(!view.read(cx).dot_auth_hints_open);
         assert!(!visible(window, "Expired Claimed Name"));
         window.click(button(first), cx);
+        if window.try_find("dot-pane-Settings").is_none() {
+            window.click("workbench-category-Overview", cx);
+        }
         window.click("dot-pane-Settings", cx);
         assert!(!view.read(cx).dot_auth_hints_open);
         assert!(!visible(window, "Synthetic Claimed Name"));
@@ -1378,20 +1427,28 @@ fn exercise_local_auth_hints() {
 // overflow each independent list. No credential, discover, send or network.
 #[test]
 fn native_sidebar_layout_viewports() {
-    for (width, height, env) in [
-        (1440., 900., "CONCLAVE_SIDEBAR_1440_SCREENSHOT"),
-        (1024., 768., "CONCLAVE_SIDEBAR_1024_SCREENSHOT"),
+    for (width, height, env, direct_count, group_count) in [
+        (1440., 900., "CONCLAVE_SIDEBAR_1440_SCREENSHOT", 18, 12),
+        (1024., 768., "CONCLAVE_SIDEBAR_1024_SCREENSHOT", 18, 12),
+        (1440., 900., "CONCLAVE_SIDEBAR_SINGLE_SCREENSHOT", 1, 1),
+        (1024., 768., "CONCLAVE_SIDEBAR_SINGLE_1024_SCREENSHOT", 1, 1),
     ] {
         std::thread::Builder::new()
             .name(format!("sidebar-{width}"))
             .stack_size(64 * 1024 * 1024)
-            .spawn(move || exercise_sidebar_layout(width, height, env))
+            .spawn(move || exercise_sidebar_layout(width, height, env, direct_count, group_count))
             .unwrap()
             .join()
             .unwrap();
     }
 }
-fn exercise_sidebar_layout(width: f32, height: f32, env: &str) {
+fn exercise_sidebar_layout(
+    width: f32,
+    height: f32,
+    env: &str,
+    direct_count: usize,
+    group_count: usize,
+) {
     use conclave::{Delivery, Message, Role, RoomMode};
     use gpui_kit::{ScrollDelta, point};
     let dir = tempfile::tempdir().unwrap();
@@ -1401,7 +1458,7 @@ fn exercise_sidebar_layout(width: f32, height: f32, env: &str) {
     let mut data = Snapshot::default();
     let mut directs = Vec::new();
     let mut groups = Vec::new();
-    for n in 1..=18 {
+    for n in 1..=direct_count {
         let account = Account::new(
             format!("Direct assistant {n:02}").as_str(),
             Provider::Dot,
@@ -1426,7 +1483,7 @@ fn exercise_sidebar_layout(width: f32, height: f32, env: &str) {
             .unwrap();
         }
     }
-    for n in 1..=12 {
+    for n in 1..=group_count {
         let account = Account::new(
             format!("Group member {n:02}").as_str(),
             Provider::Dot,
@@ -1504,6 +1561,31 @@ fn exercise_sidebar_layout(width: f32, height: f32, env: &str) {
             "mcp-workspace",
         ] {
             assert!(window.try_find(id).is_none());
+        }
+        let direct_bounds = window.find("sidebar-direct-list").bounds();
+        let group_bounds = window.find("sidebar-group-list").bounds();
+        let settings_bounds = window.find("app-settings-open").bounds();
+        let group_bottom = group_bounds.origin.y + group_bounds.size.height;
+        assert!(
+            settings_bounds.origin.y >= group_bottom
+                && settings_bounds.origin.y - group_bottom < px(25.),
+            "group list not anchored above settings: {group_bounds:?}, {settings_bounds:?}"
+        );
+        if group_count == 1 {
+            assert!(
+                group_bounds.size.height >= px(40.) && group_bounds.size.height <= px(48.),
+                "single group must use natural row size: {group_bounds:?}"
+            );
+            assert!(
+                direct_bounds.size.height > group_bounds.size.height * 3.,
+                "unused sidebar space must go to direct list"
+            );
+        } else {
+            assert!(
+                group_bounds.size.height
+                    <= (group_bounds.size.height + direct_bounds.size.height) * 0.45,
+                "group list exceeds 40% cap accounting for headers"
+            );
         }
         assert!(window.find(button("account", directs[0])).visible());
         assert!(window.find(button("room", groups[0])).visible());

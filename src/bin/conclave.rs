@@ -197,6 +197,35 @@ impl WorkbenchPage {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InspectorCategory {
+    Overview,
+    Memory,
+    Pages,
+    Workspace,
+    Advanced,
+}
+impl InspectorCategory {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Memory => "Memory",
+            Self::Pages => "Pages",
+            Self::Workspace => "Workspace",
+            Self::Advanced => "Advanced",
+        }
+    }
+    fn for_dot(pane: DotPane) -> Self {
+        match pane {
+            DotPane::Chat | DotPane::Profiles | DotPane::Usage | DotPane::Settings => {
+                Self::Overview
+            }
+            DotPane::Goals => Self::Memory,
+            DotPane::Library => Self::Pages,
+            DotPane::Media | DotPane::Runtime | DotPane::Native => Self::Advanced,
+        }
+    }
+}
 #[derive(Clone, Copy)]
 enum DotUsageRead {
     Limits,
@@ -706,6 +735,7 @@ struct View {
     dark: bool,
     inspector: bool,
     workbench_page: WorkbenchPage,
+    workbench_section_closed: Option<(Selection, DotPane, WorkbenchPage)>,
     app_settings_open: bool,
 }
 fn appearance_dark(preference: AppearancePreference, actual: WindowAppearance) -> bool {
@@ -1020,6 +1050,7 @@ impl View {
             dark,
             inspector: true,
             workbench_page: WorkbenchPage::Chat,
+            workbench_section_closed: None,
             app_settings_open: false,
         }
     }
@@ -6169,10 +6200,12 @@ impl View {
             }
             out
         };
-        // Keep the direct conversation list dominant, groups anchored nearer
-        // the bottom; both have independent natural, bounded scroll areas.
-        let direct_weight = direct_count.clamp(1, 24) as f32;
-        let group_weight = group_count.clamp(1, 12) as f32;
+        // Reserve only the groups' natural row height (24px header + 4px
+        // header gap, 44px rows + 4px between rows), capped at 40% of the
+        // available list region. Direct chats consume all remaining space,
+        // leaving even a single group immediately above the settings footer.
+        let group_height =
+            px(28. + 44. * group_count as f32 + 4. * group_count.saturating_sub(1) as f32);
         v_flex().w(px(248.)).h_full().min_h_0().flex_shrink_0()
             .bg(rgb(if self.dark{0x252725}else{SAND})).border_r_1()
             .border_color(rgb(if self.dark{0x3d403a}else{LINE}))
@@ -6192,8 +6225,7 @@ impl View {
                             this.app_settings_open=false;this.adding=true;this.room_creating=false;cx.notify();
                         })))))
             .child(v_flex().gap_2().flex_1().min_h_0()
-                .child(v_flex().gap_1().min_h_0()
-                    .when(direct_count>0,|s|s.flex_1().flex_grow(direct_weight))
+                .child(v_flex().gap_1().min_h_0().flex_1()
                     .child(h_flex().flex_shrink_0().items_center().justify_between()
                         .child(div().text_xs().text_color(rgb(MUTED)).font_weight(FontWeight::SEMIBOLD).child("DIRECT CHATS"))
                         .child(div().text_xs().text_color(rgb(MUTED)).child(direct_count.to_string())))
@@ -6214,8 +6246,8 @@ impl View {
                                         .child(div().text_xs().text_color(rgb(muted)).truncate().child(secondary))))
                                 .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Account(id),w,cx)))
                         })).test_support())))
-                .child(v_flex().gap_1().min_h_0()
-                    .when(group_count>0,|s|s.flex_1().flex_grow(group_weight))
+                .child(v_flex().gap_1().min_h_0().flex_shrink_0()
+                    .when(group_count>0,|s|s.h(group_height).max_h(relative(0.4)))
                     .child(h_flex().flex_shrink_0().items_center().justify_between()
                         .child(h_flex().items_center().gap_1()
                             .child(div().text_xs().text_color(rgb(MUTED)).font_weight(FontWeight::SEMIBOLD).child("GROUP CHATS"))
@@ -7994,11 +8026,44 @@ impl View {
                     ),
             )
     }
+    fn open_inspector_pane(&mut self, id: Id, pane: DotPane, cx: &mut Context<Self>) -> bool {
+        if !self.allow_dot_pane(id, pane, cx) {
+            return false;
+        }
+        if pane != DotPane::Chat {
+            if let Some((_, flag)) = &self.dot_live {
+                flag.store(true, Ordering::Release);
+            }
+            self.dot_watch = None;
+        }
+        if self.dot_pane != pane {
+            self.dot_delete_draft = None;
+            self.dot_saved_preview = None;
+        }
+        self.dot_pane = pane;
+        self.workbench_page = WorkbenchPage::Chat;
+        self.workbench_section_closed = None;
+        cx.notify();
+        true
+    }
+    fn inspector_section_name(pane: DotPane) -> &'static str {
+        match pane {
+            DotPane::Chat => "Conversation & delivery",
+            DotPane::Profiles => "Dot profiles",
+            DotPane::Usage => "Quota & model roster",
+            DotPane::Settings => "Connection & credentials",
+            DotPane::Goals => "Goals, threads & memory",
+            DotPane::Library => "Library & pages",
+            DotPane::Media => "Files & images",
+            DotPane::Runtime => "Runtime controls",
+            DotPane::Native => "Native App-Server",
+        }
+    }
     fn inspector_panel(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = v_flex()
             .w(px(if narrow { 270. } else { 320. }))
-            .id("workbench-scroll")
-            .overflow_y_scroll()
+            .id("workbench-container")
+            .min_h_0()
             .flex_shrink_0()
             .h_full()
             .p_3()
@@ -8071,104 +8136,211 @@ impl View {
                 )
             });
         let chat_tools = !self.group_management
-            && (matches!(self.selection, Selection::Room(_))
-                || matches!(self.selection, Selection::Account(_))
-                    && self.dot_pane != DotPane::Native);
-        let page = if !chat_tools {
+            && matches!(self.selection, Selection::Room(_) | Selection::Account(_));
+        let page = if !chat_tools || dot_account.is_some() && self.dot_pane == DotPane::Native {
             WorkbenchPage::Chat
         } else {
             self.workbench_page
         };
-        let provider_tabs: Vec<Button> = if let Some(a) = dot_account {
-            let id = a.id;
-            [
-                DotPane::Chat,
-                DotPane::Profiles,
-                DotPane::Media,
-                DotPane::Library,
-                DotPane::Goals,
-                DotPane::Runtime,
-                DotPane::Usage,
-                DotPane::Settings,
-                DotPane::Native,
-            ]
+        let category = if page != WorkbenchPage::Chat {
+            InspectorCategory::Workspace
+        } else if dot_account.is_some() {
+            InspectorCategory::for_dot(self.dot_pane)
+        } else {
+            InspectorCategory::Overview
+        };
+        let categories = [
+            InspectorCategory::Overview,
+            InspectorCategory::Memory,
+            InspectorCategory::Pages,
+            InspectorCategory::Workspace,
+            InspectorCategory::Advanced,
+        ];
+        let cat_tabs: Vec<Button> = categories
             .into_iter()
-            .filter(|pane| {
-                !self.group_management
-                    || !matches!(pane, DotPane::Chat | DotPane::Media | DotPane::Native)
+            .filter(|cat| match cat {
+                InspectorCategory::Overview => true,
+                InspectorCategory::Workspace => chat_tools,
+                _ => dot_account.is_some(),
             })
-            .map(|pane| {
-                let b = Button::new(SharedString::from(format!("dot-pane-{}", pane.label())))
-                    .small()
-                    .label(pane.label());
-                let b = if page == WorkbenchPage::Chat && self.dot_pane == pane {
-                    b.primary()
-                } else {
-                    b
-                };
+            .map(|cat| {
+                let b = Button::new(SharedString::from(format!(
+                    "workbench-category-{}",
+                    cat.label()
+                )))
+                .small()
+                .label(cat.label());
+                let b = if cat == category { b.primary() } else { b };
+                let dot_id = dot_account.map(|a| a.id);
                 b.on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.allow_dot_pane(id, pane, cx) {
+                    if cat == category {
                         return;
                     }
-                    if pane != DotPane::Chat {
-                        if let Some((_, flag)) = &this.dot_live {
-                            flag.store(true, Ordering::Release);
+                    if cat == InspectorCategory::Workspace {
+                        if let Some(id) = dot_id.filter(|_| this.dot_pane == DotPane::Native) {
+                            if !this.open_inspector_pane(id, DotPane::Chat, cx) {
+                                return;
+                            }
                         }
-                        this.dot_watch = None;
+                        this.workbench_page = WorkbenchPage::Context;
+                        this.workbench_section_closed = None;
+                        cx.notify();
+                        return;
                     }
-                    if this.dot_pane != pane {
-                        this.dot_delete_draft = None;
-                        this.dot_saved_preview = None;
+                    if let Some(id) = dot_id {
+                        let pane = match cat {
+                            InspectorCategory::Overview => {
+                                if this.group_management {
+                                    DotPane::Settings
+                                } else {
+                                    DotPane::Chat
+                                }
+                            }
+                            InspectorCategory::Memory => DotPane::Goals,
+                            InspectorCategory::Pages => DotPane::Library,
+                            InspectorCategory::Advanced => {
+                                if this.group_management {
+                                    DotPane::Runtime
+                                } else {
+                                    DotPane::Media
+                                }
+                            }
+                            InspectorCategory::Workspace => return,
+                        };
+                        this.open_inspector_pane(id, pane, cx);
+                    } else {
+                        this.workbench_page = WorkbenchPage::Chat;
+                        this.workbench_section_closed = None;
+                        cx.notify();
                     }
-                    this.dot_pane = pane;
-                    this.workbench_page = WorkbenchPage::Chat;
-                    cx.notify();
                 }))
             })
-            .collect()
-        } else {
-            Vec::new()
-        };
-        let local_tabs = [
-            WorkbenchPage::Chat,
-            WorkbenchPage::Prompts,
-            WorkbenchPage::Context,
-            WorkbenchPage::Export,
-        ]
-        .into_iter()
-        .filter(|pane| {
-            if *pane == WorkbenchPage::Chat {
-                dot_account.is_none()
-            } else {
-                chat_tools
-            }
-        })
-        .map(|pane| {
-            let key = match pane {
-                WorkbenchPage::Chat => "workbench-chat",
-                WorkbenchPage::Prompts => "workbench-prompts",
-                WorkbenchPage::Context => "workbench-context",
-                WorkbenchPage::Export => "workbench-export",
-            };
-            let b = Button::new(key).small().label(pane.label());
-            let b = if pane == page { b.primary() } else { b };
-            b.on_click(cx.listener(move |this, _, _, cx| {
-                this.workbench_page = pane;
-                cx.notify();
-            }))
-        });
-        // A single wrapping control strip for both provider and local pages.
+            .collect();
         panel = panel
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(provider_tabs.into_iter().chain(local_tabs)),
-            )
+            .child(h_flex().flex_wrap().gap_1().children(cat_tabs))
             .child(div().h(px(1.)).bg(rgb(LINE)));
-        if page != WorkbenchPage::Chat {
-            return self.workbench_aux_panel(page, panel, cx);
+        // Only the active category's sections are shown. The primary
+        // navigation stays fixed; a single selected section body scrolls.
+        let mut scroll = v_flex()
+            .id("workbench-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_2();
+        let closed = self.workbench_section_closed == Some((self.selection, self.dot_pane, page));
+        if category == InspectorCategory::Workspace {
+            for local in [
+                WorkbenchPage::Prompts,
+                WorkbenchPage::Context,
+                WorkbenchPage::Export,
+            ] {
+                let key = match local {
+                    WorkbenchPage::Prompts => "workbench-prompts",
+                    WorkbenchPage::Context => "workbench-context",
+                    WorkbenchPage::Export => "workbench-export",
+                    WorkbenchPage::Chat => continue,
+                };
+                let selected = local == page;
+                let button = Button::new(key).small().w_full().label(format!(
+                    "{} {}",
+                    if selected && !closed { "▾" } else { "▸" },
+                    local.label()
+                ));
+                let button = if selected { button.primary() } else { button };
+                scroll = scroll.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.workbench_page = local;
+                    this.workbench_section_closed = None;
+                    cx.notify();
+                })));
+            }
+        } else if let Some(a) = dot_account {
+            let id = a.id;
+            for pane in [
+                DotPane::Chat,
+                DotPane::Profiles,
+                DotPane::Usage,
+                DotPane::Settings,
+                DotPane::Goals,
+                DotPane::Library,
+                DotPane::Media,
+                DotPane::Runtime,
+                DotPane::Native,
+            ] {
+                if InspectorCategory::for_dot(pane) != category
+                    || self.group_management
+                        && matches!(pane, DotPane::Chat | DotPane::Media | DotPane::Native)
+                {
+                    continue;
+                }
+                let selected = page == WorkbenchPage::Chat && self.dot_pane == pane;
+                let b = Button::new(SharedString::from(format!("dot-pane-{}", pane.label())))
+                    .small()
+                    .w_full()
+                    .label(format!(
+                        "{} {}",
+                        if selected && !closed { "▾" } else { "▸" },
+                        Self::inspector_section_name(pane)
+                    ));
+                let b = if selected { b.primary() } else { b };
+                scroll = scroll.child(b.on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_inspector_pane(id, pane, cx);
+                })));
+            }
+        } else {
+            scroll = scroll.child(
+                Button::new("workbench-chat")
+                    .small()
+                    .primary()
+                    .w_full()
+                    .label(if room.is_some() {
+                        "▾ Members & dispatch"
+                    } else {
+                        "▾ Overview"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workbench_section_closed = None;
+                        cx.notify();
+                    })),
+            );
         }
+        scroll = scroll.child(
+            Button::new("collapse-workbench-section")
+                .small()
+                .label(if closed {
+                    "Expand section"
+                } else {
+                    "Collapse section"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workbench_section_closed = if closed {
+                        None
+                    } else {
+                        Some((this.selection, this.dot_pane, page))
+                    };
+                    cx.notify();
+                })),
+        );
+        if !closed {
+            let content = v_flex()
+                .id("workbench-section")
+                .gap_2()
+                .p_1()
+                .border_1()
+                .border_color(rgb(if self.dark { 0x3d403a } else { LINE }));
+            let content = if page != WorkbenchPage::Chat {
+                self.workbench_aux_panel(page, content, cx)
+            } else {
+                self.inspector_contextual_panel(content, cx)
+            };
+            scroll = scroll.child(content);
+        }
+        panel.child(scroll)
+    }
+    fn inspector_contextual_panel(
+        &self,
+        mut panel: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         match self.selection {
             Selection::Account(id) => {
                 if let Ok(a) = self.data.account(id) {
@@ -8436,11 +8608,6 @@ impl View {
                                 }
                             }
                             panel = panel
-                                .child(div().text_xs().child("Global ChatGPT memory (whole account/workspace, not selected Dot). Explicit read; only count displayed. No automatic import or storage."))
-                                .child(Button::new("dot-memory-count").label("Read memories and show count").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_memory_count(id,cx))))
-                                .child(div().text_xs().child("Private fast snapshot: account-wide global memories, exact selected root goal only on supported route, recent local room text cache. Explicit local Markdown export only, never import/send/overwrite."))
-                                .child(Input::new(&self.dot_memory_path))
-                                .child(Button::new("dot-memory-snapshot").label("Export private snapshot to new .md").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()).on_click(cx.listener(move|this,_,_,cx|this.export_dot_memory_snapshot(id,cx))))
                                 .child(div().text_xs().child("Optional: paste reviewed access-token JSON into masked credential field above. No browser extraction."))
                                 .child(Button::new("dot-json-import").label("Import reviewed JSON (session only)").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.import_dot_credentials(id,w,cx))))
 
@@ -8696,6 +8863,13 @@ impl View {
                                     })))));
                         }
                         if self.dot_pane == DotPane::Goals {
+                            panel=panel                                .child(div().text_xs().child("Global ChatGPT memory (whole account/workspace, not selected Dot). Explicit read; only count displayed. No automatic import or storage."))
+                                .child(Button::new("dot-memory-count").label("Read memories and show count").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_memory_count(id,cx))))
+                                .child(div().text_xs().child("Private fast snapshot: account-wide global memories, exact selected root goal only on supported route, recent local room text cache. Explicit local Markdown export only, never import/send/overwrite."))
+                                .child(Input::new(&self.dot_memory_path))
+                                .child(Button::new("dot-memory-snapshot").label("Export private snapshot to new .md").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()).on_click(cx.listener(move|this,_,_,cx|this.export_dot_memory_snapshot(id,cx))))
+;
+
                             panel=panel
                             .child(div().text_sm().child("Dot threads and active goal"))
                             .child(Button::new("dot-threads-read").label("Read threads").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_threads(id,cx))))

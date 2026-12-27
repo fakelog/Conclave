@@ -167,11 +167,17 @@ fn exercise_html_export() {
         w.render_frame(cx);
         w.click(SharedString::from(format!("account-{direct}")), cx);
         w.render_frame(cx);
+        if w.try_find("dot-pane-Chat").is_none() {
+            w.click("workbench-category-Overview", cx);
+        }
         w.click("dot-pane-Chat", cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Account(direct));
         assert!(view.read(cx).dot_pane == DotPane::Chat);
         assert!(w.try_find("confirm-transcript-html").is_none());
+        if w.try_find("workbench-export").is_none() {
+            w.click("workbench-category-Workspace", cx);
+        }
         w.click("workbench-export", cx);
         set_path(&direct_path, w, cx);
         w.render_frame(cx);
@@ -309,6 +315,9 @@ fn exercise_html_export() {
             w.try_find(SharedString::from(format!("account-{member}")))
                 .is_none()
         );
+        if w.try_find("workbench-export").is_none() {
+            w.click("workbench-category-Workspace", cx);
+        }
         w.click("workbench-export", cx);
         set_path(&group_path, w, cx);
         w.render_frame(cx);
@@ -332,6 +341,9 @@ fn exercise_html_export() {
         assert!(!group_path.exists());
         w.click(SharedString::from(format!("room-{owner}")), cx);
         w.render_frame(cx);
+        if w.try_find("workbench-export").is_none() {
+            w.click("workbench-category-Workspace", cx);
+        }
         w.click("workbench-export", cx);
         set_path(&group_path, w, cx);
         w.render_frame(cx);

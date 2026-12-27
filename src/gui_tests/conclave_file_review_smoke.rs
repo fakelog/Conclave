@@ -112,6 +112,9 @@ fn exercise_multifile() {
         window.render_frame(cx);
         window.click(SharedString::from(format!("account-{first}")), cx);
         assert!(view.read(cx).selection == Selection::Account(first));
+        if window.try_find("dot-pane-Media").is_none() {
+            window.click("workbench-category-Advanced", cx);
+        }
         window.click("dot-pane-Media", cx);
         assert!(view.read(cx).dot_pane == DotPane::Media);
         view.update(cx, |v, cx| {
@@ -227,6 +230,9 @@ fn exercise_multifile() {
         window.render_frame(cx);
         window.click(SharedString::from(format!("account-{second}")), cx);
         assert!(view.read(cx).selection == Selection::Account(second));
+        if window.try_find("dot-pane-Media").is_none() {
+            window.click("workbench-category-Advanced", cx);
+        }
         window.click("dot-pane-Media", cx);
         window.render_frame(cx);
         let v = view.read(cx);
