@@ -1337,8 +1337,7 @@ impl View {
                 .child(
                     h_flex().w_full().min_w_0().justify_end().child(
                         v_flex()
-                            .w(relative(0.78))
-                            .max_w(px(570.))
+                            .max_w(relative(0.78))
                             .min_w_0()
                             .gap_1()
                             .items_end()
@@ -1350,7 +1349,6 @@ impl View {
                             )
                             .child(
                                 div()
-                                    .w_full()
                                     .min_w_0()
                                     .px_3()
                                     .py_2()
@@ -1363,16 +1361,15 @@ impl View {
                             ),
                     ),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(if final_items {
+                .when(!messages.is_empty(), |p| {
+                    p.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(
+                        if final_items {
                             "Final observed assistant items"
                         } else {
                             "Observed assistant items (not confirmed final)"
-                        }),
-                )
+                        },
+                    ))
+                })
                 .when(messages.is_empty(), |p| {
                     p.child(
                         div()
@@ -1402,8 +1399,7 @@ impl View {
                         )
                         .child(
                             v_flex()
-                                .w(relative(0.87))
-                                .max_w(px(720.))
+                                .max_w(relative(0.87))
                                 .min_w_0()
                                 .gap_1()
                                 .child(
@@ -1414,7 +1410,6 @@ impl View {
                                 )
                                 .child(
                                     div()
-                                        .w_full()
                                         .min_w_0()
                                         .px_3()
                                         .py_2()
@@ -1489,14 +1484,16 @@ impl View {
                         )),
                 )
                 .child(
-                    Button::new(SharedString::from(format!(
-                        "native-journal-review-remove-{rid}"
-                    )))
-                    .small()
-                    .label("Review local removal")
-                    .disabled(blocked || r.state().active())
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.native_prepare_removal(id, rid, cx)),
+                    h_flex().w_full().justify_end().child(
+                        Button::new(SharedString::from(format!(
+                            "native-journal-review-remove-{rid}"
+                        )))
+                        .small()
+                        .label("Review local removal")
+                        .disabled(blocked || r.state().active())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.native_prepare_removal(id, rid, cx)
+                        })),
                     ),
                 )
                 .test_support()
@@ -2905,13 +2902,6 @@ mod tests {
         a.remote_room = Some("fixture-room".into());
         let id = a.id;
         data.add_account(a.clone()).unwrap();
-        record(
-            &mut data,
-            &a,
-            "native-design-review",
-            NativeState::Unknown,
-            1_767_521_000_000,
-        );
         let claim=data.native_journal.claim(&a,"native-design-review",NativeMode::ExistingThread,"gpt-6-astra","medium",
             "Review the release notes and summarize the important changes. Separate confirmed results from anything that still needs verification.",1_767_521_060_000).unwrap();
         let target = claim.draft().target().clone();
@@ -2929,6 +2919,13 @@ mod tests {
         data.native_journal.finish(rid,&target,Ok(NativeTurnObservation{target:target.clone(),turn_id:"fixture-review-turn".into(),
             messages:vec![NativeMessageObservation{item_id:"fixture-answer".into(),text:"The release notes are ready for review.\n\nConfirmed: the local journal records acceptance separately from completion. The new export flow preserves that distinction.\n\nNext: review the remaining platform-specific checks before announcing readiness.".into()}],
             tools:vec![NativeToolObservation{item_id:"fixture-tool".into(),name:"Read release notes".into(),completed:true}]}),1_767_521_063_000).unwrap();
+        record(
+            &mut data,
+            &a,
+            "native-design-review",
+            NativeState::Unknown,
+            1_767_521_120_000,
+        );
         store.save(&data).unwrap();
         let mut cx = gpui_kit::HeadlessAppContext::with_platform(
             gpui_kit::platform::current_platform(true).text_system(),

@@ -8334,7 +8334,7 @@ impl View {
             };
             scroll = scroll.child(content);
         }
-        panel.child(scroll)
+        panel.child(scroll.test_support())
     }
     fn inspector_contextual_panel(
         &self,

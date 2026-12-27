@@ -2,8 +2,8 @@
 use super::{DotPane, Selection, View, WorkbenchPage};
 use conclave::{Account, Delivery, Message, Provider, Role, RoomMode, Snapshot, Store};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions, px, size,
-    test::TestWindowExt,
+    AppContext as _, Bounds, Entity, ScrollDelta, SharedString, WindowBounds, WindowOptions, point,
+    px, size, test::TestWindowExt,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -176,7 +176,37 @@ fn exercise(width: f32, height: f32) {
         w.click("workbench-category-Pages", cx);
         assert!(w.find("dot-library-read").visible());
         w.click("workbench-category-Advanced", cx);
-        assert!(w.find("dot-prepare-image").visible());
+        assert!(
+            w.try_find("dot-prepare-image").is_some(),
+            "Media section exists"
+        );
+        let mut scroll_steps = 0;
+        while !w.find("dot-prepare-image").visible() && scroll_steps < 12 {
+            w.scroll(
+                "workbench-scroll",
+                ScrollDelta::Pixels(point(px(0.), px(-180.))),
+                cx,
+            );
+            scroll_steps += 1;
+        }
+        assert!(
+            w.find("dot-prepare-image").visible(),
+            "Media prepare is reachable by actual scroll"
+        );
+        assert!(
+            w.find("workbench-category-Overview").visible(),
+            "category header stays fixed when body scrolls"
+        );
+        println!(
+            "Media prepare reached at {width}x{height} after {scroll_steps} actual scroll steps"
+        );
+        if scroll_steps > 0 {
+            w.scroll(
+                "workbench-scroll",
+                ScrollDelta::Pixels(point(px(0.), px(2160.))),
+                cx,
+            );
+        }
     })
     .unwrap();
     cx.update_window(handle, |_, w, cx| {

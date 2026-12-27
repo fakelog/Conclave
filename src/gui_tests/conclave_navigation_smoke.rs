@@ -1607,10 +1607,12 @@ fn exercise_sidebar_layout(
     cx.update_window(handle, |_, window, cx| {
         let group_first = window.find(button("room", groups[0])).bounds();
         for _ in 0..5 {
-            if window
+            let item = window
                 .find(button("account", *directs.last().unwrap()))
-                .visible()
-            {
+                .bounds();
+            let list = window.find("sidebar-direct-list").bounds();
+            let center = item.origin.y + item.size.height / 2.;
+            if center >= list.origin.y && center < list.origin.y + list.size.height {
                 break;
             }
             window.scroll(
@@ -1636,10 +1638,12 @@ fn exercise_sidebar_layout(
             .find(button("account", *directs.last().unwrap()))
             .bounds();
         for _ in 0..5 {
-            if window
+            let item = window
                 .find(button("room", *groups.last().unwrap()))
-                .visible()
-            {
+                .bounds();
+            let list = window.find("sidebar-group-list").bounds();
+            let center = item.origin.y + item.size.height / 2.;
+            if center >= list.origin.y && center < list.origin.y + list.size.height {
                 break;
             }
             window.scroll(
@@ -1660,6 +1664,15 @@ fn exercise_sidebar_layout(
                 .bounds(),
             direct_last,
             "group scroll moved direct list"
+        );
+        let item = window
+            .find(button("room", *groups.last().unwrap()))
+            .bounds();
+        let list = window.find("sidebar-group-list").bounds();
+        let center = item.origin.y + item.size.height / 2.;
+        assert!(
+            center >= list.origin.y && center < list.origin.y + list.size.height,
+            "last group center clipped"
         );
         window.click(button("room", *groups.last().unwrap()), cx);
         assert!(view.read(cx).selection == Selection::Room(*groups.last().unwrap()));
