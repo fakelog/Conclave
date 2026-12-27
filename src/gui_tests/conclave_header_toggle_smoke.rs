@@ -74,7 +74,7 @@ fn exercise(width: f32, height: f32) {
     let handle = cx.update(|app| app.windows().last().copied()).unwrap();
     drop(opening);
     let view = cell.borrow_mut().take().unwrap();
-    let header_contains_toggle = |w: &gpui_kit::Window, id: &str| {
+    let header_contains_toggle = |w: &gpui_kit::Window, id: &'static str| {
         assert_eq!(
             w.find_all("toggle-inspector").len(),
             1,
@@ -141,8 +141,13 @@ fn exercise(width: f32, height: f32) {
         );
         w.click("conversation-identity-pill", cx);
         assert!(
+            !view.read(cx).inspector,
+            "upstream identity capsule closes details"
+        );
+        w.click("conversation-identity-pill", cx);
+        assert!(
             view.read(cx).inspector,
-            "identity is not another inspector toggle"
+            "upstream identity capsule reopens details"
         );
         w.click("toggle-inspector", cx);
         assert!(!view.read(cx).inspector);

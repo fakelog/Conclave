@@ -7611,6 +7611,7 @@ impl View {
                             .when(room,|pill|pill.child(gpui_kit::component::avatar::AvatarGroup::new().small().limit(3).ellipsis()
                                 .children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|member|self.data.account(*member).ok()).map(|account|gpui_kit::component::avatar::Avatar::new().name(account.name.clone())))))
                             .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title.clone()))
+                            .on_click(cx.listener(|this,_,_,cx|{this.inspector=!this.inspector;cx.notify();}))
                             .test_support()
                     )
                     .child(h_flex().flex_1().min_w_0().justify_end().gap_1()

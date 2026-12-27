@@ -29,7 +29,11 @@ fn shot(
     w: u32,
     h: u32,
 ) {
+    // Dialog presence animations use the deterministic headless clock.
+    cx.advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
     let image = cx
         .capture_screenshot(window)
         .expect("actual native rendered prompt dialog");
@@ -248,6 +252,14 @@ fn exercise(w: u32, h: u32) {
         window.input("Discard on close", cx);
         window.click("workbench-tool-close", cx);
         assert!(!view.read(cx).prompt_editor_open);
+    })
+    .unwrap();
+    // Let the closed Dialog complete its native exit transition before
+    // reopening (otherwise both retained animation layers share stable IDs).
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         window.click("workbench-prompts", cx);
         assert!(window.find("prompt-library-list").visible());
         assert!(window.try_find("prompt-library-editor").is_none());

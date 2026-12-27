@@ -110,7 +110,10 @@ fn exercise(width: f32, height: f32) {
     drop(opening);
     let view = cell.borrow_mut().take().unwrap();
     let capture_frame = |cx: &mut gpui_kit::HeadlessAppContext, suffix: &str| {
+        cx.advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+            .unwrap();
         let image = cx.capture_screenshot(handle).expect("actual GPUI frame");
         assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
         if let Ok(root) = std::env::var("CONCLAVE_LAYOUT_SCREENSHOT_DIR") {
@@ -217,6 +220,17 @@ fn exercise(width: f32, height: f32) {
         w.click("prompt-new-local", cx);
         assert!(w.find("prompt-library-editor").visible());
         assert!(w.try_find("prompt-library-list").is_none());
+        for _ in 0..12 {
+            if w.find("prompt-reset-local").visible() {
+                break;
+            }
+            w.scroll(
+                "workbench-tool-dialog",
+                ScrollDelta::Pixels(point(px(0.), px(-140.))),
+                cx,
+            );
+        }
+        assert!(w.find("prompt-reset-local").visible());
         w.click("prompt-reset-local", cx);
         w.click("workbench-tool-close", cx);
         w.render_frame(cx);
