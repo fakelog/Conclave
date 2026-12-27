@@ -3,7 +3,8 @@ use super::{DotPane, Selection, View, WorkbenchPage};
 use conclave::{Account, Delivery, Message, Provider, Role, RoomMode, Snapshot, Store};
 use gpui_kit::{
     AppContext as _, Bounds, Entity, ScrollDelta, SharedString, WindowBounds, WindowOptions, point,
-    px, size, test::TestWindowExt,
+    px, size,
+    test::{TestQueryExt, TestWindowExt},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -261,6 +262,25 @@ fn exercise(width: f32, height: f32) {
         );
         w.click("workbench-export", cx);
         w.render_frame(cx);
+        assert!(
+            view.read(cx).workbench_tool.is_none(),
+            "header opens menu, not a dialog"
+        );
+    })
+    .unwrap();
+    capture_frame(&mut cx, "export-menu");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let html = w
+            .find_all_by_label("Review private HTML export")
+            .into_iter()
+            .find(|item| item.role() == Some(gpui_kit::Role::MenuItem))
+            .expect("exact HTML menu item");
+        assert!(html.visible());
+        w.within("popup-menu")
+            .click(html.path().last().unwrap().clone(), cx);
+        w.render_frame(cx);
+        w.render_frame(cx);
         assert!(w.find("review-transcript-html").visible());
         assert!(w.try_find("read-context").is_none());
     })
@@ -279,6 +299,72 @@ fn exercise(width: f32, height: f32) {
             w.try_find("workbench-tool-close").is_none(),
             "dialog exit completed"
         );
+        // Open an actual standard menu and drive Copy via the native
+        // menu keyboard selection. No dialog or filesystem action expected.
+        w.click("workbench-export", cx);
+        w.render_frame(cx);
+        let labels = w
+            .find_all_by_role(gpui_kit::Role::MenuItem)
+            .into_iter()
+            .filter_map(|row| row.label().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            vec![
+                "Export as Markdown (.md)",
+                "Copy as Markdown",
+                "Review private HTML export"
+            ]
+        );
+        w.press("down", cx);
+        w.press("down", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).status.contains("copied as Markdown"));
+        assert!(view.read(cx).workbench_tool.is_none());
+        assert!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap()
+                .contains("local review checklist")
+        );
+        w.click("workbench-export", cx);
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).workbench_tool.is_none());
+        assert!(w.find_all_by_role(gpui_kit::Role::MenuItem).is_empty());
+        w.click("workbench-export", cx);
+        w.render_frame(cx);
+        let md = w.find_by_label("Export as Markdown (.md)");
+        w.within("popup-menu")
+            .click(md.path().last().unwrap().clone(), cx);
+        w.render_frame(cx);
+        assert!(w.find("save-transcript").visible());
+        assert!(w.try_find("review-transcript-html").is_none());
+        let md_path = dir.path().join("selected.md");
+        view.update(cx, |v, cx| {
+            v.export_path.update(cx, |input, cx| {
+                input.set_value(md_path.display().to_string(), w, cx)
+            })
+        });
+        w.render_frame(cx);
+        assert!(!md_path.exists());
+        w.click("save-transcript", cx);
+        assert!(
+            std::fs::read_to_string(&md_path)
+                .unwrap()
+                .contains("local review checklist")
+        );
+        w.click("workbench-tool-close", cx);
+        assert!(view.read(cx).workbench_tool.is_none());
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("save-transcript").is_none());
         w.click("app-settings-open", cx);
         w.click("app-settings-vault", cx);
         assert!(w.find("vault-open").visible());

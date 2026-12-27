@@ -9,7 +9,7 @@ use gpui_kit::{
     AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions,
     component::{Theme, ThemeMode},
     px, size,
-    test::TestWindowExt,
+    test::{TestQueryExt, TestWindowExt},
 };
 use std::{cell::RefCell, os::unix::fs::PermissionsExt, path::Path, rc::Rc, sync::Arc};
 
@@ -176,6 +176,20 @@ fn exercise_html_export() {
         assert!(view.read(cx).dot_pane == DotPane::Chat);
         assert!(w.try_find("confirm-transcript-html").is_none());
         w.click("workbench-export", cx);
+        w.render_frame(cx);
+        assert!(
+            view.read(cx).workbench_tool.is_none(),
+            "header opens menu, not a dialog"
+        );
+        let html = w
+            .find_all_by_label("Review private HTML export")
+            .into_iter()
+            .find(|item| item.role() == Some(gpui_kit::Role::MenuItem))
+            .expect("exact HTML menu item");
+        assert!(html.visible());
+        w.within("popup-menu")
+            .click(html.path().last().unwrap().clone(), cx);
+        w.render_frame(cx);
         set_path(&direct_path, w, cx);
         w.render_frame(cx);
         assert!(w.find("review-transcript-html").visible());
@@ -298,6 +312,11 @@ fn exercise_html_export() {
         assert!(view.read(cx).status.contains("unavailable"));
         assert_eq!(std::fs::read_to_string(&direct_path).unwrap(), actual);
         view.update(cx, |v, cx| v.navigate(Selection::Room(owner), w, cx));
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Room(owner));
         assert!(
@@ -313,6 +332,43 @@ fn exercise_html_export() {
                 .is_none()
         );
         w.click("workbench-export", cx);
+        w.render_frame(cx);
+        let copy = w.find_by_label("Copy as Markdown");
+        w.within("popup-menu")
+            .click(copy.path().last().unwrap().clone(), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).workbench_tool.is_none());
+        assert!(view.read(cx).status.contains("copied as Markdown"));
+        let markdown = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap();
+        assert!(
+            markdown.contains(group_text)
+                && !markdown.contains(retained_text)
+                && !markdown.contains(direct_text)
+        );
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("workbench-export", cx);
+        w.render_frame(cx);
+        assert!(
+            view.read(cx).workbench_tool.is_none(),
+            "header opens menu, not a dialog"
+        );
+        let html = w
+            .find_all_by_label("Review private HTML export")
+            .into_iter()
+            .find(|item| item.role() == Some(gpui_kit::Role::MenuItem))
+            .expect("exact HTML menu item");
+        assert!(html.visible());
+        w.within("popup-menu")
+            .click(html.path().last().unwrap().clone(), cx);
+        w.render_frame(cx);
         set_path(&group_path, w, cx);
         w.render_frame(cx);
         w.click("review-transcript-html", cx);
@@ -334,8 +390,27 @@ fn exercise_html_export() {
         assert!(w.try_find("confirm-transcript-html").is_none());
         assert!(!group_path.exists());
         view.update(cx, |v, cx| v.navigate(Selection::Room(owner), w, cx));
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
         w.click("workbench-export", cx);
+        w.render_frame(cx);
+        assert!(
+            view.read(cx).workbench_tool.is_none(),
+            "header opens menu, not a dialog"
+        );
+        let html = w
+            .find_all_by_label("Review private HTML export")
+            .into_iter()
+            .find(|item| item.role() == Some(gpui_kit::Role::MenuItem))
+            .expect("exact HTML menu item");
+        assert!(html.visible());
+        w.within("popup-menu")
+            .click(html.path().last().unwrap().clone(), cx);
+        w.render_frame(cx);
         set_path(&group_path, w, cx);
         w.render_frame(cx);
         w.click("review-transcript-html", cx);

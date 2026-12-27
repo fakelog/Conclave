@@ -197,6 +197,93 @@ enum WorkbenchPage {
     Export,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TranscriptExportMode {
+    Markdown,
+    Html,
+}
+#[derive(Clone, PartialEq, Eq)]
+enum TranscriptExportScope {
+    Direct(Box<Account>),
+    Group {
+        id: Id,
+        name: String,
+        members: Vec<Id>,
+    },
+}
+impl TranscriptExportScope {
+    fn capture(data: &Snapshot, selection: Selection) -> conclave::Result<Self> {
+        match selection {
+            Selection::Account(id) => {
+                data.require_direct_owner(id)?;
+                Ok(Self::Direct(Box::new(data.account(id)?.clone())))
+            }
+            Selection::Room(id) => {
+                let room = data
+                    .rooms
+                    .iter()
+                    .find(|room| room.id == id)
+                    .ok_or(Error::NotFound)?;
+                Ok(Self::Group {
+                    id,
+                    name: room.name.clone(),
+                    members: room.members.clone(),
+                })
+            }
+            _ => Err(Error::Invalid("select an account or room")),
+        }
+    }
+    fn selection(&self) -> Selection {
+        match self {
+            Self::Direct(account) => Selection::Account(account.id),
+            Self::Group { id, .. } => Selection::Room(*id),
+        }
+    }
+    fn matches(&self, data: &Snapshot, selection: Selection) -> bool {
+        Self::capture(data, selection).is_ok_and(|current| current == *self)
+    }
+    fn html_target(&self) -> conclave::export_html::TranscriptTarget {
+        match self {
+            Self::Direct(account) => {
+                conclave::export_html::TranscriptTarget::DirectAccount(account.id)
+            }
+            Self::Group { id, .. } => conclave::export_html::TranscriptTarget::Group(*id),
+        }
+    }
+}
+#[cfg(test)]
+mod transcript_export_scope_tests {
+    use super::{Selection, TranscriptExportScope};
+    use conclave::{Account, Provider, RoomMode, Snapshot};
+    #[test]
+    fn exact_export_scope_refuses_route_owner_and_membership_change() {
+        let mut data = Snapshot::default();
+        let mut ids = Vec::new();
+        for name in ["Direct", "Member"] {
+            let mut account =
+                Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            account.remote_room = Some(format!("fixture-room-{name}"));
+            account.remote_profile = Some(format!("fixture-profile-{name}"));
+            ids.push(account.id);
+            data.add_account(account).unwrap();
+        }
+        let [direct, member] = [ids[0], ids[1]];
+        let scope = TranscriptExportScope::capture(&data, Selection::Account(direct)).unwrap();
+        assert!(scope.matches(&data, Selection::Account(direct)));
+        assert!(!scope.matches(&data, Selection::Account(member)));
+        data.account_mut(direct).unwrap().remote_room = Some("different-room".into());
+        assert!(!scope.matches(&data, Selection::Account(direct)));
+        let current = TranscriptExportScope::capture(&data, Selection::Account(direct)).unwrap();
+        let group = data
+            .create_owned_room("Group", vec![member], RoomMode::Manual)
+            .unwrap();
+        let group_scope = TranscriptExportScope::capture(&data, Selection::Room(group)).unwrap();
+        assert!(TranscriptExportScope::capture(&data, Selection::Account(member)).is_err());
+        data.add_owned_member(group, direct).unwrap();
+        assert!(!current.matches(&data, Selection::Account(direct)));
+        assert!(!group_scope.matches(&data, Selection::Room(group)));
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InspectorCategory {
     Overview,
@@ -690,6 +777,7 @@ struct View {
     dot_memory_path: Entity<InputState>,
     export_path: Entity<InputState>,
     html_export_review: Option<conclave::export_html::HtmlExportReview>,
+    transcript_export: Option<(TranscriptExportScope, TranscriptExportMode)>,
     room_name: Entity<InputState>,
     mcp_name: Entity<InputState>,
     mcp_endpoint: Entity<InputState>,
@@ -1068,6 +1156,7 @@ impl View {
             dot_memory_path,
             export_path,
             html_export_review: None,
+            transcript_export: None,
             room_name,
             mcp_name,
             mcp_endpoint,
@@ -5287,14 +5376,131 @@ impl View {
                 .child(div().text_sm().child(self.mcp_result.clone())),
         )
     }
-    fn prepare_html_export(&mut self, cx: &mut Context<Self>) {
-        let target = match self.selection {
-            Selection::Account(id) if !self.group_management => {
-                conclave::export_html::TranscriptTarget::DirectAccount(id)
-            }
-            Selection::Room(id) => conclave::export_html::TranscriptTarget::Group(id),
-            _ => return,
+    fn transcript_export_scope_ok(&self, scope: &TranscriptExportScope) -> bool {
+        self.workbench_tool_route_ok(WorkbenchPage::Export, scope.selection())
+            && scope.matches(&self.data, self.selection)
+    }
+    fn transcript_export_dialog_scope(
+        &self,
+        mode: TranscriptExportMode,
+    ) -> Option<&TranscriptExportScope> {
+        let (scope, active_mode) = self.transcript_export.as_ref()?;
+        (*active_mode == mode && self.transcript_export_scope_ok(scope)).then_some(scope)
+    }
+    fn transcript_export_button(
+        &self,
+        id: Id,
+        room: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use gpui_kit::component::{
+            IconName,
+            menu::{DropdownMenu as _, PopupMenuItem},
         };
+        let selection = if room {
+            Selection::Room(id)
+        } else {
+            Selection::Account(id)
+        };
+        let scope = TranscriptExportScope::capture(&self.data, selection)
+            .ok()
+            .filter(|scope| self.transcript_export_scope_ok(scope));
+        let owner = cx.weak_entity();
+        Button::new("workbench-export")
+            .icon(IconName::FileText)
+            .ghost()
+            .rounded_full()
+            .w(rems(2.))
+            .h(rems(2.))
+            .tooltip("Export transcript")
+            .accessibility_label("Export transcript")
+            .disabled(scope.is_none())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let markdown_scope = scope.clone();
+                let markdown_owner = owner.clone();
+                let copy_scope = scope.clone();
+                let copy_owner = owner.clone();
+                let html_scope = scope.clone();
+                let html_owner = owner.clone();
+                menu.item(
+                    PopupMenuItem::new("Export as Markdown (.md)")
+                        .icon(IconName::FileText)
+                        .on_click(move |_, w, app| {
+                            if let (Some(entity), Some(scope)) =
+                                (markdown_owner.upgrade(), markdown_scope.clone())
+                            {
+                                entity.update(app, |view, cx| {
+                                    view.open_transcript_export(
+                                        scope,
+                                        TranscriptExportMode::Markdown,
+                                        w,
+                                        cx,
+                                    )
+                                });
+                            }
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Copy as Markdown")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, app| {
+                            if let (Some(entity), Some(scope)) =
+                                (copy_owner.upgrade(), copy_scope.as_ref())
+                            {
+                                entity.update(app, |view, cx| view.copy_export(scope, false, cx));
+                            }
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Review private HTML export")
+                        .icon(IconName::FileText)
+                        .on_click(move |_, w, app| {
+                            if let (Some(entity), Some(scope)) =
+                                (html_owner.upgrade(), html_scope.clone())
+                            {
+                                entity.update(app, |view, cx| {
+                                    view.open_transcript_export(
+                                        scope,
+                                        TranscriptExportMode::Html,
+                                        w,
+                                        cx,
+                                    )
+                                });
+                            }
+                        }),
+                )
+            })
+    }
+    fn open_transcript_export(
+        &mut self,
+        scope: TranscriptExportScope,
+        mode: TranscriptExportMode,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.transcript_export_scope_ok(&scope) {
+            self.status = "Export target changed. Open its menu again.".into();
+            cx.notify();
+            return;
+        }
+        if self.workbench_tool.is_some() {
+            self.close_workbench_tool(w, cx);
+        }
+        self.export_path
+            .update(cx, |input, cx| input.set_value("", w, cx));
+        self.html_export_review = None;
+        self.transcript_export = Some((scope, mode));
+        self.open_workbench_tool(WorkbenchPage::Export, w, cx);
+    }
+    fn prepare_html_export(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = self.transcript_export_dialog_scope(TranscriptExportMode::Html) else {
+            self.html_export_review = None;
+            self.status = "Export target changed. Open its menu again.".into();
+            cx.notify();
+            return;
+        };
+        let target = scope.html_target();
         let path = std::path::PathBuf::from(self.export_path.read(cx).value().to_string());
         match conclave::export_html::HtmlExportReview::prepare(&self.data, target, &path) {
             Ok(review) => {
@@ -5312,13 +5518,12 @@ impl View {
         let Some(review) = self.html_export_review.take() else {
             return;
         };
-        let target = match self.selection {
-            Selection::Account(id) if !self.group_management => {
-                conclave::export_html::TranscriptTarget::DirectAccount(id)
-            }
-            Selection::Room(id) => conclave::export_html::TranscriptTarget::Group(id),
-            _ => return,
+        let Some(scope) = self.transcript_export_dialog_scope(TranscriptExportMode::Html) else {
+            self.status = "HTML export target/path changed. Review again.".into();
+            cx.notify();
+            return;
         };
+        let target = scope.html_target();
         let path = std::path::PathBuf::from(self.export_path.read(cx).value().to_string());
         if target != review.summary().target || path != review.summary().destination {
             self.status = "HTML export target/path changed. Review again.".into();
@@ -5331,26 +5536,40 @@ impl View {
         };
         cx.notify();
     }
-    fn copy_export(&mut self, save: bool, cx: &mut Context<Self>) {
+    fn save_markdown_export(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = self
+            .transcript_export_dialog_scope(TranscriptExportMode::Markdown)
+            .cloned()
+        else {
+            self.status = "Export target changed. Open its menu again.".into();
+            cx.notify();
+            return;
+        };
+        self.copy_export(&scope, true, cx);
+    }
+    fn copy_export(&mut self, scope: &TranscriptExportScope, save: bool, cx: &mut Context<Self>) {
+        if !self.transcript_export_scope_ok(scope) {
+            self.status = "Export target changed. Open its menu again.".into();
+            cx.notify();
+            return;
+        }
         let names = self
             .data
             .accounts
             .iter()
             .map(|a| (a.id, a.name.clone()))
             .collect();
-        let result = match self.selection {
-            Selection::Account(id) => self
-                .data
-                .account(id)
-                .and_then(|a| conclave::export::markdown(&a.name, self.data.messages(id), &names)),
-            Selection::Room(id) => self
+        let result = match scope {
+            TranscriptExportScope::Direct(account) => {
+                conclave::export::markdown(&account.name, self.data.messages(account.id), &names)
+            }
+            TranscriptExportScope::Group { id, .. } => self
                 .data
                 .rooms
                 .iter()
-                .find(|r| r.id == id)
+                .find(|r| r.id == *id)
                 .ok_or(Error::NotFound)
                 .and_then(|r| conclave::export::markdown(&r.name, &r.messages, &names)),
-            _ => Err(Error::Invalid("select an account or room")),
         };
         match result {
             Ok(markdown) => {
@@ -7914,7 +8133,7 @@ impl View {
                     )
                     .child(h_flex().flex_1().min_w(action_min_width).justify_end().gap_1()
                     .when(is_dot,|bar|bar.child(Button::new("refresh-room").icon(IconName::RefreshCw).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Refresh room history").accessibility_label("Refresh room history").disabled(busy||dot_unready).on_click(cx.listener(move|this,_,_,cx|this.refresh_history(id,cx)))))
-                    .child(Button::new("workbench-export").icon(IconName::FileText).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Export transcript").accessibility_label("Export transcript").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Export,w,cx))))
+                    .child(self.transcript_export_button(id,room,cx))
                     .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(if search.is_some(){"Close find"}else{"Find"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
                     .when(room, |bar| {
                         bar.child(
@@ -8890,24 +9109,24 @@ impl View {
                 );
         }
         if page == WorkbenchPage::Export {
+            if self
+                .transcript_export_dialog_scope(TranscriptExportMode::Markdown)
+                .is_some()
+            {
+                return panel
+                    .child(div().text_sm().child("Save the selected conversation to a new private local Markdown file. Nothing uploaded."))
+                    .child(Input::new(&self.export_path))
+                    .child(Button::new("save-transcript").primary().label("Save as new .md")
+                        .on_click(cx.listener(|this,_,_,cx|this.save_markdown_export(cx))));
+            }
+            if self
+                .transcript_export_dialog_scope(TranscriptExportMode::Html)
+                .is_none()
+            {
+                return panel.child("The conversation changed; close and reopen its export menu.");
+            }
             return panel
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("TRANSCRIPT EXPORT"),
-                )
-                .child(
-                    Button::new("copy-transcript")
-                        .label("Copy Markdown")
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_export(false, cx))),
-                )
                 .child(Input::new(&self.export_path))
-                .child(
-                    Button::new("save-transcript")
-                        .label("Save as new .md")
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_export(true, cx))),
-                )
                 .child(Button::new("review-transcript-html").label("Review private HTML export").on_click(cx.listener(|this,_,_,cx|this.prepare_html_export(cx))))
                 .when_some(self.html_export_review.as_ref(),|p,review|p
                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {} messages · {} bytes",review.summary().title,review.summary().message_count,review.summary().bytes)))
@@ -8956,6 +9175,7 @@ impl View {
                 self.prompt_reset(w, cx);
             } else if page == WorkbenchPage::Export {
                 self.html_export_review = None;
+                self.transcript_export = None;
             }
             w.close_dialog_by_id(id, cx);
             cx.notify();
@@ -8979,7 +9199,11 @@ impl View {
         let title = match page {
             WorkbenchPage::Prompts => "Prompt library",
             WorkbenchPage::Context => "Local workspace context",
-            WorkbenchPage::Export => "Export transcript",
+            WorkbenchPage::Export => match self.transcript_export.as_ref().map(|(_, mode)| *mode) {
+                Some(TranscriptExportMode::Markdown) => "Export as Markdown",
+                Some(TranscriptExportMode::Html) => "Review private HTML export",
+                None => return,
+            },
             WorkbenchPage::Chat => return,
         };
         let opening_id = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -9041,6 +9265,7 @@ impl View {
                                 }
                                 if page == WorkbenchPage::Export {
                                     view.html_export_review = None;
+                                    view.transcript_export = None;
                                 }
                                 cx.notify();
                             }
