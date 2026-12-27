@@ -29,6 +29,7 @@ pub struct JsonExportSummary {
 pub struct JsonExportReview {
     summary: JsonExportSummary,
     json: String,
+    deleted_rows: Vec<crate::Id>,
 }
 impl JsonExportReview {
     pub fn prepare(state: &Snapshot, target: TranscriptTarget, destination: &Path) -> Result<Self> {
@@ -183,7 +184,11 @@ impl JsonExportReview {
                 approval_sha256,
             },
             json,
+            deleted_rows: crate::export::deleted_row_ids(state, target),
         })
+    }
+    pub fn matches_deletion_state(&self, state: &Snapshot) -> bool {
+        self.deleted_rows == crate::export::deleted_row_ids(state, self.summary.target)
     }
     pub fn summary(&self) -> &JsonExportSummary {
         &self.summary

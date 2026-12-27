@@ -91,6 +91,25 @@ pub fn current_transcript_row<'a>(
     redacted.final_deliverable = false;
     std::borrow::Cow::Owned(redacted)
 }
+/// Exact deleted local row IDs, for invalidating private preview material.
+pub(crate) fn deleted_row_ids(
+    state: &crate::Snapshot,
+    target: crate::export_html::TranscriptTarget,
+) -> Vec<crate::Id> {
+    let messages = match target {
+        crate::export_html::TranscriptTarget::DirectAccount(id) => state.messages(id),
+        crate::export_html::TranscriptTarget::Group(id) => state
+            .rooms
+            .iter()
+            .find(|r| r.id == id)
+            .map_or(&[][..], |r| r.messages.as_slice()),
+    };
+    messages
+        .iter()
+        .filter(|m| is_remote_deleted(state, target, m))
+        .map(|m| m.id)
+        .collect()
+}
 /// Markdown export/copy uses the same current-route redaction policy as HTML
 /// and JSON. The caller still owns explicit target and destination review.
 pub fn markdown_current(

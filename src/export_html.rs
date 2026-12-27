@@ -57,6 +57,7 @@ pub struct HtmlExportSummary {
 pub struct HtmlExportReview {
     summary: HtmlExportSummary,
     html: String,
+    deleted_rows: Vec<Id>,
 }
 impl HtmlExportReview {
     pub fn prepare(state: &Snapshot, target: TranscriptTarget, destination: &Path) -> Result<Self> {
@@ -128,7 +129,14 @@ impl HtmlExportReview {
             destination: destination.to_owned(),
             approval_sha256,
         };
-        Ok(Self { summary, html })
+        Ok(Self {
+            summary,
+            html,
+            deleted_rows: crate::export::deleted_row_ids(state, target),
+        })
+    }
+    pub fn matches_deletion_state(&self, state: &Snapshot) -> bool {
+        self.deleted_rows == crate::export::deleted_row_ids(state, self.summary.target)
     }
     pub fn summary(&self) -> &HtmlExportSummary {
         &self.summary

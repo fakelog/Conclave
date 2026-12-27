@@ -638,6 +638,33 @@ struct DirectTranscriptSearch {
     selected: Option<Id>,
     filter: bool,
 }
+/// Borrow the common undeleted path without copying large chat histories.
+fn current_chat_rows<'a>(
+    data: &Snapshot,
+    target: conclave::export_html::TranscriptTarget,
+    messages: &'a [Message],
+) -> std::borrow::Cow<'a, [Message]> {
+    if messages
+        .iter()
+        .any(|m| conclave::export::is_remote_deleted(data, target, m))
+    {
+        std::borrow::Cow::Owned(
+            messages
+                .iter()
+                .map(|m| conclave::export::current_transcript_row(data, target, m).into_owned())
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(messages)
+    }
+}
+fn current_direct_rows(data: &Snapshot, id: Id) -> std::borrow::Cow<'_, [Message]> {
+    current_chat_rows(
+        data,
+        conclave::export_html::TranscriptTarget::DirectAccount(id),
+        data.messages(id),
+    )
+}
 fn direct_message_hits(messages: &[Message], query: &str) -> Vec<Id> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() || needle.len() > 4096 {
@@ -4699,6 +4726,11 @@ impl View {
         let Ok(a) = self.data.account(id).cloned() else {
             return;
         };
+        if self.data.dot_message_deleted_at(id, &message).is_some() {
+            self.status = "Remote message deleted; attachment download unavailable.".into();
+            cx.notify();
+            return;
+        }
         let Some(secret) = self.credentials.get(id) else {
             self.status = "Enter session credential first".into();
             cx.notify();
@@ -4843,17 +4875,26 @@ impl View {
             if flag.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            let preview = result.save_pinned_with_preview(&destination)?;
-            Ok::<_, Error>((
-                result.receipt().bytes,
-                result.receipt().sha256.clone(),
-                preview,
-            ))
+            Ok::<_, Error>(result)
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.busy.remove(&id);
+                let result = result.and_then(|download| {
+                    if completion_flag.load(Ordering::Acquire)
+                        || this.data.account(id).ok() != Some(&expected)
+                        || this.data.dot_download_target(id, &message, &file).is_err()
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    let preview = download.save_pinned_with_preview(&destination)?;
+                    Ok((
+                        download.receipt().bytes,
+                        download.receipt().sha256.clone(),
+                        preview,
+                    ))
+                });
                 this.status = match result {
                     Ok((bytes, sha, preview)) => {
                         if !completion_flag.load(Ordering::Acquire)
@@ -7741,7 +7782,18 @@ impl View {
             let _ = weak.update(cx, |this, cx| {
                 this.search_busy = false;
                 match result {
-                    Ok(results) => {
+                    Ok(mut results) => {
+                        let before = results.hits.len();
+                        results.hits.retain(|hit| {
+                            conclave::search::resolve(&this.data, &hit.source, hit.message)
+                                .is_some()
+                        });
+                        if before != results.hits.len() {
+                            this.status = "Some search results changed. Search again.".into();
+                            this.search_results = Default::default();
+                            cx.notify();
+                            return;
+                        }
                         this.status = format!(
                             "{} local matches • {} shown{}",
                             results.total,
@@ -9303,7 +9355,7 @@ impl View {
             cx.notify();
             return;
         }
-        let hits = direct_message_hits(self.data.messages(account), &query);
+        let hits = direct_message_hits(&current_direct_rows(&self.data, account), &query);
         if let Some(pin) = self.direct_search.as_mut() {
             pin.last_query = query;
             pin.selected = hits.first().copied();
@@ -9349,8 +9401,8 @@ impl View {
             return;
         }
         let query = self.direct_search_query.read(cx).value().to_string();
-        let messages = self.data.messages(pin.account.id);
-        let hits = direct_message_hits(messages, &query);
+        let messages = current_direct_rows(&self.data, pin.account.id);
+        let hits = direct_message_hits(&messages, &query);
         let selected = pin
             .selected
             .filter(|id| hits.contains(id))
@@ -9391,7 +9443,7 @@ impl View {
             return;
         }
         let hits = direct_message_hits(
-            self.data.messages(pin.account.id),
+            &current_direct_rows(&self.data, pin.account.id),
             &self.direct_search_query.read(cx).value(),
         );
         let next = direct_hit_step(&hits, pin.selected, direction);
@@ -9441,7 +9493,7 @@ impl View {
             self.virtual_direct_request = None;
             return;
         };
-        let messages = self.data.messages(account.id);
+        let messages = current_direct_rows(&self.data, account.id);
         let search = self
             .direct_search
             .as_ref()
@@ -9463,7 +9515,7 @@ impl View {
             .take()
             .filter(|_| search.is_some());
         let projection = virtual_direct::DirectProjection::new(
-            messages, authors, &query, filter, current, request,
+            &messages, authors, &query, filter, current, request,
         );
         if let Some(timeline) = self
             .virtual_direct
@@ -9524,6 +9576,13 @@ impl View {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         use gpui_kit::assets::IconName;
+        let target = if room {
+            conclave::export_html::TranscriptTarget::Group(id)
+        } else {
+            conclave::export_html::TranscriptTarget::DirectAccount(id)
+        };
+        let current_rows = current_chat_rows(&self.data, target, messages);
+        let messages = current_rows.as_ref();
         let rich_start = conclave_markdown::rich_start(messages);
         let group_reply_scope = room
             .then(|| conclave::artifact_gallery::GroupReplyScope::capture(&self.data, id))
@@ -9704,7 +9763,7 @@ impl View {
                                     .children(rows.into_iter().map(|m|{
                                         v_flex().id(SharedString::from(format!("group-retained-row-{}",m.id))).gap_1()
                                             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{:?} · {:?}",m.role,m.delivery)))
-                                            .child(div().text_sm().child(m.text.clone()))
+                                            .child(div().text_sm().child(conclave::export::current_transcript_row(&self.data,conclave::export_html::TranscriptTarget::DirectAccount(member),m).text.clone()))
                                             .test_support()
                                     })))
                             }))
@@ -9732,6 +9791,7 @@ impl View {
                                     .unwrap_or_else(|| "Agent".into()),
                             };
                             let first_in_run = index == 0 || filtering || messages.get(index.saturating_sub(1)).is_none_or(|prev|prev.role!=m.role || prev.member!=m.member);
+                            let deleted=conclave::export::is_remote_deleted(&self.data,target,m);
                             let assistant=m.role==Role::Assistant;
                             let user=m.role==Role::User;
                             h_flex().w_full().max_w(px(if room {780.} else {796.})).min_w_0().gap(px(if room {12.} else {10.})).items_start()
@@ -9790,8 +9850,8 @@ impl View {
                                     ))
                                 })
                                 .test_support())
-                                .when_some(group_reply_scope.as_ref().and_then(|s|s.pin(m)), |column,pin|column.child(self.group_reply_actions(pin,m.final_deliverable,cx)))
-                                .when(room && m.role==Role::Assistant && m.delivery==Delivery::Accepted && m.member.is_some(),|column|{
+                                .when_some(group_reply_scope.as_ref().filter(|_|!deleted).and_then(|s|s.pin(m)), |column,pin|column.child(self.group_reply_actions(pin,m.final_deliverable,cx)))
+                                 .when(!deleted && room && m.role==Role::Assistant && m.delivery==Delivery::Accepted && m.member.is_some(),|column|{
                                     let source=m.id;
                                     let author=m.member;
                                     column.child(h_flex().flex_wrap().gap_1().children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|target|{
@@ -12595,7 +12655,7 @@ impl View {
                             .child(Input::new(&self.dot_download_path))
                             .child(div().text_xs().child("Choose an exact new output filename, then click the observed file below. No overwrite or auto-open."))
                             .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
-                                self.data.messages(id).iter().rev().filter_map(|m|m.remote_id.as_ref().map(|remote|(remote,m))).flat_map(|(remote,m)|m.dot_attachments.iter().filter_map(move|att|att.file_id.as_ref().filter(|file|file.starts_with("file_")||file.starts_with("file-")).map(|file|(remote,file,att)))).take(32).enumerate().map(|(n,(remote,file,att))|{
+                                self.data.messages(id).iter().rev().filter_map(|m|m.remote_id.as_ref().filter(|remote|self.data.dot_message_deleted_at(id,remote).is_none()).map(|remote|(remote,m))).flat_map(|(remote,m)|m.dot_attachments.iter().filter_map(move|att|att.file_id.as_ref().filter(|file|file.starts_with("file_")||file.starts_with("file-")).map(|file|(remote,file,att)))).take(32).enumerate().map(|(n,(remote,file,att))|{
                                     let remote=remote.clone();let file=file.clone();
                                     Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx)))
                                 })
@@ -13279,6 +13339,39 @@ impl Render for View {
 
         self.invalidate_memory_migration(window, cx);
         self.invalidate_saved_document(window, cx);
+        if self.group_forward.as_ref().is_some_and(|draft| {
+            self.data
+                .dot_group_message_deleted_at(draft.room(), draft.source().id)
+                .is_some()
+        }) {
+            self.group_forward = None;
+            self.status = "Remote contribution deleted. Forward review discarded.".into();
+        }
+        if self
+            .html_export_review
+            .as_ref()
+            .is_some_and(|r| !r.matches_deletion_state(&self.data))
+        {
+            self.html_export_review = None;
+            self.status = "Remote deletion changed the transcript. Review export again.".into();
+        }
+        if self
+            .json_export_review
+            .as_ref()
+            .is_some_and(|r| !r.matches_deletion_state(&self.data))
+        {
+            self.json_export_review = None;
+            self.status = "Remote deletion changed the transcript. Review export again.".into();
+        }
+        if self
+            .search_results
+            .hits
+            .iter()
+            .any(|hit| conclave::search::resolve(&self.data, &hit.source, hit.message).is_none())
+        {
+            self.search_results = Default::default();
+            self.search_open = None;
+        }
         self.sync_virtual_direct(cx);
         if self.prompt_fill.as_ref().is_some_and(|fill| {
             self.prompt_fill_target(cx).ok() != Some(&fill.account)

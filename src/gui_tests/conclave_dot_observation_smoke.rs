@@ -290,3 +290,208 @@ fn exercise_observation() {
         "Native direct Dot observation: exact painted passive labels, raw widgets/actions absent, pointer click inert, group copy strips hints; no credentials or provider connection"
     );
 }
+
+#[test]
+fn native_remote_deletion_current_transcripts_offscreen() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_remote_deletion)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_remote_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let a = account("direct-deleted");
+    let b = account("group-deleted");
+    let c = account("group-peer");
+    let (aid, bid, cid) = (a.id, b.id, c.id);
+    for account in [&a, &b, &c] {
+        data.add_account(account.clone()).unwrap();
+    }
+    let mut direct = observed(
+        &a,
+        "Secret direct tombstone fixture",
+        "secret-direct-trigger",
+        "direct-fixture-turn",
+    );
+    direct
+        .dot_attachments
+        .push(conclave::dot::RemoteAttachment {
+            attachment_id: Some("fixture-attachment".into()),
+            file_id: Some("file_fixture-deleted".into()),
+            name: Some("PRIVATE-attachment.txt".into()),
+            mime_type: Some("text/plain".into()),
+        });
+    let mid = direct.id;
+    data.append(aid, direct.clone()).unwrap();
+    for n in 0..(super::virtual_direct::VIRTUAL_THRESHOLD + 1) {
+        data.append(
+            aid,
+            Message::new(
+                Role::Assistant,
+                format!("Fixture filler {n}"),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let owner = data
+        .create_owned_room("Deleted group fixture", vec![bid, cid], RoomMode::Manual)
+        .unwrap();
+    let joined = data.rooms[0].member_epoch(bid).unwrap().joined_at_ms;
+    let pin = RoomProjection::capture(&data, bid, owner, joined).unwrap();
+    let mut source = observed(
+        &b,
+        "Secret group tombstone fixture",
+        "secret-group-trigger",
+        "group-fixture-turn",
+    );
+    source.created_at_ms = joined + 1;
+    let event = CelsiusObservation {
+        account: bid,
+        profile: b.remote_profile.clone().unwrap(),
+        room: b.remote_room.clone().unwrap(),
+        event: CelsiusEvent::Message {
+            message: Box::new(source.clone()),
+            update: false,
+        },
+    };
+    assert_eq!(pin.merge_celsius(&mut data, event).unwrap().group.added, 1);
+    let group_id = data.rooms[0].messages[0].id;
+    store.save(&data).unwrap();
+    let mut encoded = serde_json::to_value(&data).unwrap();
+    encoded["dot_tombstones"] = json!({"rows":[
+        {"scope":{"account":aid,"profile":a.remote_profile,"room":a.remote_room,"workspace":null},"remote_id":direct.remote_id,"deleted_at_ms":joined+2},
+        {"scope":{"account":bid,"profile":b.remote_profile,"room":b.remote_room,"workspace":null},"remote_id":source.remote_id,"deleted_at_ms":joined+2}
+    ]});
+    let updated: Snapshot = serde_json::from_value(encoded).unwrap();
+    assert!(
+        updated
+            .dot_message_deleted_at(aid, direct.remote_id.as_deref().unwrap())
+            .is_some()
+    );
+    assert!(
+        updated
+            .dot_group_message_deleted_at(owner, group_id)
+            .is_some()
+    );
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1400.), px(1000.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.set_view_retention(false);
+        w.render_frame(cx);
+        w.click(button("account", aid), cx);
+        assert!(view.read(cx).virtual_direct.is_some());
+        w.render_frame(cx);
+        assert!(w.find(button("chat-message", mid)).visible());
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.text().contains("Secret direct tombstone fixture"))
+        );
+        view.update(cx, |v, cx| {
+            v.data = updated;
+            cx.notify();
+        });
+        for disabled in [false, true] {
+            view.update(cx, |v, cx| {
+                v.virtual_direct_disabled = disabled;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let painted = texts(w);
+            assert!(
+                painted
+                    .iter()
+                    .any(|t| t.text().contains("Remote message deleted"))
+            );
+            assert!(
+                !painted
+                    .iter()
+                    .any(|t| t.text().contains("Secret direct tombstone fixture")
+                        || t.text().contains("secret-direct-trigger")
+                        || t.text().contains("PRIVATE-attachment.txt"))
+            );
+            assert!(
+                super::direct_message_hits(
+                    &super::current_direct_rows(&view.read(cx).data, aid),
+                    "Secret direct tombstone fixture"
+                )
+                .is_empty()
+            );
+        }
+        assert!(
+            view.read(cx)
+                .data
+                .dot_download_target(aid, "observation-direct-deleted", "file_fixture-deleted")
+                .is_err()
+        );
+        w.click(button("room", owner), cx);
+        w.render_frame(cx);
+        let painted = texts(w);
+        assert!(w.find(button("chat-message", group_id)).visible());
+        assert!(
+            painted
+                .iter()
+                .any(|t| t.text().contains("Remote message deleted"))
+        );
+        assert!(
+            !painted
+                .iter()
+                .any(|t| t.text().contains("Secret group tombstone fixture"))
+        );
+        assert!(w.try_find(button("group-copy-reply", group_id)).is_none());
+        assert!(
+            w.try_find(SharedString::from(format!("forward-{group_id}-{cid}")))
+                .is_none()
+        );
+        assert_eq!(
+            view.read(cx).data.messages(aid)[0].text,
+            "Secret direct tombstone fixture"
+        );
+        assert_eq!(
+            view.read(cx).data.rooms[0].messages[0].text,
+            "Secret group tombstone fixture"
+        );
+        assert!(view.read(cx).credentials.is_empty());
+        assert!(view.read(cx).busy.is_empty());
+    })
+    .unwrap();
+}

@@ -69,13 +69,23 @@ fn snippet(text: &str, needle: &str) -> String {
     )
 }
 
+fn deleted(snapshot: &Snapshot, source: &Source, m: &Message) -> bool {
+    let target = match source {
+        Source::Account(id) => crate::export_html::TranscriptTarget::DirectAccount(*id),
+        Source::Room(id) => crate::export_html::TranscriptTarget::Group(*id),
+        Source::Archived(_) => return false,
+    };
+    crate::export::is_remote_deleted(snapshot, target, m)
+}
 pub fn resolve<'a>(snapshot: &'a Snapshot, source: &Source, message: Id) -> Option<&'a Message> {
     let messages = match source {
         Source::Account(id) => &snapshot.conversations.get(id)?.messages,
         Source::Room(id) => &snapshot.rooms.iter().find(|r| r.id == *id)?.messages,
         Source::Archived(key) => &snapshot.saved_sessions.get(key)?.messages,
     };
-    messages.iter().find(|m| m.id == message)
+    messages
+        .iter()
+        .find(|m| m.id == message && !deleted(snapshot, source, m))
 }
 pub fn search(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results> {
     let trimmed = query.trim();
@@ -99,6 +109,9 @@ pub fn search(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results>
     let mut scan_limited = false;
     let mut visit = |source: Source, title: &str, messages: &[Message]| {
         for m in messages {
+            if deleted(snapshot, &source, m) {
+                continue;
+            }
             bytes = bytes.saturating_add(m.text.len() + 64);
             if bytes > MAX_SCAN {
                 scan_limited = true;

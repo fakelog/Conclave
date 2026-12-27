@@ -447,14 +447,19 @@ pub(super) fn render_row(
                             WHITE
                         }))
                         .gap_1()
-                        .child(if assistant && index >= rich_start {
-                            conclave_markdown::render(&m.text, dark)
-                        } else {
-                            div()
-                                .text_size(px(14.))
-                                .line_height(px(24.))
-                                .child(m.text.clone().test_text(m.text.clone()))
-                        })
+                        .child(
+                            if assistant
+                                && index >= rich_start
+                                && m.text != conclave::export::REMOTE_DELETED_NOTICE
+                            {
+                                conclave_markdown::render(&m.text, dark)
+                            } else {
+                                div()
+                                    .text_size(px(14.))
+                                    .line_height(px(24.))
+                                    .child(m.text.clone().test_text(m.text.clone()))
+                            },
+                        )
                         .when_some(m.dot_observation.as_ref(), |p, metadata| {
                             p.children(metadata.display_lines().into_iter().enumerate().map(
                                 |(line_id, line)| {
