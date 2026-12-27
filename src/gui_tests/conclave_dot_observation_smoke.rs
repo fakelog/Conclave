@@ -4,7 +4,7 @@
 use super::{DotPane, Selection, View};
 use conclave::{
     Account, Delivery, Id, Message, Provider, Role, Snapshot, Store,
-    dot::normalize_message_for_desktop_fixture,
+    dot::verified_message_for_desktop_fixture,
     dot_celsius::{CelsiusEvent, CelsiusObservation},
     room::RoomMode,
     room_async_projection::RoomProjection,
@@ -26,7 +26,7 @@ const DIRECT_LABELS: [&str; 3] = [
     "Observed thread turn ID: turn-fixture-direct",
     "Unsupported widget attachment entries: 1 (not rendered)",
 ];
-const NEVER_RENDER: [&str; 7] = [
+const NEVER_RENDER: [&str; 10] = [
     "NEVER_RENDER_WIDGET_HTML",
     "NEVER_RENDER_WIDGET_ACTION",
     "NEVER_RENDER_RICH_HTML",
@@ -34,6 +34,9 @@ const NEVER_RENDER: [&str; 7] = [
     "NEVER_RENDER_REACTION",
     "NEVER_RENDER_TOOL",
     "file-widget-fixture",
+    "NEVER_RENDER_CARD_VALUE",
+    "NEVER_RENDER_CARD_REQUEST",
+    "NEVER_RENDER_CARD_META",
 ];
 
 #[test]
@@ -55,7 +58,7 @@ fn account(suffix: &str) -> Account {
 fn observed(a: &Account, text: &str, trigger: &str, turn: &str) -> Message {
     let room = a.remote_room.as_deref().unwrap();
     let raw = json!({
-        "id":format!("observation-{}",a.name),"room_id":room,"role":"assistant",
+        "id":format!("observation-{}",a.name),"room_id":room,"role":"user","account_user_id":"fixture-dot-member",
         "message_metadata":{"turn_trigger":trigger,"thread_turn_id":turn},
         "content":{
             "text":text,
@@ -65,10 +68,17 @@ fn observed(a: &Account, text: &str, trigger: &str, turn: &str) -> Message {
             "richWidgets":[{"kind":"html","html":"NEVER_RENDER_RICH_HTML"}],
             "options":[{"label":"NEVER_RENDER_OPTION","command":"no"}],
             "reactions":[{"label":"NEVER_RENDER_REACTION"}],
-            "tools":[{"name":"NEVER_RENDER_TOOL"}]
+            "tools":[{"name":"NEVER_RENDER_TOOL"}],
+            "elicitation":{
+                "request_id":"NEVER_RENDER_CARD_REQUEST","thread_id":"fixture-thread","status":"pending",
+                "params":{"threadId":"fixture-thread","mode":"form","message":format!("Choose display option for {}?",a.name),
+                    "_meta":{"reason":"NEVER_RENDER_CARD_META"},
+                    "requestedSchema":{"type":"object","properties":{"choice":{"type":"string",
+                        "enum":["NEVER_RENDER_CARD_VALUE","https://invalid.invalid/hidden"],"enumNames":["First label","Second label"]}}}}
+            }
         }
     });
-    let m = normalize_message_for_desktop_fixture(&raw, room).unwrap();
+    let m = verified_message_for_desktop_fixture(a, &raw).unwrap();
     assert_eq!(m.role, Role::Assistant);
     assert_eq!(m.delivery, Delivery::Accepted);
     assert!(!m.final_deliverable);
@@ -200,6 +210,25 @@ fn exercise_observation() {
             );
         }
         assert!(window.try_find(node(mid, 3)).is_none());
+        let card = window.find(button("dot-elicitation", mid));
+        assert!(card.visible());
+        assert!(card.role().is_none());
+        assert!(card.focused().is_none());
+        for expected in [
+            "Single-choice request • reported pending (read only)",
+            "Choose display option for direct?",
+            "Option: First label",
+            "Option: Second label",
+            "No response or action can be submitted here. Use ChatGPT.",
+        ] {
+            assert!(
+                painted
+                    .iter()
+                    .any(|t| t.text() == expected && t.path().starts_with(card.path())),
+                "missing passive card label: {expected}"
+            );
+        }
+
         for forbidden in NEVER_RENDER {
             assert!(!painted.iter().any(|t| t.text().contains(forbidden)));
         }
@@ -219,6 +248,7 @@ fn exercise_observation() {
         );
         let status = view.read(cx).status.clone();
         window.click(node(mid, 2), cx);
+        window.click(button("dot-elicitation", mid), cx);
         assert!(view.read(cx).selection == Selection::Account(aid));
         assert_eq!(view.read(cx).status, status);
         assert!(view.read(cx).busy.is_empty());
@@ -228,6 +258,16 @@ fn exercise_observation() {
         assert!(view.read(cx).selection == Selection::Room(owner));
         assert!(window.find(button("chat-message", group_id)).visible());
         assert!(window.try_find(button("chat-message", source_id)).is_none());
+        assert!(
+            window
+                .try_find(button("dot-elicitation", group_id))
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find(button("dot-elicitation", source_id))
+                .is_none()
+        );
         window.render_frame(cx);
         let painted = texts(window);
         assert!(
@@ -246,6 +286,9 @@ fn exercise_observation() {
             "Unsupported widget attachment entries:",
             "group_fixture_trigger",
             "turn-fixture-group",
+            "Choose display option for group?",
+            "Option: First label",
+            "Single-choice request",
         ]) {
             assert!(!painted.iter().any(|t| t.text().contains(forbidden)));
         }
@@ -421,6 +464,7 @@ fn exercise_remote_deletion() {
         assert!(view.read(cx).virtual_direct.is_some());
         w.render_frame(cx);
         assert!(w.find(button("chat-message", mid)).visible());
+        assert!(w.try_find(button("dot-elicitation", mid)).is_some());
         assert!(
             texts(w)
                 .iter()
@@ -442,13 +486,15 @@ fn exercise_remote_deletion() {
                     .iter()
                     .any(|t| t.text().contains("Remote message deleted"))
             );
-            assert!(
-                !painted
-                    .iter()
-                    .any(|t| t.text().contains("Secret direct tombstone fixture")
-                        || t.text().contains("secret-direct-trigger")
-                        || t.text().contains("PRIVATE-attachment.txt"))
-            );
+            assert!(!painted.iter().any(|t| {
+                t.text().contains("Secret direct tombstone fixture")
+                    || t.text().contains("secret-direct-trigger")
+                    || t.text().contains("PRIVATE-attachment.txt")
+                    || t.text()
+                        .contains("Choose display option for direct-deleted?")
+                    || t.text().contains("Option: First label")
+            }));
+            assert!(w.try_find(button("dot-elicitation", mid)).is_none());
             assert!(
                 super::direct_message_hits(
                     &super::current_direct_rows(&view.read(cx).data, aid),

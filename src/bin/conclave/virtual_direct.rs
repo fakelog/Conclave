@@ -364,6 +364,33 @@ impl DirectTimeline {
     }
 }
 
+/// Literal passive card; no actionable controls or markdown/link rendering.
+pub(super) fn render_elicitation(
+    id: Id,
+    card: &conclave::dot_elicitation::PassiveElicitation,
+) -> impl IntoElement {
+    v_flex()
+        .id(SharedString::from(format!("dot-elicitation-{id}")))
+        .min_w_0()
+        .w_full()
+        .gap_1()
+        .p_2()
+        .border_1()
+        .border_color(rgb(LINE))
+        .rounded(px(6.))
+        .children(
+            card.display_lines()
+                .into_iter()
+                .enumerate()
+                .map(|(index, line)| {
+                    div()
+                        .text_xs()
+                        .when(index == 0, |d| d.font_weight(FontWeight::MEDIUM))
+                        .child(line.clone().test_text(line))
+                }),
+        )
+        .test_support()
+}
 pub(super) fn render_row(
     m: &Message,
     index: usize,
@@ -475,6 +502,18 @@ pub(super) fn render_row(
                                 },
                             ))
                         })
+                        .when_some(
+                            m.dot_observation
+                                .as_ref()
+                                .and_then(|o| o.elicitation.as_ref())
+                                .filter(|e| {
+                                    !matches!(
+                                        e,
+                                        conclave::dot_elicitation::PassiveElicitation::Cleared
+                                    )
+                                }),
+                            |p, card| p.child(render_elicitation(m.id, card)),
+                        )
                         .children(m.dot_attachments.iter().map(|att| {
                             div().text_xs().text_color(rgb(MUTED)).child(format!(
                                 "Remote attachment: {} • {} • {}",

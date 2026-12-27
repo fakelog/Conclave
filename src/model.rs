@@ -955,6 +955,7 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
                     || m.dot_attachments.iter().any(|a| a.validate().is_err())))
             || m.dot_observation.as_ref().is_some_and(|meta| {
                 meta.validate().is_err()
+                    || (meta.elicitation.is_some() && m.role != Role::Assistant)
                     || m.role == Role::System
                     || m.delivery != Delivery::Accepted
                     || m.remote_id

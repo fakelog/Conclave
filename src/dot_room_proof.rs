@@ -269,7 +269,7 @@ impl DotRoomProof {
 
 /// Synthetic proof constructor strictly for local unit/transport fixtures.
 /// Never used by production subscription entry points.
-#[cfg(test)]
+#[cfg(any(test, feature = "desktop-smoke"))]
 pub(crate) fn live_fixture(a: &Account) -> DotRoomProof {
     let profile = a.remote_profile.as_deref().unwrap();
     let room = a.remote_room.as_deref().unwrap();

@@ -10509,6 +10509,7 @@ impl View {
                                 )
                                 .when_some(m.dot_observation.as_ref().filter(|_|!room),|p,metadata|
                                     p.children(metadata.display_lines().into_iter().enumerate().map(|(line_id,line)|div().id(SharedString::from(format!("dot-observation-label-{}-{line_id}",m.id))).text_xs().text_color(rgb(MUTED)).child(line.clone().test_text(line)).test_support())))
+                                .when_some(m.dot_observation.as_ref().filter(|_|!room).and_then(|o|o.elicitation.as_ref()).filter(|e|!matches!(e,conclave::dot_elicitation::PassiveElicitation::Cleared)),|p,card|p.child(virtual_direct::render_elicitation(m.id,card)))
                                 .children(m.dot_attachments.iter().map(|att| {
                                     div().text_xs().text_color(rgb(MUTED)).child(format!(
                                         "Remote attachment: {} • {} • {}",

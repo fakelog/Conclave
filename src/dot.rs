@@ -429,12 +429,29 @@ fn normalize_message_with_role(
     }
     let id = message_id(v)?;
     let (attachments, widget_entries) = attachments(v).ok()?;
+    // Never parse card data from heuristic/legacy attribution or user rows.
+    let elicitation = if verified_role == Some(Role::Assistant) {
+        crate::dot_elicitation::parse(v)
+    } else {
+        None
+    };
+    let card_only = elicitation
+        .as_ref()
+        .is_some_and(|e| !matches!(e, crate::dot_elicitation::PassiveElicitation::Cleared));
     let text = string(v, &["/content/text", "/text"]).unwrap_or_default();
-    if text.len() > MAX_TEXT || (text.trim().is_empty() && attachments.is_empty()) {
+    if text.len() > MAX_TEXT
+        || (text.trim().is_empty() && attachments.is_empty() && !card_only && elicitation.is_none())
+    {
         return None;
     }
     let text = if text.trim().is_empty() {
-        "[Attachment only]"
+        if !attachments.is_empty() {
+            "[Attachment only]"
+        } else if card_only {
+            "[Interactive request]"
+        } else {
+            "[Interactive request no longer observed]"
+        }
     } else {
         text
     };
@@ -458,7 +475,7 @@ fn normalize_message_with_role(
     let mut msg = Message::new(role, text.into(), None, Delivery::Accepted).ok()?;
     msg.remote_id = Some(id);
     msg.dot_attachments = attachments;
-    msg.dot_observation = crate::dot_observation::parse(v, widget_entries).ok()?;
+    msg.dot_observation = crate::dot_observation::parse(v, widget_entries, elicitation).ok()?;
     msg.created_at_ms = string(v, &["/created_at"])
         .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
         .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok())
@@ -487,6 +504,12 @@ pub fn normalize_message_for_desktop_fixture(v: &Value, room: &str) -> Option<Me
     normalize_message(v, room)
 }
 
+/// Pure synthetic proof/parser bridge for native smoke only, no transport.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn verified_message_for_desktop_fixture(a: &Account, v: &Value) -> Result<Message> {
+    verified_live_message(&crate::dot_room_proof::live_fixture(a), v)
+}
 /// Session-only read watcher, fixed to one exact account and room. The UI
 /// stops on the first error or selection/identity change; no background POST.
 #[derive(Debug, Clone)]
@@ -2808,7 +2831,23 @@ impl Snapshot {
                     }
                 }
 
-                if prev.text != row.text && prev.member.is_none() && prev.role == Role::Assistant {
+                let card_placeholder = row
+                    .dot_observation
+                    .as_ref()
+                    .is_some_and(|m| m.elicitation.is_some())
+                    && matches!(
+                        row.text.as_str(),
+                        "[Interactive request]" | "[Interactive request no longer observed]"
+                    );
+                if prev.text != row.text
+                    && prev.member.is_none()
+                    && prev.role == Role::Assistant
+                    && (!card_placeholder
+                        || matches!(
+                            prev.text.as_str(),
+                            "[Interactive request]" | "[Interactive request no longer observed]"
+                        ))
+                {
                     prev.text = row.text;
                     changed = true;
                 }
@@ -2820,6 +2859,17 @@ impl Snapshot {
                     count.updated += 1;
                 }
             } else {
+                if row.text == "[Interactive request no longer observed]"
+                    && row.dot_attachments.is_empty()
+                    && row.dot_observation.as_ref().is_some_and(|o| {
+                        matches!(
+                            o.elicitation,
+                            Some(crate::dot_elicitation::PassiveElicitation::Cleared)
+                        )
+                    })
+                {
+                    continue;
+                }
                 next.append(id, row)?;
                 count.added += 1;
             }
@@ -5352,6 +5402,127 @@ mod verified_history_tests {
             assert!(http.primary_observation(&AtomicBool::new(false)).is_err());
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn verified_elicitation_history_passive_merge_tombstone_no_fallback() {
+        use crate::dot_elicitation::{CardStatus, PassiveElicitation};
+        let (a, p, r) = fixture();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let card = json!({"request_id":"private-card-id","thread_id":"private-thread-id","status":"pending","params":{"threadId":"private-thread-id","message":"Choose a display option?","mode":"form","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","enum":["NEVER_STORE_RAW_A","https://invalid.invalid/secret"],"enumNames":["First label","Second label"]}}}}});
+        let raw = json!({"id":"card","room_id":"fixture-room","account_user_id":"opaque-dot-member","role":"user","content":{"elicitation":card}});
+        let legacy = json!({"id":"legacy","room_id":"fixture-room","role":"assistant","content":{"text":"ordinary","elicitation":card}});
+        assert!(
+            normalize_message(&legacy, "fixture-room")
+                .unwrap()
+                .dot_observation
+                .is_none()
+        );
+        let (root, h) = server(vec![
+            (PROFILE, p.clone()),
+            (ROOM, r.clone()),
+            (HISTORY, json!({"items":[raw.clone()]})),
+        ]);
+        let client = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        let page = client.history_page(None, 32).unwrap();
+        h.join().unwrap();
+        let parsed = &page.messages()[0];
+        assert_eq!(parsed.role, Role::Assistant);
+        assert_eq!(parsed.text, "[Interactive request]");
+        assert!(matches!(
+            parsed
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .elicitation
+                .as_ref(),
+            Some(PassiveElicitation::Card {
+                status: CardStatus::Pending,
+                ..
+            })
+        ));
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        state.merge_dot_page(a.id, page).unwrap();
+        let local_id = state.messages(a.id)[0].id;
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let mut human = raw.clone();
+        human["account_user_id"] = json!("human-member");
+        human["content"]["text"] = json!("ordinary user");
+        let row = verified_live_message(&proof, &human).unwrap();
+        assert_eq!(row.role, Role::User);
+        assert!(row.dot_observation.is_none());
+        let mut unknown = raw.clone();
+        unknown["account_user_id"] = json!("imposter");
+        assert!(verified_live_message(&proof, &unknown).is_err());
+        let mut updated = raw.clone();
+        updated["content"]["elicitation"]["status"] = json!("resolved");
+        let event = |row: Value| -> HistoryPage {
+            parse_page_with_proof(&a, None, 32, &json!({"items":[row]}), Some(&proof)).unwrap()
+        };
+        state.merge_dot_page(a.id, event(updated)).unwrap();
+        assert!(matches!(
+            state.messages(a.id)[0]
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .elicitation
+                .as_ref(),
+            Some(PassiveElicitation::Card {
+                status: CardStatus::Resolved,
+                ..
+            })
+        ));
+        state.merge_dot_page(a.id,event(json!({"id":"card","account_user_id":"opaque-dot-member","text":"ordinary body"}))).unwrap();
+        assert_eq!(state.messages(a.id)[0].id, local_id);
+        assert!(matches!(
+            state.messages(a.id)[0]
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .elicitation
+                .as_ref(),
+            Some(PassiveElicitation::Card {
+                status: CardStatus::Resolved,
+                ..
+            })
+        ));
+        state.merge_dot_page(a.id,event(json!({"id":"card","account_user_id":"opaque-dot-member","content":{"elicitation":null}}))).unwrap();
+        assert_eq!(state.messages(a.id)[0].text, "ordinary body");
+        assert!(matches!(
+            state.messages(a.id)[0]
+                .dot_observation
+                .as_ref()
+                .unwrap()
+                .elicitation,
+            Some(PassiveElicitation::Cleared)
+        ));
+        assert_eq!(state.merge_dot_page(a.id,event(json!({"id":"unknown-null","account_user_id":"opaque-dot-member","content":{"elicitation":null}}))).unwrap().added,0);
+        state.merge_dot_page(a.id, event(raw)).unwrap();
+        let encoded = serde_json::to_string(&state).unwrap();
+        assert!(!encoded.contains("NEVER_STORE_RAW"));
+        assert!(!encoded.contains("private-card-id"));
+        assert!(!encoded.contains("invalid.invalid"));
+        state.merge_dot_page(a.id,event(json!({"id":"card","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:05Z"}))).unwrap();
+        let visible = crate::export::current_transcript_row(
+            &state,
+            crate::export_html::TranscriptTarget::DirectAccount(a.id),
+            &state.messages(a.id)[0],
+        );
+        assert!(visible.dot_observation.is_none());
+        assert_eq!(visible.text, crate::export::REMOTE_DELETED_NOTICE);
+        assert!(state.validate().is_ok());
     }
 
     #[test]

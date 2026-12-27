@@ -1,7 +1,8 @@
 //! Passive metadata for Calpico room observations, deliberately limited to
 //! fields demonstrated by BotArk's MIT dotNormalizers.ts. The direct Dot
-//! contract does not normalize rich widget payloads, option/reaction chips or
-//! tool items. Widgets are observed only as unsupported attachment entries;
+//! contract does not normalize arbitrary rich widget payloads, option/reaction
+//! chips or tool items. A narrow verified assistant elicitation is observed
+//! separately as passive labels. Widgets remain unsupported attachment entries;
 //! their IDs, URLs, commands, HTML, actions and data are never retained.
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,10 @@ pub struct DotObservationMetadata {
     /// None means attachment categories were absent in this observation.
     /// Some(0) is an explicit observation with no widget entries.
     pub unsupported_widget_entries: Option<u8>,
+    /// Strict proven assistant observation only. Omitted components preserve
+    /// prior observations; explicit Cleared hides the old passive card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<crate::dot_elicitation::PassiveElicitation>,
 }
 fn safe_token(s: &str, max: usize) -> bool {
     !s.is_empty()
@@ -32,7 +37,13 @@ impl DotObservationMetadata {
     pub fn validate(&self) -> Result<()> {
         if (!self.turn_metadata_observed
             && (self.turn_trigger.is_some() || self.thread_turn_id.is_some()))
-            || (!self.turn_metadata_observed && self.unsupported_widget_entries.is_none())
+            || (!self.turn_metadata_observed
+                && self.unsupported_widget_entries.is_none()
+                && self.elicitation.is_none())
+            || self
+                .elicitation
+                .as_ref()
+                .is_some_and(|e| e.validate().is_err())
             || self
                 .turn_trigger
                 .as_deref()
@@ -82,10 +93,17 @@ impl DotObservationMetadata {
         if observed.unsupported_widget_entries.is_some() {
             next.unsupported_widget_entries = observed.unsupported_widget_entries;
         }
+        if observed.elicitation.is_some() {
+            next.elicitation = observed.elicitation.clone();
+        }
         next
     }
 }
-pub(crate) fn parse(v: &Value, widgets: Option<u8>) -> Result<Option<DotObservationMetadata>> {
+pub(crate) fn parse(
+    v: &Value,
+    widgets: Option<u8>,
+    elicitation: Option<crate::dot_elicitation::PassiveElicitation>,
+) -> Result<Option<DotObservationMetadata>> {
     // The upstream normalizer uses primary message_metadata object when
     // present (including {}); otherwise falls back to metadata. Do not look
     // into content/arbitrary nested fields or infer other capability types.
@@ -93,7 +111,7 @@ pub(crate) fn parse(v: &Value, widgets: Option<u8>) -> Result<Option<DotObservat
         .get("message_metadata")
         .and_then(Value::as_object)
         .or_else(|| v.get("metadata").and_then(Value::as_object));
-    if fields.is_none() && widgets.is_none() {
+    if fields.is_none() && widgets.is_none() && elicitation.is_none() {
         return Ok(None);
     }
     let hint = DotObservationMetadata {
@@ -109,6 +127,7 @@ pub(crate) fn parse(v: &Value, widgets: Option<u8>) -> Result<Option<DotObservat
             .filter(|s| safe_token(s, 256))
             .map(str::to_owned),
         unsupported_widget_entries: widgets,
+        elicitation,
     };
     hint.validate()?;
     Ok(Some(hint))
