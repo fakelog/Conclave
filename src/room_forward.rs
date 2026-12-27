@@ -359,6 +359,7 @@ pub(crate) fn validate_room(room: &Room, known: &BTreeSet<Id>) -> Result<()> {
             || user.image.is_some()
             || user.dot_file_upload.is_some()
             || user.dot_image_approval.is_some()
+            || user.dot_reply_send.is_some()
             || !user.dot_attachments.is_empty()
             || sha(&user.text) != p.prompt_sha256
         {

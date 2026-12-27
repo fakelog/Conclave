@@ -707,3 +707,160 @@ fn exercise_reply_quote() {
         assert_eq!(std::fs::read(&path).unwrap(),durable);
     }).unwrap();
 }
+
+#[test]
+fn native_dot_reply_selection_cancel_and_plain_send_fences() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_reply_selection(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_reply_selection(width: f32, height: f32) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let a = account("reply-selection");
+    let b = account("other-selection");
+    let aid = a.id;
+    let bid = b.id;
+    data.add_account(a.clone()).unwrap();
+    data.add_account(b).unwrap();
+    let message=verified_message_for_desktop_fixture(&a,&json!({"id":"target-live","room_id":a.remote_room,"account_user_id":"fixture-dot-member","text":"Exact reply target preview"})).unwrap();
+    let target = message.id;
+    data.append(aid, message).unwrap();
+    for n in 0..=super::virtual_direct::VIRTUAL_THRESHOLD {
+        data.append(
+            aid,
+            Message::new(
+                Role::Assistant,
+                format!("Filler {n}"),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    store.save(&data).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.set_view_retention(false);
+        w.render_frame(cx);
+        w.click(button("account", aid), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).virtual_direct.is_some());
+        let action = button("reply-to", target);
+        assert!(w.try_find(action.clone()).is_none());
+        // Local fake credential only. No enabled remote send is clicked.
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(aid, "synthetic-local-reply-credential".into())
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find(action.clone()).visible());
+        assert_ne!(w.find(action.clone()).disabled(), Some(true));
+        w.click(action.clone(), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx).dot_reply_draft.as_ref().unwrap().target_id(),
+            target
+        );
+        assert!(w.find("dot-reply-composer").visible());
+        assert!(w.find(action.clone()).disabled() == Some(true));
+        w.input("My unsent reply", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "My unsent reply"
+        );
+        assert_eq!(w.find("send").disabled(), Some(true));
+        assert_eq!(w.find("queue-locally").disabled(), Some(true));
+        assert_eq!(w.find("chat-attach-image").disabled(), Some(true));
+        assert!(view.read(cx).composer_drop_pin(aid, cx).is_none());
+        assert_ne!(w.find("dot-reply-send").disabled(), Some(true));
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.text() == "Exact reply target preview"
+                    && t.path().contains(&"dot-reply-preview".into()))
+        );
+        // Even old handler invocations cannot bypass reviewed reply intent.
+        view.update(cx, |v, cx| {
+            v.send_account(aid, w, cx);
+            v.enqueue_unsent(aid, w, cx);
+        });
+        assert!(view.read(cx).busy.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        w.click(button("account", bid), cx);
+        assert!(view.read(cx).selection == Selection::Account(aid));
+        w.click("dot-reply-cancel", cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).reply_intent_pending());
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "My unsent reply"
+        );
+        assert_ne!(w.find("send").disabled(), Some(true));
+        w.click(action, cx);
+        w.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(aid, "replacement-fixture-token".into())
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).reply_intent_pending());
+        assert_eq!(w.find("dot-reply-send").disabled(), Some(true));
+        assert_eq!(w.find("send").disabled(), Some(true));
+        assert!(w.try_find("dot-reply-preview").is_none());
+        w.click("dot-reply-cancel", cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).reply_intent_pending());
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "My unsent reply"
+        );
+        assert!(view.read(cx).busy.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    })
+    .unwrap();
+}

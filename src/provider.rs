@@ -300,7 +300,8 @@ impl Adapter {
             m.id == request_id
                 && (m.image.is_some()
                     || m.dot_image_approval.is_some()
-                    || m.dot_file_upload.is_some())
+                    || m.dot_file_upload.is_some()
+                    || m.dot_reply_send.is_some())
         }) {
             return Err(Error::Conflict);
         }
@@ -410,6 +411,7 @@ impl Adapter {
             })
             .ok_or(Error::Conflict)?;
         if latest.dot_file_upload.is_some()
+            || latest.dot_reply_send.is_some()
             || (a.provider != Provider::Dot && latest.dot_image_approval.is_some())
         {
             return Err(Error::Conflict);
@@ -453,7 +455,8 @@ impl Adapter {
             m.id == request_id
                 && (m.image.is_some()
                     || m.dot_image_approval.is_some()
-                    || m.dot_file_upload.is_some())
+                    || m.dot_file_upload.is_some()
+                    || m.dot_reply_send.is_some())
         }) {
             return Err(Error::Conflict);
         }

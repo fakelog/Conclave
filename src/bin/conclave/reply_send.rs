@@ -1,0 +1,180 @@
+//! Explicit text-only reply selection/commit. Ordinary composer, uploads
+//! and queue are fenced while this local intent is present.
+use super::*;
+use conclave::dot_reply_send::ReplyDraft;
+
+#[derive(Clone)]
+pub(super) struct ReplyRowAction {
+    pub(super) owner: WeakEntity<View>,
+    pub(super) account: Id,
+    pub(super) enabled: bool,
+}
+impl View {
+    pub(super) fn reply_route_idle(&self, id: Id, cx: &App) -> bool {
+        self.selection == Selection::Account(id)
+            && !self.group_management
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && self.workbench_tool.is_none()
+            && self.command_palette.is_none()
+            && self.saved_document.is_none()
+            && self.dot_pane != DotPane::Native
+            && !self.native.has_draft(cx)
+            && self.data.require_direct_owner(id).is_ok()
+            && self.data.account(id).is_ok_and(|a| {
+                a.provider == Provider::Dot
+                    && a.remote_profile.is_some()
+                    && a.remote_room.is_some()
+                    && !self
+                        .data
+                        .accounts
+                        .iter()
+                        .filter(|other| conclave::room_dispatch_fence::dot_alias(a, other))
+                        .any(|other| {
+                            self.proxy_locked(other.id)
+                                || self.dot_watch_leases.contains_key(&other.id)
+                                || self
+                                    .dot_live
+                                    .as_ref()
+                                    .is_some_and(|(t, _)| t.id == other.id)
+                        })
+            })
+            && self.credentials.contains(id)
+            && !self.proxy_locked(id)
+            && self.dot_watch.is_none()
+            && !self.dot_watch_leases.contains_key(&id)
+            && self.dot_live.is_none()
+            && self.dot_image.is_none()
+            && !self.generic_files_pending(cx)
+            && self.prompt_fill.is_none()
+            && !self.restored_draft_stale()
+    }
+    pub(super) fn begin_dot_reply(
+        &mut self,
+        id: Id,
+        target: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dot_reply_draft.is_some() || !self.reply_route_idle(id, cx) {
+            return;
+        }
+        match ReplyDraft::prepare(&self.data, &self.credentials, id, target) {
+            Ok(draft) => {
+                self.dot_reply_draft = Some(draft);
+                self.status="Reply target selected locally. Review text and choose Send reply; nothing sent.".into();
+                self.composer.read(cx).focus_handle(cx).focus(w, cx);
+            }
+            Err(e) => self.status = format!("Reply target unavailable: {e}"),
+        }
+        cx.notify();
+    }
+    fn cancel_dot_reply(&mut self, cx: &mut Context<Self>) {
+        self.dot_reply_draft = None;
+        self.status = "Reply selection cancelled. Draft text unchanged; nothing sent.".into();
+        cx.notify();
+    }
+    fn send_dot_reply(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.reply_route_idle(id, cx) || !self.restored_draft_send_ok(cx) {
+            return;
+        }
+        if !self
+            .dot_reply_draft
+            .as_ref()
+            .is_some_and(|d| d.account_id() == id && d.current(&self.data, &self.credentials))
+        {
+            self.status = "Reply target changed. Cancel and select again; no send.".into();
+            cx.notify();
+            return;
+        }
+        let text = self.composer.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some(draft) = self.dot_reply_draft.take() else {
+            return;
+        };
+        let claim =
+            match self
+                .store
+                .claim_dot_reply(&mut self.data, &self.credentials, draft, text, false)
+            {
+                Ok(claim) => claim,
+                Err(e) => {
+                    // Do not silently turn a failed claim into ordinary text.
+                    // Keep an explicit stale intent by preparing the same target
+                    // if it still exists; otherwise block with a cancelled marker.
+                    self.status = format!("Reply claim blocked: {e}. Review again; nothing sent.");
+                    self.dot_reply_blocked = true;
+                    cx.notify();
+                    return;
+                }
+            };
+        self.dot_reply_blocked = false;
+        self.restored_draft = None;
+        self.composer
+            .update(cx, |input, cx| input.set_value("", w, cx));
+        self.stop_dot_watch();
+        let flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = flag.clone();
+        self.busy.insert(id, flag.clone());
+        self.status = "Verifying exact room and live reply target before one message POST…".into();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { claim.send(&worker_flag) });
+        cx.spawn(async move |weak, cx| {
+            let completion = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this
+                    .busy
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &flag))
+                {
+                    return;
+                }
+                this.busy.remove(&id);
+                this.status = match this.store.finish_dot_reply(
+                    &mut this.data,
+                    &this.credentials,
+                    completion,
+                ) {
+                    Ok(Delivery::Accepted) => {
+                        "Provider accepted exact referenced reply. Refresh history for responses."
+                            .into()
+                    }
+                    Ok(_) => {
+                        "Reply delivery unconfirmed. No retry or ordinary-text fallback.".into()
+                    }
+                    Err(e) => format!("Reply receipt could not be finalized: {e}. Do not resend."),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub(super) fn reply_intent_pending(&self) -> bool {
+        self.dot_reply_draft.is_some() || self.dot_reply_blocked
+    }
+    pub(super) fn reply_panel(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self
+            .dot_reply_draft
+            .as_ref()
+            .filter(|d| d.account_id() == id && d.current(&self.data, &self.credentials));
+        v_flex().id("dot-reply-composer").w_full().min_w_0().gap_1().p_2().border_1().border_color(rgb(LINE)).rounded_md()
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Reply to a message (text-only extension)"))
+            .child(div().text_xs().child("Uses the selected Dot room and exact message reference. No attachment, queue or ordinary-text fallback."))
+            .when_some(current,|p,draft|{
+                let quote=draft.preview();
+                p.child(div().id("dot-reply-preview").text_sm().child(quote.clone().test_text(quote)).test_support())
+            })
+            .when(current.is_none(),|p|p.child(div().text_xs().child("Reply selection changed or claim was blocked. Cancel and select again.")))
+            .child(h_flex().gap_2().flex_wrap()
+                .child(Button::new("dot-reply-cancel").small().label("Cancel reply").on_click(cx.listener(|this,_,_,cx|{this.dot_reply_blocked=false;this.cancel_dot_reply(cx);})))
+                .child(Button::new("dot-reply-send").small().primary().label("Send reply")
+                    .disabled(current.is_none()||!self.reply_route_idle(id,cx)||self.composer.read(cx).value().trim().is_empty())
+                    .on_click(cx.listener(move|this,_,w,cx|this.send_dot_reply(id,w,cx)))))
+            .test_support()
+    }
+}

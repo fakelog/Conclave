@@ -37,6 +37,9 @@ impl View {
         let Some(a) = self.unsent_account(id) else {
             return Some("Queue is available only in direct Dot chat");
         };
+        if self.reply_intent_pending() {
+            return Some("Cancel reply selection before queueing");
+        }
         if self.vault_busy {
             return Some("Credential operation in progress");
         }
@@ -92,7 +95,8 @@ impl View {
         })
     }
     fn unsent_busy(&self, target: &Account) -> bool {
-        self.vault_busy
+        (self.reply_intent_pending() && self.selection == Selection::Account(target.id))
+            || self.vault_busy
             || self
                 .data
                 .accounts

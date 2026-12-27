@@ -270,6 +270,7 @@ fn projected(source: &Message, member: Id, local_id: Id) -> Message {
     result.dot_file_upload = None;
     // Direct observation hints are private local display metadata, not group context.
     result.dot_observation = None;
+    result.dot_reply_send = None;
     result
 }
 fn matches_source(projected_row: &Message, old: &Message, member: Id) -> bool {

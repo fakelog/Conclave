@@ -85,6 +85,7 @@ impl View {
     ) -> Option<conclave::local_drafts::RoutePin> {
         self.composer_attachment_route(id)?;
         if self.proxy_locked(id)
+            || self.reply_intent_pending()
             || self.generic_files_pending(cx)
             || self.dot_image.is_some()
             || self.restored_draft_stale()

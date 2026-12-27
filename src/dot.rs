@@ -1911,6 +1911,7 @@ impl<'a> DotHttp<'a> {
         if latest.role != Role::User
             || latest.delivery != Delivery::Sending
             || latest.dot_file_upload.is_some()
+            || latest.dot_reply_send.is_some()
             || latest.member.is_some()
             || latest.remote_id.is_some()
             || !latest.dot_attachments.is_empty()
@@ -1979,6 +1980,7 @@ impl<'a> DotHttp<'a> {
             || latest.image.is_some()
             || latest.dot_image_approval.is_some()
             || latest.dot_file_upload.is_some()
+            || latest.dot_reply_send.is_some()
         {
             return Err(Error::Conflict);
         }
@@ -2001,6 +2003,93 @@ impl<'a> DotHttp<'a> {
         let remote_id = accepted_verified_message(&v, &proof, request)?;
         Ok(crate::SendOutcome::Accepted {
             remote_id: Some(remote_id),
+        })
+    }
+    fn send_reply(
+        &self,
+        claim: &crate::dot_reply_send::ReplyClaim,
+        cancel: &AtomicBool,
+    ) -> Result<crate::SendOutcome> {
+        let secret = Adapter::cred(self.account, self.secret)?;
+        if !claim.exact(self.account, secret) || !crate::dot_reply_send::text_target(claim.target())
+        {
+            return Err(Error::Conflict);
+        }
+        let proof = self.verify_room(cancel)?;
+        let room = proof.room();
+        let target = claim.target();
+        let remote = target.remote_id.as_deref().ok_or(Error::Conflict)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let mut around = path(&self.root, &["messaging", "rooms", room, "messages"])?;
+        around
+            .query_pairs_mut()
+            .append_pair("limit", "32")
+            .append_pair("around", remote);
+        let observed = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            around,
+            reqwest::Method::GET,
+            None,
+        )?)?;
+        if observed
+            .get("room_id")
+            .is_some_and(|v| v.as_str() != Some(room))
+        {
+            return Err(Error::Conflict);
+        }
+        let items = observed
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or(Error::Protocol)?;
+        if items.len() > 32 {
+            return Err(Error::Limit);
+        }
+        let mut matching = items
+            .iter()
+            .filter(|v| message_id(v).as_deref() == Some(remote));
+        let raw = matching.next().ok_or(Error::NotFound)?;
+        if matching.next().is_some() || has_deletion_marker(raw) {
+            return Err(Error::Conflict);
+        }
+        let fresh = verified_live_message(&proof, raw)?;
+        if fresh.role != target.role
+            || fresh.text != target.text
+            || fresh.dot_attachments != target.dot_attachments
+            || !crate::dot_reply_send::text_target(&fresh)
+        {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let mut body = send_body(&claim.message().text, claim.message().id, vec![])?;
+        body["reply_to"] = json!({"message_id":remote});
+        let url = path(&self.root, &["messaging", "rooms", room, "messages"])?;
+        let response = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::POST,
+            Some(body),
+        )?)?;
+        let ack = accepted_verified_message(&response, &proof, claim.message().id)?;
+        // A missing/contradictory relationship echo is ambiguous, even
+        // when the generic send receipt is valid. Never retry an ordinary send.
+        if response
+            .pointer("/reply_to/message_id")
+            .and_then(Value::as_str)
+            != Some(remote)
+            || response
+                .pointer("/reply_to/room_id")
+                .is_some_and(|r| r.as_str() != Some(room))
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(crate::SendOutcome::Accepted {
+            remote_id: Some(ack),
         })
     }
     fn live(
@@ -2689,6 +2778,13 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<crate::SendOutcome> {
         DotHttp::new(self, a, secret)?.send_image(latest, image, cancel)
+    }
+    pub(crate) fn dot_send_reply(
+        &self,
+        claim: &crate::dot_reply_send::ReplyClaim,
+        cancel: &AtomicBool,
+    ) -> Result<crate::SendOutcome> {
+        DotHttp::new(self, claim.account(), Some(claim.secret()))?.send_reply(claim, cancel)
     }
     pub(crate) fn dot_send_text(
         &self,
@@ -6826,5 +6922,297 @@ mod verified_history_tests {
         assert_eq!(page.messages()[0].role, Role::Assistant);
         assert!(state.merge_dot_page(a.id, page).is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+    }
+}
+
+#[cfg(test)]
+mod reply_send_tests {
+    use super::*;
+    use crate::dot_reply_send::ReplyDraft;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    fn fixture() -> (
+        tempfile::TempDir,
+        crate::Store,
+        Snapshot,
+        crate::Credentials,
+        Account,
+        Id,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut a = Account::new(
+            "reply fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.remote_profile = Some("reply-profile".into());
+        a.remote_room = Some("reply-room".into());
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let mut target = Message::new(
+            Role::Assistant,
+            "Exact existing text".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        target.remote_id = Some("reply-target".into());
+        let id = target.id;
+        state.append(a.id, target).unwrap();
+        store.save(&state).unwrap();
+        let mut credentials = crate::Credentials::default();
+        credentials.set(a.id, "fixture-reply-token".into()).unwrap();
+        (dir, store, state, credentials, a, id)
+    }
+    const PROFILE: &str = "GET /backend-api/tbo/reply-profile HTTP/1.1";
+    const ROOM: &str = "GET /backend-api/messaging/rooms/reply-room HTTP/1.1";
+    const AROUND: &str = "GET /backend-api/messaging/rooms/reply-room/messages?limit=32&around=reply-target HTTP/1.1";
+    const SEND: &str = "POST /backend-api/messaging/rooms/reply-room/messages HTTP/1.1";
+    fn profile() -> Value {
+        json!({"id":"reply-profile","display_name":"Fixture","messaging_room_id":"reply-room","status":"active"})
+    }
+    fn room() -> Value {
+        json!({"type":"DM","app_source":"chatgpt:messaging","id":"reply-room","aeon_id":"reply-profile","members":[{"account_user_id":"fixture-dot","aeon_id":"reply-profile"},{"account_user_id":"fixture-human"}]})
+    }
+    fn target() -> Value {
+        json!({"id":"reply-target","room_id":"reply-room","account_user_id":"fixture-dot","text":"Exact existing text"})
+    }
+    fn fixture_server(
+        steps: Vec<(&'static str, Value, Option<Value>)>,
+    ) -> (url::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            for (expected, doc, body) in steps {
+                let since = Instant::now();
+                let mut tcp = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && since.elapsed() < Duration::from_secs(8) =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut tcp);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), expected);
+                let (mut auth, mut len) = (false, 0usize);
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    auth |=
+                        line.eq_ignore_ascii_case("authorization: Bearer fixture-reply-token\r\n");
+                    if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = raw.trim().parse().unwrap();
+                    }
+                }
+                assert!(auth);
+                assert!(len <= MAX_TEXT + 2048);
+                let mut bytes = vec![0; len];
+                reader.read_exact(&mut bytes).unwrap();
+                if let Some(expected) = body {
+                    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+                } else {
+                    assert!(bytes.is_empty());
+                }
+                let body = doc.to_string();
+                write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            let end = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < end {
+                assert!(
+                    listener.accept().is_err(),
+                    "unexpected retry/fallback request"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        (root, worker)
+    }
+    #[test]
+    fn exact_reply_send_one_post_and_missing_or_wrong_echo_unknown() {
+        for mode in ["exact", "missing", "wrong"] {
+            let (_dir, store, mut state, credentials, a, target_id) = fixture();
+            let draft = ReplyDraft::prepare(&state, &credentials, a.id, target_id).unwrap();
+            let claim = store
+                .claim_dot_reply(
+                    &mut state,
+                    &credentials,
+                    draft,
+                    "Literal reply".into(),
+                    false,
+                )
+                .unwrap();
+            let durable: Snapshot =
+                serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+            assert_eq!(durable.messages(a.id).last(), Some(claim.message()));
+            assert_eq!(claim.message().delivery, Delivery::Sending);
+            assert!(claim.message().dot_reply_send.is_some());
+            let rid = claim.message().id.to_string();
+            let body = json!({"content":{"text":"Literal reply","attachments":[]},"request_id":rid,"idempotency_token":rid,"reply_to":{"message_id":"reply-target"}});
+            let mut ack = json!({"id":"sent-reply","request_id":rid,"room_id":"reply-room","account_user_id":"fixture-human"});
+            if mode != "missing" {
+                ack["reply_to"] =
+                    json!({"message_id":if mode=="exact"{"reply-target"}else{"other"}});
+            }
+            let (root, h) = fixture_server(vec![
+                (PROFILE, profile(), None),
+                (ROOM, room(), None),
+                (AROUND, json!({"items":[target()]}), None),
+                (SEND, ack, Some(body)),
+            ]);
+            let adapter = Adapter::for_account(&a).unwrap();
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("fixture-reply-token"),
+                root,
+            };
+            // Ordinary send cannot reinterpret marked row.
+            assert!(
+                http.send_text(claim.message(), claim.message().id, &AtomicBool::new(false))
+                    .is_err()
+            );
+            assert!(
+                adapter
+                    .send(
+                        &a,
+                        Some("fixture-reply-token"),
+                        state.messages(a.id),
+                        claim.message().id,
+                        &AtomicBool::new(false)
+                    )
+                    .is_err()
+            );
+            let result = http.send_reply(&claim, &AtomicBool::new(false));
+            assert_eq!(result.is_ok(), mode == "exact");
+            h.join().unwrap();
+            let delivery = store
+                .finish_dot_reply(&mut state, &credentials, claim.complete_fixture(result))
+                .unwrap();
+            assert_eq!(
+                delivery,
+                if mode == "exact" {
+                    Delivery::Accepted
+                } else {
+                    Delivery::Unknown
+                }
+            );
+            assert_eq!(
+                state.messages(a.id).last().unwrap().remote_id.as_deref(),
+                (mode == "exact").then_some("sent-reply")
+            );
+        }
+    }
+    #[test]
+    fn stale_reply_target_readback_refuses_post_and_never_retries() {
+        let mut deleted = target();
+        deleted["deleted_at"] = json!("2026-01-01T00:00:01Z");
+        let mut alien = target();
+        alien["account_user_id"] = json!("unknown");
+        let mut changed = target();
+        changed["text"] = json!("Different text");
+        let mut foreign = target();
+        foreign["room_id"] = json!("other-room");
+        for page in [
+            json!({"items":[]}),
+            json!({"items":[deleted]}),
+            json!({"items":[alien]}),
+            json!({"items":[changed]}),
+            json!({"items":[foreign]}),
+            json!({"items":[target(),target()]}),
+        ] {
+            let (_dir, store, mut state, credentials, a, target_id) = fixture();
+            let draft = ReplyDraft::prepare(&state, &credentials, a.id, target_id).unwrap();
+            let claim = store
+                .claim_dot_reply(&mut state, &credentials, draft, "Reply".into(), false)
+                .unwrap();
+            let (root, h) = fixture_server(vec![
+                (PROFILE, profile(), None),
+                (ROOM, room(), None),
+                (AROUND, page, None),
+            ]);
+            let adapter = Adapter::for_account(&a).unwrap();
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("fixture-reply-token"),
+                root,
+            };
+            let result = http.send_reply(&claim, &AtomicBool::new(false));
+            assert!(result.is_err());
+            h.join().unwrap();
+            assert_eq!(
+                store
+                    .finish_dot_reply(&mut state, &credentials, claim.complete_fixture(result))
+                    .unwrap(),
+                Delivery::Unknown
+            );
+        }
+    }
+    #[test]
+    fn stale_local_reply_review_never_claims_and_restart_is_unknown() {
+        let (_dir, store, mut state, mut credentials, a, target_id) = fixture();
+        let draft = ReplyDraft::prepare(&state, &credentials, a.id, target_id).unwrap();
+        credentials.set(a.id, "replacement-token".into()).unwrap();
+        let bytes = std::fs::read(store.path()).unwrap();
+        assert!(
+            store
+                .claim_dot_reply(&mut state, &credentials, draft, "Reply".into(), false)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+        let draft = ReplyDraft::prepare(&state, &credentials, a.id, target_id).unwrap();
+        state.conversations.get_mut(&a.id).unwrap().messages[0].text = "Changed".into();
+        assert!(
+            store
+                .claim_dot_reply(&mut state, &credentials, draft, "Reply".into(), false)
+                .is_err()
+        );
+        let draft = ReplyDraft::prepare(&state, &credentials, a.id, target_id).unwrap();
+        let claim = store
+            .claim_dot_reply(&mut state, &credentials, draft, "Reply".into(), false)
+            .unwrap();
+        let recovered = store.load().unwrap();
+        assert_eq!(
+            recovered.messages(a.id).last().unwrap().delivery,
+            Delivery::Unknown
+        );
+        assert!(
+            recovered
+                .messages(a.id)
+                .last()
+                .unwrap()
+                .dot_reply_send
+                .is_some()
+        );
+        assert_eq!(
+            recovered.messages(a.id).last().unwrap().id,
+            claim.message().id
+        );
     }
 }

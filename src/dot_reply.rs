@@ -139,7 +139,7 @@ impl ReplyDisplay {
         }
     }
 }
-fn snippet(text: &str) -> String {
+pub(crate) fn snippet(text: &str) -> String {
     // Literal view only, collapse whitespace and strip controls. Never
     // interpret markdown/links or copy a provider-supplied quote.
     let mut out = String::new();

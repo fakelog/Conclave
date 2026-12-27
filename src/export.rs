@@ -89,6 +89,7 @@ pub fn current_transcript_row<'a>(
     redacted.dot_image_approval = None;
     redacted.dot_file_upload = None;
     redacted.dot_observation = None;
+    redacted.dot_reply_send = None;
     redacted.final_deliverable = false;
     std::borrow::Cow::Owned(redacted)
 }

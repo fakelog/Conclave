@@ -599,6 +599,8 @@ pub struct Message {
     pub dot_observation: Option<crate::dot_observation::DotObservationMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dot_file_upload: Option<DotFileJournal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot_reply_send: Option<crate::dot_reply_send::ReplySendJournal>,
     /// Local review only: never changes an Unknown provider delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox_reviewed_at_ms: Option<u64>,
@@ -649,6 +651,7 @@ impl Message {
             dot_attachments: Vec::new(),
             dot_observation: None,
             dot_file_upload: None,
+            dot_reply_send: None,
             outbox_reviewed_at_ms: None,
         }
     }
@@ -780,6 +783,14 @@ impl Snapshot {
                 return Err(Error::Conflict);
             }
             if c.messages.iter().any(|m| {
+                m.dot_reply_send.as_ref().is_some_and(|j| {
+                    !j.route_matches(a)
+                        || (m.delivery == Delivery::Sending && !j.matches_outbound(a, m))
+                })
+            }) {
+                return Err(Error::Conflict);
+            }
+            if c.messages.iter().any(|m| {
                 m.dot_image_approval.as_ref().is_some_and(|j| {
                     a.provider != Provider::Dot
                         || j.account != c.account
@@ -823,6 +834,17 @@ impl Snapshot {
                     .iter()
                     .any(|m| m.outbox_reviewed_at_ms.is_some() || m.dot_observation.is_some())
             {
+                return Err(Error::Conflict);
+            }
+            if c.messages.iter().any(|m| {
+                m.dot_reply_send.as_ref().is_some_and(|j| {
+                    a.provider != Provider::Dot
+                        || j.account != c.account
+                        || *key != format!("{}:remote:{}", c.account, j.room)
+                        || j.workspace != a.dot_account_id
+                        || m.delivery == Delivery::Sending
+                })
+            }) {
                 return Err(Error::Conflict);
             }
             if c.messages.iter().any(|m| {
@@ -876,6 +898,7 @@ impl Snapshot {
             crate::room_projected_provenance::validate_for_snapshot(room, self)?;
             if room.messages.iter().any(|m| {
                 m.dot_file_upload.is_some()
+                    || m.dot_reply_send.is_some()
                     || m.dot_image_approval.is_some()
                     || m.outbox_reviewed_at_ms.is_some()
                     || m.dot_observation.is_some()
@@ -1107,6 +1130,24 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
                         .as_ref()
                         .is_some_and(|id| !crate::dot::valid_id(id))
             })
+            || m.dot_reply_send.as_ref().is_some_and(|j| {
+                j.validate().is_err()
+                    || !ids.contains(&j.account)
+                    || m.role != Role::User
+                    || m.member.is_some()
+                    || m.image.is_some()
+                    || m.dot_image_approval.is_some()
+                    || m.dot_file_upload.is_some()
+                    || m.text.trim().is_empty()
+                    || !matches!(
+                        m.delivery,
+                        Delivery::Sending | Delivery::Accepted | Delivery::Unknown
+                    )
+                    || (m.delivery == Delivery::Accepted) != m.remote_id.is_some()
+                    || m.remote_id
+                        .as_deref()
+                        .is_some_and(|r| !crate::dot::valid_id(r))
+            })
             || m.dot_image_approval.as_ref().is_some_and(|j| {
                 j.validate().is_err()
                     || !ids.contains(&j.account)
@@ -1152,6 +1193,7 @@ impl crate::Store {
             || message.member.is_some()
             || message.remote_id.is_some()
             || message.dot_file_upload.is_some()
+            || message.dot_reply_send.is_some()
             || !message.dot_attachments.is_empty()
             || !approval.matches(account, &message.text, receipt)?
             || state.native_journal.active_account(id)

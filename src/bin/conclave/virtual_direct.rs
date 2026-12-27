@@ -21,8 +21,10 @@ pub(super) struct DirectProjection<'a> {
     filter: bool,
     current: Option<Id>,
     request: Option<ScrollRequest>,
+    reply_buttons: Option<bool>,
 }
 impl<'a> DirectProjection<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         snapshot: &'a Snapshot,
         messages: &'a [Message],
@@ -31,6 +33,7 @@ impl<'a> DirectProjection<'a> {
         filter: bool,
         current: Option<Id>,
         request: Option<ScrollRequest>,
+        reply_buttons: Option<bool>,
     ) -> Self {
         Self {
             snapshot,
@@ -40,6 +43,7 @@ impl<'a> DirectProjection<'a> {
             filter,
             current,
             request,
+            reply_buttons,
         }
     }
 }
@@ -62,6 +66,7 @@ pub(super) struct DirectTimeline {
     hits: Vec<Id>,
     current: Option<Id>,
     rich_start: usize,
+    reply_buttons: Option<bool>,
 }
 
 fn index_of(messages: &[Message], indices: &[usize], id: Id) -> Option<usize> {
@@ -106,6 +111,7 @@ impl DirectTimeline {
             filter,
             current,
             request,
+            reply_buttons,
         } = projection;
         let hits = direct_message_hits(messages, query);
         let current = requested_match(&hits, current);
@@ -130,6 +136,7 @@ impl DirectTimeline {
             hits,
             current,
             rich_start,
+            reply_buttons,
         };
         // Preserve the former direct transcript's initial top position; the
         // component provides an explicit jump to latest and then follows tail.
@@ -162,9 +169,11 @@ impl DirectTimeline {
             filter,
             current,
             request,
+            reply_buttons,
         } = projection;
         let source_changed = self.messages.as_ref() != messages;
         let query_changed = self.query != query;
+        let reply_buttons_changed = self.reply_buttons != reply_buttons;
         let filter_changed = self.filter != filter || (filter && query_changed);
         let authors_changed = !self
             .authors
@@ -177,7 +186,12 @@ impl DirectTimeline {
             (source_changed || query_changed).then(|| direct_message_hits(messages, query));
         let hits = refreshed_hits.as_deref().unwrap_or(&self.hits);
         let current = requested_match(hits, current);
-        if !source_changed && !filter_changed && !authors_changed && self.current == current {
+        if !source_changed
+            && !filter_changed
+            && !authors_changed
+            && !reply_buttons_changed
+            && self.current == current
+        {
             if query_changed {
                 self.query = query.to_owned();
             }
@@ -228,6 +242,7 @@ impl DirectTimeline {
             let old = self.indices[old_ix];
             let new = next_indices[new_ix];
             !authors_changed
+                && !reply_buttons_changed
                 && self.messages[old] == next_messages[new]
                 // The source can be unchanged while its local quote target
                 // is updated/deleted. Remeasure/paint that dependent row.
@@ -272,6 +287,7 @@ impl DirectTimeline {
         }
         self.current = current;
         self.rich_start = next_rich;
+        self.reply_buttons = reply_buttons;
         if changed || filter_changed {
             self.state.update(cx, |state, cx| {
                 // One contiguous splice preserves unmodified measured rows.
@@ -318,7 +334,11 @@ impl DirectTimeline {
     pub(super) fn search_hits(&self, query: &str) -> Option<&[Id]> {
         (self.query == query).then_some(self.hits.as_slice())
     }
-    pub(super) fn render(&self, dark: bool) -> impl IntoElement {
+    pub(super) fn render(
+        &self,
+        dark: bool,
+        reply_action: Option<super::reply_send::ReplyRowAction>,
+    ) -> impl IntoElement {
         let messages = self.messages.clone();
         let indices = self.indices.clone();
         let authors = self.authors.clone();
@@ -362,6 +382,7 @@ impl DirectTimeline {
                                 name,
                                 dark,
                                 replies.get(&message.id),
+                                reply_action.as_ref(),
                             ))
                             .into_any_element()
                     },
@@ -444,6 +465,7 @@ pub(super) fn render_row(
     author_name: &str,
     dark: bool,
     reply: Option<&conclave::dot_reply::ReplyDisplay>,
+    reply_action: Option<&super::reply_send::ReplyRowAction>,
 ) -> impl IntoElement {
     let author = match m.role {
         Role::User => "You",
@@ -614,6 +636,29 @@ pub(super) fn render_row(
                         .line_height(px(16.))
                         .text_color(rgb(MUTED))
                         .child(format!("{:?}", m.delivery)),
+                )
+                .when_some(
+                    reply_action.filter(|_| {
+                        conclave::dot_reply_send::text_target(m)
+                            && m.text != conclave::export::REMOTE_DELETED_NOTICE
+                    }),
+                    |column, action| {
+                        let weak = action.owner.clone();
+                        let account = action.account;
+                        let target = m.id;
+                        column.child(
+                            Button::new(SharedString::from(format!("reply-to-{target}")))
+                                .small()
+                                .ghost()
+                                .label("Reply")
+                                .disabled(!action.enabled)
+                                .on_click(move |_, w, app| {
+                                    let _ = weak.update(app, |this, cx| {
+                                        this.begin_dot_reply(account, target, w, cx)
+                                    });
+                                }),
+                        )
+                    },
                 ),
         )
 }

@@ -31,6 +31,8 @@ mod conclave_native;
 mod prompt_variables;
 #[path = "conclave/quarantine.rs"]
 mod quarantine;
+#[path = "conclave/reply_send.rs"]
+mod reply_send;
 #[path = "conclave/room_caps.rs"]
 mod room_caps;
 #[path = "conclave/room_rename.rs"]
@@ -1368,6 +1370,8 @@ struct View {
     dot_primary_observed: Option<(Id, conclave::dot_primary::PrimaryObservation)>,
     dot_primary_pending: Option<(Account, Id, Arc<AtomicBool>)>,
     dot_image: Option<DotImageDraft>,
+    dot_reply_draft: Option<conclave::dot_reply_send::ReplyDraft>,
+    dot_reply_blocked: bool,
     dot_files: Option<DotFilesDraft>,
     picked_dot_files: Option<PickedDotFiles>,
     dot_picker_request: Option<Id>,
@@ -1871,6 +1875,8 @@ impl View {
             dot_primary_observed: None,
             dot_primary_pending: None,
             dot_image: None,
+            dot_reply_draft: None,
+            dot_reply_blocked: false,
             dot_files: None,
             picked_dot_files: None,
             dot_picker_request: None,
@@ -2707,7 +2713,8 @@ impl View {
             cx.notify();
             return;
         }
-        if self.proxy_locked(id)
+        if self.reply_intent_pending()
+            || self.proxy_locked(id)
             || self.selection != Selection::Account(id)
             || !self.composer.read(cx).value().trim().is_empty()
         {
@@ -5831,6 +5838,13 @@ impl View {
         .detach();
     }
     fn send_dot_files(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.reply_intent_pending() {
+            self.status =
+                "Cancel reply selection or use Send reply; no ordinary send or upload.".into();
+            cx.notify();
+            return;
+        }
+
         if !self.restored_draft_send_ok(cx) {
             return;
         }
@@ -6022,6 +6036,13 @@ impl View {
         .detach();
     }
     fn send_dot_image(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.reply_intent_pending() {
+            self.status =
+                "Cancel reply selection or use Send reply; no ordinary send or upload.".into();
+            cx.notify();
+            return;
+        }
+
         if !self.restored_draft_send_ok(cx) {
             return;
         }
@@ -6138,6 +6159,13 @@ impl View {
         .detach();
     }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reply_intent_pending() {
+            self.status =
+                "Cancel reply selection or use Send reply; no ordinary send or upload.".into();
+            cx.notify();
+            return;
+        }
+
         if !self.restored_draft_send_ok(cx) {
             return;
         }
@@ -6398,7 +6426,10 @@ impl View {
         if self.vault_busy {
             return;
         }
-        if !self.composer.read(cx).value().trim().is_empty() || self.native.has_draft(cx) {
+        if self.reply_intent_pending()
+            || !self.composer.read(cx).value().trim().is_empty()
+            || self.native.has_draft(cx)
+        {
             self.status = "Finish or copy the current chat draft before creating a group.".into();
             cx.notify();
             return;
@@ -6573,6 +6604,13 @@ impl View {
         cx.notify();
     }
     fn send_room(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.reply_intent_pending() {
+            self.status =
+                "Cancel reply selection or use Send reply; no ordinary send or upload.".into();
+            cx.notify();
+            return;
+        }
+
         if !self.restored_draft_send_ok(cx) {
             return;
         }
@@ -7789,7 +7827,8 @@ impl View {
             .map(|s| (s.id, s.target.id))
             .collect();
         for (sid, aid) in due {
-            let busy = self.proxy_locked(aid);
+            let busy = self.proxy_locked(aid)
+                || (self.reply_intent_pending() && self.selection == Selection::Account(aid));
             let available = self.credentials.contains(aid)
                 || self.data.account(aid).is_ok_and(|a| {
                     a.provider == Provider::Hermes && a.base_url.starts_with("http://127.0.0.1:")
@@ -7827,7 +7866,8 @@ impl View {
         else {
             return;
         };
-        let busy = self.proxy_locked(aid);
+        let busy = self.proxy_locked(aid)
+            || (self.reply_intent_pending() && self.selection == Selection::Account(aid));
         let available = self.credentials.contains(aid)
             || self.data.account(aid).is_ok_and(|a| {
                 a.provider == Provider::Hermes && a.base_url.starts_with("http://127.0.0.1:")
@@ -8182,7 +8222,8 @@ impl View {
         }
     }
     fn text_draft_eligible(&self, cx: &Context<Self>) -> bool {
-        !self.vault_busy
+        !self.reply_intent_pending()
+            && !self.vault_busy
             && !self.native.has_draft(cx)
             && self.dot_image.is_none()
             && !self.generic_files_pending(cx)
@@ -8434,9 +8475,12 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         if self.selection != selection || self.group_management != management {
-            if !self.composer.read(cx).value().trim().is_empty() || self.native.has_draft(cx) {
+            if self.reply_intent_pending()
+                || !self.composer.read(cx).value().trim().is_empty()
+                || self.native.has_draft(cx)
+            {
                 self.status =
-                    "Finish or copy the current draft before changing the selected target.".into();
+                    "Finish or copy the current draft and cancel any reply before changing the selected target.".into();
                 cx.notify();
                 return;
             }
@@ -10474,7 +10518,15 @@ impl View {
             .take()
             .filter(|_| search.is_some());
         let projection = virtual_direct::DirectProjection::new(
-            &self.data, &messages, authors, &query, filter, current, request,
+            &self.data,
+            &messages,
+            authors,
+            &query,
+            filter,
+            current,
+            request,
+            (account.provider == Provider::Dot && self.credentials.contains(account.id))
+                .then(|| !self.reply_intent_pending() && self.reply_route_idle(account.id, cx)),
         );
         if let Some(timeline) = self
             .virtual_direct
@@ -10588,6 +10640,18 @@ impl View {
             .virtual_direct
             .as_ref()
             .filter(|timeline| !room && self.data.account(id).is_ok_and(|a| timeline.matches(a)));
+        let reply_action = if is_dot
+            && self.credentials.contains(id)
+            && self.data.require_direct_owner(id).is_ok()
+        {
+            Some(reply_send::ReplyRowAction {
+                owner: cx.weak_entity(),
+                account: id,
+                enabled: !self.reply_intent_pending() && self.reply_route_idle(id, cx),
+            })
+        } else {
+            None
+        };
         let direct_replies = if !room && virtual_timeline.is_none() {
             conclave::dot_reply::direct_labels(&self.data, id)
         } else {
@@ -10698,7 +10762,7 @@ impl View {
                     .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
                     .test_support()
             ))
-            .child(if let Some(timeline)=virtual_timeline {timeline.render(self.dark).into_any_element()}else{
+            .child(if let Some(timeline)=virtual_timeline {timeline.render(self.dark,reply_action.clone()).into_any_element()}else{
                 v_flex()
                     .id("messages")
                     .gap(px(0.))
@@ -10737,7 +10801,7 @@ impl View {
                             if !room {
                                 let author=m.member.and_then(|member|self.data.account(member).ok()).or_else(||self.data.account(id).ok()).map_or("Agent",|a|a.name.as_str());
                                 let first_in_run=index==0||filtering||messages.get(index.saturating_sub(1)).is_none_or(|prev|prev.role!=m.role||prev.member!=m.member);
-                                return virtual_direct::render_row(m,index,first_in_run,current,rich_start,author,self.dark,direct_replies.get(&m.id)).into_any_element();
+                                return virtual_direct::render_row(m,index,first_in_run,current,rich_start,author,self.dark,direct_replies.get(&m.id),reply_action.as_ref()).into_any_element();
                             }
                             let author = match m.role {
                                 Role::User => "You".into(),
@@ -10891,6 +10955,7 @@ impl View {
                             .child(Button::new("group-recipient-all").small().label("All").tooltip("Select all members").accessibility_label("Select all members").disabled(busy||group_unready).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,true,cx))))
                             .child(Button::new("group-recipient-clear").small().label("Clear").disabled(busy||count==0).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,false,cx))))))
                     })
+                    .when(is_dot&&self.reply_intent_pending(),|panel|panel.child(self.reply_panel(id,cx)))
                     .when(is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()),|panel|panel.child(self.composer_attachments_panel(id,cx)))
                     .when(is_dot || room || !self.kept_drafts.entries().is_empty(), |panel|panel.child(self.kept_drafts_panel(cx)))
                     .child(
@@ -10906,7 +10971,7 @@ impl View {
                                 bar.child(
                                     Button::new("chat-attach-image")
                                         .icon(IconName::Plus).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Attach files or drop them onto the composer").accessibility_label("Attach files")
-                                        .disabled(dot_unready || busy)
+                                        .disabled(dot_unready || busy || self.reply_intent_pending())
                                         .on_click(cx.listener(move|this, _, w, cx| {
                                             if this.open_inspector_pane(id,DotPane::Media,cx) {
                                                 this.inspector=true;
@@ -10926,7 +10991,7 @@ impl View {
                             .child(
                                 Button::new("send")
                                     .primary().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")
-                                    .disabled(busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some())) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
+                                    .disabled(self.reply_intent_pending()||busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some())) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)
@@ -12158,7 +12223,8 @@ impl View {
     // navigation fences as the sidebar. Choosing a grouped account never
     // opens a parallel direct chat; management shows settings only.
     fn app_settings_has_draft(&self, cx: &App) -> bool {
-        !self.composer.read(cx).value().trim().is_empty()
+        self.reply_intent_pending()
+            || !self.composer.read(cx).value().trim().is_empty()
             || self.native.has_draft(cx)
             || self.dot_image.is_some()
             || self.generic_files_pending(cx)

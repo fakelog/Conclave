@@ -390,6 +390,7 @@ fn projection(source: &Message, member: Id, id: Id) -> Message {
     row.dot_image_approval = None;
     row.dot_file_upload = None;
     row.dot_observation = None;
+    row.dot_reply_send = None;
     row
 }
 fn existing_projection(state: &Snapshot, scope: &Scope, source: &Message) -> Result<Option<Id>> {

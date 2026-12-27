@@ -526,7 +526,8 @@ impl View {
                 cx.notify();
                 return false;
             }
-            if !self.composer.read(cx).value().trim().is_empty()
+            if self.reply_intent_pending()
+                || !self.composer.read(cx).value().trim().is_empty()
                 || self.dot_image.is_some()
                 || self.generic_files_pending(cx)
             {
