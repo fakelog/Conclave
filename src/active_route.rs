@@ -2,7 +2,14 @@
 //! account lookup. This stage deliberately does NOT persist an archive flag:
 //! GUI, detached worker leases, vault restoration and store-level admission
 //! still require a complete audit before an actual deactivation is possible.
-use crate::{Account, Adapter, Error, Id, Result, Snapshot, room_ownership::RoomOwner};
+use crate::{
+    Account, Adapter, Credentials, Error, Id, MemberEpoch, Result, Snapshot,
+    room_ownership::RoomOwner,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteUse {
@@ -81,6 +88,109 @@ impl Snapshot {
     }
     pub fn adapter_for_active(&self, expected: &Account, purpose: RouteUse) -> Result<Adapter> {
         self.active_account_for(expected, purpose)?.adapter()
+    }
+}
+
+/// Owned, session-only worker snapshot. It is neither a persisted approval
+/// nor a live authorization: the UI owner must register its exact cancellation
+/// lease before spawning, freeze route edits until completion, and validate
+/// the current route and credentials before accepting a callback. The worker
+/// never reads mutable UI state or reselects a different account.
+pub struct WorkerRoutePin {
+    account: Account,
+    purpose: RouteUse,
+    owner: RoomOwner,
+    epoch: Option<MemberEpoch>,
+    credential_generation: Option<Id>,
+    cancel: Arc<AtomicBool>,
+}
+impl WorkerRoutePin {
+    pub fn capture(
+        state: &Snapshot,
+        credentials: &Credentials,
+        id: Id,
+        purpose: RouteUse,
+    ) -> Result<Self> {
+        let active = state.active_account(id, purpose)?;
+        let epoch = worker_member_epoch(state, id, active.owner())?;
+        Ok(Self {
+            account: active.account().clone(),
+            purpose,
+            owner: active.owner(),
+            epoch,
+            credential_generation: credentials.generation(id),
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+    }
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+    /// Unique cancellation/ownership witness for the UI's in-flight map.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+    pub fn owns_lease(&self, current: Option<&Arc<AtomicBool>>) -> bool {
+        current.is_some_and(|current| Arc::ptr_eq(current, &self.cancel))
+    }
+    fn require_current(&self, state: &Snapshot, credentials: &Credentials) -> Result<()> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let current = state.active_account_for(&self.account, self.purpose)?;
+        if current.owner() != self.owner
+            || worker_member_epoch(state, self.account.id, current.owner())? != self.epoch
+            || credentials.generation(self.account.id) != self.credential_generation
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    /// Read a credential only after rechecking the exact live admission. The
+    /// secret is not retained in this pin or emitted by diagnostics.
+    pub fn credential(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+    ) -> Result<Option<zeroize::Zeroizing<String>>> {
+        self.require_current(state, credentials)?;
+        Ok(credentials.get(self.account.id))
+    }
+    /// Construct transport only for the captured account. Cancellation still
+    /// has to be passed into the actual transport call. This detached method
+    /// cannot observe future UI mutations, so callers must hold the lease.
+    pub fn adapter(&self) -> Result<Adapter> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Adapter::for_account(&self.account)
+    }
+    /// A replacement worker must never be cleared by an old callback. The
+    /// UI first checks owns_lease, then evaluates this exact current witness
+    /// before removing its own lease and applying any result. Callers keep
+    /// operation-specific proofs/selection/durable journal checks as well.
+    pub fn require_current_callback(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        current: Option<&Arc<AtomicBool>>,
+    ) -> Result<()> {
+        if !self.owns_lease(current) {
+            return Err(Error::Conflict);
+        }
+        self.require_current(state, credentials)
+    }
+}
+fn worker_member_epoch(state: &Snapshot, id: Id, owner: RoomOwner) -> Result<Option<MemberEpoch>> {
+    match owner {
+        RoomOwner::Direct => Ok(None),
+        RoomOwner::Group(group) => {
+            let mut rooms = state.rooms.iter().filter(|room| room.id == group);
+            let room = rooms.next().ok_or(Error::Conflict)?;
+            if rooms.next().is_some() {
+                return Err(Error::Conflict);
+            }
+            Ok(Some(room.member_epoch(id)?))
+        }
     }
 }
 
@@ -286,6 +396,113 @@ mod tests {
         ));
         assert!(state.account(a).is_ok());
     }
+    #[test]
+    fn worker_pin_checks_exact_lease_cancel_route_and_credential_generation() {
+        let mut state = Snapshot::default();
+        let id = account(&mut state, "worker");
+        let mut credentials = Credentials::default();
+        credentials.set(id, "synthetic-old".into()).unwrap();
+        let pin = WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        assert!(pin.owns_lease(Some(&lease)));
+        assert!(pin.adapter().is_ok());
+        assert!(pin.credential(&state, &credentials).unwrap().is_some());
+        assert!(
+            pin.require_current_callback(&state, &credentials, Some(&lease))
+                .is_ok()
+        );
+        let replacement = WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Direct)
+            .unwrap()
+            .cancellation();
+        assert!(!pin.owns_lease(Some(&replacement)));
+        assert!(matches!(
+            pin.require_current_callback(&state, &credentials, Some(&replacement)),
+            Err(Error::Conflict)
+        ));
+        assert!(
+            pin.require_current_callback(&state, &credentials, None)
+                .is_err()
+        );
+        // Setting identical material keeps the same opaque generation.
+        credentials.set(id, "synthetic-old".into()).unwrap();
+        assert!(
+            pin.require_current_callback(&state, &credentials, Some(&lease))
+                .is_ok()
+        );
+        // Even restoring the old bytes after a rotation must not reauthorize
+        // the detached worker or allow its result to populate the new session.
+        credentials.set(id, "synthetic-new".into()).unwrap();
+        credentials.set(id, "synthetic-old".into()).unwrap();
+        assert!(matches!(
+            pin.credential(&state, &credentials),
+            Err(Error::Conflict)
+        ));
+        assert!(
+            pin.require_current_callback(&state, &credentials, Some(&lease))
+                .is_err()
+        );
+        let pin = WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        state.account_mut(id).unwrap().name = "edited".into();
+        assert!(
+            pin.require_current_callback(&state, &credentials, Some(&lease))
+                .is_err()
+        );
+        let pin = WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Direct).unwrap();
+        let lease = pin.cancellation();
+        lease.store(true, Ordering::Release);
+        assert!(matches!(pin.adapter(), Err(Error::Cancelled)));
+        assert!(matches!(
+            pin.require_current_callback(&state, &credentials, Some(&lease)),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn worker_management_group_epoch_does_not_survive_leave_rejoin_or_alias() {
+        let mut state = Snapshot::default();
+        let a = account(&mut state, "one");
+        let b = account(&mut state, "two");
+        let credentials = Credentials::default();
+        let direct = WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Direct).unwrap();
+        let room = state
+            .create_owned_room("group", vec![a, b], RoomMode::Manual)
+            .unwrap();
+        assert!(
+            direct
+                .require_current_callback(&state, &credentials, Some(&direct.cancellation()))
+                .is_err()
+        );
+        assert!(WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Direct).is_err());
+        let group =
+            WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Group(room)).unwrap();
+        let management =
+            WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Management).unwrap();
+        assert!(
+            management
+                .require_current_callback(&state, &credentials, Some(&management.cancellation()))
+                .is_ok()
+        );
+        assert!(
+            management
+                .credential(&state, &credentials)
+                .unwrap()
+                .is_none()
+        );
+        state.remove_owned_member(room, a).unwrap();
+        state.add_owned_member(room, a).unwrap();
+        for pin in [group, management] {
+            assert!(matches!(
+                pin.require_current_callback(&state, &credentials, Some(&pin.cancellation())),
+                Err(Error::Conflict)
+            ));
+        }
+        let profile = state.account(a).unwrap().remote_profile.clone();
+        state.account_mut(b).unwrap().remote_profile = profile;
+        assert!(WorkerRoutePin::capture(&state, &credentials, a, RouteUse::Management).is_err());
+        assert!(state.account(a).is_ok()); // historical lookup unaffected
+    }
+
     #[test]
     fn exhaustive_cli_inventory_distinguishes_local_cleanup_from_active_operations() {
         let mut state = Snapshot::default();

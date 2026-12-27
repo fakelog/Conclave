@@ -4325,49 +4325,51 @@ impl View {
         if !self.verified_dot_read_allowed(id) {
             return;
         }
-        let Ok(account) = self.data.account(id).cloned() else {
+        let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
             return;
         };
-        let Some(secret) = self.credentials.get(id) else {
-            return;
-        };
-        let Some(generation) = self.credentials.generation(id) else {
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             return;
         };
         // Explicit verified mode is independent of the legacy watcher. Do
         // not run a heuristic read alongside this exact participant read.
         self.stop_dot_watch();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
-        self.busy.insert(id, cancel.clone());
+        self.busy.insert(id, pin.cancellation());
         self.status = "Verifying selected Dot profile, DM room and its two members…".into();
         cx.notify();
-        let expected = account.clone();
         let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&account)?.dot_verified_history_page(
-                &account,
-                Some(secret.as_str()),
-                None,
-                32,
-                &worker_cancel,
-            )
+            let result = pin.adapter().and_then(|adapter| {
+                adapter.dot_verified_history_page(
+                    pin.account(),
+                    Some(secret.as_str()),
+                    None,
+                    32,
+                    &pin.cancellation(),
+                )
+            });
+            (pin, result)
         });
         cx.spawn(async move|weak,cx|{
-            let result=task.await;
+            let (pin,result)=task.await;
             let _=weak.update(cx,|this,cx|{
-                if !this.busy.get(&id).is_some_and(|current|Arc::ptr_eq(current,&cancel)){return;}
+                if !pin.owns_lease(this.busy.get(&id)){return;}
+                let current=pin.require_current_callback(&this.data,&this.credentials,this.busy.get(&id));
                 this.busy.remove(&id);
                 let merged=(||->conclave::Result<_>{
-                    if cancel.load(Ordering::Acquire){return Err(Error::Cancelled);}
+                    current?;
                     let verified=result?;
                     if this.selection!=Selection::Account(id)||this.dot_pane!=DotPane::Chat||this.app_settings_open
-                        ||this.group_management||this.adding||this.room_creating||this.data.require_direct_owner(id).is_err()
-                        ||this.data.account(id)?!=&expected||this.credentials.generation(id)!=Some(generation){
+                        ||this.group_management||this.adding||this.room_creating{
                         return Err(Error::Conflict);
                     }
-                    let secret=this.credentials.get(id).ok_or(Error::MissingCredential)?;
+                    let secret=pin.credential(&this.data,&this.credentials)?.ok_or(Error::MissingCredential)?;
                     let (proof,page)=verified.into_parts();
-                    if !proof.matches(&expected,secret.as_str()){return Err(Error::Conflict);}
+                    if !proof.matches(pin.account(),secret.as_str()){return Err(Error::Conflict);}
                     let subject=proof.subject_hint();
                     let more=page.has_more();let skipped=page.skipped();
                     let mut next=this.data.clone();
