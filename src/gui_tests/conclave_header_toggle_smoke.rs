@@ -173,6 +173,13 @@ fn exercise(width: f32, height: f32) {
             !view.read(cx).inspector,
             "upstream identity capsule closes details"
         );
+        // GPUI buttons preserve pointer focus policy; find the real Tab stop.
+        for _ in 0..64 {
+            if w.find("conversation-identity-pill").focused() == Some(true) {
+                break;
+            }
+            w.press("tab", cx);
+        }
         assert_eq!(
             w.find("conversation-identity-pill").focused(),
             Some(true),
@@ -190,6 +197,13 @@ fn exercise(width: f32, height: f32) {
         assert!(w.try_find("workbench-category-Overview").is_none());
         header_contains_toggle(w, "conversation-header");
         assert!(w.find("pin-account").visible());
+        // GPUI buttons preserve pointer focus policy; find the real Tab stop.
+        for _ in 0..64 {
+            if w.find("toggle-inspector").focused() == Some(true) {
+                break;
+            }
+            w.press("tab", cx);
+        }
         assert_eq!(
             w.find("toggle-inspector").focused(),
             Some(true),

@@ -2,35 +2,39 @@
 use super::{Selection, View};
 use conclave::{Account, Provider, RoomMode, Snapshot, Store, room_ownership::RoomOwner};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions, px, size,
-    test::TestWindowExt,
+    AppContext as _, Bounds, Entity, Focusable, Role, ScrollDelta, SharedString, WindowBounds,
+    WindowOptions, point, px, size, test::TestWindowExt,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[test]
 fn room_form_standard_layout() {
-    run(1440., 900., false, "CONCLAVE_ROOM_FORM_STANDARD");
+    run(1440., 900., false, false, "CONCLAVE_ROOM_FORM_STANDARD");
 }
 #[test]
 fn room_form_compact_layout() {
-    run(1024., 768., false, "CONCLAVE_ROOM_FORM_COMPACT");
+    run(1024., 768., false, false, "CONCLAVE_ROOM_FORM_COMPACT");
 }
 #[test]
 fn room_form_empty_add_modal() {
-    run(1024., 768., true, "CONCLAVE_ROOM_FORM_EMPTY");
+    run(1024., 768., true, false, "CONCLAVE_ROOM_FORM_EMPTY");
 }
 
-fn run(width: f32, height: f32, empty: bool, screenshot: &'static str) {
+#[test]
+fn room_form_long_scroll() {
+    run(1024., 768., false, true, "CONCLAVE_ROOM_FORM_LONG")
+}
+fn run(width: f32, height: f32, empty: bool, long: bool, screenshot: &'static str) {
     std::thread::Builder::new()
         .name("room-form-fixture".into())
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || exercise(width, height, empty, screenshot))
+        .spawn(move || exercise(width, height, empty, long, screenshot))
         .unwrap()
         .join()
         .unwrap();
 }
 
-fn exercise(width: f32, height: f32, empty: bool, screenshot: &str) {
+fn exercise(width: f32, height: f32, empty: bool, long: bool, screenshot: &str) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("workspace.json"))
         .lock()
@@ -60,6 +64,21 @@ fn exercise(width: f32, height: f32, empty: bool, screenshot: &str) {
         }
         data.create_owned_room("Existing group", vec![ids[3]], RoomMode::Manual)
             .unwrap();
+    }
+    if long {
+        for i in 0..18 {
+            let mut a = Account::new(
+                &format!("Extra {i}"),
+                Provider::Dot,
+                Provider::Dot.default_url(),
+                Provider::Dot.default_model(),
+            )
+            .unwrap();
+            a.remote_profile = Some(format!("fixture-profile-extra-{i}"));
+            a.remote_room = Some(format!("fixture-room-extra-{i}"));
+            ids.push(a.id);
+            data.add_account(a).unwrap();
+        }
     }
     store.save(&data).unwrap();
     let baseline = std::fs::read(store.path()).unwrap();
@@ -109,7 +128,14 @@ fn exercise(width: f32, height: f32, empty: bool, screenshot: &str) {
             "room-form-limits",
             "create-room",
         ] {
-            assert!(w.find(id).visible(), "missing {id}");
+            if !long
+                || matches!(
+                    id,
+                    "room-form-chorus" | "room-form-name" | "room-form-members"
+                )
+            {
+                assert!(w.find(id).visible(), "missing {id}");
+            }
         }
         let y = |id| w.find(id).bounds().origin.y;
         assert!(
@@ -118,7 +144,27 @@ fn exercise(width: f32, height: f32, empty: bool, screenshot: &str) {
                 && y("room-form-members") < y("room-form-dispatch")
                 && y("room-form-dispatch") < y("create-room")
         );
-        if empty {
+        if long {
+            let last = *ids.last().unwrap();
+            assert!(!w.find("create-room").visible());
+            for _ in 0..15 {
+                if w.find("create-room").visible() && w.find(element("pick-room", last)).visible() {
+                    break;
+                }
+                w.scroll(
+                    "room-form-scroll",
+                    ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                    cx,
+                );
+                w.render_frame(cx);
+            }
+            assert!(
+                w.find("create-room").visible() && w.find(element("pick-room", last)).visible()
+            );
+            w.click(element("pick-room", last), cx);
+            assert!(view.read(cx).room_members.contains(&last));
+            assert_eq!(w.find(element("pick-room", last)).checked(), Some(true));
+        } else if empty {
             assert!(w.find("room-form-add-bot").visible());
         } else {
             assert!(w.try_find(element("pick-room", ids[3])).is_none());
@@ -130,6 +176,27 @@ fn exercise(width: f32, height: f32, empty: bool, screenshot: &str) {
             assert_eq!(a.origin.y, b.origin.y);
             assert!(a.origin.x < b.origin.x);
             assert!(w.try_find(element("room-form-preview", ids[0])).is_none());
+            assert_eq!(
+                w.find(element("pick-room", ids[0])).role(),
+                Some(Role::CheckBox)
+            );
+            assert_eq!(w.find(element("pick-room", ids[0])).checked(), Some(false));
+            assert_eq!(w.find(element("pick-room", ids[2])).disabled(), Some(true));
+            assert_eq!(w.find("manual").role(), Some(Role::RadioButton));
+            // Programmatically focus the real name field, then use actual Tab/Space.
+            view.read(cx)
+                .room_name
+                .read(cx)
+                .focus_handle(cx)
+                .focus(w, cx);
+            w.render_frame(cx);
+            w.press("tab", cx);
+            assert_eq!(w.find(element("pick-room", ids[0])).focused(), Some(true));
+            w.press("space", cx);
+            assert!(view.read(cx).room_members.contains(&ids[0]));
+            assert_eq!(w.find(element("pick-room", ids[0])).checked(), Some(true));
+            w.press("space", cx);
+            assert!(view.read(cx).room_members.is_empty());
             w.click(element("pick-room", ids[2]), cx);
             w.render_frame(cx);
             assert!(view.read(cx).room_members.is_empty());
@@ -171,7 +238,9 @@ fn exercise(width: f32, height: f32, empty: bool, screenshot: &str) {
     }
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        if empty {
+        if long {
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        } else if empty {
             w.click("room-form-add-bot", cx);
             w.render_frame(cx);
             assert!(w.find("add-bot-dialog").visible());

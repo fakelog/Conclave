@@ -6919,7 +6919,14 @@ impl View {
             .test_support()
     }
     fn room_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_kit::component::avatar::Avatar;
+        use gpui_kit::component::{
+            ActiveTheme,
+            avatar::Avatar,
+            checkbox::Checkbox,
+            form::{Field, Form},
+            group_box::{GroupBox, GroupBoxVariants},
+            radio::{Radio, RadioGroup},
+        };
         // Match BotArk CreateRoom's hierarchy, never its online-based
         // automatic selection or connection. Ownership remains local.
         let candidates: Vec<_> = self
@@ -6934,8 +6941,8 @@ impl View {
             .filter_map(|id| self.data.account(*id).ok())
             .collect();
         let caps = conclave::room::RelayCaps::default();
-        let line = rgb(if self.dark { 0x3d403a } else { LINE });
-        let muted = rgb(MUTED);
+        let line = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
         let count = selected.len();
         v_flex().id("room-form-page").size_full().min_h_0().min_w_0()
             .child(div().h(px(44.)).w_full().flex_shrink_0().border_b_1().border_color(line))
@@ -6949,8 +6956,7 @@ impl View {
                         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("New group chat"))
                         .test_support())
                     .child(v_flex().id("room-form-name").gap_1()
-                        .child(div().text_xs().text_color(muted).child("Group name"))
-                        .child(Input::new(&self.room_name)).test_support())
+                        .child(Form::new().child(Field::new().label("Group name").required(true).child(Input::new(&self.room_name)))).test_support())
                     .child(v_flex().id("room-form-members").gap_2()
                         .child(h_flex().justify_between().gap_2()
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Choose unowned members"))
@@ -6958,7 +6964,7 @@ impl View {
                         .child(div().text_xs().text_color(muted).child("A bot belongs to only one group. Private histories stay local and are not relayed."))
                         .when(candidates.is_empty(), |p| p.child(v_flex().w_full().items_center().gap_2().p_4().border_1().border_color(line).rounded_md()
                             .child(div().text_sm().child("No unowned bots available"))
-                            .child(Button::new("room-form-add-bot").small().primary().label("Add bot").disabled(self.vault_busy)
+                            .child(Button::new("room-form-add-bot").small().label("Add bot").disabled(self.vault_busy)
                                 .on_click(cx.listener(|this,_,w,cx| this.open_add_dialog(w,cx))))))
                         .children(candidates.chunks(2).map(|row| h_flex().w_full().gap_2().items_start()
                             .children(row.iter().map(|a| {
@@ -6966,9 +6972,9 @@ impl View {
                                 let chosen = self.room_members.contains(&id);
                                 let available = self.group_member_available(id);
                                 let local_state = if chosen { "Selected" } else if available { "Available locally" } else { "Unavailable locally" };
-                                Button::new(SharedString::from(format!("pick-room-{id}")))
-                                    .flex_1().min_w_0().h(px(64.)).px_2()
-                                    .when(chosen, |b| b.primary())
+                                Checkbox::new(SharedString::from(format!("pick-room-{id}")))
+                                    .flex_1().min_w_0().h(px(74.)).p_2().border_1().border_color(line).rounded_md()
+                                    .checked(chosen)
                                     .disabled(!available)
                                     .accessibility_label(format!("{} · {local_state}",a.name))
                                     .child(h_flex().w_full().min_w_0().gap_2()
@@ -6976,30 +6982,35 @@ impl View {
                                         .child(v_flex().flex_1().min_w_0().gap_1()
                                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(a.name.clone()))
                                             .child(div().text_xs().truncate().child(a.provider.label()))
-                                            .child(div().text_xs().truncate().child(local_state)))
-                                        .child(div().flex_shrink_0().text_sm().child(if chosen {"✓"} else {"+"})))
-                                    .on_click(cx.listener(move |this,_,_,cx| {
-                                        if !this.room_members.remove(&id) && this.group_member_available(id) {
-                                            this.room_members.insert(id);
+                                            .child(div().text_xs().truncate().child(local_state))))
+                                    .on_change(cx.listener(move |this,checked,_,cx| {
+                                        if *checked {
+                                            if this.group_member_available(id) { this.room_members.insert(id); }
+                                        } else if this.group_member_available(id) {
+                                            this.room_members.remove(&id);
                                         }
                                         cx.notify();
                                     }))
                             })).when(row.len()==1,|p|p.child(div().flex_1())))
                         ).test_support())
-                    .child(v_flex().id("room-form-dispatch").w_full().gap_2().p_3().border_1().border_color(line).rounded_md()
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Reply mode"))
-                        .child(h_flex().gap_2().flex_wrap()
-                            .child(Button::new("manual").small().label("Manual @mentions")
-                                .when(self.room_mode == RoomMode::Manual, |b| b.primary())
-                                .on_click(cx.listener(|this,_,_,cx|{this.room_mode=RoomMode::Manual;cx.notify();})))
-                            .child(Button::new("auto").small().label("Bounded autonomous")
-                                .when(self.room_mode == RoomMode::Autonomous, |b| b.primary())
-                                .on_click(cx.listener(|this,_,_,cx|{this.room_mode=RoomMode::Autonomous;cx.notify();}))))
-                        .child(div().id("room-form-limits").text_xs().text_color(muted)
-                            .child(format!("Relay limits: {} turns · {} hops · {} revisits",caps.max_turns,caps.max_hops,caps.max_revisits)).test_support())
+                    .child(v_flex().id("room-form-dispatch").w_full()
+                        .child(GroupBox::new().outline().child(v_flex().gap_2()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Reply mode"))
+                            .child(RadioGroup::horizontal("room-form-reply-mode")
+                                .child(Radio::new("manual").label("Manual @mentions"))
+                                .child(Radio::new("auto").label("Bounded autonomous"))
+                                .selected_index(Some(if self.room_mode == RoomMode::Manual {0} else {1}))
+                                .on_change(cx.listener(|this,index,_,cx|{
+                                    this.room_mode=if *index==0 {RoomMode::Manual} else {RoomMode::Autonomous};
+                                    cx.notify();
+                                })))
+                            .child(div().id("room-form-limits").text_xs().text_color(muted)
+                                .child(format!("Relay limits: {} turns · {} hops · {} revisits",caps.max_turns,caps.max_hops,caps.max_revisits)).test_support())))
                         .test_support())
+                    .when(self.status.starts_with("Group not created:"), |p|
+                        p.child(div().text_sm().text_color(cx.theme().danger).child(self.status.clone())))
                     .child(h_flex().w_full().justify_center().child(Button::new("create-room").primary()
-                        .label("Create group").disabled(self.room_members.is_empty())
+                        .label("Create group").disabled(self.room_members.is_empty() || self.vault_busy)
                         .on_click(cx.listener(|this,_,w,cx|this.create_room(w,cx)))))
                     .test_support())
                 .test_support())
