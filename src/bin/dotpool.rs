@@ -120,6 +120,7 @@ struct View {
     dots: BTreeMap<Id, Vec<RemoteDot>>,
     dot_image: Option<DotImageDraft>,
     dot_watch: Option<dotpool::dot::Watch>,
+    dot_live: Option<(Account, Arc<AtomicBool>)>,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
@@ -320,6 +321,7 @@ impl View {
             dots: BTreeMap::new(),
             dot_image: None,
             dot_watch: None,
+            dot_live: None,
             hermes_sessions: BTreeMap::new(),
             hark_projects: BTreeMap::new(),
             grok_agents: BTreeMap::new(),
@@ -508,6 +510,11 @@ impl View {
         {
             self.dot_watch = None;
         }
+        if let Some((target, flag)) = &self.dot_live
+            && target.id == id
+        {
+            flag.store(true, Ordering::Release);
+        }
         let pass = self.secret.read(cx).value().to_string();
         self.status = match self.credentials.set(id, pass) {
             Ok(()) => "Session credential updated".into(),
@@ -521,6 +528,9 @@ impl View {
             return;
         }
         self.dot_watch = None;
+        if let Some((_, flag)) = &self.dot_live {
+            flag.store(true, Ordering::Release);
+        }
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
         let path = self.store.path().with_file_name("credentials.vault");
@@ -736,6 +746,105 @@ impl View {
         })
         .detach();
     }
+    fn toggle_dot_live(&mut self, id: Id, cx: &mut Context<Self>) {
+        if let Some((_, flag)) = &self.dot_live {
+            flag.store(true, Ordering::Release);
+            self.status = "Stopping live subscription (bounded timeout)".into();
+            cx.notify();
+            return;
+        }
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        if a.provider != Provider::Dot || a.remote_profile.is_none() || a.remote_room.is_none() {
+            self.status = "Select exact Dot profile first".into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        self.dot_watch = None;
+        let flag = Arc::new(AtomicBool::new(false));
+        self.dot_live = Some((a.clone(), flag.clone()));
+        self.status = "Opening one bounded Dot live stream…".into();
+        cx.notify();
+        let (tx, rx) = async_channel::bounded(32);
+        let expected = a.clone();
+        let worker_flag = flag.clone();
+        let job = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_live(&a, Some(secret.as_str()), &worker_flag, |event| {
+                if worker_flag.load(Ordering::Acquire) {
+                    return Err(Error::Cancelled);
+                }
+                tx.send_blocking(event).map_err(|_| Error::Cancelled)
+            })
+        });
+        cx.spawn(async move |weak, cx| {
+            while let Ok(event) = rx.recv().await {
+                let applied = weak.update(cx, |this, cx| -> dotpool::Result<()> {
+                    if flag.load(Ordering::Acquire)
+                        || this.selection != Selection::Account(id)
+                        || this.data.account(id)? != &expected
+                    {
+                        return Err(Error::Cancelled);
+                    }
+                    match event {
+                        dotpool::dot::LiveObservation::Message(page) => {
+                            let mut next = this.data.clone();
+                            let merged = next.merge_dot_page(id, *page)?;
+                            if merged.added > 0 || merged.updated > 0 {
+                                this.store.save(&next)?;
+                                this.data = next;
+                                this.status = "Dot live message observed".into();
+                            }
+                        }
+                        dotpool::dot::LiveObservation::Activity { busy, label } => {
+                            this.status = if busy {
+                                label.unwrap_or("Dot is responding…".into())
+                            } else {
+                                "Dot reports idle (not a delivery guarantee)".into()
+                            };
+                        }
+                    }
+                    cx.notify();
+                    Ok(())
+                });
+                if !matches!(applied, Ok(Ok(()))) {
+                    flag.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            drop(rx);
+            let result = job.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this
+                    .dot_live
+                    .as_ref()
+                    .is_some_and(|(_, current)| Arc::ptr_eq(current, &flag))
+                {
+                    this.dot_live = None;
+                    this.status = if flag.load(Ordering::Acquire) {
+                        "Dot live stopped; refresh history to reconcile".into()
+                    } else {
+                        match result {
+                            Ok(n) => format!(
+                                "Dot live closed, {n} observations; refresh history to reconcile"
+                            ),
+                            Err(e) => format!("Dot live ended: {e}. No automatic reconnect."),
+                        }
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
     fn toggle_dot_watch(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.dot_watch.as_ref().is_some_and(|w| w.account() == id) {
             self.dot_watch = None;
@@ -765,6 +874,14 @@ impl View {
         cx.notify();
     }
     fn dot_watch_tick(&mut self, cx: &mut Context<Self>) {
+        if let Some((target, flag)) = &self.dot_live {
+            if self.selection != Selection::Account(target.id)
+                || self.data.account(target.id).ok() != Some(target)
+            {
+                flag.store(true, Ordering::Release);
+            }
+            return;
+        }
         let Some(watch) = self.dot_watch.as_ref() else {
             return;
         };
@@ -3943,6 +4060,7 @@ impl View {
                                         this.refresh_history(id, cx)
                                     })),
                             )
+                            .child(Button::new("dot-live").label(if self.dot_live.is_some(){"Stop live stream"}else{"Observe live stream (20 seconds)"}).on_click(cx.listener(move|this,_,_,cx|this.toggle_dot_live(id,cx))))
                             .child(
                                 Button::new("dot-watch")
                                     .label(
