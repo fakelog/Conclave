@@ -154,8 +154,8 @@ impl SavedTextPreview {
     pub fn text(&self) -> &str {
         &self.text
     }
-    /// The verified receipt's exact allowlisted MIME. Never inferred from a
-    /// filename or from markup contained in an ordinary plaintext file.
+    /// Receipt's allowlisted display MIME: exact transport type or verified
+    /// room metadata fallback. Never inferred from a filename or markup.
     pub fn mime_type(&self) -> &str {
         &self.mime_type
     }
@@ -180,6 +180,8 @@ mod tests {
                 .map(|b| format!("{b:02x}"))
                 .collect(),
             mime_type: Some(mime.into()),
+            transport_mime_type: Some(mime.into()),
+            room_declared_mime_type: None,
         }
     }
     fn fixture_image(format: image::ImageFormat) -> Vec<u8> {

@@ -370,6 +370,11 @@ fn attachments(v: &Value) -> Result<(Vec<RemoteAttachment>, Option<u8>)> {
         let Some(rows) = v.pointer(&loc) else {
             continue;
         };
+        // Optional provider collections may be explicitly null. Null is
+        // absent evidence, not a reset or deletion of known attachments.
+        if rows.is_null() {
+            continue;
+        }
         let rows = rows.as_array().ok_or(Error::Protocol)?;
         let widget_count = widget_entries.get_or_insert(0);
         if rows.len() > MAX_ATTACHMENTS {
@@ -808,6 +813,9 @@ const MAX_DOWNLOAD: u64 = 16 * 1024 * 1024;
 struct DownloadUrl {
     url: url::Url,
     send_bearer: bool,
+    /// Explicit MIME declaration returned by exact authenticated room-file
+    /// metadata; never from filename, URL or a stored attachment hint.
+    room_declared_mime: Option<String>,
 }
 fn download_url(raw: &str) -> Result<DownloadUrl> {
     scoped_download_url(raw, false)
@@ -864,6 +872,7 @@ fn scoped_download_url(raw: &str, verified_room_file: bool) -> Result<DownloadUr
     Ok(DownloadUrl {
         url: u,
         send_bearer: same,
+        room_declared_mime: None,
     })
 }
 fn resolve_download_metadata(v: &Value, file: &str, room: Option<&str>) -> Result<DownloadUrl> {
@@ -885,9 +894,55 @@ fn resolve_download_metadata(v: &Value, file: &str, room: Option<&str>) -> Resul
         .and_then(Value::as_str)
         .ok_or(Error::Protocol)?;
     match room {
-        Some(_) => scoped_download_url(raw, true),
+        Some(_) => {
+            let mut resolved = scoped_download_url(raw, true)?;
+            resolved.room_declared_mime = v
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .and_then(normalized_media_mime);
+            Ok(resolved)
+        }
         None => download_url(raw),
     }
+}
+/// Normalized declared MIME base type. Keep no arbitrary header parameters
+/// or unbounded metadata, and never infer by filename.
+fn normalized_media_mime(raw: &str) -> Option<String> {
+    if raw.len() > 512 || raw.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
+    let base = raw.split(';').next()?.trim();
+    if base.matches('/').count() != 1 || !mime_name(base) {
+        return None;
+    }
+    Some(base.to_ascii_lowercase())
+}
+/// The explicit room metadata may substitute only for absent or generic
+/// storage MIME. This is a bounded display hint, not a claim that an image
+/// decoded successfully or that text is valid executable markup.
+fn effective_download_mime(
+    transport: Option<&str>,
+    header_present: bool,
+    declared: Option<&str>,
+    bytes: &[u8],
+) -> Option<String> {
+    // A present malformed/ambiguous header is NOT equivalent to absent.
+    let may_fallback = !header_present || transport == Some("application/octet-stream");
+    if may_fallback {
+        let compatible = match declared {
+            Some("image/png") => image::guess_format(bytes).ok() == Some(image::ImageFormat::Png),
+            Some("image/jpeg") => image::guess_format(bytes).ok() == Some(image::ImageFormat::Jpeg),
+            Some("text/plain" | "text/markdown" | "text/csv" | "application/json") => {
+                bytes.len() <= crate::download_preview::MAX_PREVIEW_BYTES
+                    && std::str::from_utf8(bytes).is_ok()
+            }
+            _ => false,
+        };
+        if compatible {
+            return declared.map(str::to_owned);
+        }
+    }
+    transport.map(str::to_owned)
 }
 #[derive(Debug, Serialize)]
 pub struct DownloadReceipt {
@@ -898,7 +953,13 @@ pub struct DownloadReceipt {
     pub file_id: String,
     pub bytes: usize,
     pub sha256: String,
+    /// Effective display MIME: transport base type or an explicitly declared,
+    /// compatible room metadata fallback when transport is generic/absent.
     pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_declared_mime_type: Option<String>,
 }
 pub struct Downloaded {
     receipt: DownloadReceipt,
@@ -942,6 +1003,8 @@ fn desktop_fixture_downloaded(mime: &str, bytes: Vec<u8>) -> Result<Downloaded> 
             bytes: bytes.len(),
             sha256,
             mime_type: Some(mime.into()),
+            transport_mime_type: Some(mime.into()),
+            room_declared_mime_type: None,
         },
         bytes,
     })
@@ -1024,13 +1087,16 @@ fn fetch_file(
     if response.content_length().is_some_and(|n| n > MAX_DOWNLOAD) {
         return Err(Error::Limit);
     }
-    let mime_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(';').next())
-        .filter(|s| mime_name(s))
-        .map(str::to_owned);
+    let mut mime_headers = response.headers().get_all("content-type").iter();
+    let first_mime = mime_headers.next();
+    let header_present = first_mime.is_some();
+    let transport_mime_type = if mime_headers.next().is_some() {
+        None
+    } else {
+        first_mime
+            .and_then(|v| v.to_str().ok())
+            .and_then(normalized_media_mime)
+    };
     let mut bytes = Vec::new();
     response
         .take(MAX_DOWNLOAD + 1)
@@ -1047,6 +1113,12 @@ fn fetch_file(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    let mime_type = effective_download_mime(
+        transport_mime_type.as_deref(),
+        header_present,
+        url.room_declared_mime.as_deref(),
+        &bytes,
+    );
     let receipt = DownloadReceipt {
         message_id: target.message_id.clone(),
         library_node_id: target.library_node_id.clone(),
@@ -1054,6 +1126,8 @@ fn fetch_file(
         bytes: bytes.len(),
         sha256,
         mime_type,
+        transport_mime_type,
+        room_declared_mime_type: url.room_declared_mime,
     };
     Ok(Downloaded { receipt, bytes })
 }
@@ -4131,6 +4205,7 @@ mod tests {
             DownloadUrl {
                 url,
                 send_bearer: false,
+                room_declared_mime: None,
             },
             &AtomicBool::new(false),
         )
@@ -4152,6 +4227,226 @@ mod tests {
                 .unwrap()
                 .contains("signature")
         );
+    }
+    #[test]
+    fn verified_room_metadata_mime_fallback_on_actual_storage_loopback() {
+        use crate::download_preview::SavedPreview;
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+            time::{Duration, Instant},
+        };
+        let (mut snapshot, id) = fixture();
+        let a = snapshot.account(id).unwrap().clone();
+        let page=parse_page(&a,None,32,&json!({"items":[{"id":"mime-test","role":"assistant","content":{"attachments":[{"type":"file","file_id":"CalpicoFile_mime"}]}}]})).unwrap();
+        snapshot.merge_dot_page(id, page).unwrap();
+        let target = snapshot
+            .dot_download_target(id, "mime-test", "CalpicoFile_mime")
+            .unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp::new(&adapter, &a, Some("must-not-forward")).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        let pixels = image::RgbImage::from_pixel(3, 2, image::Rgb([17, 74, 114]));
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        pixels
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let png = png.into_inner();
+        let jpeg = jpeg.into_inner();
+        // (header lines, room declaration, bytes, normalized transport,
+        // effective display MIME, expected actual saved preview)
+        let cases = [
+            (
+                "Content-Type: application/octet-stream\r\n",
+                "Image/PNG; x=fixture",
+                png.as_slice(),
+                Some("application/octet-stream"),
+                Some("image/png"),
+                Some("image"),
+            ),
+            (
+                "",
+                "image/jpeg",
+                jpeg.as_slice(),
+                None,
+                Some("image/jpeg"),
+                Some("image"),
+            ),
+            (
+                "Content-Type: application/octet-stream\r\n",
+                "text/markdown",
+                b"plain **fixture**".as_slice(),
+                Some("application/octet-stream"),
+                Some("text/markdown"),
+                Some("text"),
+            ),
+            (
+                "Content-Type: text/plain\r\n",
+                "image/png",
+                png.as_slice(),
+                Some("text/plain"),
+                Some("text/plain"),
+                None,
+            ),
+            (
+                "Content-Type: text/html\r\n",
+                "text/plain",
+                b"<script>not executed</script>".as_slice(),
+                Some("text/html"),
+                Some("text/html"),
+                None,
+            ),
+            (
+                "Content-Type: application/octet-stream\r\n",
+                "text/plain",
+                b"\xffinvalid".as_slice(),
+                Some("application/octet-stream"),
+                Some("application/octet-stream"),
+                None,
+            ),
+            (
+                "Content-Type: application/octet-stream\r\n",
+                "image/jpeg",
+                png.as_slice(),
+                Some("application/octet-stream"),
+                Some("application/octet-stream"),
+                None,
+            ),
+            (
+                "Content-Type: application/octet-stream\r\n",
+                "image/svg+xml",
+                b"<svg></svg>".as_slice(),
+                Some("application/octet-stream"),
+                Some("application/octet-stream"),
+                None,
+            ),
+            (
+                "Content-Type: garbage\r\n",
+                "text/plain",
+                b"safe text".as_slice(),
+                None,
+                None,
+                None,
+            ),
+            (
+                "Content-Type: application/octet-stream\r\nContent-Type: text/html\r\n",
+                "text/plain",
+                b"safe text".as_slice(),
+                None,
+                None,
+                None,
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (n, (headers, declared, bytes, transport, effective, preview)) in
+            cases.into_iter().enumerate()
+        {
+            let mut resolved=resolve_download_metadata(&json!({"id":"CalpicoFile_mime","room_id":"room-a","mime_type":declared,"download_url":"https://files.oaiusercontent.com/mime?sig=synthetic"}),"CalpicoFile_mime",Some("room-a")).unwrap();
+            assert!(!resolved.send_bearer);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            // Test-only replacement of verified signed origin with an
+            // isolated loopback server; production resolver never allows it.
+            resolved.url = url::Url::parse(&format!(
+                "http://{}/mime?sig=synthetic",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let data = bytes.to_vec();
+            let worker = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "GET /mime?sig=synthetic HTTP/1.1");
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    let lower = line.to_ascii_lowercase();
+                    for forbidden in [
+                        "authorization:",
+                        "cookie:",
+                        "chatgpt-account-id:",
+                        "x-openai-expected-account-id:",
+                        "origin:",
+                        "referer:",
+                    ] {
+                        assert!(!lower.starts_with(forbidden));
+                    }
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+                    data.len()
+                )
+                .unwrap();
+                socket.write_all(&data).unwrap();
+            });
+            let downloaded = fetch_file(&http, &target, resolved, &AtomicBool::new(false)).unwrap();
+            worker.join().unwrap();
+            let receipt = downloaded.receipt();
+            assert_eq!(
+                receipt.transport_mime_type.as_deref(),
+                transport,
+                "transport case {n}"
+            );
+            assert_eq!(
+                receipt.room_declared_mime_type,
+                normalized_media_mime(declared)
+            );
+            assert_eq!(
+                receipt.mime_type.as_deref(),
+                effective,
+                "effective case {n}"
+            );
+            let path = dir.path().join(format!("explicit-output-{n}"));
+            let saved = downloaded.save_new_with_preview(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let actual = match saved {
+                Some(SavedPreview::Image(p)) => {
+                    assert_eq!(p.dimensions(), (3, 2));
+                    Some("image")
+                }
+                Some(SavedPreview::Text(p)) => {
+                    assert_eq!(p.text(), "plain **fixture**");
+                    Some("text")
+                }
+                None => None,
+            };
+            assert_eq!(actual, preview, "preview case {n}");
+            let encoded = serde_json::to_string(receipt).unwrap();
+            assert!(!encoded.contains("synthetic") && !encoded.contains("must-not-forward"));
+        }
+        // Generic body without an exact room declaration stays generic:
+        // no filename guess, no library metadata override.
+        let library=resolve_download_metadata(&json!({"file_id":"file-1","mime_type":"image/png","download_url":"https://files.oaiusercontent.com/library"}),"file-1",None).unwrap();
+        assert!(library.room_declared_mime.is_none());
+        assert_eq!(
+            effective_download_mime(Some("application/octet-stream"), true, None, &png).as_deref(),
+            Some("application/octet-stream")
+        );
+        assert!(resolve_download_metadata(&json!({"id":"wrong","mime_type":"image/png","download_url":"https://files.oaiusercontent.com/mime"}),"CalpicoFile_mime",Some("room-a")).is_err());
     }
     #[test]
     fn downloaded_image_saves_exact_original_and_preview_is_not_a_reread() {
@@ -4179,6 +4474,8 @@ mod tests {
                     bytes: bytes.len(),
                     sha256,
                     mime_type: Some(mime.into()),
+                    transport_mime_type: Some(mime.into()),
+                    room_declared_mime_type: None,
                 },
                 bytes,
             };
@@ -4223,6 +4520,8 @@ mod tests {
                 bytes: bytes.len(),
                 sha256,
                 mime_type: Some("image/svg+xml".into()),
+                transport_mime_type: Some("image/svg+xml".into()),
+                room_declared_mime_type: None,
             },
             bytes,
         };
@@ -4248,6 +4547,8 @@ mod tests {
                 bytes: bytes.len(),
                 sha256,
                 mime_type: Some("text/plain".into()),
+                transport_mime_type: Some("text/plain".into()),
+                room_declared_mime_type: None,
             },
             bytes,
         };
@@ -4340,6 +4641,31 @@ mod tests {
         assert_eq!(s.merge_dot_page(id, next).unwrap().updated, 1);
         assert_eq!(s.messages(id)[0].dot_attachments.len(), 3);
         assert!(normalize_message(&json!({"id":"bad","role":"assistant","content":{"attachments":[{"url":"https://only.invalid"}]}}),"room-a").is_none());
+    }
+    #[test]
+    fn null_optional_attachment_arrays_preserve_text_and_known_attachment_history() {
+        let (mut s, id) = fixture();
+        let a = s.account(id).unwrap().clone();
+        let first=parse_page(&a,None,32,&json!({"items":[{"id":"known","role":"assistant","content":{"text":"first","attachments":[{"file_id":"CalpicoFile_known","mime_type":"image/png"}]}}]})).unwrap();
+        s.merge_dot_page(id, first).unwrap();
+        let before = s.messages(id)[0].dot_attachments.clone();
+        let update=parse_page(&a,None,32,&json!({"items":[{"id":"known","role":"assistant","content":{"text":"updated","attachments":null,"images":null,"videos":null,"media":null,"files":null}},
+            {"id":"plain","role":"assistant","content":{"text":"new plain message","attachments":null,"images":null,"videos":null,"media":null,"files":null}}]})).unwrap();
+        assert_eq!(update.messages().len(), 2);
+        s.merge_dot_page(id, update).unwrap();
+        let known = s
+            .messages(id)
+            .iter()
+            .find(|m| m.remote_id.as_deref() == Some("known"))
+            .unwrap();
+        assert_eq!(known.text, "updated");
+        assert_eq!(known.dot_attachments, before);
+        assert!(
+            s.messages(id)
+                .iter()
+                .any(|m| m.remote_id.as_deref() == Some("plain") && m.text == "new plain message")
+        );
+        assert!(normalize_message(&json!({"id":"malformed","role":"assistant","content":{"text":"invalid","attachments":{"file_id":"x"}}}),"room-a").is_none());
     }
     #[test]
     fn watcher_fences_target_and_rate() {
@@ -5745,7 +6071,7 @@ mod verified_history_tests {
             "GET /backend-api/messaging/rooms/fixture-room/files/CalpicoFile_fixture HTTP/1.1";
         let cases = [
             (
-                json!({"id":"CalpicoFile_fixture","download_url":"https://files.oaiusercontent.com/attachment?sig=synthetic"}),
+                json!({"id":"CalpicoFile_fixture","mime_type":"IMAGE/PNG; fixture=discard","download_url":"https://files.oaiusercontent.com/attachment?sig=synthetic"}),
                 Some(false),
             ),
             (
@@ -5793,7 +6119,7 @@ mod verified_history_tests {
                 None,
             ),
         ];
-        for (metadata, expected) in cases {
+        for (index, (metadata, expected)) in cases.into_iter().enumerate() {
             let (root, h) = server(vec![
                 (PROFILE, p.clone()),
                 (ROOM, r.clone()),
@@ -5807,7 +6133,14 @@ mod verified_history_tests {
             };
             let actual = http.resolve_download(&target, &AtomicBool::new(false));
             match expected {
-                Some(auth) => assert_eq!(actual.unwrap().send_bearer, auth),
+                Some(auth) => {
+                    let resolved = actual.unwrap();
+                    assert_eq!(resolved.send_bearer, auth);
+                    assert_eq!(
+                        resolved.room_declared_mime.as_deref(),
+                        if index == 0 { Some("image/png") } else { None }
+                    );
+                }
                 None => assert!(actual.is_err()),
             }
             h.join().unwrap();
