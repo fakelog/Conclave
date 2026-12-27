@@ -626,6 +626,15 @@ fn run() -> conclave::Result<()> {
                     {
                         println!("{}", serde_json::json!({"busy":busy,"label":label}));
                     }
+                    if matches!(
+                        &event.event,
+                        conclave::dot_celsius::CelsiusEvent::RefreshHint
+                    ) {
+                        // Unit signal only: no raw remote ID or actor.
+                        data.merge_celsius_observation(id, event)?;
+                        println!("{}", serde_json::json!({"history_refresh_hint":true}));
+                        return Ok(());
+                    }
                     let mut next = data.clone();
                     let merged = next.merge_celsius_observation(id, event)?;
                     if merged.added > 0 || merged.updated > 0 {
@@ -662,6 +671,9 @@ fn run() -> conclave::Result<()> {
                         }
                         conclave::dot::LiveObservation::Activity { busy, label } => {
                             println!("{}", serde_json::json!({"busy":busy,"label":label}))
+                        }
+                        conclave::dot::LiveObservation::RefreshHint => {
+                            println!("{}", serde_json::json!({"history_refresh_hint":true}));
                         }
                     }
                     Ok(())

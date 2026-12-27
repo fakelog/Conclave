@@ -237,11 +237,24 @@ impl PendingObservationLedger {
         observed_ms: u64,
     ) -> Result<PendingMerge> {
         let (scope, pin) = Scope::capture(state, member, owner)?;
+        if matches!(&observation.event, CelsiusEvent::RefreshHint) {
+            if !scope.current(state) || observed_ms < scope.epoch.joined_at_ms {
+                return Err(Error::Conflict);
+            }
+            let merged = pin.merge_celsius(state, observation)?;
+            return Ok(PendingMerge {
+                merged,
+                pending_in_epoch: self.entries.iter().filter(|row| row.scope == scope).count(),
+                ..Default::default()
+            });
+        }
         let evidence = match &observation.event {
             CelsiusEvent::Message { message, .. } => {
                 Evidence::from_message(message)?.into_iter().collect()
             }
-            CelsiusEvent::Tombstone { .. } | CelsiusEvent::Activity { .. } => Vec::new(),
+            CelsiusEvent::Tombstone { .. }
+            | CelsiusEvent::Activity { .. }
+            | CelsiusEvent::RefreshHint => Vec::new(),
         };
         self.transaction(state, scope, observed_ms, evidence, false, |next| {
             pin.merge_celsius(next, observation)
@@ -494,6 +507,50 @@ mod tests {
                 update: false,
             },
         }
+    }
+    #[test]
+    fn refresh_hint_leaves_group_source_projection_and_pending_ledger_untouched() {
+        let (mut state, member, owner) = fixture();
+        let mut ledger = PendingObservationLedger::default();
+        let pending = ledger
+            .merge_celsius(
+                &mut state,
+                member,
+                owner,
+                event(member, msg("pending", 0)),
+                101,
+            )
+            .unwrap();
+        assert_eq!(pending.newly_pending, 1);
+        assert_eq!(pending.pending_in_epoch, 1);
+        assert!(state.rooms[0].messages.is_empty());
+        let before = serde_json::to_vec(&state).unwrap();
+        let before_ledger = ledger.clone();
+        let hint = CelsiusObservation {
+            account: member,
+            profile: "profile".into(),
+            room: "remote-room".into(),
+            event: CelsiusEvent::RefreshHint,
+        };
+        let result = ledger
+            .merge_celsius(&mut state, member, owner, hint.clone(), 102)
+            .unwrap();
+        assert_eq!(result.merged, ProjectionMerge::default());
+        assert_eq!(result.pending_in_epoch, 1);
+        assert_eq!(result.newly_pending, 0);
+        assert_eq!(result.promoted, 0);
+        assert_eq!(result.retired, 0);
+        assert_eq!(ledger, before_ledger);
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        let mut foreign = hint;
+        foreign.room = "foreign".into();
+        assert!(
+            ledger
+                .merge_celsius(&mut state, member, owner, foreign, 103)
+                .is_err()
+        );
+        assert_eq!(ledger, before_ledger);
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
     }
     #[test]
     fn persisted_pending_promotes_corrected_time_and_never_private_known() {

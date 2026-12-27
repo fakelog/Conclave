@@ -1338,7 +1338,57 @@ fn fetch_file(
 #[derive(Debug, Clone)]
 pub enum LiveObservation {
     Message(Box<HistoryPage>),
-    Activity { busy: bool, label: Option<String> },
+    Activity {
+        busy: bool,
+        label: Option<String>,
+    },
+    /// Exact scoped change signal only: no message, actor, timestamp or
+    /// delivery evidence. The user may explicitly refresh history later.
+    RefreshHint,
+}
+
+/// Independent wire evidence: Beeper a0b5a40f pkg/chatgpt/signals.go
+/// Signal.Payload.{Room,MessageID}, connector/signals.go update/task signal.
+/// BotArk skips updates without a full message. We retain only a unit hint,
+/// never the raw ID or any authority to fetch it automatically.
+/// Some(false) denotes a recognized but unscoped hint (ignore).
+pub(crate) fn id_only_change_hint(kind: &str, data: &Value, scoped: bool) -> Result<Option<bool>> {
+    if !matches!(
+        kind,
+        "calpico-message-update" | "calpico-message-task-associated"
+    ) {
+        return Ok(None);
+    }
+    if data.get("message").is_some_and(|value| !value.is_null()) {
+        return if kind == "calpico-message-task-associated" {
+            if scoped {
+                Err(Error::Protocol)
+            } else {
+                Ok(Some(false))
+            }
+        } else {
+            Ok(None)
+        };
+    }
+    if !scoped {
+        return Ok(Some(false));
+    }
+    data.get("message_id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_id(id))
+        .ok_or(Error::Protocol)?;
+    Ok(Some(true))
+}
+/// When a full event also names its message at the envelope level, it must
+/// identify the exact same row. Tombstones and normal messages share this fence.
+pub(crate) fn check_live_envelope_message_id(data: &Value, raw: &Value) -> Result<()> {
+    if let Some(id) = data.get("message_id") {
+        let remote = message_id(raw).ok_or(Error::Protocol)?;
+        if id.as_str() != Some(remote.as_str()) {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
 }
 fn live_event(
     a: &Account,
@@ -1358,8 +1408,17 @@ fn live_event(
         .get("room_id")
         .is_some_and(|r| r.as_str() != Some(room))
         || v.get("room_id").is_some_and(|r| r.as_str() != Some(room))
+        || data
+            .pointer("/room/id")
+            .is_some_and(|r| r.as_str() != Some(room))
     {
         return Ok(None);
+    }
+    let scoped = [v, data]
+        .iter()
+        .any(|value| value.get("room_id").and_then(Value::as_str) == Some(room));
+    if let Some(hint) = id_only_change_hint(kind, data, scoped)? {
+        return Ok(hint.then_some(LiveObservation::RefreshHint));
     }
     match kind {
         "calpico-message-add" | "calpico-message-update" => {
@@ -1370,6 +1429,7 @@ fn live_event(
             if raw.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
                 return Ok(None);
             }
+            check_live_envelope_message_id(data, raw)?;
             let (messages, tombstones) =
                 if let Some(tombstone) = RemoteTombstone::from_wire(a, raw)? {
                     // Unlike a normal row on this already pinned SSE URL,
@@ -3288,7 +3348,8 @@ impl Snapshot {
                 };
                 self.merge_dot_page(id, page)
             }
-            crate::dot_celsius::CelsiusEvent::Activity { .. } => Ok(Merge::default()),
+            crate::dot_celsius::CelsiusEvent::Activity { .. }
+            | crate::dot_celsius::CelsiusEvent::RefreshHint => Ok(Merge::default()),
         }
     }
     /// Merge by remote ID, not by text/time. Existing local delivery and image
@@ -4483,7 +4544,11 @@ mod tests {
                 json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":true}}),
                 json!({"type":"calpico-message-add","payload":{"room_id":"other","message":{"id":"bad","role":"user","account_user_id":"fixture-dot-member","text":"foreign"}}}),
                 json!({"type":"calpico-message-add","payload":{"room_id":"room-a","message":{"id":"m","role":"user","account_user_id":"fixture-dot-member","text":"first"}}}),
-                json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message":{"id":"m","role":"user","account_user_id":"fixture-dot-member","text":"done"}}}),
+                json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message_id":"PRIVATE-HINT-UPDATE"}}),
+                json!({"type":"calpico-message-task-associated","payload":{"room_id":"room-a","message_id":"PRIVATE-HINT-TASK","message":null}}),
+                json!({"type":"calpico-message-update","payload":{"room_id":"other","message_id":"foreign-hint"}}),
+                json!({"type":"calpico-message-update","payload":{"message_id":"unscoped-hint"}}),
+                json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message_id":"m","message":{"id":"m","role":"user","account_user_id":"fixture-dot-member","text":"done","created_at":"2026-01-01T00:00:01Z"}}}),
             ];
             let bytes = rows
                 .iter()
@@ -4503,6 +4568,7 @@ mod tests {
             root,
         };
         let mut observed = 0;
+        let mut hints = 0;
         let n = http
             .live(&AtomicBool::new(false), |event| {
                 match event {
@@ -4513,14 +4579,22 @@ mod tests {
                         assert!(busy);
                         observed += 1;
                     }
+                    LiveObservation::RefreshHint => {
+                        hints += 1;
+                    }
                 }
                 Ok(())
             })
             .unwrap();
-        assert_eq!(n, 3);
+        assert_eq!(n, 5);
         assert_eq!(observed, 1);
+        assert_eq!(hints, 2);
         assert_eq!(s.messages(id).len(), 1);
         assert_eq!(s.messages(id)[0].text, "done");
+        assert!(
+            crate::dot_observation::verified_created_at_ns(&s.messages(id)[0], "room-a").is_some()
+        );
+        assert!(!serde_json::to_string(&s).unwrap().contains("PRIVATE-HINT"));
         worker.join().unwrap();
         let proof = crate::dot_room_proof::live_fixture(&a);
         let page = parse_page_with_proof(
@@ -4533,6 +4607,88 @@ mod tests {
         .unwrap();
         assert_eq!(s.merge_dot_page(id, page).unwrap().added, 0);
     }
+    #[test]
+    fn exact_id_only_change_hints_are_not_rows_and_conflicting_envelope_ids_refuse() {
+        let (state, id) = fixture();
+        let a = state.account(id).unwrap();
+        let proof = crate::dot_room_proof::live_fixture(a);
+        let wrap = |kind: &str, payload: Value| json!({"type":kind,"payload":payload});
+        for kind in ["calpico-message-update", "calpico-message-task-associated"] {
+            for room in [Some("room-a"), Some("other"), None] {
+                let mut payload = json!({"message_id":"RAW-PRIVATE-ID"});
+                if let Some(room) = room {
+                    payload["room_id"] = json!(room);
+                }
+                let observation = live_event(a, &proof, &wrap(kind, payload)).unwrap();
+                if room == Some("room-a") {
+                    assert!(matches!(&observation, Some(LiveObservation::RefreshHint)));
+                    assert!(!format!("{observation:?}").contains("RAW-PRIVATE-ID"));
+                } else {
+                    assert!(observation.is_none());
+                }
+            }
+            for bad in [
+                Value::Null,
+                json!(7),
+                json!(""),
+                json!("invalid/id"),
+                json!(["id"]),
+            ] {
+                assert!(
+                    live_event(
+                        a,
+                        &proof,
+                        &wrap(kind, json!({"room_id":"room-a","message_id":bad}))
+                    )
+                    .is_err()
+                );
+            }
+            assert!(live_event(a, &proof, &wrap(kind, json!({"room_id":"room-a"}))).is_err());
+        }
+        assert!(
+            live_event(
+                a,
+                &proof,
+                &wrap(
+                    "calpico-message-task-associated",
+                    json!({"room_id":"room-a","message_id":"m","message":{"id":"m"}})
+                )
+            )
+            .is_err()
+        );
+        for raw in [
+            json!({"id":"m","account_user_id":"fixture-dot-member","text":"full"}),
+            json!({"id":"m","deleted_at":"2026-01-01T00:00:02Z"}),
+        ] {
+            let valid = wrap(
+                "calpico-message-update",
+                json!({"room_id":"room-a","message_id":"m","message":raw.clone()}),
+            );
+            assert!(matches!(
+                live_event(a, &proof, &valid).unwrap(),
+                Some(LiveObservation::Message(_))
+            ));
+            for bad in [json!("other-id"), Value::Null, json!(9)] {
+                let signal = wrap(
+                    "calpico-message-update",
+                    json!({"room_id":"room-a","message_id":bad,"message":raw.clone()}),
+                );
+                assert!(live_event(a, &proof, &signal).is_err());
+            }
+        }
+        let unknown = wrap(
+            "calpico-message-update",
+            json!({"room_id":"room-a","message_id":"m","message":{"id":"m","account_user_id":"unknown","text":"must not merge"}}),
+        );
+        assert!(live_event(a, &proof, &unknown).is_err());
+        let contradictory = wrap(
+            "calpico-message-update",
+            json!({"room_id":"room-a","room":{"id":"other"},"message_id":"m"}),
+        );
+        assert!(live_event(a, &proof, &contradictory).unwrap().is_none());
+        assert!(state.messages(id).is_empty());
+    }
+
     #[test]
     fn calpico_live_events_exact_room_and_incremental_merge() {
         let (mut s, id) = fixture();
@@ -4571,6 +4727,7 @@ mod tests {
                             s.merge_dot_page(id, *p)?;
                         }
                         LiveObservation::Activity { busy, .. } => observed.push(busy),
+                        LiveObservation::RefreshHint => panic!("fixture has no ID-only signal"),
                     }
                     Ok(())
                 }

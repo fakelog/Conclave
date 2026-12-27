@@ -125,6 +125,21 @@ impl RoomProjection {
         state: &mut Snapshot,
         observation: CelsiusObservation,
     ) -> Result<ProjectionMerge> {
+        if matches!(
+            &observation.event,
+            crate::dot_celsius::CelsiusEvent::RefreshHint
+        ) {
+            // A signal carries no row or projection evidence. Validate its
+            // exact current local scope, then leave all group state intact.
+            self.owner_index(state)?;
+            if observation.account != self.member()
+                || self.account.remote_profile.as_deref() != Some(observation.profile.as_str())
+                || self.account.remote_room.as_deref() != Some(observation.room.as_str())
+            {
+                return Err(Error::Conflict);
+            }
+            return Ok(ProjectionMerge::default());
+        }
         self.transaction(state, false, |next| {
             next.merge_celsius_observation(self.member(), observation)
         })

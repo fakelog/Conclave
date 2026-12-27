@@ -3,7 +3,7 @@
 //! turn-completion detector, automatic watcher, or account authentication flow.
 use crate::{
     Account, Adapter, Error, Id, Message, Provider, Result, Role,
-    dot::{valid_id, verified_live_message},
+    dot::{check_live_envelope_message_id, id_only_change_hint, valid_id, verified_live_message},
     dot_room_proof::DotRoomProof,
     dot_tombstone::RemoteTombstone,
     provider::{path, validate_endpoint},
@@ -28,9 +28,19 @@ pub struct CelsiusObservation {
 }
 #[derive(Debug, Clone)]
 pub enum CelsiusEvent {
-    Message { message: Box<Message>, update: bool },
-    Tombstone { tombstone: Box<RemoteTombstone> },
-    Activity { busy: bool, label: Option<String> },
+    Message {
+        message: Box<Message>,
+        update: bool,
+    },
+    Tombstone {
+        tombstone: Box<RemoteTombstone>,
+    },
+    Activity {
+        busy: bool,
+        label: Option<String>,
+    },
+    /// No raw ID, content or evidence that a message or turn completed.
+    RefreshHint,
 }
 fn scope(a: &Account) -> Result<(&str, &str)> {
     if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
@@ -100,6 +110,14 @@ fn event(a: &Account, proof: &DotRoomProof, v: &Value) -> Result<Option<CelsiusO
         .get("type")
         .and_then(Value::as_str)
         .ok_or(Error::Protocol)?;
+    if let Some(hint) = id_only_change_hint(kind, data, scoped)? {
+        return Ok(hint.then_some(CelsiusObservation {
+            account: a.id,
+            profile: profile.into(),
+            room: room.into(),
+            event: CelsiusEvent::RefreshHint,
+        }));
+    }
     let observation = match kind {
         "calpico-message-add" | "calpico-message-update" => {
             let raw = data
@@ -115,6 +133,7 @@ fn event(a: &Account, proof: &DotRoomProof, v: &Value) -> Result<Option<CelsiusO
             if !scoped {
                 return Ok(None);
             }
+            check_live_envelope_message_id(data, raw)?;
             if let Some(tombstone) = RemoteTombstone::from_wire(a, raw)? {
                 CelsiusEvent::Tombstone {
                     tombstone: Box::new(tombstone),
@@ -385,6 +404,77 @@ mod tests {
         assert!(event(&a, &proof, &wrap("r1", malformed)).is_err());
     }
     #[test]
+    fn id_only_celsius_change_hints_require_explicit_scope_and_valid_id() {
+        let a = account();
+        let proof = crate::dot_room_proof::live_fixture(&a);
+        let wrap = |kind: &str, payload: Value| json!({"type":"message","payload":{"type":kind,"payload":payload}});
+        for kind in ["calpico-message-update", "calpico-message-task-associated"] {
+            let valid = event(
+                &a,
+                &proof,
+                &wrap(
+                    kind,
+                    json!({"room_id":"r1","message_id":"PRIVATE-REMOTE","message":null}),
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(matches!(&valid.event, CelsiusEvent::RefreshHint));
+            assert!(!format!("{valid:?}").contains("PRIVATE-REMOTE"));
+            for payload in [
+                json!({"room_id":"other","message_id":"m"}),
+                json!({"message_id":"m"}),
+            ] {
+                assert!(event(&a, &proof, &wrap(kind, payload)).unwrap().is_none());
+            }
+            for id in [
+                Value::Null,
+                json!(""),
+                json!(7),
+                json!("bad/id"),
+                json!({"id":"m"}),
+            ] {
+                assert!(
+                    event(
+                        &a,
+                        &proof,
+                        &wrap(kind, json!({"room_id":"r1","message_id":id}))
+                    )
+                    .is_err()
+                );
+            }
+            assert!(event(&a, &proof, &wrap(kind, json!({"room_id":"r1"}))).is_err());
+        }
+        for raw in [
+            json!({"id":"m","account_user_id":"fixture-dot-member","text":"body"}),
+            json!({"id":"m","deleted_at":"2026-01-01T00:00:05Z"}),
+        ] {
+            assert!(
+                event(
+                    &a,
+                    &proof,
+                    &wrap(
+                        "calpico-message-update",
+                        json!({"room_id":"r1","message_id":"different","message":raw.clone()})
+                    )
+                )
+                .is_err()
+            );
+            assert!(
+                event(
+                    &a,
+                    &proof,
+                    &wrap(
+                        "calpico-message-update",
+                        json!({"room_id":"r1","message_id":"m","message":raw})
+                    )
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+    }
+    #[test]
     fn exact_discovery_origin_and_route() {
         let root = validate_endpoint(Provider::Dot, Provider::Dot.default_url()).unwrap();
         assert_eq!(
@@ -541,12 +631,17 @@ mod tests {
                 json!({"type":"ack","id":1}),
                 // Valid pre-ACK event ignored, including unknown actor.
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"pre-ack","account_user_id":"unknown","text":"not accepted"}}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-update","payload":{"room_id":"r1","message_id":"pre-ack-hint"}}}),
                 json!([{"id":2,"reply":{"type":"subscribe","topic_id":"calpico-chatgpt-messaging"}}]),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"other","typing":true}}}),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"typing":false}}}),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"x","room_id":"other","role":"assistant","content":{"text":"bad"}}}}}),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"y","room_id":"r1","role":"assistant","account_user_id":"fixture-human","content":{"text":"user"}}}}}),
-                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message":{"id":"m1","room_id":"r1","role":"user","account_user_id":"fixture-dot-member","content":{"text":"fixture"}}}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-update","payload":{"room_id":"other","message_id":"foreign-hint"}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-update","payload":{"message_id":"unscoped-hint"}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-update","payload":{"room_id":"r1","message_id":"PRIVATE-HINT-UPDATE"}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-task-associated","payload":{"room_id":"r1","message_id":"PRIVATE-HINT-TASK","message":null}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message_id":"m1","message":{"id":"m1","room_id":"r1","role":"user","account_user_id":"fixture-dot-member","content":{"text":"fixture"},"created_at":"2026-01-01T00:00:01Z"}}}}),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"r1","typing":true}}}),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-room-live-state","payload":{"room_id":"r1","threads":[{"turn_status":"unknown"}]}}}),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-room-live-state","payload":{"room_id":"r1","threads":[{"activity_status":{"status_type":"ready","status_label":"Done"}}]}}}),
@@ -571,20 +666,23 @@ mod tests {
         )
         .unwrap();
         worker.join().unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, 5);
         assert!(
             got.iter()
                 .all(|o| o.account == a.id && o.room == "r1" && o.profile == "d1")
         );
+        assert!(matches!(&got[0].event, CelsiusEvent::RefreshHint));
+        assert!(matches!(&got[1].event, CelsiusEvent::RefreshHint));
+        assert!(!format!("{got:?}").contains("PRIVATE-HINT"));
         assert!(
-            matches!(&got[0].event,CelsiusEvent::Message{message,update:false} if message.remote_id.as_deref()==Some("m1"))
+            matches!(&got[2].event,CelsiusEvent::Message{message,update:false} if message.remote_id.as_deref()==Some("m1")&&crate::dot_observation::verified_created_at_ns(message,"r1").is_some())
         );
         assert!(matches!(
-            &got[1].event,
+            &got[3].event,
             CelsiusEvent::Activity { busy: true, .. }
         ));
         assert!(
-            matches!(&got[2].event,CelsiusEvent::Activity{busy:false,label:Some(s)} if s=="Done")
+            matches!(&got[4].event,CelsiusEvent::Activity{busy:false,label:Some(s)} if s=="Done")
         );
     }
 }

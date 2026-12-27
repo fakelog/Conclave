@@ -4377,14 +4377,17 @@ impl View {
                         return Err(Error::Cancelled);
                     }
                     let mut next = this.data.clone();
-                    let (merged, activity) = match event {
+                    let (merged, activity, refresh_hint) = match event {
                         DotLiveEvent::Sse(conclave::dot::LiveObservation::Message(page)) => {
-                            (next.merge_dot_page(id, *page)?, None)
+                            (next.merge_dot_page(id, *page)?, None,false)
+                        }
+                        DotLiveEvent::Sse(conclave::dot::LiveObservation::RefreshHint)=>{
+                            (conclave::dot::Merge::default(),None,true)
                         }
                         DotLiveEvent::Sse(conclave::dot::LiveObservation::Activity {
                             busy,
                             label,
-                        }) => (conclave::dot::Merge::default(), Some((busy, label))),
+                        }) => (conclave::dot::Merge::default(), Some((busy, label)),false),
                         DotLiveEvent::Celsius(observation) => {
                             let activity = match &observation.event {
                                 conclave::dot_celsius::CelsiusEvent::Activity { busy, label } => {
@@ -4392,7 +4395,8 @@ impl View {
                                 }
                                 _ => None,
                             };
-                            (next.merge_celsius_observation(id, observation)?, activity)
+                            let hint=matches!(&observation.event,conclave::dot_celsius::CelsiusEvent::RefreshHint);
+                            (next.merge_celsius_observation(id, observation)?, activity,hint)
                         }
                     };
                     if merged.added > 0 || merged.updated > 0 {
@@ -4407,6 +4411,9 @@ impl View {
                             "{}: room message observed (not turn completion)",
                             mode.label()
                         );
+                    }
+                    if refresh_hint {
+                        this.status=format!("{}: remote message change signal observed. Stop live, then explicitly refresh history; nothing fetched.",mode.label());
                     }
                     if let Some((busy, label)) = activity {
                         this.status = if busy {
