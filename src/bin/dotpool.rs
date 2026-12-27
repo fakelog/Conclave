@@ -123,6 +123,8 @@ struct View {
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, dotpool::dot_goal::GoalObservation)>,
+    dot_goal_draft: Entity<TextareaState>,
+    dot_goal_change: Option<(Account, dotpool::dot_goal::GoalChange)>,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
@@ -242,6 +244,9 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Approved absolute folder"));
         let workspace_file =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
+        let dot_goal_draft = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("New goal text; review before applying")
+        });
         let dot_workspace_id =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional ChatGPT workspace ID"));
         let dot_download_path =
@@ -326,6 +331,8 @@ impl View {
             dot_live: None,
             dot_threads_observed: None,
             dot_goal_observed: None,
+            dot_goal_draft,
+            dot_goal_change: None,
             hermes_sessions: BTreeMap::new(),
             hark_projects: BTreeMap::new(),
             grok_agents: BTreeMap::new(),
@@ -521,6 +528,7 @@ impl View {
         }
         self.dot_threads_observed = None;
         self.dot_goal_observed = None;
+        self.dot_goal_change = None;
         let pass = self.secret.read(cx).value().to_string();
         self.status = match self.credentials.set(id, pass) {
             Ok(()) => "Session credential updated".into(),
@@ -539,6 +547,7 @@ impl View {
         }
         self.dot_threads_observed = None;
         self.dot_goal_observed = None;
+        self.dot_goal_change = None;
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
         let path = self.store.path().with_file_name("credentials.vault");
@@ -799,6 +808,90 @@ impl View {
         })
         .detach();
     }
+    fn preview_dot_goal(&mut self, id: Id, clear: bool, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some((target, prior)) = &self.dot_goal_observed else {
+            self.status = "Read the exact active goal first".into();
+            cx.notify();
+            return;
+        };
+        if target != &a || a.proxy.is_some() || a.dot_account_id.is_some() {
+            return;
+        }
+        let change = if clear {
+            dotpool::dot_goal::GoalChange::clear(prior.clone())
+        } else {
+            dotpool::dot_goal::GoalChange::set(prior.clone(), &self.dot_goal_draft.read(cx).value())
+        };
+        self.status = match change {
+            Ok(change) => {
+                self.dot_goal_change = Some((a, change));
+                "Goal change prepared locally. Review old and new value; no write yet.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn apply_dot_goal(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some((target, change)) = self.dot_goal_change.take() else {
+            return;
+        };
+        if target != a
+            || !self
+                .dot_goal_observed
+                .as_ref()
+                .is_some_and(|(target, observed)| target == &a && observed == change.before())
+        {
+            self.status = "Goal preview expired; re-read and review again.".into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        self.dot_goal_observed = None;
+        self.dot_goal_draft
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status =
+            "Rechecking exact thread and prior value, then one approved goal change…".into();
+        cx.notify();
+        let expected = a.clone();
+        let worker_flag = flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_change_goal(
+                &a,
+                Some(secret.as_str()),
+                &change,
+                &worker_flag,
+            )
+        });
+        cx.spawn(async move|weak,cx|{
+            let result=task.await;
+            let _=weak.update(cx,|this,cx|{
+                this.busy.remove(&id);
+                if this.selection!=Selection::Account(id)||this.data.account(id).ok()!=Some(&expected){this.status="Goal operation ended; read the active goal before another change.".into();cx.notify();return;}
+                this.status=match result{
+                    Ok(observed)=>{this.dot_goal_observed=Some((expected,observed));"Goal change confirmed by exact read-back".into()}
+                    Err(e)=>format!("Goal change not confirmed: {e}. Read goal before another change; no automatic retry."),
+                };cx.notify();
+            });
+        }).detach();
+    }
     fn read_dot_goal(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
             return;
@@ -819,6 +912,7 @@ impl View {
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         self.dot_goal_observed = None;
+        self.dot_goal_change = None;
         self.status = "Reading goal of freshly verified root thread…".into();
         cx.notify();
         let expected = a.clone();
@@ -4231,6 +4325,16 @@ impl View {
                             .when_some(self.dot_goal_observed.as_ref().filter(|(target,_)|target==a),|panel,(_,goal)|panel
                                 .child(div().text_xs().child(format!("Thread: {}",goal.thread)))
                                 .child(div().id("dot-goal-observation").max_h(px(140.)).overflow_y_scroll().child(div().text_sm().child(goal.goal.as_deref().unwrap_or("No goal").to_string()))))
+                            .when(self.dot_goal_observed.as_ref().is_some_and(|(target,_)|target==a),|panel|panel
+                                .child(Textarea::new(&self.dot_goal_draft).max_h(px(100.)))
+                                .child(Button::new("preview-dot-goal-set").label("Review new goal").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_goal(id,false,cx))))
+                                .child(Button::new("preview-dot-goal-clear").label("Review clearing goal").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_goal(id,true,cx)))))
+                            .when_some(self.dot_goal_change.as_ref().filter(|(target,_)|target==a),|panel,(_,change)|panel
+                                .child(div().text_sm().child(format!("Review exact thread: {}",change.before().thread)))
+                                .child(div().id("goal-review-before").max_h(px(90.)).overflow_y_scroll().child(div().text_xs().child(format!("Before: {}",change.before().goal.as_deref().unwrap_or("(no goal)")))))
+                                .child(div().id("goal-review-after").max_h(px(90.)).overflow_y_scroll().child(div().text_xs().child(format!("After: {}",change.desired().unwrap_or("(clear goal)")))))
+                                .child(Button::new("confirm-dot-goal").primary().label("Apply reviewed goal change once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.apply_dot_goal(id,w,cx))))
+                                .child(Button::new("cancel-dot-goal").label("Discard goal preview").on_click(cx.listener(|this,_,_,cx|{this.dot_goal_change=None;cx.notify();}))))
                             .child(div().text_sm().child("Attach a local image (PNG/JPEG)"))
                             .child(Input::new(&self.workspace_root))
                             .child(Input::new(&self.workspace_file))
