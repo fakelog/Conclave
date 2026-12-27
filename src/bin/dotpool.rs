@@ -427,6 +427,10 @@ impl View {
         cx.notify();
     }
     fn add_account(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+
         if !self.composer.read(cx).value().trim().is_empty() {
             self.status = "Finish or copy the current chat draft before adding an account.".into();
             cx.notify();
@@ -463,7 +467,8 @@ impl View {
         cx.notify();
     }
     fn proxy_locked(&self, id: Id) -> bool {
-        self.busy.contains_key(&id)
+        self.vault_busy
+            || self.busy.contains_key(&id)
             || self.data.rooms.iter().any(|r| {
                 r.members.contains(&id)
                     && (self.busy.contains_key(&r.id) || r.active.is_some() || !r.queue.is_empty())
@@ -581,6 +586,26 @@ impl View {
         };
         cx.notify();
     }
+    fn install_credential_map(
+        &mut self,
+        next: Credentials,
+        expected: &[Account],
+    ) -> dotpool::Result<dotpool::credential_fence::FenceReport> {
+        let blocked: BTreeSet<Id> = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| self.proxy_locked(a.id))
+            .map(|a| a.id)
+            .collect();
+        self.store.replace_credentials_fenced(
+            &mut self.data,
+            &mut self.credentials,
+            next,
+            expected,
+            &blocked,
+        )
+    }
     fn unlock(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if self.proxy_locked(id) || self.vault_busy {
             return;
@@ -610,8 +635,17 @@ impl View {
         self.dot_image = None;
         self.dots.remove(&id);
         let pass = self.secret.read(cx).value().to_string();
-        self.status = match self.credentials.set(id, pass) {
-            Ok(()) => "Session credential updated".into(),
+        let result = (|| -> dotpool::Result<_> {
+            let pin = [self.data.account(id)?.clone()];
+            let mut candidate = self.credentials.clone();
+            candidate.set(id, pass)?;
+            self.install_credential_map(candidate, &pin)
+        })();
+        self.status = match result {
+            Ok(report) => format!(
+                "Session credential updated; {} schedules paused for review",
+                report.paused_schedules
+            ),
             Err(e) => e.to_string(),
         };
         self.secret.update(cx, |i, cx| i.set_value("", w, cx));
@@ -626,8 +660,12 @@ impl View {
         };
         let raw = zeroize::Zeroizing::new(self.secret.read(cx).value().to_string());
         self.secret.update(cx, |i, cx| i.set_value("", w, cx));
-        let result = dotpool::dot_credentials::CredentialImport::prepare(&a, raw.as_bytes())
-            .and_then(|draft| draft.install(&a, &mut self.credentials, true));
+        let result = (|| -> dotpool::Result<_> {
+            let mut candidate = self.credentials.clone();
+            let draft = dotpool::dot_credentials::CredentialImport::prepare(&a, raw.as_bytes())?;
+            draft.install(&a, &mut candidate, true)?;
+            self.install_credential_map(candidate, &[a])
+        })();
         if result.is_ok() {
             self.dot_watch = None;
             if let Some((_, flag)) = &self.dot_live {
@@ -644,20 +682,22 @@ impl View {
             self.dot_page_draft = None;
             self.dot_runtime_status = None;
             self.dot_runtime_change = None;
-            // No previously scheduled write continues automatically after an
-            // explicit credential identity replacement.
-            for schedule in &mut self.data.schedules {
-                if schedule.target.id == id {
-                    schedule.next_at_ms = None;
-                }
-            }
-            self.save();
+            self.dot_create_draft = None;
         }
-        self.status=match result{Ok(())=>"Reviewed Dot credential JSON imported into this session only. Schedules paused; review before resuming.".into(),Err(e)=>e.to_string()};
+        self.status = match result {
+            Ok(report) => format!(
+                "Reviewed credential JSON imported into session only; {} schedules paused for review",
+                report.paused_schedules
+            ),
+            Err(e) => e.to_string(),
+        };
         cx.notify();
     }
     fn vault_action(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.vault_busy || !self.busy.is_empty() {
+        if self.vault_busy
+            || !self.busy.is_empty()
+            || self.data.accounts.iter().any(|a| self.proxy_locked(a.id))
+        {
             return;
         }
         self.dot_watch = None;
@@ -680,6 +720,7 @@ impl View {
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
         let path = self.store.path().with_file_name("credentials.vault");
         let current = self.credentials.clone();
+        let expected = self.data.accounts.clone();
         let ids: BTreeSet<Id> = self.data.accounts.iter().map(|a| a.id).collect();
         self.vault_busy = true;
         self.status = if save {
@@ -712,12 +753,22 @@ impl View {
                 this.vault_busy = false;
                 match result {
                     Ok(credentials) => {
-                        this.credentials.merge(credentials);
-                        this.status = if save {
-                            "Encrypted vault saved".into()
+                        if save {
+                            // Saving merged disk vault entries is not consent to
+                            // install dormant credentials into this session.
+                            this.status =
+                                "Encrypted vault saved; session credentials unchanged".into();
                         } else {
-                            "Vault unlocked for this session".into()
-                        };
+                            let mut candidate = this.credentials.clone();
+                            candidate.merge(credentials);
+                            this.status = match this.install_credential_map(candidate, &expected) {
+                                Ok(report) => format!(
+                                    "Vault unlocked into session; {} schedules paused for review",
+                                    report.paused_schedules
+                                ),
+                                Err(e) => format!("Vault session unchanged: {e}"),
+                            };
+                        }
                     }
                     Err(e) => this.status = format!("Vault: {e}"),
                 }
@@ -2771,6 +2822,10 @@ impl View {
         .detach();
     }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+
         if self.busy.contains_key(&id) {
             return;
         }
@@ -2978,6 +3033,10 @@ impl View {
         .detach();
     }
     fn create_room(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+
         if !self.composer.read(cx).value().trim().is_empty() {
             self.status = "Finish or copy the current chat draft before creating a room.".into();
             cx.notify();
@@ -3001,6 +3060,10 @@ impl View {
         cx.notify();
     }
     fn send_room(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+
         if self.busy.contains_key(&id) {
             return;
         }
@@ -3746,6 +3809,10 @@ impl View {
         view
     }
     fn schedule_tick(&mut self, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+
         let now = dotpool::now_ms();
         let due: Vec<_> = self
             .data
@@ -3780,6 +3847,10 @@ impl View {
         }
     }
     fn manual_schedule(&mut self, sid: Id, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+
         let Some(aid) = self
             .data
             .schedules
@@ -3971,6 +4042,9 @@ impl View {
             self.dot_usage_limits = None;
             self.dot_usage_models = None;
             self.dot_page_draft = None;
+            self.dot_create_draft = None;
+            self.dot_create_name
+                .update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_runtime_change = None;
             self.mcp_preview = None;
             self.dot_watch = None;

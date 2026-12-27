@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 pub mod antigravity;
 pub mod attachment;
+pub mod credential_fence;
 pub mod cue;
 pub mod dot;
 pub mod dot_credentials;
