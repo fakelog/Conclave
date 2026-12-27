@@ -54,6 +54,7 @@ struct View {
     room_creating: bool,
     status: String,
     busy: BTreeMap<Id, Arc<AtomicBool>>,
+    streaming: BTreeMap<Id, String>,
     dots: BTreeMap<Id, Vec<RemoteDot>>,
     dark: bool,
     inspector: bool,
@@ -111,6 +112,7 @@ impl View {
             room_creating: false,
             status,
             busy: BTreeMap::new(),
+            streaming: BTreeMap::new(),
             dots: BTreeMap::new(),
             dark: false,
             inspector: true,
@@ -363,21 +365,38 @@ impl View {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.status = "Sending • no automatic retries".into();
         cx.notify();
+        let (tx, rx) = async_channel::bounded::<String>(64);
         let task = cx.background_executor().spawn(async move {
             Adapter::new().and_then(|c| {
-                c.send(
+                c.send_stream(
                     &a,
                     secret.as_ref().map(|s| s.as_str()),
                     &history,
                     mid,
                     &flag,
+                    |text| {
+                        let _ = tx.send_blocking(text.to_owned());
+                    },
                 )
             })
         });
         cx.spawn(async move |weak, cx| {
+            while let Ok(delta) = rx.recv().await {
+                if weak
+                    .update(cx, |this, cx| {
+                        this.streaming.entry(id).or_default().push_str(&delta);
+                        this.status = "Streaming reply…".into();
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.busy.remove(&id);
+                this.streaming.remove(&id);
                 match result {
                     Ok(SendOutcome::Reply(text)) => {
                         let _ = this.data.transition(id, mid, Delivery::Accepted);
@@ -1015,6 +1034,23 @@ impl View {
                             .child(div().text_sm().child(m.text.clone()))
                     }))),
             )
+            .when_some(self.streaming.get(&id).cloned(), |p, text| {
+                p.child(
+                    v_flex()
+                        .px_5()
+                        .py_2()
+                        .max_h(px(190.))
+                        .id("stream-preview")
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(ACCENT))
+                                .child("STREAMING • not yet committed"),
+                        )
+                        .child(div().text_sm().child(text)),
+                )
+            })
             .child(
                 v_flex()
                     .p_4()

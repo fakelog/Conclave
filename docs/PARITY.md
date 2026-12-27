@@ -9,8 +9,8 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Atomic local metadata and transcript persistence | Locally verified; no encrypted transcript migration yet |
 | Credential isolation | Session-only default, explicit Argon2id/XChaCha20-Poly1305 vault; OS keychain migration planned |
 | Dot profile discovery, exact room selection, messages POST/history | Implemented experimental; no live credential testing, rich media/realtime/refresh/profiles/goal management planned |
-| Hermes | OpenAI-compatible text chat implemented; native sessions, SSE tool/approval/stop endpoints, jobs and skills planned |
-| Gemini API | Text request implemented; model discovery, streaming, multimodal and usage planned |
+| Hermes | OpenAI-compatible text and SSE streaming implemented; native sessions, SSE tool/approval/stop endpoints, jobs and skills planned |
+| Gemini API | Text and SSE streaming implemented; model discovery, multimodal and usage planned |
 | Grok API | API-compatible text request implemented; native Grok Bot multi-bot protocol planned |
 | Antigravity, Gemini Web, Meta Muse, Hark | Planned; never pretend a backend exists |
 | Cue, Doubao, Qwen, Orca, DS Bot | Planned |
@@ -21,7 +21,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Slack Socket Mode | Planned |
 | Room goals/task strip, artifact gallery | Basic status and finals only |
 | Outbox states, no auto retry on ambiguous POST | Core locally verified |
-| SSE parser | Locally verified incremental parser; no streaming UI yet |
+| SSE parser | Locally verified incremental parser; native live preview and bounded provider stream path implemented; hosted/native GUI verification pending |
 | Login browsers, token/JSON migration, isolated persistent credentials | Planned; session mask only |
 | Native media, rich canvas, PDF and markdown, search, command palette | Planned |
 | Schedules, mobile sync, encrypted bundles, peer sync | Planned |

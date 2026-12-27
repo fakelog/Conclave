@@ -226,6 +226,96 @@ impl Adapter {
         out.reverse();
         Ok(out)
     }
+    /// Incremental text reply. No retry or implicit downgrade after a request
+    /// has been transmitted. Dot is asynchronous and returns delivery only.
+    pub fn send_stream(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        history: &[Message],
+        request_id: Id,
+        cancel: &AtomicBool,
+        mut delta: impl FnMut(&str),
+    ) -> Result<SendOutcome> {
+        a.validate()?;
+        if a.provider == Provider::Dot {
+            return self.send(a, secret, history, request_id, cancel);
+        }
+        if !a.provider.supported() {
+            return Err(Error::Unsupported);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let mut base = validate_endpoint(a.provider, &a.base_url)?;
+        let bounded = bounded_history(history)?;
+        let (mut u, body) = if a.provider == Provider::GeminiApi {
+            let msgs:Vec<_>=bounded.iter().filter(|m|m.role!=Role::System).map(|m|json!({"role":if m.role==Role::User{"user"}else{"model"},"parts":[{"text":m.text}]})).collect();
+            (
+                path(
+                    &base,
+                    &["models", &format!("{}:streamGenerateContent", a.model)],
+                )?,
+                json!({"contents":msgs}),
+            )
+        } else {
+            if a.provider == Provider::Hermes && !base.path().trim_end_matches('/').ends_with("/v1")
+            {
+                base = path(&base, &["v1"])?;
+            }
+            let msgs:Vec<_>=bounded.iter().map(|m|json!({"role":match m.role{Role::User=>"user",Role::Assistant=>"assistant",Role::System=>"system"},"content":m.text})).collect();
+            (
+                path(&base, &["chat", "completions"])?,
+                json!({"model":a.model,"messages":msgs,"stream":true}),
+            )
+        };
+        if a.provider == Provider::GeminiApi {
+            u.query_pairs_mut().append_pair("alt", "sse");
+        }
+        let mut response = self.request(a, secret, u, reqwest::Method::POST, Some(body))?;
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !content_type.starts_with("text/event-stream") {
+            return Err(Error::Protocol);
+        }
+        let mut parser = crate::sse::Parser::default();
+        let mut all = String::new();
+        let mut received = 0usize;
+        let mut terminal = false;
+        let mut buf = [0u8; 8192];
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            let n = response.read(&mut buf).map_err(|_| Error::Transport)?;
+            if n == 0 {
+                for frame in parser.flush()? {
+                    consume_frame(a.provider, frame, &mut all, &mut terminal, &mut delta)?;
+                }
+                break;
+            }
+            received = received.checked_add(n).ok_or(Error::Limit)?;
+            if received > MAX_BODY as usize {
+                return Err(Error::Limit);
+            }
+            for frame in parser.feed(&buf[..n])? {
+                consume_frame(a.provider, frame, &mut all, &mut terminal, &mut delta)?;
+            }
+            if terminal {
+                break;
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if !terminal || all.trim().is_empty() {
+            return Err(Error::Protocol);
+        }
+        Ok(SendOutcome::Reply(all))
+    }
     pub fn send(
         &self,
         a: &Account,
@@ -317,6 +407,70 @@ impl Adapter {
         }
         Ok(SendOutcome::Reply(text))
     }
+}
+fn consume_frame(
+    provider: Provider,
+    frame: crate::sse::Frame,
+    all: &mut String,
+    terminal: &mut bool,
+    delta: &mut impl FnMut(&str),
+) -> Result<()> {
+    if frame.data.trim().is_empty() {
+        return Ok(());
+    }
+    if frame.data == "[DONE]" {
+        *terminal = true;
+        return Ok(());
+    }
+    if *terminal {
+        return Err(Error::Protocol);
+    }
+    let v: Value = serde_json::from_str(&frame.data).map_err(|_| Error::Protocol)?;
+    if frame.event == "error" || v.get("error").is_some() {
+        return Err(Error::Protocol);
+    }
+    if provider == Provider::GeminiApi {
+        if let Some(parts) = v
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+        {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    append_delta(all, text, delta)?
+                }
+            }
+        }
+        if v.pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "FINISH_REASON_UNSPECIFIED")
+        {
+            *terminal = true;
+        }
+    } else {
+        if let Some(text) = v
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str)
+        {
+            append_delta(all, text, delta)?;
+        }
+        if v.pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .is_some()
+        {
+            *terminal = true;
+        }
+    }
+    Ok(())
+}
+fn append_delta(all: &mut String, text: &str, delta: &mut impl FnMut(&str)) -> Result<()> {
+    if all.len().saturating_add(text.len()) > MAX_TEXT {
+        return Err(Error::Limit);
+    }
+    if !text.is_empty() {
+        all.push_str(text);
+        delta(text);
+    }
+    Ok(())
 }
 fn bounded_history(history: &[Message]) -> Result<Vec<&Message>> {
     let mut out = vec![];
@@ -469,5 +623,32 @@ mod tests {
             .unwrap();
         assert!(matches!(got,SendOutcome::Reply(s) if s=="fixture answer"));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn stream_frame_requires_terminal_and_handles_text() {
+        let mut all = String::new();
+        let mut terminal = false;
+        let mut seen = vec![];
+        let mut capture = |s: &str| seen.push(s.to_string());
+        for data in [
+            r#"{"choices":[{"delta":{"content":"one "},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"content":"two"},"finish_reason":"stop"}]}"#,
+        ] {
+            consume_frame(
+                Provider::OpenAiCompatible,
+                crate::sse::Frame {
+                    event: "message".into(),
+                    data: data.into(),
+                },
+                &mut all,
+                &mut terminal,
+                &mut capture,
+            )
+            .unwrap();
+        }
+        assert_eq!(all, "one two");
+        assert!(terminal);
+        assert_eq!(seen, ["one ", "two"]);
     }
 }
