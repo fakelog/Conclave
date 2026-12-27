@@ -1677,6 +1677,8 @@ dependencies = [
  "getrandom 0.4.4",
  "gpui-kit",
  "image",
+ "jiff 0.2.46",
+ "jiff-tzdb 0.1.10",
  "markdown",
  "regex",
  "reqwest",

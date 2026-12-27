@@ -4,6 +4,7 @@ use crate::{
     Account, Credentials, Delivery, Error, Id, Message, Provider, Result, Role, SendOutcome,
     Snapshot, Store,
     active_route::{RouteUse, WorkerRoutePin},
+    schedule_zone::ZonedCalendarRule,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -239,6 +240,10 @@ pub struct Schedule {
     pub repeat_minutes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar: Option<CalendarRule>,
+    /// Separate backward-compatible IANA recurrence. Exactly one of
+    /// repeat_minutes, calendar, zoned_calendar may be present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoned_calendar: Option<ZonedCalendarRule>,
     pub next_at_ms: Option<u64>,
     pub history: Vec<Run>,
 }
@@ -278,6 +283,7 @@ impl Schedule {
             prompt: prompt.trim().into(),
             repeat_minutes,
             calendar: None,
+            zoned_calendar: None,
             next_at_ms: Some(next_at_ms),
             history: vec![],
         };
@@ -298,17 +304,49 @@ impl Schedule {
             prompt: prompt.trim().into(),
             repeat_minutes: None,
             calendar: Some(calendar),
+            zoned_calendar: None,
             next_at_ms: Some(calendar.next_after(now)?),
             history: vec![],
         };
         schedule.validate()?;
         Ok(schedule)
     }
+    pub fn new_zoned_calendar(
+        target: Account,
+        name: &str,
+        prompt: &str,
+        now: u64,
+        calendar: ZonedCalendarRule,
+    ) -> Result<Self> {
+        let next = calendar.next_after(now)?;
+        let schedule = Self {
+            id: Uuid::new_v4(),
+            name: name.trim().into(),
+            target,
+            prompt: prompt.trim().into(),
+            repeat_minutes: None,
+            calendar: None,
+            zoned_calendar: Some(calendar),
+            next_at_ms: Some(next),
+            history: vec![],
+        };
+        schedule.validate()?;
+        Ok(schedule)
+    }
     pub fn is_recurring(&self) -> bool {
-        self.repeat_minutes.is_some() || self.calendar.is_some()
+        self.repeat_minutes.is_some() || self.calendar.is_some() || self.zoned_calendar.is_some()
+    }
+    /// A future bundled TZDB upgrade must not silently reauthorize an old
+    /// civil rule. Retain local history; require a new explicit schedule.
+    pub fn calendar_available(&self) -> bool {
+        self.zoned_calendar
+            .as_ref()
+            .is_none_or(ZonedCalendarRule::database_current)
     }
     pub fn recurrence_label(&self) -> String {
-        if let Some(rule) = self.calendar {
+        if let Some(rule) = &self.zoned_calendar {
+            rule.label()
+        } else if let Some(rule) = self.calendar {
             rule.label()
         } else if let Some(n) = self.repeat_minutes {
             format!("Every {n} min")
@@ -320,11 +358,14 @@ impl Schedule {
     /// already-authorized slot. Calendar rules are not all fixed intervals
     /// (weekends are skipped). Overflow/exhaustion leaves no future slot.
     fn advance_past(&self, old_slot: u64, floor: u64) -> Option<u64> {
-        if !self.is_recurring() {
+        if !self.is_recurring() || !self.calendar_available() {
             return None;
         }
         if old_slot > floor {
             return Some(old_slot);
+        }
+        if let Some(rule) = &self.zoned_calendar {
+            return rule.next_after(floor).ok();
         }
         if let Some(rule) = self.calendar {
             return rule.next_after(floor).ok();
@@ -337,6 +378,19 @@ impl Schedule {
     }
     pub fn validate(&self) -> Result<()> {
         self.target.validate()?;
+        let modes = usize::from(self.repeat_minutes.is_some())
+            + usize::from(self.calendar.is_some())
+            + usize::from(self.zoned_calendar.is_some());
+        if modes > 1 {
+            return Err(Error::Conflict);
+        }
+        if let Some(calendar) = &self.zoned_calendar {
+            calendar.validate_slots(
+                self.next_at_ms
+                    .into_iter()
+                    .chain(self.history.iter().filter(|r| !r.manual).map(|r| r.slot_ms)),
+            )?;
+        }
         if let Some(calendar) = self.calendar {
             calendar.validate()?;
             if self.repeat_minutes.is_some()
@@ -396,11 +450,13 @@ impl Schedule {
     }
     /// Resume only recurring schedules; a consumed once slot cannot be replayed.
     pub fn resume(&mut self, now: u64) -> Result<()> {
-        if self.next_at_ms.is_some() || self.pending() {
+        if self.next_at_ms.is_some() || self.pending() || !self.calendar_available() {
             return Err(Error::Conflict);
         }
         let floor = self.history.last().map_or(now, |r| now.max(r.slot_ms));
-        self.next_at_ms = Some(if let Some(rule) = self.calendar {
+        self.next_at_ms = Some(if let Some(rule) = &self.zoned_calendar {
+            rule.next_after(floor)?
+        } else if let Some(rule) = self.calendar {
             rule.next_after(floor)?
         } else {
             let repeat = self
@@ -470,6 +526,9 @@ impl Schedule {
         Ok(())
     }
     pub fn recover(&mut self, now: u64) {
+        if !self.calendar_available() {
+            self.pause();
+        }
         for run in &mut self.history {
             if run.outcome == Outcome::Claimed {
                 run.outcome = Outcome::Unknown;
@@ -488,15 +547,18 @@ pub struct ScheduleForm<'a> {
     pub delay: &'a str,
     pub repeat: &'a str,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum ScheduleMode {
     Delay { minutes: u32, repeat: Option<u32> },
     Calendar(CalendarRule),
+    Zoned(ZonedCalendarRule),
 }
 impl ScheduleMode {
     fn parse(form: &ScheduleForm<'_>) -> Result<Self> {
         let repeat = form.repeat.trim();
-        if repeat.contains('@') {
+        if repeat.contains('[') {
+            Ok(Self::Zoned(ZonedCalendarRule::parse(repeat)?))
+        } else if repeat.contains('@') {
             Ok(Self::Calendar(CalendarRule::parse_utc(repeat)?))
         } else {
             let minutes = form
@@ -538,12 +600,15 @@ impl ScheduleCreateReview {
             .account()
             .clone();
         let mode = ScheduleMode::parse(form)?;
-        let candidate = match mode {
+        let candidate = match &mode {
             ScheduleMode::Delay { minutes, repeat } => {
-                Schedule::new(account, form.name, form.prompt, now, minutes, repeat)?
+                Schedule::new(account, form.name, form.prompt, now, *minutes, *repeat)?
             }
             ScheduleMode::Calendar(rule) => {
-                Schedule::new_calendar(account, form.name, form.prompt, now, rule)?
+                Schedule::new_calendar(account, form.name, form.prompt, now, *rule)?
+            }
+            ScheduleMode::Zoned(rule) => {
+                Schedule::new_zoned_calendar(account, form.name, form.prompt, now, rule.clone())?
             }
         };
         if state.schedules.len() >= MAX_SCHEDULES {
@@ -761,7 +826,11 @@ impl Store {
         dispatch.require_exact_claim(state)?;
         let id = dispatch.account.id;
         let admitted = (|| {
-            if leases.contains_key(&id)
+            if !state
+                .schedules
+                .iter()
+                .any(|s| s.id == dispatch.schedule && s.calendar_available())
+                || leases.contains_key(&id)
                 || state.accounts.iter().any(|other| {
                     same_schedule_route(&dispatch.account, other) && leases.contains_key(&other.id)
                 })
@@ -818,7 +887,11 @@ impl Store {
         } = completion;
         let id = dispatch.account.id;
         let owns = pin.owns_lease(leases.get(&id));
-        let current = pin.account() == &dispatch.account
+        let current = state
+            .schedules
+            .iter()
+            .any(|s| s.id == dispatch.schedule && s.calendar_available())
+            && pin.account() == &dispatch.account
             && pin
                 .require_current_callback(state, credentials, leases.get(&id))
                 .is_ok();
@@ -889,7 +962,8 @@ impl Snapshot {
         // account or ownership changed, never project a successful reply or
         // remote receipt onto the new route. Retire only the exact old local
         // Sending claim as Unknown, so it cannot be retried.
-        let route_current = self.active_account_for(&expected, RouteUse::Direct).is_ok();
+        let route_current = self.schedules[index].calendar_available()
+            && self.active_account_for(&expected, RouteUse::Direct).is_ok();
         let (outcome, delivery, reply, remote) = if !route_current {
             (Outcome::Unknown, Delivery::Unknown, None, None)
         } else {
@@ -955,7 +1029,8 @@ impl Snapshot {
         let original = self.schedules[index].clone();
         self.active_account_for(&original.target, RouteUse::Direct)?;
         let next = original.next_at_ms.ok_or(Error::Conflict)?;
-        if busy
+        if !original.calendar_available()
+            || busy
             || schedule_route_pending(self, &original.target, None)
             || original.pending()
             || original.history.last().is_some_and(|r| r.slot_ms >= now)
@@ -985,7 +1060,8 @@ impl Snapshot {
     pub fn add_schedule(&mut self, schedule: Schedule) -> Result<Id> {
         schedule.validate()?;
         self.active_account_for(&schedule.target, RouteUse::Direct)?;
-        if self.schedules.len() >= MAX_SCHEDULES
+        if !schedule.calendar_available()
+            || self.schedules.len() >= MAX_SCHEDULES
             || self.schedules.iter().any(|s| s.id == schedule.id)
         {
             return Err(Error::Conflict);
@@ -1103,6 +1179,10 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let target = self.schedules[i].target.clone();
+        if !self.schedules[i].calendar_available() {
+            self.schedules[i].pause();
+            return Ok(None);
+        }
         // Legacy forbidden ownership remains a silent safe pause, not a
         // consumed slot or a new dispatch. A still-active but changed exact
         // pin retains the existing TargetChanged history behavior.

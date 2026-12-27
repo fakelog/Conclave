@@ -1588,8 +1588,7 @@ impl View {
                 .default_value("5")
         });
         let schedule_repeat = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Minutes, daily@HH:MMZ, weekdays@HH:MMZ or weekly@mon@HH:MMZ")
+            InputState::new(window, cx).placeholder("Minutes or calendar rule (UTC Z / [IANA])")
         });
         let schedule_prompt = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Exact prompt to send automatically")
@@ -8213,7 +8212,7 @@ impl View {
         let now = conclave::now_ms();
         v_flex().size_full().min_h_0().gap_3().p_4()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Prompt schedules"))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. UTC calendar rules: daily@09:30Z, weekdays@09:30Z (Mon–Fri), or weekly@mon@09:30Z in repeat; first delay is not used. Weekends are skipped for weekdays. Native Hermes sessions and rooms not yet supported."))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. Calendar rules: daily@09:30Z, weekdays@09:30Z (Mon–Fri), weekly@mon@09:30Z; or use an explicit IANA zone, e.g. weekdays@09:30[Europe/Berlin]. First delay is ignored. Weekdays skip weekends. Native Hermes sessions and rooms not yet supported."))
             .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|conclave::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                 let id=a.id;
                 Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);this.schedule_create_review=None;cx.notify();}))
@@ -8231,6 +8230,7 @@ impl View {
                     .child(div().text_xs().child(format!("Account {} • {}",route.id,s.recurrence_label())))
                     .when(route.provider==Provider::Dot,|p|p.child(div().text_xs().child(format!("Profile {} • Room {} • Workspace {}",route.remote_profile.as_deref().unwrap_or("unselected"),route.remote_room.as_deref().unwrap_or("unselected"),route.dot_account_id.as_deref().unwrap_or("default")))))
                     .child(div().text_xs().child(format!("First run: {}",review.first_slot_label())))
+                    .when(s.zoned_calendar.is_some(),|p|p.child(div().text_xs().child("IANA civil time: first occurrence on clock rollback; nonexistent times run at the gap-end transition. Bundled TZDB version pinned.")))
                     .when(!route.model.is_empty(),|p|p.child(div().text_xs().child(format!("Model {}",route.model))))
                     .child(div().id("schedule-reviewed-prompt").max_h(px(100.)).overflow_y_scroll().child(div().text_sm().child(s.prompt.clone())))
                     .child(div().text_xs().child(if review.credential_available(){"Current session credential is pinned for confirmation."}else if route.provider==Provider::Hermes&&route.base_url.starts_with("http://127.0.0.1:"){"Local loopback Hermes can run without a session credential; changing credentials pauses schedules for review."}else{"No session credential loaded. Missing-credential slots skip; changing credentials pauses schedules for review."}))
@@ -8246,6 +8246,7 @@ impl View {
                 v_flex().gap_1().p_3().border_1().border_color(rgb(LINE))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} → {}",s.name,s.target.name)))
                     .child(div().text_xs().child(format!("{} • {}",s.recurrence_label(),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
+                    .when(!s.calendar_available(),|v|v.child(div().text_xs().child("Timezone database changed. Schedule cannot run or resume; create a new reviewed schedule. History retained.")))
                     .child(div().text_sm().child(s.prompt.clone()))
                     .child(div().text_xs().child(s.history.last().map_or("No history".into(),|r|format!("Last: {:?} • slot {}",r.outcome,r.slot_ms))))
                     .child(h_flex().gap_1()
@@ -8253,8 +8254,8 @@ impl View {
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_edit.is_some()||enabled||s.pending()).on_click(cx.listener(move |this,_,_,cx|this.remove_schedule(id,cx))))
                         .when(!enabled&&!s.is_recurring()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
                     .child(div().text_xs().children(s.history.iter().map(|r|div().child(format!("{:?} • slot {}",r.outcome,r.slot_ms)))))
-                    .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
-                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(!s.is_recurring()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
+                    .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||!s.calendar_available()||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
+                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(!s.is_recurring()||!s.calendar_available()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
             }))))
     }
     fn current_draft_pin(&self) -> conclave::Result<conclave::local_drafts::RoutePin> {

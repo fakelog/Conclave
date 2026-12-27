@@ -64,6 +64,7 @@ pub mod room_rename;
 pub mod room_sync_dispatch;
 pub mod room_watch_cursor;
 pub mod schedule;
+pub mod schedule_zone;
 pub mod search;
 pub mod sessions;
 pub mod slack;

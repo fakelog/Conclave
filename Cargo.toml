@@ -23,6 +23,8 @@ thiserror = "2"
 zeroize = "1"
 ring = "=0.17.14"
 time = { version = "=0.3.55", default-features = false, features = ["parsing"] }
+jiff = { version = "=0.2.46", default-features = false, features = ["std", "tz-fat"] }
+jiff-tzdb = "=0.1.10"
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
 snow = { version = "=0.10.3", default-features = false, features = ["ring-resolver", "default-resolver", "use-curve25519"] }
 directories = "6"
