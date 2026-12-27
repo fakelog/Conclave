@@ -49,6 +49,29 @@ enum Selection {
     Schedules,
     Slack,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DotPane {
+    Chat,
+    Profiles,
+    Media,
+    Library,
+    Goals,
+    Runtime,
+    Settings,
+}
+impl DotPane {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Profiles => "Dots",
+            Self::Media => "Media",
+            Self::Library => "Library",
+            Self::Goals => "Goals",
+            Self::Runtime => "Runtime",
+            Self::Settings => "Settings",
+        }
+    }
+}
 struct DotImageDraft {
     target: Account,
     image: Arc<dotpool::attachment::PreparedImage>,
@@ -59,6 +82,8 @@ struct View {
     data: Snapshot,
     credentials: Credentials,
     selection: Selection,
+    dot_pane: DotPane,
+    advanced_navigation: bool,
     adding: bool,
     new_provider: Provider,
     name: Entity<InputState>,
@@ -274,6 +299,8 @@ impl View {
             data,
             credentials: Credentials::default(),
             selection: Selection::Workspace,
+            dot_pane: DotPane::Chat,
+            advanced_navigation: false,
             adding: false,
             new_provider: Provider::Dot,
             name,
@@ -392,6 +419,11 @@ impl View {
         }) {
             Ok(id) => {
                 self.selection = Selection::Account(id);
+                self.dot_pane = if self.credentials.contains(id) {
+                    DotPane::Profiles
+                } else {
+                    DotPane::Settings
+                };
                 self.adding = false;
                 self.status = "Account added. Credentials are kept only for this session.".into();
                 self.save();
@@ -2475,6 +2507,11 @@ impl View {
             cx.notify();
             return;
         }
+        if a.provider == Provider::Dot && !self.credentials.contains(id) {
+            self.status = "Set the Dot session credential in Settings before sending.".into();
+            cx.notify();
+            return;
+        }
         if a.provider == Provider::Dot && (a.remote_room.is_none() || a.remote_profile.is_none()) {
             self.status = "Select a Dot profile before sending.".into();
             cx.notify();
@@ -3923,20 +3960,39 @@ impl View {
                     ),
             )
             .child(
-                Button::new("slack-workspace")
-                    .label("Slack Socket Mode")
-                    .on_click(cx.listener(|this, _, w, cx| this.navigate(Selection::Slack, w, cx))),
-            )
-            .child(
-                Button::new("mcp-workspace")
-                    .label("MCP Workspace")
+                Button::new("advanced-navigation")
+                    .label(if self.advanced_navigation {
+                        "Hide advanced tools"
+                    } else {
+                        "Advanced tools"
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.selection = Selection::Mcp;
-                        this.adding = false;
-                        this.room_creating = false;
-                        cx.notify()
+                        this.advanced_navigation = !this.advanced_navigation;
+                        cx.notify();
                     })),
             )
+            .when(self.advanced_navigation, |sidebar| {
+                sidebar
+                    .child(
+                        Button::new("slack-workspace")
+                            .label("Slack Socket Mode")
+                            .on_click(
+                                cx.listener(|this, _, w, cx| {
+                                    this.navigate(Selection::Slack, w, cx)
+                                }),
+                            ),
+                    )
+                    .child(
+                        Button::new("mcp-workspace")
+                            .label("MCP Workspace")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selection = Selection::Mcp;
+                                this.adding = false;
+                                this.room_creating = false;
+                                cx.notify()
+                            })),
+                    )
+            })
             .child(
                 div()
                     .text_xs()
@@ -4297,6 +4353,17 @@ impl View {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let busy = self.busy.contains_key(&id);
+        let is_dot = !room
+            && self
+                .data
+                .account(id)
+                .is_ok_and(|a| a.provider == Provider::Dot);
+        let dot_unready = is_dot
+            && (!self.credentials.contains(id)
+                || self
+                    .data
+                    .account(id)
+                    .is_ok_and(|a| a.remote_room.is_none() || a.remote_profile.is_none()));
         v_flex()
             .size_full()
             .min_h_0()
@@ -4438,11 +4505,23 @@ impl View {
                             } else {
                                 "Text chat • explicit send"
                             }))
+                            .when(is_dot, |bar| {
+                                bar.child(
+                                    Button::new("chat-attach-image")
+                                        .label("Attach image")
+                                        .disabled(dot_unready || busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dot_pane = DotPane::Media;
+                                            this.inspector = true;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("send")
                                     .primary()
                                     .label("Send")
-                                    .disabled(busy)
+                                    .disabled(busy || dot_unready)
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)
@@ -4470,8 +4549,8 @@ impl View {
         match self.selection {
             Selection::Account(id) => {
                 if let Ok(a) = self.data.account(id) {
-                    panel =
-                        panel
+                    if a.provider != Provider::Dot || self.dot_pane == DotPane::Settings {
+                        panel = panel
                             .child(div().text_sm().child(a.provider.label()))
                             .child(
                                 div()
@@ -4505,6 +4584,7 @@ impl View {
                                         cx.listener(move |this, _, w, cx| this.unlock(id, w, cx)),
                                     ),
                             );
+                    }
                     if dotpool::sessions::supported(a.provider) {
                         let locked = self.proxy_locked(id);
                         panel=panel.child(div().text_sm().child(format!("Local chat: {}",self.data.local_title(id).unwrap_or("Unknown"))))
@@ -4575,75 +4655,178 @@ impl View {
                     }
                     if a.provider == Provider::Dot {
                         panel = panel
-                            .child(
-                                Button::new("list-dots")
-                                    .label("Discover Dot profiles")
-                                    .disabled(self.busy.contains_key(&id))
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.refresh_dots(id, cx)
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                Button::new("refresh-room")
-                                    .label("Refresh room history")
-                                    .disabled(
-                                        self.busy.contains_key(&id) || a.remote_room.is_none(),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.refresh_history(id, cx)
-                                    })),
-                            )
-                            .child(Button::new("dot-live").label(if self.dot_live.is_some(){"Stop live stream"}else{"Observe live stream (20 seconds)"}).on_click(cx.listener(move|this,_,_,cx|this.toggle_dot_live(id,cx))))
-                            .child(
-                                Button::new("dot-watch")
-                                    .label(
-                                        if self
-                                            .dot_watch
-                                            .as_ref()
-                                            .is_some_and(|w| w.account() == id)
-                                        {
-                                            "Stop auto-refresh"
-                                        } else {
-                                            "Start auto-refresh (read only)"
-                                        },
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_dot_watch(id, cx)
-                                    })),
-                            )
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                                format!(
+                                    "{} • {}",
+                                    a.name,
+                                    if self.credentials.contains(id) {
+                                        "session credential present"
+                                    } else {
+                                        "not connected"
+                                    }
+                                ),
+                            ))
                             .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                "Selected profile: {} • room: {}",
+                                "Profile: {} • room: {}",
                                 a.remote_profile.as_deref().unwrap_or("none"),
                                 a.remote_room.as_deref().unwrap_or("none")
                             )))
-                            .when_some(
-                                self.data
-                                    .messages(id)
-                                    .iter()
-                                    .rev()
-                                    .find_map(|m| m.remote_id.clone()),
-                                |panel, cursor| {
-                                    panel.child(
-                                        Button::new("dot-after")
-                                            .label("Check after last observed message")
-                                            .disabled(self.proxy_locked(id))
+                            .child(
+                                v_flex().gap_1().children(
+                                    [
+                                        [DotPane::Chat, DotPane::Profiles, DotPane::Media],
+                                        [DotPane::Library, DotPane::Goals, DotPane::Runtime],
+                                        [DotPane::Settings, DotPane::Settings, DotPane::Settings],
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(n, row)| {
+                                        let count = if n == 2 { 1 } else { 3 };
+                                        h_flex().gap_1().children(row.into_iter().take(count).map(
+                                            |pane| {
+                                                let b = Button::new(SharedString::from(format!(
+                                                    "dot-pane-{}",
+                                                    pane.label()
+                                                )))
+                                                .label(pane.label())
+                                                .small();
+                                                let b = if self.dot_pane == pane {
+                                                    b.primary()
+                                                } else {
+                                                    b
+                                                };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.dot_pane = pane;
+                                                    cx.notify();
+                                                }))
+                                            },
+                                        ))
+                                    }),
+                                ),
+                            );
+                        if self.dot_pane == DotPane::Profiles {
+                            panel = panel
+                                .child(
+                                    Button::new("list-dots")
+                                        .label("Discover Dot profiles")
+                                        .disabled(self.busy.contains_key(&id))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.refresh_dots(id, cx)
+                                        })),
+                                )
+                                .child(v_flex().gap_2().children(
+                                    self.dots.get(&id).into_iter().flatten().cloned().map(|d| {
+                                        let label = format!(
+                                            "{}{}{}",
+                                            d.name,
+                                            if d.primary { " • primary" } else { "" },
+                                            if d.paused == Some(true) {
+                                                " • paused"
+                                            } else {
+                                                ""
+                                            }
+                                        );
+                                        let elem = d.id.clone();
+                                        Button::new(SharedString::from(format!("dot-{elem}")))
+                                            .label(label)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.refresh_dot_page(
-                                                    id,
-                                                    Some(cursor.clone()),
-                                                    false,
-                                                    cx,
+                                                this.set_dot(id, d.clone(), cx)
+                                            }))
+                                    }),
+                                ));
+                        }
+                        if self.dot_pane == DotPane::Chat {
+                            panel = panel
+                                .child(
+                                    Button::new("refresh-room")
+                                        .label("Refresh room history")
+                                        .disabled(
+                                            self.busy.contains_key(&id) || a.remote_room.is_none(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.refresh_history(id, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("dot-live")
+                                        .label(if self.dot_live.is_some() {
+                                            "Stop live stream"
+                                        } else {
+                                            "Observe live stream (20 seconds)"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_dot_live(id, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("dot-watch")
+                                        .label(
+                                            if self
+                                                .dot_watch
+                                                .as_ref()
+                                                .is_some_and(|w| w.account() == id)
+                                            {
+                                                "Stop auto-refresh"
+                                            } else {
+                                                "Start auto-refresh (read only)"
+                                            },
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_dot_watch(id, cx)
+                                        })),
+                                )
+                                .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                    "Selected profile: {} • room: {}",
+                                    a.remote_profile.as_deref().unwrap_or("none"),
+                                    a.remote_room.as_deref().unwrap_or("none")
+                                )))
+                                .when_some(
+                                    self.data
+                                        .messages(id)
+                                        .iter()
+                                        .rev()
+                                        .find_map(|m| m.remote_id.clone()),
+                                    |panel, cursor| {
+                                        panel.child(
+                                            Button::new("dot-after")
+                                                .label("Check after last observed message")
+                                                .disabled(self.proxy_locked(id))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.refresh_dot_page(
+                                                        id,
+                                                        Some(cursor.clone()),
+                                                        false,
+                                                        cx,
+                                                    )
+                                                })),
+                                        )
+                                    },
+                                );
+                        }
+                        if self.dot_pane == DotPane::Settings {
+                            panel = panel
+                                .child(div().text_xs().child(format!(
+                                    "ChatGPT workspace: {}",
+                                    a.dot_account_id.as_deref().unwrap_or("default")
+                                )))
+                                .when(
+                                    a.remote_profile.is_none() && a.remote_room.is_none(),
+                                    |panel| {
+                                        panel.child(Input::new(&self.dot_workspace_id)).child(
+                                            Button::new("dot-workspace-save")
+                                                .label(
+                                                    "Save workspace route before profile selection",
                                                 )
-                                            })),
-                                    )
-                                },
-                            )
-                            .child(div().text_xs().child(format!("ChatGPT workspace: {}",a.dot_account_id.as_deref().unwrap_or("default"))))
-                            .when(a.remote_profile.is_none()&&a.remote_room.is_none(),|panel|panel
-                                .child(Input::new(&self.dot_workspace_id))
-                                .child(Button::new("dot-workspace-save").label("Save workspace route before profile selection").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.save_dot_workspace(id,w,cx)))))
+                                                .disabled(self.proxy_locked(id))
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.save_dot_workspace(id, w, cx)
+                                                })),
+                                        )
+                                    },
+                                );
+                        }
+                        if self.dot_pane == DotPane::Media {
+                            panel=panel
                             .child(div().text_sm().child("Download observed room attachments"))
                             .child(Input::new(&self.dot_download_path))
                             .child(div().text_xs().child("Choose an exact new output filename, then click the observed file below. No overwrite or auto-open."))
@@ -4653,57 +4836,6 @@ impl View {
                                     Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx)))
                                 })
                             )))
-                            .child(div().text_sm().child("Selected Dot runtime"))
-                            .child(Button::new("dot-runtime-read").label("Read pause state").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_runtime(id,cx))))
-                            .when_some(self.dot_runtime_status.as_ref().filter(|(target,_)|target==a),|panel,(_,observed)|panel
-                                .child(div().text_xs().child(format!("Profile {} • {}",observed.profile,if observed.paused{"paused"}else{"not paused"})))
-                                .child(Button::new("dot-runtime-preview").label(if observed.paused{"Review resume"}else{"Review pause"}).disabled(self.proxy_locked(id)).on_click(cx.listener({let desired=!observed.paused;move|this,_,_,cx|this.preview_dot_runtime(id,desired,cx)}))))
-                            .when_some(self.dot_runtime_change.as_ref().filter(|change|change.matches(a)),|panel,change|panel
-                                .child(div().text_xs().child(format!("{} runtime of {}. Local schedules are unchanged; this is not one-turn cancellation.",if change.desired_paused(){"Pause"}else{"Resume"},change.before().profile)))
-                                .child(Button::new("dot-runtime-confirm").primary().label("Apply reviewed runtime change once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_runtime(id,cx))))
-                                .child(Button::new("dot-runtime-cancel").label("Discard runtime review").on_click(cx.listener(|this,_,_,cx|{this.dot_runtime_change=None;cx.notify();}))))
-                            .child(div().text_sm().child("Account Pages and Files"))
-                            .child(div().text_xs().child("Library is workspace-wide, not restricted to the selected Dot room."))
-                            .child(Button::new("dot-library-read").label("Refresh account library").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_library(id,cx))))
-                            .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
-                                .child(div().text_xs().child(format!("{} nodes • more: {}",roster.items.len(),roster.has_more)))
-                                .child(div().id("dot-library-nodes").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().map(|node|div().text_xs().child(format!("{} • {} • {}",node.title,node.kind.as_deref().unwrap_or("unknown"),node.id)))))))
-                            .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
-                                .child(div().text_xs().child("To download from library, enter new output path and choose exact file:"))
-                                .child(Input::new(&self.dot_download_path))
-                                .child(div().id("dot-library-file-buttons").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().filter_map(|node|node.file_id.as_ref().map(|file|(node,file))).enumerate().map(|(n,(node,file))|{
-                                    let node_id=node.id.clone();let file_id=file.clone();
-                                    Button::new(SharedString::from(format!("lib-download-{n}"))).label(format!("Save {} ({})",node.title,file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_library_file(id,node_id.clone(),file_id.clone(),cx)))
-                                })))))
-                            .child(Input::new(&self.dot_page_title))
-                            .child(h_flex().gap_1()
-                                .child(Button::new("dot-page-doc").label(if self.dot_page_layout==dotpool::dot::PageLayout::Document{"✓ Document"}else{"Document"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=dotpool::dot::PageLayout::Document;this.dot_page_draft=None;cx.notify();})))
-                                .child(Button::new("dot-page-spatial").label(if self.dot_page_layout==dotpool::dot::PageLayout::Spatial{"✓ Spatial"}else{"Spatial"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=dotpool::dot::PageLayout::Spatial;this.dot_page_draft=None;cx.notify();}))))
-                            .child(Button::new("dot-page-preview").label("Review new page").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_page(id,cx))))
-                            .when_some(self.dot_page_draft.as_ref().filter(|d|d.matches(a)),|panel,draft|panel
-                                .child(div().text_xs().child(format!("Create {} page '{}' in account {}",draft.layout().as_str(),draft.title(),a.name)))
-                                .child(Button::new("dot-page-confirm").primary().label("Create reviewed page once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.create_dot_page(id,w,cx))))
-                                .child(Button::new("dot-page-cancel").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.dot_page_draft=None;cx.notify();}))))
-                            .child(div().text_sm().child("Dot threads and active goal"))
-                            .child(Button::new("dot-threads-read").label("Read threads").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_threads(id,cx))))
-                            .when_some(self.dot_threads_observed.as_ref().filter(|(target,_)|target==a),|panel,(_,roster)|panel
-                                .child(div().text_xs().child(format!("Active root: {}",roster.active_root_thread.as_deref().unwrap_or("unknown"))))
-                                .child(div().id("dot-thread-roster").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().map(|thread|div().text_xs().child(format!("{} • {}",thread.title,thread.id)))))))
-                            .child(Button::new("dot-goal-read").label("Read active root goal").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.proxy.is_some()||a.dot_account_id.is_some()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_goal(id,cx))))
-                            .when(a.proxy.is_some()||a.dot_account_id.is_some(),|panel|panel.child(div().text_xs().child("Goal WS workspace/proxy routing is not yet supported; no direct fallback.")))
-                            .when_some(self.dot_goal_observed.as_ref().filter(|(target,_)|target==a),|panel,(_,goal)|panel
-                                .child(div().text_xs().child(format!("Thread: {}",goal.thread)))
-                                .child(div().id("dot-goal-observation").max_h(px(140.)).overflow_y_scroll().child(div().text_sm().child(goal.goal.as_deref().unwrap_or("No goal").to_string()))))
-                            .when(self.dot_goal_observed.as_ref().is_some_and(|(target,_)|target==a),|panel|panel
-                                .child(Textarea::new(&self.dot_goal_draft).max_h(px(100.)))
-                                .child(Button::new("preview-dot-goal-set").label("Review new goal").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_goal(id,false,cx))))
-                                .child(Button::new("preview-dot-goal-clear").label("Review clearing goal").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_goal(id,true,cx)))))
-                            .when_some(self.dot_goal_change.as_ref().filter(|(target,_)|target==a),|panel,(_,change)|panel
-                                .child(div().text_sm().child(format!("Review exact thread: {}",change.before().thread)))
-                                .child(div().id("goal-review-before").max_h(px(90.)).overflow_y_scroll().child(div().text_xs().child(format!("Before: {}",change.before().goal.as_deref().unwrap_or("(no goal)")))))
-                                .child(div().id("goal-review-after").max_h(px(90.)).overflow_y_scroll().child(div().text_xs().child(format!("After: {}",change.desired().unwrap_or("(clear goal)")))))
-                                .child(Button::new("confirm-dot-goal").primary().label("Apply reviewed goal change once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.apply_dot_goal(id,w,cx))))
-                                .child(Button::new("cancel-dot-goal").label("Discard goal preview").on_click(cx.listener(|this,_,_,cx|{this.dot_goal_change=None;cx.notify();}))))
                             .child(div().text_sm().child("Attach a local image (PNG/JPEG)"))
                             .child(Input::new(&self.workspace_root))
                             .child(Input::new(&self.workspace_file))
@@ -4766,27 +4898,68 @@ impl View {
                                             })),
                                     )
                                 },
-                            )
-                            .child(v_flex().gap_2().children(
-                                self.dots.get(&id).into_iter().flatten().cloned().map(|d| {
-                                    let label = format!(
-                                        "{}{}{}",
-                                        d.name,
-                                        if d.primary { " • primary" } else { "" },
-                                        if d.paused == Some(true) {
-                                            " • paused"
-                                        } else {
-                                            ""
-                                        }
-                                    );
-                                    let elem = d.id.clone();
-                                    Button::new(SharedString::from(format!("dot-{elem}")))
-                                        .label(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_dot(id, d.clone(), cx)
-                                        }))
-                                }),
-                            ));
+                            );
+                        }
+                        if self.dot_pane == DotPane::Runtime {
+                            panel=panel
+                            .child(div().text_sm().child("Selected Dot runtime"))
+                            .child(Button::new("dot-runtime-read").label("Read pause state").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_runtime(id,cx))))
+                            .when_some(self.dot_runtime_status.as_ref().filter(|(target,_)|target==a),|panel,(_,observed)|panel
+                                .child(div().text_xs().child(format!("Profile {} • {}",observed.profile,if observed.paused{"paused"}else{"not paused"})))
+                                .child(Button::new("dot-runtime-preview").label(if observed.paused{"Review resume"}else{"Review pause"}).disabled(self.proxy_locked(id)).on_click(cx.listener({let desired=!observed.paused;move|this,_,_,cx|this.preview_dot_runtime(id,desired,cx)}))))
+                            .when_some(self.dot_runtime_change.as_ref().filter(|change|change.matches(a)),|panel,change|panel
+                                .child(div().text_xs().child(format!("{} runtime of {}. Local schedules are unchanged; this is not one-turn cancellation.",if change.desired_paused(){"Pause"}else{"Resume"},change.before().profile)))
+                                .child(Button::new("dot-runtime-confirm").primary().label("Apply reviewed runtime change once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_runtime(id,cx))))
+                                .child(Button::new("dot-runtime-cancel").label("Discard runtime review").on_click(cx.listener(|this,_,_,cx|{this.dot_runtime_change=None;cx.notify();}))));
+                        }
+                        if self.dot_pane == DotPane::Library {
+                            panel=panel
+                            .child(div().text_sm().child("Account Pages and Files"))
+                            .child(div().text_xs().child("Library is workspace-wide, not restricted to the selected Dot room."))
+                            .child(Button::new("dot-library-read").label("Refresh account library").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_library(id,cx))))
+                            .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
+                                .child(div().text_xs().child(format!("{} nodes • more: {}",roster.items.len(),roster.has_more)))
+                                .child(div().id("dot-library-nodes").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().map(|node|div().text_xs().child(format!("{} • {} • {}",node.title,node.kind.as_deref().unwrap_or("unknown"),node.id)))))))
+                            .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
+                                .child(div().text_xs().child("To download from library, enter new output path and choose exact file:"))
+                                .child(Input::new(&self.dot_download_path))
+                                .child(div().id("dot-library-file-buttons").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().filter_map(|node|node.file_id.as_ref().map(|file|(node,file))).enumerate().map(|(n,(node,file))|{
+                                    let node_id=node.id.clone();let file_id=file.clone();
+                                    Button::new(SharedString::from(format!("lib-download-{n}"))).label(format!("Save {} ({})",node.title,file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_library_file(id,node_id.clone(),file_id.clone(),cx)))
+                                })))))
+                            .child(Input::new(&self.dot_page_title))
+                            .child(h_flex().gap_1()
+                                .child(Button::new("dot-page-doc").label(if self.dot_page_layout==dotpool::dot::PageLayout::Document{"✓ Document"}else{"Document"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=dotpool::dot::PageLayout::Document;this.dot_page_draft=None;cx.notify();})))
+                                .child(Button::new("dot-page-spatial").label(if self.dot_page_layout==dotpool::dot::PageLayout::Spatial{"✓ Spatial"}else{"Spatial"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=dotpool::dot::PageLayout::Spatial;this.dot_page_draft=None;cx.notify();}))))
+                            .child(Button::new("dot-page-preview").label("Review new page").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_page(id,cx))))
+                            .when_some(self.dot_page_draft.as_ref().filter(|d|d.matches(a)),|panel,draft|panel
+                                .child(div().text_xs().child(format!("Create {} page '{}' in account {}",draft.layout().as_str(),draft.title(),a.name)))
+                                .child(Button::new("dot-page-confirm").primary().label("Create reviewed page once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.create_dot_page(id,w,cx))))
+                                .child(Button::new("dot-page-cancel").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.dot_page_draft=None;cx.notify();}))));
+                        }
+                        if self.dot_pane == DotPane::Goals {
+                            panel=panel
+                            .child(div().text_sm().child("Dot threads and active goal"))
+                            .child(Button::new("dot-threads-read").label("Read threads").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_threads(id,cx))))
+                            .when_some(self.dot_threads_observed.as_ref().filter(|(target,_)|target==a),|panel,(_,roster)|panel
+                                .child(div().text_xs().child(format!("Active root: {}",roster.active_root_thread.as_deref().unwrap_or("unknown"))))
+                                .child(div().id("dot-thread-roster").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().map(|thread|div().text_xs().child(format!("{} • {}",thread.title,thread.id)))))))
+                            .child(Button::new("dot-goal-read").label("Read active root goal").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.proxy.is_some()||a.dot_account_id.is_some()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_goal(id,cx))))
+                            .when(a.proxy.is_some()||a.dot_account_id.is_some(),|panel|panel.child(div().text_xs().child("Goal WS workspace/proxy routing is not yet supported; no direct fallback.")))
+                            .when_some(self.dot_goal_observed.as_ref().filter(|(target,_)|target==a),|panel,(_,goal)|panel
+                                .child(div().text_xs().child(format!("Thread: {}",goal.thread)))
+                                .child(div().id("dot-goal-observation").max_h(px(140.)).overflow_y_scroll().child(div().text_sm().child(goal.goal.as_deref().unwrap_or("No goal").to_string()))))
+                            .when(self.dot_goal_observed.as_ref().is_some_and(|(target,_)|target==a),|panel|panel
+                                .child(Textarea::new(&self.dot_goal_draft).max_h(px(100.)))
+                                .child(Button::new("preview-dot-goal-set").label("Review new goal").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_goal(id,false,cx))))
+                                .child(Button::new("preview-dot-goal-clear").label("Review clearing goal").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_goal(id,true,cx)))))
+                            .when_some(self.dot_goal_change.as_ref().filter(|(target,_)|target==a),|panel,(_,change)|panel
+                                .child(div().text_sm().child(format!("Review exact thread: {}",change.before().thread)))
+                                .child(div().id("goal-review-before").max_h(px(90.)).overflow_y_scroll().child(div().text_xs().child(format!("Before: {}",change.before().goal.as_deref().unwrap_or("(no goal)")))))
+                                .child(div().id("goal-review-after").max_h(px(90.)).overflow_y_scroll().child(div().text_xs().child(format!("After: {}",change.desired().unwrap_or("(clear goal)")))))
+                                .child(Button::new("confirm-dot-goal").primary().label("Apply reviewed goal change once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.apply_dot_goal(id,w,cx))))
+                                .child(Button::new("cancel-dot-goal").label("Discard goal preview").on_click(cx.listener(|this,_,_,cx|{this.dot_goal_change=None;cx.notify();}))));
+                        }
                     }
                     if a.provider == Provider::Hermes {
                         panel = panel
