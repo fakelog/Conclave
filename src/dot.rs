@@ -2804,6 +2804,55 @@ impl<'a> DotHttp<'a> {
         let page = parse_page_with_proof(self.account, after, limit, &response, Some(&proof))?;
         Ok(VerifiedHistoryPage { proof, page })
     }
+    fn older_history_page(
+        &self,
+        scope: crate::dot_history_older::OlderHistoryScope,
+        generation: Id,
+        cancel: &AtomicBool,
+    ) -> Result<crate::dot_history_older::OlderHistoryPage> {
+        let before = scope.before(self.account, generation)?;
+        let proof = self.verify_room(cancel)?;
+        let secret = Adapter::cred(self.account, self.secret)?;
+        if !proof.matches(self.account, secret) {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let mut url = path(
+            &self.root,
+            &["messaging", "rooms", proof.room(), "messages"],
+        )?;
+        url.query_pairs_mut()
+            .append_pair("limit", &MAX_PAGE.to_string())
+            .append_pair("before", before);
+        let response = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::GET,
+            None,
+        )?)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        // Older history is an explicit chronological import. Require exact
+        // declared room and unambiguous aliases for every returned row.
+        let rows = response
+            .get("items")
+            .or_else(|| response.get("data"))
+            .and_then(Value::as_array)
+            .ok_or(Error::Protocol)?;
+        if rows.len() > MAX_PAGE {
+            return Err(Error::Limit);
+        }
+        if rows.iter().any(|row|row.get("room_id").and_then(Value::as_str)!=Some(proof.room())
+            || matches!((row.get("id"),row.get("message_id")),(Some(id),Some(alias)) if id!=alias)) {
+            return Err(Error::Conflict);
+        }
+        let page = parse_page_with_proof(self.account, None, MAX_PAGE, &response, Some(&proof))?;
+        crate::dot_history_older::OlderHistoryPage::from_verified(scope, page)
+    }
     fn history_page(&self, after: Option<&str>, limit: usize) -> Result<HistoryPage> {
         Ok(self
             .verified_history_page(after, limit, &AtomicBool::new(false))?
@@ -3107,6 +3156,18 @@ impl Adapter {
         limit: usize,
     ) -> Result<HistoryPage> {
         DotHttp::new(self, a, secret)?.history_page(after, limit)
+    }
+    /// One explicit older page, using a typed preselected direct anchor.
+    /// No continuation, fallback, retry or group read.
+    pub fn dot_older_history_page(
+        &self,
+        scope: crate::dot_history_older::OlderHistoryScope,
+        credential: &crate::dot_history_cursor::HistoryCredential,
+        cancel: &AtomicBool,
+    ) -> Result<crate::dot_history_older::OlderHistoryPage> {
+        let a = scope.account().clone();
+        let (secret, generation) = credential.for_account(&a)?;
+        DotHttp::new(self, &a, Some(secret))?.older_history_page(scope, generation, cancel)
     }
     /// One bounded read chain with exact credential-generation pin. No
     /// guessed cursor, retries, write requests, or automatic resume token.
@@ -8752,6 +8813,316 @@ mod reply_send_tests {
                 Delivery::Unknown,
                 "{mode}"
             );
+        }
+    }
+    mod older_history_tests {
+        use super::*;
+        use crate::dot_history_older::{OlderHistoryScope, oldest_direct_history_anchor};
+        const BEFORE_ANCHOR: &str = "GET /backend-api/messaging/rooms/reply-room/messages?limit=32&before=reply-target HTTP/1.1";
+        const BEFORE_OLDER: &str = "GET /backend-api/messaging/rooms/reply-room/messages?limit=32&before=older-row HTTP/1.1";
+        const ANCHOR_DATE: &str = "2026-01-02T00:00:10Z";
+        const OLDER_DATE: &str = "2026-01-02T00:00:01Z";
+        const LATER_DATE: &str = "2026-01-02T00:00:20Z";
+        fn ms(s: &str) -> u64 {
+            u64::try_from(
+                OffsetDateTime::parse(s, &Rfc3339)
+                    .unwrap()
+                    .unix_timestamp_nanos()
+                    / 1_000_000,
+            )
+            .unwrap()
+        }
+        fn date_anchor(state: &mut Snapshot, a: &Account, id: Id) {
+            state
+                .conversations
+                .get_mut(&a.id)
+                .unwrap()
+                .messages
+                .iter_mut()
+                .find(|m| m.id == id)
+                .unwrap()
+                .created_at_ms = ms(ANCHOR_DATE);
+        }
+        fn older_row() -> Value {
+            json!({"id":"older-row","room_id":"reply-room","account_user_id":"fixture-dot","content":{"text":"Earlier verified row","attachments":[]},"created_at":OLDER_DATE})
+        }
+        fn read_window(
+            a: &Account,
+            scope: OlderHistoryScope,
+            credentials: &crate::Credentials,
+            request: &'static str,
+            doc: Value,
+        ) -> Result<crate::dot_history_older::OlderHistoryPage> {
+            let (root, h) = fixture_server(vec![
+                (PROFILE, profile(), None),
+                (ROOM, room(), None),
+                (request, doc, None),
+            ]);
+            let adapter = Adapter::for_account(a).unwrap();
+            let http = DotHttp {
+                adapter: &adapter,
+                account: a,
+                secret: Some("fixture-reply-token"),
+                root,
+            };
+            let result = http.older_history_page(
+                scope,
+                credentials.generation(a.id).unwrap(),
+                &AtomicBool::new(false),
+            );
+            h.join().unwrap();
+            result
+        }
+        #[test]
+        fn older_verified_page_reads_exact_before_once_preserves_unknown_and_advances_anchor() {
+            let (_dir, store, mut state, credentials, a, anchor_id) = fixture();
+            date_anchor(&mut state, &a, anchor_id);
+            let mut later = Message::new(
+                Role::User,
+                "Later existing local row".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            later.created_at_ms = ms(LATER_DATE);
+            later.remote_id = Some("known-later".into());
+            let later_id = later.id;
+            state.append(a.id, later).unwrap();
+            // A cached older deleted row cannot serve as the anchor.
+            let mut deleted = Message::new(
+                Role::Assistant,
+                "Prior deleted cache".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            deleted.created_at_ms = ms(OLDER_DATE) - 1000;
+            deleted.remote_id = Some("known-deleted".into());
+            state.append(a.id, deleted).unwrap();
+            let tombstone=parse_page(&a,None,32,&json!({"items":[{"id":"known-deleted","room_id":"reply-room","deleted_at":LATER_DATE}]})).unwrap();
+            state.merge_dot_page(a.id, tombstone).unwrap();
+            let claim = unknown_claim(&store, &mut state, &credentials, &a, anchor_id);
+            let unknown = state
+                .messages(a.id)
+                .iter()
+                .find(|m| m.id == claim)
+                .unwrap()
+                .clone();
+            let before_anchor = state
+                .messages(a.id)
+                .iter()
+                .find(|m| m.id == anchor_id)
+                .unwrap()
+                .clone();
+            assert_eq!(
+                oldest_direct_history_anchor(&state, a.id).unwrap(),
+                anchor_id
+            );
+            let (scope, _credential) =
+                OlderHistoryScope::capture(&state, &credentials, a.id).unwrap();
+            let mut equal_reply = observed_reply(claim);
+            equal_reply["created_at"] = json!(ANCHOR_DATE);
+            // An equal-timestamp exact correlation row remains observation
+            // only in a backward window; never reconcile the Unknown claim.
+            let doc = json!({"items":[equal_reply,older_row(),{"id":"older-deleted","room_id":"reply-room","deleted_at":LATER_DATE}],"prev_cursor":"OPAQUE-PREV-NOT-PERSISTED","has_more":true});
+            let result = read_window(&a, scope, &credentials, BEFORE_ANCHOR, doc).unwrap();
+            let report = result.merge_direct(&mut state, &credentials).unwrap();
+            assert_eq!(
+                report.merged,
+                Merge {
+                    added: 2,
+                    updated: 1
+                }
+            );
+            assert_eq!(report.returned_rows, 3);
+            assert!(report.previous_cursor_present && report.oldest_anchor_advanced);
+            assert_eq!(
+                state.messages(a.id).iter().find(|m| m.id == claim),
+                Some(&unknown)
+            );
+            assert_eq!(
+                state.messages(a.id).iter().find(|m| m.id == anchor_id),
+                Some(&before_anchor)
+            );
+            assert!(state.messages(a.id).iter().any(|m| m.id == later_id));
+            let older = state
+                .messages(a.id)
+                .iter()
+                .find(|m| m.remote_id.as_deref() == Some("older-row"))
+                .unwrap();
+            assert_eq!(older.role, Role::Assistant);
+            assert_eq!(
+                oldest_direct_history_anchor(&state, a.id).unwrap(),
+                older.id
+            );
+            assert!(
+                state
+                    .dot_message_deleted_at(a.id, "older-deleted")
+                    .is_some()
+            );
+            store.save(&state).unwrap();
+            let durable = std::fs::read(store.path()).unwrap();
+            assert!(!String::from_utf8_lossy(&durable).contains("OPAQUE-PREV-NOT-PERSISTED"));
+            let (scope, _) = OlderHistoryScope::capture(&state, &credentials, a.id).unwrap();
+            let second = read_window(
+                &a,
+                scope,
+                &credentials,
+                BEFORE_OLDER,
+                json!({"items":[],"has_more":false}),
+            )
+            .unwrap()
+            .merge_direct(&mut state, &credentials)
+            .unwrap();
+            assert_eq!(second.merged, Merge::default());
+            assert!(!second.previous_cursor_present && !second.oldest_anchor_advanced);
+        }
+        #[test]
+        fn older_page_refuses_wrong_actor_room_date_anchor_alias_or_bounds_atomically() {
+            for mode in [
+                "missing-date",
+                "invalid-date",
+                "newer-date",
+                "anchor-id",
+                "anchor-deleted",
+                "foreign-room",
+                "missing-room",
+                "unknown-actor",
+                "conflicting-id",
+                "duplicate-id",
+                "too-many",
+                "missing-body",
+                "invalid-prev",
+            ] {
+                let (_dir, _store, mut state, credentials, a, anchor_id) = fixture();
+                date_anchor(&mut state, &a, anchor_id);
+                let (scope, _) = OlderHistoryScope::capture(&state, &credentials, a.id).unwrap();
+                let before = serde_json::to_vec(&state).unwrap();
+                let mut row = older_row();
+                match mode {
+                    "missing-date" => {
+                        row.as_object_mut().unwrap().remove("created_at");
+                    }
+                    "invalid-date" => row["created_at"] = json!("invalid"),
+                    "newer-date" => row["created_at"] = json!(LATER_DATE),
+                    "anchor-id" => row["id"] = json!("reply-target"),
+                    "anchor-deleted" => {
+                        row = json!({"id":"reply-target","room_id":"reply-room","deleted_at":LATER_DATE})
+                    }
+                    "foreign-room" => row["room_id"] = json!("foreign"),
+                    "missing-room" => {
+                        row.as_object_mut().unwrap().remove("room_id");
+                    }
+                    "unknown-actor" => row["account_user_id"] = json!("alien"),
+                    "conflicting-id" => row["message_id"] = json!("different"),
+                    "missing-body" => row["content"] = json!({}),
+                    _ => {}
+                }
+                let mut doc = json!({"items":[row.clone()],"has_more":false});
+                if mode == "duplicate-id" {
+                    doc["items"] = json!([row.clone(), row.clone()]);
+                }
+                if mode == "too-many" {
+                    doc["items"] = json!(vec![row; MAX_PAGE + 1]);
+                }
+                if mode == "invalid-prev" {
+                    doc["prev_cursor"] = json!("invalid\nvalue");
+                }
+                assert!(
+                    read_window(&a, scope, &credentials, BEFORE_ANCHOR, doc).is_err(),
+                    "{mode}"
+                );
+                assert_eq!(serde_json::to_vec(&state).unwrap(), before, "{mode}");
+            }
+        }
+        #[test]
+        fn older_page_rejects_stale_scope_and_undated_or_duplicate_local_anchor() {
+            for mode in [
+                "credential",
+                "group",
+                "changed-anchor",
+                "new-older",
+                "deleted-anchor",
+                "route",
+                "contradictory-known-later",
+            ] {
+                let (_dir, _store, mut state, mut credentials, a, anchor_id) = fixture();
+                date_anchor(&mut state, &a, anchor_id);
+                if mode == "contradictory-known-later" {
+                    let mut later = Message::new(
+                        Role::Assistant,
+                        "Later cache".into(),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap();
+                    later.created_at_ms = ms(LATER_DATE);
+                    later.remote_id = Some("older-row".into());
+                    state.append(a.id, later).unwrap();
+                }
+                let (scope, _) = OlderHistoryScope::capture(&state, &credentials, a.id).unwrap();
+                let result = read_window(
+                    &a,
+                    scope,
+                    &credentials,
+                    BEFORE_ANCHOR,
+                    json!({"items":[older_row()],"has_more":false}),
+                )
+                .unwrap();
+                match mode {
+                    "credential" => {
+                        credentials.remove(a.id);
+                        credentials.set(a.id, "fixture-reply-token".into()).unwrap();
+                    }
+                    "group" => {
+                        state
+                            .create_owned_room("Group", vec![a.id], crate::RoomMode::Manual)
+                            .unwrap();
+                    }
+                    "changed-anchor" => {
+                        state.conversations.get_mut(&a.id).unwrap().messages[0].text =
+                            "Changed local anchor".into();
+                    }
+                    "new-older" => {
+                        let mut row = Message::new(
+                            Role::Assistant,
+                            "New prior".into(),
+                            None,
+                            Delivery::Accepted,
+                        )
+                        .unwrap();
+                        row.created_at_ms = ms(OLDER_DATE);
+                        row.remote_id = Some("new-local-older".into());
+                        state.append(a.id, row).unwrap();
+                    }
+                    "deleted-anchor" => {
+                        let page=parse_page(&a,None,32,&json!({"items":[{"id":"reply-target","room_id":"reply-room","deleted_at":LATER_DATE}]})).unwrap();
+                        state.merge_dot_page(a.id, page).unwrap();
+                    }
+                    "route" => state.account_mut(a.id).unwrap().name = "Renamed route".into(),
+                    _ => {}
+                }
+                let before = serde_json::to_vec(&state).unwrap();
+                assert!(
+                    result.merge_direct(&mut state, &credentials).is_err(),
+                    "{mode}"
+                );
+                assert_eq!(serde_json::to_vec(&state).unwrap(), before, "{mode}");
+            }
+            let (_dir, _store, mut state, credentials, a, anchor_id) = fixture();
+            state.conversations.get_mut(&a.id).unwrap().messages[0].created_at_ms = 0;
+            assert!(OlderHistoryScope::capture(&state, &credentials, a.id).is_err());
+            date_anchor(&mut state, &a, anchor_id);
+            let mut duplicate = Message::new(
+                Role::Assistant,
+                "Duplicate remote identity".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            duplicate.remote_id = Some("reply-target".into());
+            state.append(a.id, duplicate).unwrap();
+            assert!(OlderHistoryScope::capture(&state, &credentials, a.id).is_err());
         }
     }
 }

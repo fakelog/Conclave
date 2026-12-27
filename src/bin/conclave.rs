@@ -27,6 +27,8 @@ mod memory_migration;
 mod conclave_markdown;
 #[path = "conclave/native.rs"]
 mod conclave_native;
+#[path = "conclave/older_history.rs"]
+mod older_history;
 #[path = "conclave/prompt_slash.rs"]
 mod prompt_slash;
 #[path = "conclave/prompt_variables.rs"]
@@ -13452,6 +13454,10 @@ impl View {
                                 .child(Button::new("dot-verified-history").small().label("Verify room & read recent history")
                                     .disabled(!self.verified_dot_read_allowed(id))
                                     .on_click(cx.listener(move|this,_,_,cx|this.read_verified_dot_history(id,cx))))
+                                .child(Button::new("dot-older-history").small().label("Read older history (one page)")
+                                    .tooltip("Read before the oldest live, dated local Dot message. No guessed cursor or automatic continuation.")
+                                    .disabled(!self.older_history_allowed(id))
+                                    .on_click(cx.listener(move|this,_,_,cx|this.read_older_dot_history(id,cx))))
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Refresh, watch and live require verified participants. Celsius accepts only acknowledged topics."))
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("One observer at a time; observations do not confirm a completed reply."))
                                 .child(h_flex().gap_1()
