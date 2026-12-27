@@ -71,6 +71,7 @@ pub mod store;
 pub mod vault;
 pub mod websocket;
 pub mod workspace;
+pub mod workspace_metadata;
 pub mod workspace_status;
 pub use model::*;
 pub use provider::*;

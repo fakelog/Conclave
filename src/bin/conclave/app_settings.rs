@@ -665,6 +665,7 @@ impl View {
             )
     }
     fn settings_general_page(&self, weak: &WeakEntity<View>) -> SettingPage {
+        let meta_weak = weak.clone();
         let notice_value = weak.clone();
         let notice_set = weak.clone();
         let notice_test = weak.clone();
@@ -735,6 +736,16 @@ impl View {
                     })).id("settings-notification-test-field")
                     .description("Desktop support and delivery depend on your system; no provider connection is made.")
                     .keywords(["General & Security","notifications","desktop","test"])))
+            .group(SettingGroup::new().title("About")
+                .item(SettingItem::new("Current version",SettingField::render(|_,_,_|div().text_sm().child(format!("Conclave {}",env!("CARGO_PKG_VERSION")))))
+                    .id("settings-current-version").keywords(["General & Security","version","about"])))
+            .group(SettingGroup::new().title("Credential security")
+                .item(SettingItem::new("Export sanitized workspace metadata",SettingField::render(move|_,_,app|{
+                    let disabled=!cfg!(target_os="linux")||meta_weak.upgrade().is_none_or(|e|e.read(app).vault_busy);
+                    Button::new("metadata-export-open").small().label("Review export").disabled(disabled)
+                        .on_click(settings_click(&meta_weak,|view,w,cx|view.open_metadata_dialog(w,cx)))
+                })).id("settings-export-metadata").description("Save a reviewed local JSON roster without credentials, messages or provider routes.")
+                    .keywords(["General & Security","credential security","metadata","export","JSON"])))
     }
 
     pub(super) fn app_settings_view(
@@ -761,7 +772,7 @@ impl View {
             );
         v_flex().id("app-settings-page").size_full().min_h_0().min_w_0().gap_0()
             .child(h_flex().flex_shrink_0().px_4().py_3().gap_3().items_center().border_b_1().border_color(cx.theme().border)
-                .child(Button::new("app-settings-back").small().label("Back").on_click(settings_click(&weak,|this,_,cx|{this.clear_quarantine_settings();this.app_settings_open=false;cx.notify();})))
+                .child(Button::new("app-settings-back").small().label("Back").on_click(settings_click(&weak,|this,w,cx|{this.close_metadata_dialog(w,cx);this.clear_quarantine_settings();this.app_settings_open=false;cx.notify();})))
                 .child(div().flex_1().min_w_0().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings & accounts"))
                 .child(Button::new("app-settings-accounts").small().label("Workspace overview").disabled(self.vault_busy)
                     .on_click(settings_click(&weak,|this,w,cx|{

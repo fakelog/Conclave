@@ -7,6 +7,8 @@ mod account_install;
 mod app_settings;
 #[path = "conclave/live_notices.rs"]
 mod live_notices;
+#[path = "conclave/workspace_metadata_dialog.rs"]
+mod workspace_metadata_dialog;
 
 #[path = "conclave/account_clear.rs"]
 mod account_clear;
@@ -1267,6 +1269,7 @@ struct View {
     artifact_kind: Option<conclave::artifact_gallery::Kind>,
     artifact_open: Option<conclave::artifact_gallery::Key>,
     group_final_dialog: Option<group_reply::GroupFinalDialog>,
+    metadata_dialog: Option<workspace_metadata_dialog::MetadataDialog>,
     room_caps_dialog: Option<room_caps::RoomCapsDialog>,
     room_rename_dialog: Option<room_rename::RoomRenameDialog>,
     artifact_final_path: Entity<InputState>,
@@ -1772,6 +1775,7 @@ impl View {
             artifact_kind: None,
             artifact_open: None,
             group_final_dialog: None,
+            metadata_dialog: None,
             room_caps_dialog: None,
             room_rename_dialog: None,
             artifact_final_path,
@@ -8508,6 +8512,7 @@ impl View {
         }
         self.close_workbench_tool(w, cx);
         self.close_group_final_dialog(w, cx);
+        self.close_metadata_dialog(w, cx);
         self.close_room_caps(w, cx);
         self.close_room_rename(w, cx);
         let changed = self.selection != selection || self.group_management != management;
