@@ -49,6 +49,11 @@ enum Selection {
     Schedules,
     Slack,
 }
+struct DotImageDraft {
+    target: Account,
+    image: Arc<dotpool::attachment::PreparedImage>,
+    preview: Arc<Image>,
+}
 struct View {
     store: Store,
     data: Snapshot,
@@ -111,6 +116,7 @@ struct View {
     busy: BTreeMap<Id, Arc<AtomicBool>>,
     streaming: BTreeMap<Id, String>,
     dots: BTreeMap<Id, Vec<RemoteDot>>,
+    dot_image: Option<DotImageDraft>,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
@@ -297,6 +303,7 @@ impl View {
             busy: BTreeMap::new(),
             streaming: BTreeMap::new(),
             dots: BTreeMap::new(),
+            dot_image: None,
             hermes_sessions: BTreeMap::new(),
             hark_projects: BTreeMap::new(),
             grok_agents: BTreeMap::new(),
@@ -688,6 +695,7 @@ impl View {
                     next.choose_dot(id, &p)?;
                     this.store.save(&next)?;
                     this.data = next;
+                    this.dot_image = None;
                     this.search_open = None;
                     this.search_results = Default::default();
                     Ok(p.name)
@@ -1456,8 +1464,168 @@ impl View {
         };
         cx.notify();
     }
+    fn prepare_dot_image(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        if a.provider != Provider::Dot || a.remote_profile.is_none() || a.remote_room.is_none() {
+            self.status = "Select Dot profile first".into();
+            cx.notify();
+            return;
+        }
+        let root = std::path::PathBuf::from(self.workspace_root.read(cx).value().to_string());
+        let file = std::path::PathBuf::from(self.workspace_file.read(cx).value().to_string());
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.dot_image = None;
+        self.status = "Preparing local image preview; no upload…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let scope = dotpool::workspace::Scope::new(&[root])?;
+            dotpool::attachment::PreparedImage::open(&scope, &file, true)
+        });
+        cx.spawn(async move |weak, cx| {
+            let res = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire)
+                    || this.selection != Selection::Account(id)
+                    || this.data.account(id).ok() != Some(&a)
+                {
+                    cx.notify();
+                    return;
+                }
+                this.status = match res {
+                    Ok(image) => {
+                        let preview =
+                            Arc::new(Image::from_bytes(ImageFormat::Png, image.png().to_vec()));
+                        this.dot_image = Some(DotImageDraft {
+                            target: a,
+                            image: Arc::new(image),
+                            preview,
+                        });
+                        "Image ready for review. No upload has occurred.".into()
+                    }
+                    Err(e) => e.to_string(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn send_dot_image(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Some(d) = self.dot_image.as_ref() else {
+            return;
+        };
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        if a != d.target || a.provider != Provider::Dot {
+            self.status = "Image preview belongs to another Dot target; prepare it again".into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let text = self.composer.read(cx).value().to_string();
+        let image = d.image.clone();
+        let prepared = (|| -> dotpool::Result<Id> {
+            let mut m = Message::new(Role::User, text, None, Delivery::Sending)?;
+            m.image = Some(image.receipt().clone());
+            let mut next = self.data.clone();
+            let mid = next.append(id, m)?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(mid)
+        })();
+        let mid = match prepared {
+            Ok(mid) => mid,
+            Err(e) => {
+                self.status = format!("No upload: {e}");
+                cx.notify();
+                return;
+            }
+        };
+        self.dot_image = None;
+        self.composer.update(cx, |i, cx| i.set_value("", w, cx));
+        let history = self.data.messages(id).to_vec();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Uploading reviewed image to selected Dot room…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let approved = image.approve(&image.receipt().sha256)?;
+            Adapter::for_account(&a)?.send_image(
+                &a,
+                Some(secret.as_str()),
+                &history,
+                approved,
+                mid,
+                &flag,
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let res = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                let result = (|| -> dotpool::Result<bool> {
+                    let mut next = this.data.clone();
+                    let accepted = matches!(res, Ok(SendOutcome::Accepted { remote_id: Some(_) }));
+                    next.transition(
+                        id,
+                        mid,
+                        if accepted {
+                            Delivery::Accepted
+                        } else {
+                            Delivery::Unknown
+                        },
+                    )?;
+                    if let Ok(SendOutcome::Accepted {
+                        remote_id: Some(remote_id),
+                    }) = res
+                    {
+                        let m = next
+                            .conversations
+                            .get_mut(&id)
+                            .and_then(|c| c.messages.iter_mut().find(|m| m.id == mid))
+                            .ok_or(Error::Conflict)?;
+                        m.remote_id = Some(remote_id);
+                    }
+                    this.store.save(&next)?;
+                    this.data = next;
+                    Ok(accepted)
+                })();
+                this.status = match result {
+                    Ok(true) => "Dot accepted image message. Refresh history for replies.".into(),
+                    Ok(false) => {
+                        "Image delivery unconfirmed. No retry; a registered orphan may remain."
+                            .into()
+                    }
+                    Err(e) => format!(
+                        "Final receipt could not be saved: {e}. Do not resend automatically."
+                    ),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.contains_key(&id) {
+            return;
+        }
+        if self.dot_image.as_ref().is_some_and(|d| d.target.id == id) {
+            self.status="An image preview is pending. Use Send reviewed image or discard the preview to send text only.".into();
+            cx.notify();
             return;
         }
         let text = self.composer.read(cx).value().to_string();
@@ -3596,6 +3764,69 @@ impl View {
                                             .disabled(self.proxy_locked(id))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.refresh_dot_page(id, Some(cursor.clone()), cx)
+                                            })),
+                                    )
+                                },
+                            )
+                            .child(div().text_sm().child("Attach a local image (PNG/JPEG)"))
+                            .child(Input::new(&self.workspace_root))
+                            .child(Input::new(&self.workspace_file))
+                            .child(
+                                Button::new("dot-prepare-image")
+                                    .label("Preview image locally")
+                                    .disabled(self.proxy_locked(id) || a.remote_room.is_none())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.prepare_dot_image(id, cx)
+                                    })),
+                            )
+                            .when_some(
+                                self.dot_image.as_ref().filter(|d| d.target == *a),
+                                |panel, d| {
+                                    let receipt = d.image.receipt();
+                                    panel
+                                        .child(
+                                            img(d.preview.clone())
+                                                .w_full()
+                                                .h(px(160.))
+                                                .object_fit(ObjectFit::Contain),
+                                        )
+                                        .child(div().text_xs().child(format!(
+                                            "{}×{} • {} bytes • normalized PNG",
+                                            receipt.width, receipt.height, receipt.bytes
+                                        )))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .child(format!("SHA-256: {}", receipt.sha256)),
+                                        )
+                                        .child(
+                                            Button::new("dot-send-image")
+                                                .label("Send reviewed image + composer text")
+                                                .primary()
+                                                .disabled(self.proxy_locked(id))
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.send_dot_image(id, w, cx)
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("dot-discard-image")
+                                                .label("Discard image preview")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.dot_image = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                },
+                            )
+                            .when(
+                                self.dot_image.as_ref().is_some_and(|d| d.target != *a),
+                                |panel| {
+                                    panel.child(
+                                        Button::new("dot-discard-other")
+                                            .label("Discard preview for previous target")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dot_image = None;
+                                                cx.notify();
                                             })),
                                     )
                                 },
