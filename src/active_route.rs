@@ -6,9 +6,12 @@ use crate::{
     Account, Adapter, Credentials, Error, Id, MemberEpoch, Result, Snapshot,
     room_ownership::RoomOwner,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +181,25 @@ impl WorkerRoutePin {
             return Err(Error::Conflict);
         }
         self.require_current(state, credentials)
+    }
+    /// Retire only this worker's registered account lease on the UI owner.
+    /// None means a replacement/missing lease: do not modify it or any
+    /// cached observation. Some(Err) means the original lease is retired
+    /// but the callback is stale/cancelled and must not apply its result.
+    /// Operation-specific result/proof checks still follow Some(Ok).
+    pub fn retire_callback(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        leases: &mut BTreeMap<Id, Arc<AtomicBool>>,
+    ) -> Option<Result<()>> {
+        let id = self.account.id;
+        if !self.owns_lease(leases.get(&id)) {
+            return None;
+        }
+        let result = self.require_current(state, credentials);
+        leases.remove(&id);
+        Some(result)
     }
 }
 fn worker_member_epoch(state: &Snapshot, id: Id, owner: RoomOwner) -> Result<Option<MemberEpoch>> {
@@ -456,6 +478,48 @@ mod tests {
             pin.require_current_callback(&state, &credentials, Some(&lease)),
             Err(Error::Cancelled)
         ));
+    }
+
+    #[test]
+    fn profile_worker_retirement_never_consumes_replacement_or_stale_projection() {
+        let mut state = Snapshot::default();
+        let id = account(&mut state, "profile-worker");
+        let mut credentials = Credentials::default();
+        credentials.set(id, "fixture-one".into()).unwrap();
+        let pin = WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Management).unwrap();
+        let replacement =
+            WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Management).unwrap();
+        let mut leases = BTreeMap::from([(id, replacement.cancellation())]);
+        assert!(
+            pin.retire_callback(&state, &credentials, &mut leases)
+                .is_none()
+        );
+        assert!(replacement.owns_lease(leases.get(&id)));
+        credentials.set(id, "fixture-two".into()).unwrap();
+        assert!(matches!(
+            replacement.retire_callback(&state, &credentials, &mut leases),
+            Some(Err(Error::Conflict))
+        ));
+        assert!(leases.is_empty());
+        let valid =
+            WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Management).unwrap();
+        leases.insert(id, valid.cancellation());
+        assert!(matches!(
+            valid.retire_callback(&state, &credentials, &mut leases),
+            Some(Ok(()))
+        ));
+        assert!(leases.is_empty());
+        // A cancelled read still retires its own lease but never publishes.
+        let cancelled =
+            WorkerRoutePin::capture(&state, &credentials, id, RouteUse::Direct).unwrap();
+        let flag = cancelled.cancellation();
+        flag.store(true, Ordering::Release);
+        leases.insert(id, flag);
+        assert!(matches!(
+            cancelled.retire_callback(&state, &credentials, &mut leases),
+            Some(Err(Error::Cancelled))
+        ));
+        assert!(leases.is_empty());
     }
 
     #[test]

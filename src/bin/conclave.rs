@@ -2483,48 +2483,44 @@ impl View {
         if !self.primary_observation_allowed(id) {
             return;
         }
-        let Ok(a) = self
-            .data
-            .active_account(id, conclave::active_route::RouteUse::Direct)
-            .map(|a| a.account().clone())
-        else {
+        let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
             return;
         };
-        let Some(secret) = self.credentials.get(id) else {
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             return;
         };
         let Some(generation) = self.credentials.generation(id) else {
             return;
         };
         self.clear_primary_observation();
-        let flag = Arc::new(AtomicBool::new(false));
-        let worker_flag = flag.clone();
-        let expected = a.clone();
-        self.dot_primary_pending = Some((a.clone(), generation, flag.clone()));
-        self.busy.insert(id, flag.clone());
+        self.dot_primary_pending = Some((pin.account().clone(), generation, pin.cancellation()));
+        self.busy.insert(id, pin.cancellation());
         self.status = "Reading account primary Dot, profile and exact room…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_primary_observation(
-                &a,
-                Some(secret.as_str()),
-                &worker_flag,
-            )
+            let result = pin.adapter().and_then(|adapter| {
+                adapter.dot_primary_observation(
+                    pin.account(),
+                    Some(secret.as_str()),
+                    &pin.cancellation(),
+                )
+            });
+            (pin, result)
         });
         cx.spawn(async move|weak,cx|{
-            let result=task.await;
+            let (pin,result)=task.await;
             let _=weak.update(cx,|this,cx|{
-                if !this.busy.get(&id).is_some_and(|current|Arc::ptr_eq(current,&flag)){return;}
-                this.busy.remove(&id);
-                if !this.dot_primary_pending.as_ref().is_some_and(|(_,_,current)|Arc::ptr_eq(current,&flag)){
+                let Some(current)=pin.retire_callback(&this.data,&this.credentials,&mut this.busy) else{return;};
+                if !pin.owns_lease(this.dot_primary_pending.as_ref().map(|(_,_,flag)|flag)){
                     cx.notify();return;
                 }
                 this.dot_primary_pending=None;
-                if flag.load(Ordering::Acquire)
-                    ||!this.other_profile_runtime_route(id)
-                    ||this.data.account(id).ok()!=Some(&expected)
-                    ||this.credentials.generation(id)!=Some(generation)
-                {cx.notify();return;}
+                if current.is_err()||!this.other_profile_runtime_route(id){cx.notify();return;}
                 match result{
                     Ok(observation) if this.primary_observation_current(generation,&observation)=>{
                         this.status=if matches!(observation.status(),conclave::dot_primary::PrimaryStatus::Unavailable){
@@ -2542,37 +2538,46 @@ impl View {
         }).detach();
     }
     fn refresh_dots(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.other_profile_runtime_in_flight || self.busy.contains_key(&id) {
+        if self.proxy_locked(id) {
             return;
         }
-        self.dot_delete_draft = None;
-        self.other_profile_runtime_draft = None;
-        let Ok(a) = self.data.account(id).cloned() else {
+        let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Management,
+        ) else {
             return;
         };
-        let secret = self.credentials.get(id);
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
+        let Ok(secret) = pin.credential(&self.data, &self.credentials) else {
+            return;
+        };
+        self.dot_delete_draft = None;
+        self.other_profile_runtime_draft = None;
+        self.busy.insert(id, pin.cancellation());
         self.status = "Loading available Dot profiles…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a).and_then(|c| c.dots(&a, secret.as_ref().map(|s| s.as_str())))
+            let res = pin.adapter().and_then(|adapter| {
+                adapter.dots(pin.account(), secret.as_ref().map(|s| s.as_str()))
+            });
+            (pin, res)
         });
         cx.spawn(async move |weak, cx| {
-            let res = task.await;
+            let (pin, res) = task.await;
             let _ = weak.update(cx, |this, cx| {
-                this.busy.remove(&id);
-                if flag.load(Ordering::Acquire) {
-                    this.status = "Profile refresh stopped".into();
-                } else {
-                    match res {
-                        Ok(d) => {
-                            this.status =
-                                format!("{} Dot profiles. Select an exact room.", d.len());
-                            this.dots.insert(id, d);
-                        }
-                        Err(e) => this.status = e.to_string(),
+                let Some(current) =
+                    pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
+                else {
+                    return;
+                };
+                match current.and(res) {
+                    Ok(d) => {
+                        this.status = format!("{} Dot profiles. Select an exact room.", d.len());
+                        this.dots.insert(id, d);
                     }
+                    Err(Error::Cancelled) => this.status = "Profile refresh stopped".into(),
+                    Err(e) => this.status = format!("Profile roster unchanged: {e}"),
                 }
                 cx.notify();
             });
@@ -2594,37 +2599,49 @@ impl View {
             cx.notify();
             return;
         }
-        self.dot_delete_draft = None;
-        let Ok(a) = self.data.account(id).cloned() else {
+        let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
             return;
         };
-        let secret = self.credentials.get(id);
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
+        let Ok(secret) = pin.credential(&self.data, &self.credentials) else {
+            return;
+        };
+        self.dot_delete_draft = None;
+        self.busy.insert(id, pin.cancellation());
         self.status = "Verifying exact Dot profile and room…".into();
         cx.notify();
         let requested = d.clone();
-        let expected = a.clone();
         let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_profile(
-                &a,
-                secret.as_ref().map(|s| s.as_str()),
-                &requested.id,
-            )
+            let result = pin.adapter().and_then(|adapter| {
+                adapter.dot_profile(
+                    pin.account(),
+                    secret.as_ref().map(|s| s.as_str()),
+                    &requested.id,
+                )
+            });
+            (pin, result)
         });
         cx.spawn(async move |weak, cx| {
-            let result = task.await;
+            let (pin, result) = task.await;
             let _ = weak.update(cx, |this, cx| {
-                this.busy.remove(&id);
-                if flag.load(Ordering::Acquire) {
+                let Some(current) =
+                    pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
+                else {
+                    return;
+                };
+                if matches!(current, Err(Error::Cancelled)) {
                     cx.notify();
                     return;
                 }
                 let applied = (|| -> conclave::Result<String> {
+                    current?;
                     let p = result?;
                     if p.id != d.id
                         || p.room != d.room
-                        || this.data.account(id)? != &expected
                         || this.selection != Selection::Account(id)
                         || !this.composer.read(cx).value().trim().is_empty()
                     {
