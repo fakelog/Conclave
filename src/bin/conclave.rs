@@ -5687,6 +5687,15 @@ impl View {
     fn generic_files_pending(&self, cx: &App) -> bool {
         self.nonimage_generic_files_pending(cx) || self.picked_image().is_some()
     }
+    /// Actual unsent attachment input, an exact chooser grant (including
+    /// its invalidated marker), or reviewed bytes. A chooser-only request
+    /// has no selected content and may still be cancelled by navigation.
+    fn attachment_draft_pending(&self, cx: &App) -> bool {
+        self.dot_image.is_some()
+            || self.dot_files.is_some()
+            || self.picked_dot_files.is_some()
+            || !self.dot_files_input.read(cx).value().trim().is_empty()
+    }
     fn discard_dot_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.dot_picker_request = None;
         if self.picked_image().is_some() {
@@ -6459,8 +6468,9 @@ impl View {
         if self.reply_intent_pending()
             || !self.composer.read(cx).value().trim().is_empty()
             || self.native.has_draft(cx)
+            || self.attachment_draft_pending(cx)
         {
-            self.status = "Finish or copy the current chat draft before creating a group.".into();
+            self.status = "Finish or copy the current chat draft, cancel any reply, or explicitly discard selected attachments before creating a group.".into();
             cx.notify();
             return;
         }
@@ -8515,9 +8525,10 @@ impl View {
             if self.reply_intent_pending()
                 || !self.composer.read(cx).value().trim().is_empty()
                 || self.native.has_draft(cx)
+                || self.attachment_draft_pending(cx)
             {
                 self.status =
-                    "Finish or copy the current draft and cancel any reply before changing the selected target.".into();
+                    "Finish or copy the current draft, cancel any reply, or explicitly discard selected attachments before changing the selected target.".into();
                 cx.notify();
                 return;
             }
@@ -9347,8 +9358,8 @@ impl View {
                         .child(Button::new("new-room").ghost().small().icon(IconName::Plus)
                             .accessibility_label("New group").accessibility_id("conclave.sidebar.new-group").tooltip("New group")
                             .on_click(cx.listener(|this,_,w,cx|{
-                                if !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx) {
-                                    this.status="Finish or copy the current draft before creating a group.".into();cx.notify();return;
+                                if this.reply_intent_pending() || !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx) || this.attachment_draft_pending(cx) {
+                                    this.status="Finish or copy the current draft, cancel any reply, or explicitly discard selected attachments before creating a group.".into();cx.notify();return;
                                 }
                                 this.close_add_dialog(w,cx);
                                 this.stop_dot_watch();this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();

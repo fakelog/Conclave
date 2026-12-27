@@ -645,6 +645,17 @@ fn exercise_composer_attachment_chips(width: f32, height: f32) {
     let id = a.id;
     let mut data = Snapshot::default();
     data.add_account(a.clone()).unwrap();
+    let mut other_account = Account::new(
+        "Other fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    other_account.remote_profile = Some("other-composer-profile".into());
+    other_account.remote_room = Some("other-composer-room".into());
+    let other = other_account.id;
+    data.add_account(other_account).unwrap();
     let store = Store::new(dir.path().join("composer.json")).lock().unwrap();
     store.save(&data).unwrap();
     let baseline = std::fs::read(store.path()).unwrap();
@@ -856,12 +867,103 @@ fn exercise_composer_attachment_chips(width: f32, height: f32) {
                 .any(|t| t.visible() && t.text().starts_with("Reviewed locally · 3×2"))
         );
         assert_eq!(w.find("send").disabled(), Some(true));
+        // A reviewed image without a caption is also unsent content.
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |input, cx| input.set_value("", w, cx))
+        });
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{other}")), cx);
+        assert!(view.read(cx).selection == Selection::Account(id));
+        assert!(view.read(cx).dot_image.is_some());
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |input, cx| input.set_value("literal caption", w, cx))
+        });
+        w.render_frame(cx);
         w.click("composer-remove-image", cx);
         let v = view.read(cx);
         assert!(v.dot_image.is_none() && v.picked_image().is_none());
         assert_eq!(v.composer.read(cx).value().as_ref(), "literal caption");
         assert!(v.data.messages(id).is_empty() && v.busy.is_empty() && v.dot_files.is_none());
         assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        // A file-only composer draft is still a draft. Pointer navigation
+        // and new-group entry must not silently discard its local grant.
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        platform_composer_drop(w, cx, vec![p.clone()]);
+        assert!(view.read(cx).composer.read(cx).value().is_empty());
+        assert_eq!(
+            view.read(cx).picked_dot_files.as_ref().unwrap().paths,
+            vec![p.clone()]
+        );
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{other}")), cx);
+        assert!(view.read(cx).selection == Selection::Account(id));
+        assert!(
+            view.read(cx)
+                .status
+                .contains("discard selected attachments")
+        );
+        w.click("new-room", cx);
+        assert!(!view.read(cx).room_creating);
+        assert!(view.read(cx).data.rooms.is_empty());
+        // A stale form callback must also fail before publishing ownership.
+        view.update(cx, |v, cx| {
+            v.room_members.insert(id);
+            v.room_name
+                .update(cx, |input, cx| input.set_value("Blocked group", w, cx));
+            v.create_room(w, cx);
+            assert!(v.data.require_direct_owner(id).is_ok());
+            assert!(v.data.rooms.is_empty());
+            v.room_members.clear();
+            v.room_name
+                .update(cx, |input, cx| input.set_value("", w, cx));
+        });
+        assert_eq!(
+            view.read(cx).picked_dot_files.as_ref().unwrap().paths,
+            vec![p.clone()]
+        );
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        w.render_frame(cx);
+        assert!(w.find(remove_id(&p, "one.txt", "text/plain")).visible());
+        w.click(remove_id(&p, "one.txt", "text/plain"), cx);
+        assert!(!view.read(cx).attachment_draft_pending(cx));
+        w.click(SharedString::from(format!("account-{other}")), cx);
+        assert!(view.read(cx).selection == Selection::Account(other));
+        assert!(view.read(cx).picked_dot_files.is_none());
+        // The invalidation marker is deliberately retained until explicit
+        // discard; it cannot disappear on a silent route change either.
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        assert!(view.read(cx).selection == Selection::Account(id));
+        w.render_frame(cx);
+        platform_composer_drop(w, cx, vec![q.clone()]);
+        view.update(cx, |v, cx| {
+            v.invalidate_picker_grant(Some(id));
+            cx.notify();
+        });
+        assert!(
+            view.read(cx)
+                .picked_dot_files
+                .as_ref()
+                .unwrap()
+                .paths
+                .is_empty()
+        );
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{other}")), cx);
+        assert!(view.read(cx).selection == Selection::Account(id));
+        assert!(view.read(cx).picked_dot_files.is_some());
+        w.render_frame(cx);
+        w.click("composer-attachments-discard", cx);
+        assert!(!view.read(cx).attachment_draft_pending(cx));
+        w.click(SharedString::from(format!("account-{other}")), cx);
+        assert!(view.read(cx).selection == Selection::Account(other));
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
         view.update(cx, |v, cx| {
             v.credentials.remove(id);
             cx.notify();
