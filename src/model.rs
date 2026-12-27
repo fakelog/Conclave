@@ -84,6 +84,8 @@ impl Provider {
                 | Self::GrokBot
                 | Self::Hark
                 | Self::DsBot
+                | Self::Qwen
+                | Self::Doubao
         )
     }
     pub fn default_url(self) -> &'static str {
@@ -96,6 +98,8 @@ impl Provider {
             Self::GrokBot => "https://api2.cursor.sh",
             Self::Hark => "https://app.hark.com/api",
             Self::DsBot => "http://127.0.0.1:3080",
+            Self::Qwen => crate::regional::QWEN_CN,
+            Self::Doubao => crate::regional::DOUBAO,
             _ => "",
         }
     }
@@ -105,6 +109,8 @@ impl Provider {
             Self::GeminiApi => "gemini-2.5-flash",
             Self::OpenAiCompatible => "gpt-4.1-mini",
             Self::GrokApi => "grok-4",
+            Self::Qwen => "qwen-plus",
+            Self::Doubao => "doubao-seed-2-2-turbo-261215",
             _ => "",
         }
     }
@@ -183,6 +189,11 @@ impl Account {
                 || self.model.chars().any(char::is_control))
         {
             return Err(Error::Invalid("model"));
+        }
+        if matches!(self.provider, Provider::Qwen | Provider::Doubao)
+            && !crate::regional::valid_model(&self.model)
+        {
+            return Err(Error::Invalid("regional provider model"));
         }
         if let Some(target) = &self.ds_target {
             if self.provider != Provider::DsBot {

@@ -2120,9 +2120,60 @@ impl View {
             .child(div().text_sm().child("Account label"))
             .child(Input::new(&self.name))
             .child(div().text_sm().child("Endpoint"))
+            .when(self.new_provider == Provider::Qwen, |v| {
+                v.child(
+                    h_flex()
+                        .gap_2()
+                        .child(Button::new("qwen-cn").label("China").on_click(cx.listener(
+                            |this, _, w, cx| {
+                                this.endpoint.update(cx, |i, cx| {
+                                    i.set_value(dotpool::regional::QWEN_CN, w, cx)
+                                });
+                                this.secret.update(cx, |i, cx| i.set_value("", w, cx));
+                                cx.notify();
+                            },
+                        )))
+                        .child(Button::new("qwen-intl").label("International").on_click(
+                            cx.listener(|this, _, w, cx| {
+                                this.endpoint.update(cx, |i, cx| {
+                                    i.set_value(dotpool::regional::QWEN_INTL, w, cx)
+                                });
+                                this.secret.update(cx, |i, cx| i.set_value("", w, cx));
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
             .child(Input::new(&self.endpoint))
             .child(div().text_sm().child("Model (not applicable for Dot)"))
             .child(Input::new(&self.model))
+            .when(
+                !dotpool::regional::preset_models(self.new_provider).is_empty(),
+                |v| {
+                    v.child(
+                        div().flex().flex_wrap().gap_1().children(
+                            dotpool::regional::preset_models(self.new_provider)
+                                .iter()
+                                .map(|(id, label)| {
+                                    let model = *id;
+                                    Button::new(SharedString::from(format!("regional-{id}")))
+                                        .label(*label)
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.model
+                                                .update(cx, |i, cx| i.set_value(model, w, cx));
+                                            cx.notify();
+                                        }))
+                                }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Offline presets • account/model activation not verified."),
+                    )
+                },
+            )
             .child(
                 div()
                     .text_sm()

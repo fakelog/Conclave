@@ -32,6 +32,19 @@ pub fn validate_endpoint(p: Provider, raw: &str) -> Result<Url> {
         return Err(Error::Invalid("HTTPS or explicit loopback HTTP required"));
     }
     match p {
+        Provider::Qwen
+            if !matches!(
+                u.as_str().trim_end_matches('/'),
+                crate::regional::QWEN_CN | crate::regional::QWEN_INTL
+            ) =>
+        {
+            return Err(Error::Invalid(
+                "Qwen origin must be official China or international DashScope",
+            ));
+        }
+        Provider::Doubao if u.as_str().trim_end_matches('/') != crate::regional::DOUBAO => {
+            return Err(Error::Invalid("Doubao origin fixed to official Ark"));
+        }
         Provider::Dot if u.as_str().trim_end_matches('/') != p.default_url() => {
             return Err(Error::Invalid("Dot origin fixed to chatgpt.com"));
         }
@@ -171,6 +184,11 @@ impl Adapter {
         if let Some(s) = secret.filter(|s| !s.trim().is_empty()) {
             if s.len() > 16384 || s.chars().any(char::is_control) {
                 return Err(Error::Invalid("credential"));
+            }
+            if matches!(a.provider, Provider::Qwen | Provider::Doubao)
+                && !s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            {
+                return Err(Error::Invalid("regional API key"));
             }
             Ok(s)
         } else if a.provider == Provider::Hermes && a.base_url.starts_with("http://127.0.0.1:") {
@@ -315,6 +333,11 @@ impl Adapter {
                 )?,
                 json!({"contents":msgs}),
             )
+        } else if matches!(a.provider, Provider::Qwen | Provider::Doubao) {
+            (
+                path(&base, &["chat", "completions"])?,
+                crate::regional::chat_body(a, &bounded, true)?,
+            )
         } else {
             if a.provider == Provider::Hermes && !base.path().trim_end_matches('/').ends_with("/v1")
             {
@@ -429,6 +452,10 @@ impl Adapter {
                 let msgs:Vec<_>=bounded.iter().filter(|m|m.role!=Role::System).map(|m|json!({"role":if m.role==Role::User{"user"}else{"model"},"parts":[{"text":m.text}]})).collect();
                 (path(&base, &["models", &route])?, json!({"contents":msgs}))
             }
+            Provider::Qwen | Provider::Doubao => (
+                path(&base, &["chat", "completions"])?,
+                crate::regional::chat_body(a, &bounded, false)?,
+            ),
             Provider::Hermes | Provider::OpenAiCompatible | Provider::GrokApi => {
                 let mut root = base;
                 if a.provider == Provider::Hermes

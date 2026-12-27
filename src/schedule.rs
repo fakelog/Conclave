@@ -54,7 +54,11 @@ pub fn can_schedule(a: &Account) -> bool {
         Provider::Dot => a.remote_room.is_some(),
         Provider::Hark => a.hark_project.is_some(),
         Provider::GrokBot => a.grok_agent.is_some(),
-        Provider::GeminiApi | Provider::GrokApi | Provider::OpenAiCompatible => true,
+        Provider::GeminiApi
+        | Provider::GrokApi
+        | Provider::OpenAiCompatible
+        | Provider::Qwen
+        | Provider::Doubao => true,
         _ => false,
     }
 }

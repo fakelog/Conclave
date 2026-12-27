@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod model;
 pub mod models;
 pub mod provider;
+pub mod regional;
 pub mod room;
 pub mod schedule;
 pub mod search;

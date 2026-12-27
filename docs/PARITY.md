@@ -15,8 +15,10 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Grok API | API-compatible text and SSE plus native Grok Bot ConnectRPC explicit-token agent roster, selected agent send and transcript subset implemented; no live native compatibility, machine fingerprint emulation, advanced approvals, realtime watcher or multitab agent expansion verified |
 | Hark | Explicit session cookie, project list/create/select, async idempotent text send and bounded history snapshot/patch implemented; live provider, project deletion, live browser previews and tools pending |
 | Antigravity, Gemini Web, Meta Muse | Planned; never pretend a backend exists |
-| DS Bot | Native Channel HTTP explicit Cookie, typed bot/room discovery and selection, asynchronous text acceptance, bounded scoped history, GUI and CLI. Local fixture verification pending; Relay encryption, MCP, feed, native approvals, memory and media planned |
-| Cue, Doubao, Qwen, Orca | Planned |
+| DS Bot | Native Channel HTTP explicit Cookie, typed bot/room discovery and selection, asynchronous text acceptance, bounded scoped history, GUI and CLI. Real loopback discovery/send/history fixture verified; Relay encryption, MCP, feed, native approvals, memory and media planned |
+| Qwen | Official DashScope China/international fixed endpoints; explicit bearer key, text and SSE, offline model presets; regional body/route tests, live account and model activation pending |
+| Doubao | Official Ark fixed endpoint, bearer key, text and SSE, offline model presets; nonstream thinking disabled; body/route tests, live account pending |
+| Cue, Orca | Planned |
 | OpenAI-compatible API | Real local HTTP chat integration test passed; model discovery and selection for OpenAI-compatible, Hermes and Grok API implemented, generic list does not establish chat capability |
 | Manual rooms and capped auto @relay | Initial implementation; tests cover hop and final conditions; no unbounded relay |
 | Workspace file scope | Read-only explicit folder + file selection in workbench, Linux no-follow pinned directory walk, editable composer, separate send; portable non-Linux profile does not claim hostile race resistance |
