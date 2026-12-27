@@ -4,6 +4,7 @@ use crate::{
     Account, Credentials, Delivery, Error, Id, Message, Provider, Result, Role, SendOutcome,
     Snapshot, Store,
     active_route::{RouteUse, WorkerRoutePin},
+    schedule_cron::CronRule,
     schedule_once::AbsoluteOnce,
     schedule_zone::ZonedCalendarRule,
 };
@@ -249,6 +250,9 @@ pub struct Schedule {
     /// consumed; legacy relative once has no such fixed instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absolute_once: Option<AbsoluteOnce>,
+    /// Bounded five-field cron with explicit pinned IANA zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<CronRule>,
     pub next_at_ms: Option<u64>,
     pub history: Vec<Run>,
 }
@@ -290,6 +294,7 @@ impl Schedule {
             calendar: None,
             zoned_calendar: None,
             absolute_once: None,
+            cron: None,
             next_at_ms: Some(next_at_ms),
             history: vec![],
         };
@@ -312,6 +317,7 @@ impl Schedule {
             calendar: Some(calendar),
             zoned_calendar: None,
             absolute_once: None,
+            cron: None,
             next_at_ms: Some(calendar.next_after(now)?),
             history: vec![],
         };
@@ -335,6 +341,7 @@ impl Schedule {
             calendar: None,
             zoned_calendar: Some(calendar),
             absolute_once: None,
+            cron: None,
             next_at_ms: Some(next),
             history: vec![],
         };
@@ -361,7 +368,32 @@ impl Schedule {
             calendar: None,
             zoned_calendar: None,
             absolute_once: Some(instant),
+            cron: None,
             next_at_ms: Some(instant.timestamp_ms()),
+            history: vec![],
+        };
+        schedule.validate()?;
+        Ok(schedule)
+    }
+    pub fn new_cron(
+        target: Account,
+        name: &str,
+        prompt: &str,
+        now: u64,
+        cron: CronRule,
+    ) -> Result<Self> {
+        let next = cron.next_after(now)?;
+        let schedule = Self {
+            id: Uuid::new_v4(),
+            name: name.trim().into(),
+            target,
+            prompt: prompt.trim().into(),
+            repeat_minutes: None,
+            calendar: None,
+            zoned_calendar: None,
+            absolute_once: None,
+            cron: Some(cron),
+            next_at_ms: Some(next),
             history: vec![],
         };
         schedule.validate()?;
@@ -376,7 +408,10 @@ impl Schedule {
             && self.history.is_empty()
     }
     pub fn is_recurring(&self) -> bool {
-        self.repeat_minutes.is_some() || self.calendar.is_some() || self.zoned_calendar.is_some()
+        self.repeat_minutes.is_some()
+            || self.calendar.is_some()
+            || self.zoned_calendar.is_some()
+            || self.cron.is_some()
     }
     /// A future bundled TZDB upgrade must not silently reauthorize an old
     /// civil rule. Retain local history; require a new explicit schedule.
@@ -384,10 +419,13 @@ impl Schedule {
         self.zoned_calendar
             .as_ref()
             .is_none_or(ZonedCalendarRule::database_current)
+            && self.cron.as_ref().is_none_or(CronRule::database_current)
     }
     pub fn recurrence_label(&self) -> String {
         if let Some(instant) = self.absolute_once {
             format!("Once at {}", instant.label())
+        } else if let Some(rule) = &self.cron {
+            rule.label()
         } else if let Some(rule) = &self.zoned_calendar {
             rule.label()
         } else if let Some(rule) = self.calendar {
@@ -408,6 +446,9 @@ impl Schedule {
         if old_slot > floor {
             return Some(old_slot);
         }
+        if let Some(rule) = &self.cron {
+            return rule.next_after(floor).ok();
+        }
         if let Some(rule) = &self.zoned_calendar {
             return rule.next_after(floor).ok();
         }
@@ -425,7 +466,8 @@ impl Schedule {
         let modes = usize::from(self.repeat_minutes.is_some())
             + usize::from(self.calendar.is_some())
             + usize::from(self.zoned_calendar.is_some())
-            + usize::from(self.absolute_once.is_some());
+            + usize::from(self.absolute_once.is_some())
+            + usize::from(self.cron.is_some());
         if modes > 1 {
             return Err(Error::Conflict);
         }
@@ -439,6 +481,13 @@ impl Schedule {
             {
                 return Err(Error::Conflict);
             }
+        }
+        if let Some(cron) = &self.cron {
+            cron.validate_slots(
+                self.next_at_ms
+                    .into_iter()
+                    .chain(self.history.iter().filter(|r| !r.manual).map(|r| r.slot_ms)),
+            )?;
         }
         if let Some(calendar) = &self.zoned_calendar {
             calendar.validate_slots(
@@ -517,7 +566,9 @@ impl Schedule {
             return Ok(());
         }
         let floor = self.history.last().map_or(now, |r| now.max(r.slot_ms));
-        self.next_at_ms = Some(if let Some(rule) = &self.zoned_calendar {
+        self.next_at_ms = Some(if let Some(rule) = &self.cron {
+            rule.next_after(floor)?
+        } else if let Some(rule) = &self.zoned_calendar {
             rule.next_after(floor)?
         } else if let Some(rule) = self.calendar {
             rule.next_after(floor)?
@@ -616,12 +667,15 @@ enum ScheduleMode {
     Calendar(CalendarRule),
     Zoned(ZonedCalendarRule),
     Absolute(AbsoluteOnce),
+    Cron(CronRule),
 }
 impl ScheduleMode {
     fn parse(form: &ScheduleForm<'_>) -> Result<Self> {
         let repeat = form.repeat.trim();
         if repeat.starts_with("once@") {
             Ok(Self::Absolute(AbsoluteOnce::parse(repeat)?))
+        } else if repeat.starts_with("cron@") {
+            Ok(Self::Cron(CronRule::parse(repeat)?))
         } else if repeat.contains('[') {
             Ok(Self::Zoned(ZonedCalendarRule::parse(repeat)?))
         } else if repeat.contains('@') {
@@ -678,6 +732,9 @@ impl ScheduleCreateReview {
             }
             ScheduleMode::Absolute(instant) => {
                 Schedule::new_absolute_once(account, form.name, form.prompt, now, *instant)?
+            }
+            ScheduleMode::Cron(rule) => {
+                Schedule::new_cron(account, form.name, form.prompt, now, rule.clone())?
             }
         };
         if state.schedules.len() >= MAX_SCHEDULES {

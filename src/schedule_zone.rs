@@ -36,7 +36,7 @@ pub struct ZonedCalendarRule {
     tzdb_version: String,
 }
 
-fn valid_zone_name(name: &str) -> bool {
+pub(crate) fn valid_zone_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_ZONE_NAME
         && !name.contains("..")
@@ -46,10 +46,15 @@ fn valid_zone_name(name: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'+' | b'.' | b'/' | b'-'))
 }
-fn current_version() -> Result<&'static str> {
+pub(crate) fn current_version() -> Result<&'static str> {
     jiff_tzdb::VERSION.ok_or(Error::Unsupported)
 }
-fn civil_timestamp(date: Date, hour: u8, minute: u8, zone: &TimeZone) -> Result<Timestamp> {
+pub(crate) fn civil_timestamp(
+    date: Date,
+    hour: u8,
+    minute: u8,
+    zone: &TimeZone,
+) -> Result<Timestamp> {
     let datetime = DateTime::new(
         date.year(),
         date.month(),
