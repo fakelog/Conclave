@@ -27,6 +27,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Manual rooms and capped auto @relay | Initial implementation; tests cover hop and final conditions; no unbounded relay |
 | Workspace file scope | Read-only explicit folder + file selection in workbench, Linux no-follow pinned directory walk, editable composer, separate send; portable non-Linux profile does not claim hostile race resistance |
 | MCP Hub, tool approval, local scoped MCP | Loopback Streamable HTTP initialize/session/tools/list/call with explicit one-time call and args preview implemented; stdio launch, remote authenticated MCP, room context and long-lived SSE session recovery planned |
+| Shared WebSocket layer | Tungstenite/rustls exact Slack and Muse origin capability, bounded frames, direct explicit proxy refusal, local TCP upgrade fixture; live WSS acceptance pending |
 | Slack Socket Mode | Planned |
 | Room goals/task strip, artifact gallery | Basic status and finals; Copy Markdown and create-new file exports; rich artifact lens pending |
 | Outbox states, no auto retry on ambiguous POST | Core locally verified |

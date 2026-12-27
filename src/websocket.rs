@@ -1,0 +1,309 @@
+//! Bounded WebSocket client shared by native provider transports.
+//! Uses Tungstenite + rustls with ordinary native root verification. The
+//! endpoint capability is a closed allowlist, not an arbitrary user URL.
+//! Direct TCP only: explicit proxy configurations fail closed until tunneling
+//! is implemented, never silently connecting without the requested proxy.
+//! No redirects, browser fingerprint emulation or automatic reconnect.
+use crate::{Error, Result};
+use std::{
+    net::{TcpStream, ToSocketAddrs},
+    time::{Duration, Instant},
+};
+use tungstenite::{
+    Message, WebSocket, client::IntoClientRequest, protocol::WebSocketConfig,
+    stream::MaybeTlsStream,
+};
+use url::Url;
+use zeroize::Zeroizing;
+
+const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+const MAX_FRAME: usize = 2 * 1024 * 1024;
+const CONNECT: Duration = Duration::from_secs(8);
+const IO: Duration = Duration::from_secs(10);
+
+pub struct Endpoint {
+    url: Url,
+    origin: Option<&'static str>,
+}
+impl Endpoint {
+    /// Slack-issued Socket Mode URL. Caller must obtain it through the
+    /// authenticated fixed-origin Slack apps.connections.open call.
+    pub fn slack_socket(raw: &str) -> Result<Self> {
+        if raw.len() > 4096 {
+            return Err(Error::Limit);
+        }
+        let u = Url::parse(raw).map_err(|_| Error::Invalid("Slack Socket Mode URL"))?;
+        if u.scheme() != "wss"
+            || !matches!(
+                u.host_str(),
+                Some("wss-primary.slack.com" | "wss-backup.slack.com")
+            )
+            || u.port_or_known_default() != Some(443)
+            || !matches!(u.path(), "/link" | "/link/")
+            || !u.username().is_empty()
+            || u.password().is_some()
+            || u.fragment().is_some()
+        {
+            return Err(Error::Invalid("Slack gateway origin"));
+        }
+        let tickets = u
+            .query_pairs()
+            .filter(|(k, v)| k == "ticket" && !v.is_empty())
+            .count();
+        if tickets != 1 {
+            return Err(Error::Invalid("Slack gateway ticket"));
+        }
+        Ok(Self {
+            url: u,
+            origin: None,
+        })
+    }
+    /// Explicit, manually supplied authorized Muse lease/token values.
+    /// This is not connected to the app until real attestation verification
+    /// is supplied. No lease or token retrieval here.
+    pub fn muse_gateway(vm_id: &str, auth_token: &str, notary: Option<&str>) -> Result<Self> {
+        if vm_id.is_empty()
+            || vm_id.len() > 64
+            || !vm_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || auth_token.is_empty()
+            || auth_token.len() > 8192
+            || auth_token.chars().any(char::is_control)
+            || notary.is_some_and(|s| {
+                s.is_empty()
+                    || s.len() > 8192
+                    || s.chars().any(char::is_control)
+                    || s.starts_with("delegation.")
+            })
+        {
+            return Err(Error::Invalid("Muse gateway credentials"));
+        }
+        let mut u = Url::parse("wss://hatch.metaaivm.com/v1/noise").map_err(|_| Error::Protocol)?;
+        {
+            let mut query = u.query_pairs_mut();
+            query
+                .append_pair("vm_id", vm_id)
+                .append_pair("auth_token", auth_token);
+            if let Some(token) = notary {
+                query.append_pair("notary_token", token);
+            }
+            // The app_id is the upstream wire protocol namespace, not a
+            // credential or browser/user-agent impersonation.
+            query
+                .append_pair("app_id", "hatch-web")
+                .append_pair("request_id", &uuid::Uuid::new_v4().to_string());
+        }
+        Ok(Self {
+            url: u,
+            origin: Some("https://muse.ai"),
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn loopback(addr: std::net::SocketAddr) -> Self {
+        assert!(addr.ip().is_loopback());
+        Self {
+            url: Url::parse(&format!("ws://{addr}/fixture")).unwrap(),
+            origin: None,
+        }
+    }
+}
+pub struct Socket {
+    inner: WebSocket<MaybeTlsStream<TcpStream>>,
+    closed: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Incoming {
+    Text(String),
+    Binary(Vec<u8>),
+    Idle,
+    Closed,
+}
+pub(crate) fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(16 * 1024)
+        .write_buffer_size(16 * 1024)
+        .max_write_buffer_size(MAX_MESSAGE + 64 * 1024)
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_FRAME))
+}
+fn socket(endpoint: &Endpoint) -> Result<TcpStream> {
+    let host = endpoint
+        .url
+        .host_str()
+        .ok_or(Error::Invalid("gateway host"))?;
+    let port = endpoint
+        .url
+        .port_or_known_default()
+        .ok_or(Error::Invalid("gateway port"))?;
+    let start = Instant::now();
+    for address in (host, port)
+        .to_socket_addrs()
+        .map_err(|_| Error::Transport)?
+        .take(8)
+    {
+        let Some(remaining) = CONNECT.checked_sub(start.elapsed()) else {
+            break;
+        };
+        if let Ok(stream) =
+            TcpStream::connect_timeout(&address, remaining.min(Duration::from_secs(3)))
+        {
+            stream
+                .set_read_timeout(Some(IO))
+                .map_err(|_| Error::Transport)?;
+            stream
+                .set_write_timeout(Some(IO))
+                .map_err(|_| Error::Transport)?;
+            return Ok(stream);
+        }
+    }
+    Err(Error::Transport)
+}
+impl Socket {
+    pub fn connect(endpoint: Endpoint, explicit_proxy: Option<&str>) -> Result<Self> {
+        if explicit_proxy.is_some() {
+            return Err(Error::Unsupported);
+        }
+        let stream = socket(&endpoint)?;
+        let text = Zeroizing::new(endpoint.url.as_str().to_owned());
+        let mut request = text
+            .as_str()
+            .into_client_request()
+            .map_err(|_| Error::Protocol)?;
+        if let Some(origin) = endpoint.origin {
+            request
+                .headers_mut()
+                .insert("Origin", origin.parse().map_err(|_| Error::Protocol)?);
+        }
+        request.headers_mut().insert(
+            "User-Agent",
+            "DotPool".parse().map_err(|_| Error::Protocol)?,
+        );
+        // client_tls_with_config performs exactly this one upgrade, without
+        // following a redirect. Rustls validates the real server's TLS name.
+        let (inner, _) = tungstenite::client_tls_with_config(request, stream, Some(config()), None)
+            .map_err(|_| Error::Transport)?;
+        Ok(Self {
+            inner,
+            closed: false,
+        })
+    }
+    pub fn read(&mut self) -> Result<Incoming> {
+        if self.closed {
+            return Ok(Incoming::Closed);
+        }
+        let deadline = Instant::now() + IO;
+        loop {
+            if Instant::now() >= deadline {
+                return Ok(Incoming::Idle);
+            }
+            match self.inner.read() {
+                Ok(Message::Text(text)) => return Ok(Incoming::Text(text.to_string())),
+                Ok(Message::Binary(bytes)) => return Ok(Incoming::Binary(bytes.to_vec())),
+                Ok(Message::Close(_)) => {
+                    self.closed = true;
+                    let _ = self.inner.flush();
+                    return Ok(Incoming::Closed);
+                }
+                Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
+                    self.inner.flush().map_err(|_| Error::Transport)?;
+                }
+                Ok(_) => {
+                    self.closed = true;
+                    return Err(Error::Protocol);
+                }
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(Incoming::Idle);
+                }
+                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                    self.closed = true;
+                    return Ok(Incoming::Closed);
+                }
+                Err(_) => {
+                    self.closed = true;
+                    return Err(Error::Transport);
+                }
+            }
+        }
+    }
+    pub fn send_binary(&mut self, bytes: Vec<u8>) -> Result<()> {
+        if self.closed || bytes.len() > MAX_MESSAGE {
+            return Err(Error::Limit);
+        }
+        self.inner.send(Message::Binary(bytes.into())).map_err(|_| {
+            self.closed = true;
+            Error::Transport
+        })
+    }
+    pub fn send_text(&mut self, text: String) -> Result<()> {
+        if self.closed || text.len() > MAX_MESSAGE {
+            return Err(Error::Limit);
+        }
+        self.inner.send(Message::Text(text.into())).map_err(|_| {
+            self.closed = true;
+            Error::Transport
+        })
+    }
+    pub fn close(&mut self) {
+        if !self.closed {
+            let _ = self.inner.close(None);
+            self.closed = true;
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_wss_origins_and_proxy_refusal() {
+        assert!(Endpoint::slack_socket("wss://wss-primary.slack.com/link/?ticket=fixture").is_ok());
+        for url in [
+            "ws://wss-primary.slack.com/link/?ticket=fixture",
+            "wss://wss-primary.slack.com.evil.test/link/?ticket=x",
+            "wss://other.slack.com/link/?ticket=x",
+            "wss://wss-primary.slack.com/link/?ticket=a&ticket=b",
+            "wss://wss-primary.slack.com:444/link/?ticket=x",
+            "wss://wss-primary.slack.com/evil?ticket=x",
+        ] {
+            assert!(Endpoint::slack_socket(url).is_err());
+        }
+        let endpoint =
+            Endpoint::slack_socket("wss://wss-primary.slack.com/link/?ticket=fixture").unwrap();
+        assert!(matches!(
+            Socket::connect(endpoint, Some("socks5://127.0.0.1:1")),
+            Err(Error::Unsupported)
+        ));
+        assert!(Endpoint::muse_gateway("fixture", "fake", Some("delegation.ticket")).is_err());
+    }
+    #[test]
+    fn actual_loopback_upgrade_text_binary_and_close() {
+        use std::{net::TcpListener, thread};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(IO)).unwrap();
+            tcp.set_write_timeout(Some(IO)).unwrap();
+            let mut ws = tungstenite::accept_with_config(tcp, Some(config())).unwrap();
+            let msg = ws.read().unwrap();
+            assert_eq!(msg.into_text().unwrap(), "hello");
+            ws.send(Message::Text("world".into())).unwrap();
+            let msg = ws.read().unwrap();
+            assert_eq!(msg.into_data().as_ref(), b"fixture");
+            ws.send(Message::Binary(vec![1, 2, 3].into())).unwrap();
+            ws.close(None).unwrap();
+        });
+        let mut client = Socket::connect(Endpoint::loopback(addr), None).unwrap();
+        client.send_text("hello".into()).unwrap();
+        assert_eq!(client.read().unwrap(), Incoming::Text("world".into()));
+        client.send_binary(b"fixture".to_vec()).unwrap();
+        assert_eq!(client.read().unwrap(), Incoming::Binary(vec![1, 2, 3]));
+        assert_eq!(client.read().unwrap(), Incoming::Closed);
+        server.join().unwrap();
+    }
+}

@@ -245,4 +245,106 @@ mod tests {
             Err(Error::Unsupported)
         ));
     }
+    #[test]
+    fn noise_and_daemon_request_over_actual_loopback_websocket() {
+        use crate::{
+            muse::{chat, transport::Inbound},
+            websocket::{Endpoint, Incoming, Socket},
+        };
+        use std::{net::TcpListener, thread, time::Duration};
+        use tungstenite::Message;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut peer, pin) = peer();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws =
+                tungstenite::accept_with_config(tcp, Some(crate::websocket::config())).unwrap();
+            let first = ws.read().unwrap().into_data();
+            let (nonce, second) = exchange(&mut peer, &first, b"fixture-attestation");
+            ws.send(Message::Binary(second.into())).unwrap();
+            let third = ws.read().unwrap().into_data();
+            let mut buf = vec![0; MAX_HANDSHAKE];
+            assert_eq!(peer.read_message(&third, &mut buf).unwrap(), 0);
+            let mut peer = peer.into_transport_mode().unwrap();
+            let request = ws.read().unwrap().into_data();
+            let n = peer.read_message(&request, &mut buf).unwrap();
+            let chunk = proto::decode(&buf[..n]).unwrap();
+            let envelope = proto::decode(proto::bytes(&chunk, 4).unwrap().unwrap()).unwrap();
+            let frame = proto::decode(proto::bytes(&envelope, 2).unwrap().unwrap()).unwrap();
+            let stream = proto::uint(&frame, 1).unwrap().unwrap();
+            let app = proto::decode(proto::bytes(&frame, 2).unwrap().unwrap()).unwrap();
+            assert_eq!(
+                proto::bytes(&app, 2).unwrap(),
+                Some(b"/api/session/list".as_slice())
+            );
+            let mut r = proto::Writer::new();
+            r.uint(1, 200)
+                .unwrap()
+                .bytes(3, br#"{"sessions":[{"id":"s","title":"Fixture"}]}"#)
+                .unwrap()
+                .uint(4, 1)
+                .unwrap();
+            let mut sf = proto::Writer::new();
+            sf.uint(1, stream).unwrap().bytes(3, &r.finish()).unwrap();
+            let mut sr = proto::Writer::new();
+            sr.bytes(1, &sf.finish()).unwrap();
+            let mut wrapper = proto::Writer::new();
+            wrapper
+                .uint(1, 33)
+                .unwrap()
+                .uint(2, 0)
+                .unwrap()
+                .uint(3, 1)
+                .unwrap()
+                .bytes(4, &sr.finish())
+                .unwrap();
+            let n = peer.write_message(&wrapper.finish(), &mut buf).unwrap();
+            ws.send(Message::Binary(buf[..n].to_vec().into())).unwrap();
+            nonce
+        });
+        let mut ws = Socket::connect(Endpoint::loopback(addr), None).unwrap();
+        let (init, first) = Initiator::start(pin).unwrap();
+        ws.send_binary(first).unwrap();
+        let Incoming::Binary(second) = ws.read().unwrap() else {
+            panic!("binary handshake")
+        };
+        let awaiting = init.receive_message2(&second).unwrap();
+        // Local synthetic verifier only. The server-side nonce is compared
+        // after join; the production verifier remains intentionally absent.
+        struct Local;
+        impl AttestationVerifier for Local {
+            fn verify(&self, e: Evidence<'_>) -> Result<()> {
+                if e.attestation == b"fixture-attestation" {
+                    Ok(())
+                } else {
+                    Err(Error::Protocol)
+                }
+            }
+        }
+        let expected_nonce = awaiting.nonce;
+        let (third, mut transport) = awaiting.finish(&Local).unwrap();
+        ws.send_binary(third).unwrap();
+        let (_, frames) = transport.request(Request::ListSessions).unwrap();
+        for frame in frames {
+            ws.send_binary(frame).unwrap();
+        }
+        let Incoming::Binary(response) = ws.read().unwrap() else {
+            panic!("binary response")
+        };
+        let Some(Inbound::Response {
+            status: 200,
+            body,
+            end: true,
+            ..
+        }) = transport.receive(&response).unwrap()
+        else {
+            panic!("exact response")
+        };
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(chat::sessions(&value).unwrap()[0].title, "Fixture");
+        assert_eq!(server.join().unwrap(), expected_nonce);
+    }
 }
