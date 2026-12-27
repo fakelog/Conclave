@@ -255,3 +255,61 @@ fn cron_cli_local_create_edit_preserve_rule_and_invalid_no_write() {
     assert_eq!(loaded.schedules[0].prompt, "new fixture");
     assert!(loaded.messages(id).is_empty());
 }
+
+#[test]
+fn recurrence_history_bound_precedes_calendar_slot_validation() {
+    use conclave::schedule::Run;
+    let (_dir, store, state, _credentials, id) = fixture();
+    let account = state.account(id).unwrap().clone();
+    let before = ms("2026-06-15T12:00:00Z");
+    for mut schedule in [
+        Schedule::new_cron(
+            account.clone(),
+            "Cron",
+            "fixture",
+            before,
+            CronRule::parse("cron@* * * * *[UTC]").unwrap(),
+        )
+        .unwrap(),
+        Schedule::new_zoned_calendar(
+            account,
+            "Calendar",
+            "fixture",
+            before,
+            conclave::schedule_zone::ZonedCalendarRule::parse("daily@12:00[UTC]").unwrap(),
+        )
+        .unwrap(),
+    ] {
+        // Both share this canonical daily minute; exactly 50 rows remain
+        // valid. No dispatch or network is involved.
+        schedule.pause();
+        schedule.history = (0..50)
+            .map(|i| Run {
+                id: Id::new_v4(),
+                slot_ms: before + i * 86_400_000,
+                finished_ms: Some(before + i * 86_400_000),
+                outcome: Outcome::Missed,
+                manual: false,
+            })
+            .collect();
+        schedule.validate().unwrap();
+        let mut extra = schedule.history.last().unwrap().clone();
+        extra.id = Id::new_v4();
+        extra.slot_ms += 1; // Invalid canonical timed slot.
+        extra.finished_ms = Some(extra.slot_ms);
+        schedule.history.push(extra);
+        assert!(matches!(
+            schedule.validate(),
+            Err(Error::Invalid("schedule"))
+        ));
+        // Rejected local state cannot replace the original private workspace.
+        let mut overlimit = state.clone();
+        overlimit.schedules.push(schedule);
+        let bytes = std::fs::read(store.path()).unwrap();
+        assert!(matches!(
+            store.save(&overlimit),
+            Err(Error::Invalid("schedule"))
+        ));
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+    }
+}

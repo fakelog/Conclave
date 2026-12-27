@@ -471,6 +471,44 @@ impl Schedule {
         if modes > 1 {
             return Err(Error::Conflict);
         }
+        // Bound and structurally validate the history before resolving any
+        // civil slots. A malformed local snapshot can contain far more than
+        // HISTORY_LIMIT within the store byte cap; TZif/cron verification must
+        // never iterate those unbounded rows.
+        if !can_schedule(&self.target)
+            || self.name.is_empty()
+            || self.name.len() > 120
+            || self.name.chars().any(char::is_control)
+            || self.prompt.is_empty()
+            || self.prompt.len() > 8000
+            || self
+                .repeat_minutes
+                .is_some_and(|n| !(1..=MAX_MINUTES).contains(&n))
+            || self.history.len() > HISTORY_LIMIT
+        {
+            return Err(Error::Invalid("schedule"));
+        }
+        let mut ids = BTreeSet::new();
+        let mut previous = None;
+        let mut pending = 0;
+        for run in &self.history {
+            if !ids.insert(run.id)
+                || previous.is_some_and(|s| s >= run.slot_ms)
+                || (run.outcome == Outcome::Claimed) != run.finished_ms.is_none()
+                || run.finished_ms.is_some_and(|t| t < run.slot_ms)
+            {
+                return Err(Error::Conflict);
+            }
+            previous = Some(run.slot_ms);
+            pending += usize::from(run.outcome == Outcome::Claimed);
+        }
+        if pending > 1
+            || self
+                .next_at_ms
+                .is_some_and(|next| previous.is_some_and(|slot| next <= slot))
+        {
+            return Err(Error::Conflict);
+        }
         if let Some(instant) = self.absolute_once {
             instant.validate()?;
             let slot = instant.timestamp_ms();
@@ -507,40 +545,6 @@ impl Schedule {
             {
                 return Err(Error::Conflict);
             }
-        }
-        if !can_schedule(&self.target)
-            || self.name.is_empty()
-            || self.name.len() > 120
-            || self.name.chars().any(char::is_control)
-            || self.prompt.is_empty()
-            || self.prompt.len() > 8000
-            || self
-                .repeat_minutes
-                .is_some_and(|n| !(1..=MAX_MINUTES).contains(&n))
-            || self.history.len() > HISTORY_LIMIT
-        {
-            return Err(Error::Invalid("schedule"));
-        }
-        let mut ids = BTreeSet::new();
-        let mut previous = None;
-        let mut pending = 0;
-        for run in &self.history {
-            if !ids.insert(run.id)
-                || previous.is_some_and(|s| s >= run.slot_ms)
-                || (run.outcome == Outcome::Claimed) != run.finished_ms.is_none()
-                || run.finished_ms.is_some_and(|t| t < run.slot_ms)
-            {
-                return Err(Error::Conflict);
-            }
-            previous = Some(run.slot_ms);
-            pending += usize::from(run.outcome == Outcome::Claimed);
-        }
-        if pending > 1
-            || self
-                .next_at_ms
-                .is_some_and(|next| previous.is_some_and(|slot| next <= slot))
-        {
-            return Err(Error::Conflict);
         }
         Ok(())
     }
