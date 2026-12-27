@@ -6417,14 +6417,9 @@ impl View {
             )
     }
     fn dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pending = self
-            .data
-            .conversations
-            .values()
-            .flat_map(|c| &c.messages)
-            .filter(|m| matches!(m.delivery, Delivery::Failed | Delivery::Unknown))
-            .count();
-        let finals: Vec<_> = self
+        use conclave::workspace_status::{Target, summarize};
+        let summary = summarize(&self.data, self.busy.keys().copied());
+        let mut finals: Vec<_> = self
             .data
             .rooms
             .iter()
@@ -6432,75 +6427,54 @@ impl View {
                 r.messages
                     .iter()
                     .filter(|m| m.final_deliverable)
-                    .map(move |m| (r.name.clone(), m.text.clone()))
+                    .map(move |m| {
+                        (
+                            r.id,
+                            m.id,
+                            r.name.as_str(),
+                            m.created_at_ms,
+                            m.text.as_str(),
+                        )
+                    })
             })
             .collect();
-        v_flex()
-            .size_full()
-            .p_8()
-            .gap_5()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Workspace"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("One place for your agents, conversations, and deliverables."),
-            )
-            .child(
-                h_flex().gap_3().children(
-                    [
-                        ("ACCOUNTS", self.data.accounts.len()),
-                        ("ROOMS", self.data.rooms.len()),
-                        ("WORKING NOW", self.busy.len()),
-                        ("NEEDS YOU", pending),
-                    ]
-                    .into_iter()
-                    .map(|(label, n)| {
-                        v_flex()
-                            .flex_1()
-                            .p_4()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(label))
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(n.to_string()),
-                            )
-                    }),
-                ),
-            )
-            .child(
-                Button::new("dashboard-add")
-                    .primary()
-                    .label("Connect a provider")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.adding = true;
-                        cx.notify()
-                    })),
-            )
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Final deliverables"),
-            )
-            .child(v_flex().gap_2().children(finals.into_iter().map(|(r, t)| {
-                v_flex()
-                    .p_3()
-                    .border_1()
-                    .rounded_md()
-                    .border_color(rgb(LINE))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(r))
-                    .child(div().text_sm().child(t))
-            })))
+        finals.sort_by_key(|row| std::cmp::Reverse(row.3));
+        finals.truncate(20);
+        v_flex().size_full().min_h_0().gap_4().p_6()
+            .child(h_flex().items_center().justify_between().child(div().text_xl().font_weight(FontWeight::BOLD).child("Workspace"))
+                .child(Button::new("dashboard-add").primary().label("Connect a provider").on_click(cx.listener(|this,_,_,cx|{this.adding=true;cx.notify();}))))
+            .child(h_flex().gap_2().children([
+                ("ACCOUNTS",self.data.accounts.len()),("GROUPS",self.data.rooms.len()),("LOCAL ACTIVITY",summary.active_routes),("NEEDS REVIEW",summary.attention_records),
+            ].into_iter().map(|(label,n)|v_flex().flex_1().gap_1().p_3().rounded_md().border_1().border_color(rgb(LINE)).child(div().text_xs().text_color(rgb(MUTED)).child(label)).child(div().text_xl().font_weight(FontWeight::BOLD).child(n.to_string())))))
+            .child(div().id("workspace-overview-scroll").flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_3()
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Local activity"))
+                .child(div().text_xs().text_color(rgb(MUTED)).child("Workers, queues and delivery records on this device; not a remote bot status."))
+                .when(summary.routes.is_empty(),|p|p.child(div().text_sm().text_color(rgb(MUTED)).child("No local activity or unresolved records.")))
+                .children(summary.routes.iter().map(|(target,status)|{
+                    let (name,selection)=match target{
+                        Target::Group(room)=>(self.data.rooms.iter().find(|r|r.id==*room).map(|r|r.name.clone()).unwrap_or_else(||"Group".into()),Some(Selection::Room(*room))),
+                        Target::Account(account)=>(self.data.account(*account).map(|a|a.name.clone()).unwrap_or_else(|_|"Account".into()),Some(Selection::Account(*account))),
+                        Target::Conflict(account)=>(self.data.account(*account).map(|a|format!("{} · ownership conflict",a.name)).unwrap_or_else(|_|"Ownership conflict".into()),None),
+                    };
+                    v_flex().p_3().gap_1().rounded_md().border_1().border_color(rgb(LINE))
+                        .child(h_flex().justify_between().items_center().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
+                            .when_some(selection,|row,selection|row.child(Button::new(SharedString::from(format!("workspace-route-{target:?}"))).small().label("Open").on_click(cx.listener(move|this,_,w,cx|this.navigate(selection,w,cx))))))
+                        .when(status.active(),|row|row.child(div().text_xs().child(format!("Local busy markers {} · queued/active turns {} · Native claims {}",status.local_workers,status.queued_turns,status.native_active))))
+                        .when(status.unresolved_delivery+status.failed_delivery>0,|row|row.child(div().text_xs().child(format!("Delivery: {} unknown · {} failed",status.unresolved_delivery,status.failed_delivery))))
+                        .when(status.native_unresolved>0,|row|row.child(div().text_xs().child(format!("Native records requiring review: {}",status.native_unresolved))))
+                        .when(status.ownership_conflict,|row|row.child(div().text_xs().child("Resolve the conflicting group membership before routing.")))
+                        .when(status.group_paused,|row|row.child(div().text_xs().child("Group paused: delivery or provider needs review")))
+                        .when(status.schedule_attention>0,|row|row.child(div().text_xs().child(format!("Schedules needing review: {}",status.schedule_attention))))
+                }))
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Final deliverables"))
+                .when(finals.is_empty(),|p|p.child(div().text_sm().text_color(rgb(MUTED)).child("No group final deliverables yet.")))
+                .children(finals.into_iter().map(|(room,msg,name,_,text)|{
+                    let snippet:String=text.chars().take(280).collect();
+                    v_flex().gap_1().p_3().border_1().rounded_md().border_color(rgb(LINE))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(name.to_string()))
+                        .child(div().text_sm().child(snippet))
+                        .child(Button::new(SharedString::from(format!("workspace-final-{msg}"))).small().label("Open group").on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Room(room),w,cx))))
+                }))))
     }
     fn retained_member_rows<'a>(
         &'a self,
