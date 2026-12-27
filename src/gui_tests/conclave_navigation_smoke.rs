@@ -2173,3 +2173,266 @@ fn exercise_startup_shortcuts() {
     })
     .unwrap();
 }
+
+// Native AppShell composition across local scopes. No credentials, remote
+// profiles, account discovery, or network actions. Dialog activation is by
+// keyboard so that focus restoration is measured against its actual opener.
+#[test]
+fn native_appshell_scope_transition_and_dialog_focus() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("appshell-scope-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_appshell_scope(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+fn exercise_appshell_scope(width: f32, height: f32) {
+    use conclave::{Delivery, Message, Role, RoomMode};
+    use gpui_kit::{Role as AxRole, test::TestQueryExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let direct = Account::new(
+        "Synthetic direct",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let direct_id = direct.id;
+    data.add_account(direct).unwrap();
+    let member = Account::new(
+        "Synthetic group member",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let member_id = member.id;
+    data.add_account(member).unwrap();
+    let room = data
+        .create_owned_room("Synthetic group", vec![member_id], RoomMode::Manual)
+        .unwrap();
+    let message = Message::new(
+        Role::Assistant,
+        "Synthetic private local transcript".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    let message_id = message.id;
+    data.append(direct_id, message).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let dm = SharedString::from(format!("account-{direct_id}"));
+    let group = SharedString::from(format!("room-{room}"));
+    let owned = SharedString::from(format!("account-{member_id}"));
+    let old = SharedString::from(format!("chat-message-{message_id}"));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(dm.clone(), cx);
+        if !view.read(cx).inspector {
+            w.click("toggle-inspector", cx);
+        }
+        assert!(view.read(cx).selection == Selection::Account(direct_id));
+        assert!(w.find("conversation-composer").visible());
+        assert!(w.find(old.clone()).visible());
+        assert!(w.find("workbench-scroll").visible());
+        assert_eq!(
+            w.within("workbench-tabs")
+                .find_all_by_role(AxRole::Tab)
+                .len(),
+            3
+        );
+        for (ix, label) in ["Overview", "Memory", "Pages"].into_iter().enumerate() {
+            let tab = w.within("workbench-tabs").find(ix);
+            assert_eq!(tab.role(), Some(AxRole::Tab));
+            assert_eq!(tab.label(), Some(label));
+        }
+        w.click("workbench-category-Overview", cx);
+        crate::reveal_inspector_section(w, "dot-pane-Chat", cx);
+        crate::open_inspector_section(w, "dot-pane-Chat", cx);
+        assert!(w.find("dot-watch").visible());
+        w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).app_settings_open);
+        assert!(w.find("app-settings-back").visible());
+        assert!(w.find("app-settings-overview").visible());
+        // Actual rendered UI removal, not mere application-state flags:
+        // neither composer, transcript, old inspector heading nor its body
+        // and controls are reachable while settings replaces the center.
+        for id in [
+            "conversation-header",
+            "conversation-composer",
+            "conversation-composer-frame",
+            "workbench-tabs",
+            "workbench-category-Overview",
+            "workbench-category-Memory",
+            "workbench-category-Pages",
+            "workbench-scroll",
+            "close-workbench",
+            "dot-watch",
+            "dot-pane-Chat",
+        ] {
+            assert!(
+                w.try_find(id).is_none(),
+                "stale direct control {id} in Settings"
+            );
+        }
+        assert!(w.try_find(old.clone()).is_none());
+        assert!(w.find(dm.clone()).visible());
+        assert!(w.find(group.clone()).visible());
+        assert!(w.try_find(owned.clone()).is_none());
+        w.click(group.clone(), cx);
+        assert!(view.read(cx).selection == Selection::Room(room));
+        assert!(!view.read(cx).app_settings_open);
+        assert!(w.try_find("app-settings-back").is_none());
+        assert!(w.find("conversation-composer").visible());
+        assert!(w.try_find(old.clone()).is_none());
+        assert!(w.find("workbench-scroll").visible());
+        let tabs = w.within("workbench-tabs").find_all_by_role(AxRole::Tab);
+        assert_eq!(tabs.len(), 2, "group inspector must not expose direct tabs");
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).label(),
+            Some("Coordination")
+        );
+        assert_eq!(
+            w.within("workbench-tabs").find(1usize).label(),
+            Some("Workspace")
+        );
+        for id in [
+            "workbench-category-Memory",
+            "workbench-category-Pages",
+            "dot-pane-Chat",
+            "dot-pane-Settings",
+            "dot-watch",
+            "dot-library-read",
+            "dot-memory-count",
+            "pin-account",
+            "direct-search-toggle",
+        ] {
+            assert!(
+                w.try_find(id).is_none(),
+                "direct control {id} in group scope"
+            );
+        }
+        assert!(w.find("room-dispatch-section").visible());
+        w.click("workbench-category-Workspace", cx);
+        assert_eq!(
+            w.within("workbench-tabs").find(1usize).selected(),
+            Some(true)
+        );
+        assert!(w.try_find("dot-watch").is_none());
+        w.click("workbench-category-Overview", cx);
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).selected(),
+            Some(true)
+        );
+    })
+    .unwrap();
+    // Open each dialog by real keyboard traversal, not a direct callback.
+    // Reusing the disclosure's tracked focus only sets a known starting
+    // point; Tab must reach the actual rendered opener and Enter opens it.
+    for (opener, title, body) in [
+        (
+            "sidebar-prompts-open",
+            "Prompt library",
+            "workbench-tool-dialog",
+        ),
+        ("add", "New bot", "add-bot-dialog"),
+    ] {
+        cx.update_window(handle, |_, w, cx| {
+            view.read(cx).sidebar_toggle_focus.clone().focus(w, cx);
+            w.render_frame(cx);
+            for _ in 0..24 {
+                if w.find(opener).focused() == Some(true) {
+                    break;
+                }
+                w.press("tab", cx);
+            }
+            let control = w.find(opener);
+            assert_eq!(control.role(), Some(AxRole::Button));
+            assert_eq!(control.focused(), Some(true), "Tab did not reach {opener}");
+            w.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find(body).visible());
+            let dialogs = w.find_all_by_role(AxRole::Dialog);
+            assert_eq!(dialogs.len(), 1, "one semantic modal");
+            assert_eq!(dialogs[0].label(), Some(title));
+            assert_ne!(
+                w.find(opener).focused(),
+                Some(true),
+                "modal must take keyboard focus"
+            );
+            w.press("escape", cx);
+        })
+        .unwrap();
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(
+                w.try_find(body).is_none(),
+                "modal body still mounted after Escape"
+            );
+            assert!(w.find_all_by_role(AxRole::Dialog).is_empty());
+            assert_eq!(
+                w.find(opener).focused(),
+                Some(true),
+                "focus did not return to {opener}"
+            );
+            assert!(view.read(cx).workbench_tool.is_none());
+            assert!(view.read(cx).add_dialog.is_none());
+            assert!(view.read(cx).selection == Selection::Room(room));
+            assert!(w.find("conversation-composer").visible());
+            assert!(w.find("room-dispatch-section").visible());
+            assert!(w.try_find(old.clone()).is_none());
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            assert!(view.read(cx).credentials.is_empty());
+            assert!(view.read(cx).busy.is_empty());
+        })
+        .unwrap();
+    }
+    println!("Native AppShell scopes and semantic dialog focus restored at {width}x{height}");
+}

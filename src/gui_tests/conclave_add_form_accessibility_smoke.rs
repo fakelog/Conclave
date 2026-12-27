@@ -67,88 +67,123 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
     let handle = cx.update(|app| app.windows().last().copied()).unwrap();
     drop(opening);
     let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("add", cx);
+        w.render_frame(cx);
+        assert!(w.find("add-bot-dialog").visible());
+        let dot = w.find(Provider::Dot.label());
+        assert_eq!(dot.role(), Some(Role::Button));
+        assert_eq!(dot.selected(), Some(true));
+        assert_eq!(dot.author_id(), Some("conclave.add-bot.provider.Dot"));
+        // All fields have stable author identities and exact semantic names.
+        for (id, author, label, role) in [
+            (
+                "add-account-name",
+                "conclave.add-bot.name",
+                "Account label",
+                Role::TextInput,
+            ),
+            (
+                "add-account-endpoint",
+                "conclave.add-bot.endpoint",
+                "Endpoint",
+                Role::UrlInput,
+            ),
+            (
+                "add-account-model",
+                "conclave.add-bot.model",
+                "Model (not applicable for Dot)",
+                Role::TextInput,
+            ),
+            (
+                "add-account-proxy",
+                "conclave.add-bot.proxy",
+                "Per-account proxy (optional)",
+                Role::TextInput,
+            ),
+            (
+                "add-account-credential",
+                "conclave.add-bot.credential",
+                "New account session credential (optional)",
+                Role::PasswordInput,
+            ),
+        ] {
+            let snap = w.find(id);
+            assert_eq!(snap.role(), Some(role), "role {id}");
+            assert_eq!(snap.author_id(), Some(author), "author {id}");
+            assert_eq!(snap.label(), Some(label), "label {id}");
+        }
+        // Actual pointer focus on first input then sequential keyboard
+        // traversal; the modal's sole body scroll reveals lower fields.
+        if !w.find("add-account-name").visible() {
+            w.scroll(
+                "add-bot-dialog",
+                ScrollDelta::Pixels(point(px(0.), px(-150.))),
+                cx,
+            );
+        }
+        w.click("add-account-name", cx);
+        assert_eq!(w.find("add-account-name").focused(), Some(true));
+        w.input("Synthetic bot", cx);
+        for id in [
+            "add-account-endpoint",
+            "add-account-model",
+            "add-account-proxy",
+            "add-account-credential",
+        ] {
+            w.press("tab", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(id).focused(), Some(true), "Tab focus {id}");
+        }
+        w.input(MOCK_A, cx);
+        assert_eq!(view.read(cx).add_secret.read(cx).value().as_ref(), MOCK_A);
+        assert!(view.read(cx).add_secret.read(cx).presentation().is_masked());
+        assert_eq!(w.find("add-account-credential").value(), None);
+        assert!(w.elements().iter().all(|e| {
+            [e.label(), e.description(), e.value()]
+                .into_iter()
+                .flatten()
+                .all(|v| !v.contains(MOCK_A))
+        }));
+        w.press("tab", cx);
+        w.render_frame(cx);
+        assert_ne!(w.find("add-account-credential").focused(), Some(true));
+        for _ in 0..5 {
+            let field = w.find("add-account-credential").bounds();
+            let pane = w.find("add-bot-dialog").bounds();
+            if field.origin.y + field.size.height <= pane.origin.y + pane.size.height {
+                break;
+            }
+            w.scroll(
+                "add-bot-dialog",
+                ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                cx,
+            );
+            w.render_frame(cx);
+        }
+        let field = w.find("add-account-credential").bounds();
+        let pane = w.find("add-bot-dialog").bounds();
+        assert!(
+            field.origin.y >= pane.origin.y
+                && field.origin.y + field.size.height <= pane.origin.y + pane.size.height
+        );
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+    // Complete entrance animation on headless virtual time. Accessibility
+    // exists from the first frame, but opacity may still be zero there.
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     let field_bounds = cx
         .update_window(handle, |_, w, cx| {
             w.render_frame(cx);
-            w.click("add", cx);
-            w.render_frame(cx);
-            assert!(w.find("add-bot-dialog").visible());
-            let dot = w.find(Provider::Dot.label());
-            assert_eq!(dot.role(), Some(Role::Button));
-            assert_eq!(dot.selected(), Some(true));
-            assert_eq!(dot.author_id(), Some("conclave.add-bot.provider.Dot"));
-            // All fields have stable author identities and exact semantic names.
-            for (id, author, label, role) in [
-                (
-                    "add-account-name",
-                    "conclave.add-bot.name",
-                    "Account label",
-                    Role::TextInput,
-                ),
-                (
-                    "add-account-endpoint",
-                    "conclave.add-bot.endpoint",
-                    "Endpoint",
-                    Role::UrlInput,
-                ),
-                (
-                    "add-account-model",
-                    "conclave.add-bot.model",
-                    "Model (not applicable for Dot)",
-                    Role::TextInput,
-                ),
-                (
-                    "add-account-proxy",
-                    "conclave.add-bot.proxy",
-                    "Per-account proxy (optional)",
-                    Role::TextInput,
-                ),
-                (
-                    "add-account-credential",
-                    "conclave.add-bot.credential",
-                    "New account session credential (optional)",
-                    Role::PasswordInput,
-                ),
-            ] {
-                let snap = w.find(id);
-                assert_eq!(snap.role(), Some(role), "role {id}");
-                assert_eq!(snap.author_id(), Some(author), "author {id}");
-                assert_eq!(snap.label(), Some(label), "label {id}");
-            }
-            // Actual pointer focus on first input then sequential keyboard
-            // traversal; the modal's sole body scroll reveals lower fields.
-            if !w.find("add-account-name").visible() {
-                w.scroll(
-                    "add-bot-dialog",
-                    ScrollDelta::Pixels(point(px(0.), px(-150.))),
-                    cx,
-                );
-            }
-            w.click("add-account-name", cx);
-            assert_eq!(w.find("add-account-name").focused(), Some(true));
-            w.input("Synthetic bot", cx);
-            for id in [
-                "add-account-endpoint",
-                "add-account-model",
-                "add-account-proxy",
-                "add-account-credential",
-            ] {
-                w.press("tab", cx);
-                w.render_frame(cx);
-                assert_eq!(w.find(id).focused(), Some(true), "Tab focus {id}");
-            }
-            w.input(MOCK_A, cx);
-            assert_eq!(view.read(cx).add_secret.read(cx).value().as_ref(), MOCK_A);
-            assert!(view.read(cx).add_secret.read(cx).presentation().is_masked());
-            assert_eq!(w.find("add-account-credential").value(), None);
-            assert!(w.find_all_by_label(MOCK_A).is_empty());
-            w.press("tab", cx);
-            w.render_frame(cx);
-            assert_ne!(w.find("add-account-credential").focused(), Some(true));
             for _ in 0..5 {
                 let field = w.find("add-account-credential").bounds();
                 let pane = w.find("add-bot-dialog").bounds();
-                if field.origin.y + field.size.height <= pane.origin.y + pane.size.height {
+                if field.origin.y >= pane.origin.y
+                    && field.origin.y + field.size.height <= pane.origin.y + pane.size.height
+                {
                     break;
                 }
                 w.scroll(
@@ -156,7 +191,6 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
                     ScrollDelta::Pixels(point(px(0.), px(-120.))),
                     cx,
                 );
-                w.render_frame(cx);
             }
             let field = w.find("add-account-credential").bounds();
             let pane = w.find("add-bot-dialog").bounds();
@@ -164,11 +198,9 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
                 field.origin.y >= pane.origin.y
                     && field.origin.y + field.size.height <= pane.origin.y + pane.size.height
             );
-            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
             field
         })
         .unwrap();
-    cx.run_until_parked();
     let frame_a = cx.capture_screenshot(handle).expect("masked WGPU frame A");
     cx.update_window(handle, |_, w, cx| {
         view.update(cx, |v, cx| {
@@ -176,7 +208,12 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         });
         w.render_frame(cx);
         assert_eq!(w.find("add-account-credential").value(), None);
-        assert!(w.find_all_by_label(MOCK_Z).is_empty());
+        assert!(w.elements().iter().all(|e| {
+            [e.label(), e.description(), e.value()]
+                .into_iter()
+                .flatten()
+                .all(|v| !v.contains(MOCK_Z))
+        }));
         assert_eq!(w.find("add-account-credential").bounds(), field_bounds);
         assert!(view.read(cx).add_secret.read(cx).presentation().is_masked());
     })
@@ -200,12 +237,40 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
     if let Some(path) = std::env::var_os(screenshot) {
         frame_z.save(path).unwrap();
     }
+    // A matching background crop would also compare equal if the modal
+    // were transparent. Prove the filled mask is visibly different from an
+    // empty field, while A and Z above produce the same displayed pixels.
     cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.add_secret.update(cx, |i, cx| i.set_value("", w, cx))
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("add-account-credential").bounds(), field_bounds);
+    })
+    .unwrap();
+    let frame_empty = cx
+        .capture_screenshot(handle)
+        .expect("empty field WGPU frame");
+    assert_ne!(
+        image::imageops::crop_imm(&frame_z, x, y, fw, fh).to_image(),
+        image::imageops::crop_imm(&frame_empty, x, y, fw, fh).to_image(),
+        "filled mask was not visibly rendered"
+    );
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.add_secret.update(cx, |i, cx| i.set_value(MOCK_A, w, cx))
+        });
         w.render_frame(cx);
         w.click("cancel-add", cx);
         assert!(view.read(cx).add_secret.read(cx).value().is_empty());
         assert!(view.read(cx).data.accounts.is_empty());
         assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
         w.click("add", cx);
         w.render_frame(cx);
         // Provider choice explicitly updates scratch fields as before.
@@ -215,8 +280,18 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert_eq!(w.find(Provider::Qwen.label()).selected(), Some(true));
         assert_eq!(w.find(Provider::Dot.label()).selected(), Some(false));
         assert!(view.read(cx).add_secret.read(cx).value().is_empty());
+        view.update(cx, |v, cx| {
+            v.add_secret.update(cx, |i, cx| i.set_value(MOCK_Z, w, cx))
+        });
         w.press("escape", cx);
         assert!(view.read(cx).add_dialog.is_none());
+        assert!(view.read(cx).add_secret.read(cx).value().is_empty());
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
         w.click("add", cx);
         w.render_frame(cx);
         w.click("add-account-name", cx);
