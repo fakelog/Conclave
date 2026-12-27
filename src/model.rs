@@ -414,7 +414,7 @@ impl DotFileJournal {
         files: &[crate::dot_upload::FileReceipt],
     ) -> Result<Self> {
         a.validate()?;
-        if a.provider != Provider::Dot || prompt.trim().is_empty() || prompt.len() > MAX_TEXT {
+        if a.provider != Provider::Dot || prompt.len() > MAX_TEXT {
             return Err(Error::Invalid("Dot file message"));
         }
         Self::validate_files(files)?;
@@ -520,7 +520,21 @@ impl Message {
         if text.trim().is_empty() || text.len() > MAX_TEXT {
             return Err(Error::Invalid("message"));
         }
-        Ok(Self {
+        Ok(Self::validated(role, text, member, delivery))
+    }
+    /// Explicit generic Dot files permit an empty or whitespace-only caption,
+    /// kept verbatim and bound by the exact approved manifest digest.
+    /// No other Message constructor permits empty text.
+    pub fn new_dot_file(account: &Account, text: String, journal: DotFileJournal) -> Result<Self> {
+        if text.len() > MAX_TEXT || !journal.matches(account, &text, &journal.files)? {
+            return Err(Error::Conflict);
+        }
+        let mut message = Self::validated(Role::User, text, None, Delivery::Sending);
+        message.dot_file_upload = Some(journal);
+        Ok(message)
+    }
+    fn validated(role: Role, text: String, member: Option<Id>, delivery: Delivery) -> Self {
+        Self {
             id: Id::new_v4(),
             role,
             final_deliverable: role == Role::Assistant && text.trim_start().starts_with("[FINAL]"),
@@ -534,7 +548,7 @@ impl Message {
             dot_observation: None,
             dot_file_upload: None,
             outbox_reviewed_at_ms: None,
-        })
+        }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -653,6 +667,14 @@ impl Snapshot {
                     .iter()
                     .any(|m| m.outbox_reviewed_at_ms.is_some() || m.dot_observation.is_some())
             {
+                return Err(Error::Conflict);
+            }
+            if c.messages.iter().any(|m| {
+                m.delivery == Delivery::Sending
+                    && m.dot_file_upload
+                        .as_ref()
+                        .is_some_and(|j| !j.matches(a, &m.text, &j.files).unwrap_or(false))
+            }) {
                 return Err(Error::Conflict);
             }
             if c.messages
@@ -912,7 +934,9 @@ impl Snapshot {
 pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Result<()> {
     let mut msg_ids = BTreeSet::new();
     for m in messages {
-        if m.text.is_empty()
+        // Local file-only rows are accepted only through the typed,
+        // nonempty validated manifest below. Never fabricate caption text.
+        if (m.text.is_empty() && m.dot_file_upload.is_none())
             || m.text.len() > MAX_TEXT
             || !msg_ids.insert(m.id)
             || m.member.is_some_and(|id| !ids.contains(&id))

@@ -140,6 +140,10 @@ fn fixture(
 #[derive(Clone, Copy)]
 enum RoomFixture {
     Success,
+    StaleProfile,
+    ForeignRoom,
+    ForeignActor,
+    BotActor,
     FirstHttp,
     CancelAfterFirst,
     SecondHttp,
@@ -152,6 +156,7 @@ enum RoomFixture {
 fn room_fixture(
     mode: RoomFixture,
     cancel: std::sync::Arc<AtomicBool>,
+    caption: &'static str,
 ) -> (Url, thread::JoinHandle<Vec<Request>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -162,13 +167,15 @@ fn room_fixture(
     .unwrap();
     let worker = thread::spawn(move || {
         let count = match mode {
+            RoomFixture::StaleProfile => 1,
+            RoomFixture::ForeignRoom => 2,
             RoomFixture::FirstHttp | RoomFixture::MissingFileId | RoomFixture::CancelAfterFirst => {
-                1
+                3
             }
             RoomFixture::SecondHttp
             | RoomFixture::SecondForeignRoom
-            | RoomFixture::SecondDuplicate => 2,
-            _ => 3,
+            | RoomFixture::SecondDuplicate => 4,
+            _ => 5,
         };
         let mut observed = Vec::new();
         for step in 0..count {
@@ -195,6 +202,34 @@ fn room_fixture(
                     .contains("chatgpt-account-id: workspace-fixture")
             );
             assert!(req.headers.contains("origin: https://chatgpt.com"));
+            assert!(
+                req.headers
+                    .contains("x-openai-expected-account-id: workspace-fixture")
+            );
+            if step == 0 {
+                assert_eq!(req.line, "GET /backend-api/tbo/profile-fixture HTTP/1.1");
+                let mut proof = json!({"id":"profile-fixture","display_name":"Dot","messaging_room_id":"room-fixture","active_root_thread_id":"root-fixture","status":"active"});
+                if matches!(mode, RoomFixture::StaleProfile) {
+                    proof["messaging_room_id"] = json!("stale-room");
+                }
+                response(&mut socket, "200 OK", Some(proof));
+                observed.push(req);
+                continue;
+            }
+            if step == 1 {
+                assert_eq!(
+                    req.line,
+                    "GET /backend-api/messaging/rooms/room-fixture HTTP/1.1"
+                );
+                let mut proof = json!({"type":"DM","app_source":"chatgpt:messaging","id":"room-fixture","aeon_id":"profile-fixture","members":[{"account_user_id":"fixture-dot","aeon_id":"profile-fixture"},{"account_user_id":"fixture-human"}]});
+                if matches!(mode, RoomFixture::ForeignRoom) {
+                    proof["aeon_id"] = json!("other-dot");
+                }
+                response(&mut socket, "200 OK", Some(proof));
+                observed.push(req);
+                continue;
+            }
+            let step = step - 2;
             if step < 2 {
                 assert_eq!(
                     req.line,
@@ -263,9 +298,15 @@ fn room_fixture(
                 let rid = sent["request_id"].as_str().unwrap();
                 assert_eq!(
                     sent,
-                    json!({"content":{"text":"review this","attachments":[{"type":"file","file_id":"file-1"},{"type":"file","file_id":"file-2"}]},"request_id":rid,"idempotency_token":rid})
+                    json!({"content":{"text":caption,"attachments":[{"type":"file","file_id":"file-1"},{"type":"file","file_id":"file-2"}]},"request_id":rid,"idempotency_token":rid})
                 );
-                let mut ack = json!({"id":"room-message","room_id":"room-fixture","role":"user","request_id":rid});
+                let mut ack = json!({"id":"room-message","room_id":"room-fixture","role":"user","request_id":rid,"account_user_id":"fixture-human"});
+                if matches!(mode, RoomFixture::ForeignActor) {
+                    ack["account_user_id"] = json!("foreign-human");
+                }
+                if matches!(mode, RoomFixture::BotActor) {
+                    ack["account_user_id"] = json!("fixture-dot");
+                }
                 if matches!(mode, RoomFixture::WrongRequestEcho) {
                     ack["request_id"] = json!("other-request");
                 }
@@ -291,55 +332,69 @@ fn room_fixture(
 }
 #[test]
 fn room_multipart_exact_reviewed_bytes_and_one_message() {
-    let a = account();
-    let dir = tempfile::tempdir().unwrap();
-    let p = draft(&a, &dir);
-    let receipts = p.receipts().to_vec();
-    std::fs::write(
-        dir.path().join("private-original.txt"),
-        b"changed after review",
-    )
-    .unwrap();
-    let mut m = message();
-    m.dot_file_upload = Some(crate::DotFileJournal::new(&a, &m.text, &receipts).unwrap());
-    let mut state = crate::Snapshot::default();
-    state.add_account(a.clone()).unwrap();
-    let store = crate::Store::new(dir.path().join("workspace.json"))
-        .lock()
+    for caption in ["review this", "", " \t\n"] {
+        let a = account();
+        let dir = tempfile::tempdir().unwrap();
+        let p = draft(&a, &dir);
+        let receipts = p.receipts().to_vec();
+        std::fs::write(
+            dir.path().join("private-original.txt"),
+            b"changed after review",
+        )
         .unwrap();
-    store
-        .claim_dot_file_message(&mut state, a.id, m.clone())
-        .unwrap();
-    let cancel = std::sync::Arc::new(AtomicBool::new(false));
-    let (root, worker) = room_fixture(RoomFixture::Success, cancel.clone());
-    let result = p.approve(&a, &m, &receipts, true).unwrap().send_room_inner(
-        &a,
-        &m,
-        Some("fixture-room-token"),
-        &cancel,
-        root,
-    );
-    assert!(matches!(&result,Ok(SendOutcome::Accepted{remote_id:Some(id)}) if id=="room-message"));
-    store
-        .finish_dot_file_message(&mut state, a.id, &m, result)
-        .unwrap();
-    assert_eq!(state.messages(a.id)[0].delivery, Delivery::Accepted);
-    let requests = worker.join().unwrap();
-    let sent: Value = serde_json::from_slice(&requests[2].body).unwrap();
-    assert_eq!(sent["request_id"], m.id.to_string());
-    assert_eq!(requests.len(), 3);
+        let journal = crate::DotFileJournal::new(&a, caption, &receipts).unwrap();
+        let m = Message::new_dot_file(&a, caption.to_owned(), journal).unwrap();
+        let mut state = crate::Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let store = crate::Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store
+            .claim_dot_file_message(&mut state, a.id, m.clone())
+            .unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let (root, worker) = room_fixture(RoomFixture::Success, cancel.clone(), caption);
+        let result = p.approve(&a, &m, &receipts, true).unwrap().send_room_inner(
+            &a,
+            &m,
+            Some("fixture-room-token"),
+            &cancel,
+            root,
+        );
+        assert!(
+            matches!(&result,Ok(SendOutcome::Accepted{remote_id:Some(id)}) if id=="room-message")
+        );
+        store
+            .finish_dot_file_message(&mut state, a.id, &m, result)
+            .unwrap();
+        assert_eq!(state.messages(a.id)[0].delivery, Delivery::Accepted);
+        let restored = store.load().unwrap();
+        assert_eq!(restored.messages(a.id)[0].text, caption);
+        assert_eq!(
+            restored.messages(a.id)[0].dot_file_upload,
+            m.dot_file_upload
+        );
+        let requests = worker.join().unwrap();
+        let sent: Value = serde_json::from_slice(&requests[4].body).unwrap();
+        assert_eq!(sent["request_id"], m.id.to_string());
+        assert_eq!(requests.len(), 5);
+    }
 }
 #[test]
 fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
     for (mode, count) in [
-        (RoomFixture::FirstHttp, 1),
-        (RoomFixture::CancelAfterFirst, 1),
-        (RoomFixture::MissingFileId, 1),
-        (RoomFixture::SecondHttp, 2),
-        (RoomFixture::SecondForeignRoom, 2),
-        (RoomFixture::SecondDuplicate, 2),
-        (RoomFixture::MissingRequestEcho, 3),
-        (RoomFixture::WrongRequestEcho, 3),
+        (RoomFixture::StaleProfile, 1),
+        (RoomFixture::ForeignRoom, 2),
+        (RoomFixture::FirstHttp, 3),
+        (RoomFixture::CancelAfterFirst, 3),
+        (RoomFixture::MissingFileId, 3),
+        (RoomFixture::SecondHttp, 4),
+        (RoomFixture::SecondForeignRoom, 4),
+        (RoomFixture::SecondDuplicate, 4),
+        (RoomFixture::MissingRequestEcho, 5),
+        (RoomFixture::WrongRequestEcho, 5),
+        (RoomFixture::ForeignActor, 5),
+        (RoomFixture::BotActor, 5),
     ] {
         let a = account();
         let dir = tempfile::tempdir().unwrap();
@@ -356,7 +411,7 @@ fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
             .claim_dot_file_message(&mut state, a.id, m.clone())
             .unwrap();
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
-        let (root, worker) = room_fixture(mode, cancel.clone());
+        let (root, worker) = room_fixture(mode, cancel.clone(), "review this");
         let result = p.approve(&a, &m, &receipts, true).unwrap().send_room_inner(
             &a,
             &m,
@@ -377,6 +432,48 @@ fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
         assert!(state.messages(a.id)[0].remote_id.is_none());
         assert_eq!(worker.join().unwrap().len(), count);
     }
+}
+#[test]
+fn file_only_message_requires_valid_nonempty_exact_journal() {
+    let a = account();
+    let dir = tempfile::tempdir().unwrap();
+    let p = draft(&a, &dir);
+    let receipts = p.receipts().to_vec();
+    let empty = crate::DotFileJournal::new(&a, "", &receipts).unwrap();
+    let whitespace = crate::DotFileJournal::new(&a, " ", &receipts).unwrap();
+    assert_ne!(empty.approval_sha256, whitespace.approval_sha256);
+    assert!(crate::DotFileJournal::new(&a, "", &[]).is_err());
+    assert!(Message::new(Role::User, String::new(), None, Delivery::Sending).is_err());
+    assert!(Message::new(Role::User, " ".into(), None, Delivery::Sending).is_err());
+    assert!(Message::new_dot_file(&a, " ".into(), empty.clone()).is_err());
+    let row = Message::new_dot_file(&a, String::new(), empty.clone()).unwrap();
+    let mut state = crate::Snapshot::default();
+    state.add_account(a.clone()).unwrap();
+    let store = crate::Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    store
+        .claim_dot_file_message(&mut state, a.id, row.clone())
+        .unwrap();
+    assert_eq!(store.load().unwrap().messages(a.id)[0].text, "");
+    assert_eq!(
+        store.load().unwrap().messages(a.id)[0].delivery,
+        Delivery::Unknown
+    );
+    let mut bad = state.clone();
+    bad.conversations.get_mut(&a.id).unwrap().messages[0].dot_file_upload = None;
+    assert!(bad.validate().is_err());
+    let mut bad = state.clone();
+    bad.conversations.get_mut(&a.id).unwrap().messages[0].text = "unexpected caption".into();
+    assert!(bad.validate().is_err());
+    let mut bad = state.clone();
+    bad.conversations.get_mut(&a.id).unwrap().messages[0]
+        .dot_file_upload
+        .as_mut()
+        .unwrap()
+        .files
+        .clear();
+    assert!(bad.validate().is_err());
 }
 #[test]
 fn room_upload_stale_target_and_cancel_before_io() {

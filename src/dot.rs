@@ -2522,6 +2522,27 @@ impl Adapter {
     ) -> Result<crate::dot_room_proof::DotRoomProof> {
         DotHttp::new(self, a, secret)?.verify_room(cancel)
     }
+    /// Only local synthetic fixtures may supply a different root for the
+    /// exact same room proof implementation used by production.
+    #[cfg(test)]
+    pub(crate) fn dot_verify_room_fixture(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+        root: url::Url,
+    ) -> Result<crate::dot_room_proof::DotRoomProof> {
+        if root.scheme() != "http" || root.host_str() != Some("127.0.0.1") {
+            return Err(Error::Conflict);
+        }
+        DotHttp {
+            adapter: self,
+            account: a,
+            secret,
+            root,
+        }
+        .verify_room(cancel)
+    }
     /// Fresh profile + DM room verification, then one strict read of that
     /// room. No fallback to legacy heuristic attribution.
     pub fn dot_verified_history_page(

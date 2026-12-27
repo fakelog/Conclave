@@ -487,7 +487,15 @@ pub(super) fn render_row(
                             ))
                         }))
                         .when_some(m.dot_file_upload.as_ref(), |p, journal| {
-                            p.children(journal.files.iter().map(|file| {
+                            p.when(m.text.is_empty(), |p| {
+                                p.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("Files only (no caption)"),
+                                )
+                            })
+                            .children(journal.files.iter().map(|file| {
                                 div().text_xs().text_color(rgb(MUTED)).child(format!(
                                     "File: {} • {} • {} bytes • SHA-256 {}",
                                     file.name, file.mime_type, file.bytes, file.sha256

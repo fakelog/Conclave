@@ -378,8 +378,8 @@ impl DotFilesDraft {
         selection: String,
         prompt: String,
     ) -> conclave::Result<Self> {
-        if prompt.trim().is_empty() || prompt.len() > conclave::MAX_TEXT {
-            return Err(Error::Invalid("nonempty file prompt"));
+        if prompt.len() > conclave::MAX_TEXT {
+            return Err(Error::Invalid("bounded optional file caption"));
         }
         if !std::path::Path::new(&root).is_absolute()
             || root.chars().any(char::is_control)
@@ -434,8 +434,7 @@ impl DotFilesDraft {
         self,
         account: &Account,
     ) -> conclave::Result<(Message, conclave::dot_upload::ApprovedFiles)> {
-        let mut message = Message::new(Role::User, self.prompt, None, Delivery::Sending)?;
-        message.dot_file_upload = Some(self.journal.clone());
+        let message = Message::new_dot_file(account, self.prompt, self.journal.clone())?;
         let approved = self
             .prepared
             .approve(account, &message, &self.journal.files, true)?;
@@ -9839,7 +9838,7 @@ impl View {
                                     ))
                                 }))
                                 .when_some(m.dot_file_upload.as_ref(), |element, journal| {
-                                    element.children(journal.files.iter().map(|file| div().text_xs().text_color(rgb(MUTED)).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))
+                                    element.when(m.text.is_empty(), |p|p.child(div().text_xs().text_color(rgb(MUTED)).child("Files only (no caption)"))).children(journal.files.iter().map(|file| div().text_xs().text_color(rgb(MUTED)).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))
                                 })
                                 .when_some(m.image.as_ref(), |element, image| {
                                     element.child(div().text_xs().text_color(rgb(MUTED)).child(
@@ -12661,7 +12660,7 @@ impl View {
                                 })
                             )))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("Set approved absolute folder and 1–8 rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Type exact prompt in chat composer first."))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("Set approved absolute folder and 1–8 rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Optional exact caption from the chat composer; leave it empty for files only."))
                             .child(Input::new(&self.workspace_root))
                             .child(Textarea::new(&self.dot_files_input).h(px(105.)))
                             .child(v_flex().gap_1()
@@ -12683,10 +12682,13 @@ impl View {
                                         let checksum=format!("Approval SHA-256: {}",d.journal.approval_sha256);
                                         checksum.clone().test_text(checksum)
                                     }))
-                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Exact prompt to send"))
-                                    .child(div().id("dot-file-review-prompt").h(px(76.)).flex_shrink_0().overflow_y_scroll().border_1().border_color(rgb(LINE)).p_1().text_xs().child(d.prompt.clone().test_text(d.prompt.clone())))
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Exact caption to send"))
+                                    .child(div().id("dot-file-review-prompt").h(px(76.)).flex_shrink_0().overflow_y_scroll().border_1().border_color(rgb(LINE)).p_1().text_xs().child({
+                                        let display=if d.prompt.is_empty() {"No caption (files only)".to_owned()} else if d.prompt.trim().is_empty() {format!("Whitespace-only caption ({} bytes, kept verbatim)",d.prompt.len())} else {d.prompt.clone()};
+                                        display.clone().test_text(display)
+                                    }))
                                     .when(!current,|p|p.child(div().text_xs().child("Inputs changed; review again before sending.".test_text("Inputs changed; review again before sending."))))
-                                    .child(Button::new("dot-files-send").label("Send files + prompt").primary().disabled(!current||self.proxy_locked(id)||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx))))
+                                    .child(Button::new("dot-files-send").label(if d.prompt.is_empty() {"Send files only"} else {"Send files + caption"}).primary().disabled(!current||self.proxy_locked(id)||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx))))
                             })
                             .child(div().text_sm().child("Attach a local image (PNG/JPEG), using the approved folder above"))
                             .child(Input::new(&self.workspace_file))

@@ -206,7 +206,6 @@ impl PreparedFiles {
             || reviewed_receipts != self.receipts
             || latest.role != Role::User
             || latest.delivery != Delivery::Sending
-            || latest.text.trim().is_empty()
             || latest.text.len() > MAX_TEXT
             || latest.image.is_some()
             || !latest.dot_attachments.is_empty()
@@ -246,12 +245,25 @@ impl ApprovedFiles {
         cancel: &AtomicBool,
         root: Url,
     ) -> Result<SendOutcome> {
-        let room = target(account)?;
+        target(account)?;
         if account != &self.prepared.account || latest != &self.message {
             return Err(Error::Conflict);
         }
         let key = crate::Adapter::cred(account, secret)?;
         cancelled(cancel)?;
+        // Re-read the selected active profile and exact DM membership before
+        // any multipart POST. Same account, credential and endpoint as the
+        // upload; no cached proof or unverified fallback.
+        let adapter = crate::Adapter::for_account(account)?;
+        #[cfg(not(test))]
+        let proof = adapter.dot_verify_room(account, secret, cancel)?;
+        #[cfg(test)]
+        let proof = adapter.dot_verify_room_fixture(account, secret, cancel, root.clone())?;
+        if !proof.matches(account, key) {
+            return Err(Error::Conflict);
+        }
+        cancelled(cancel)?;
+        let room = proof.room();
         let client = client(account)?;
         let upload = path(&root, &["messaging", "rooms", room, "files"])?;
         let send = path(&root, &["messaging", "rooms", room, "messages"])?;
@@ -288,7 +300,7 @@ impl ApprovedFiles {
             json!({"content":{"text":latest.text,"attachments":attachments},
                 "request_id":rid,"idempotency_token":rid}),
         )?;
-        let remote = crate::dot::accepted_message(&result, room, latest.id)?;
+        let remote = crate::dot::accepted_verified_message(&result, &proof, latest.id)?;
         Ok(SendOutcome::Accepted {
             remote_id: Some(remote),
         })

@@ -16,13 +16,24 @@ fn native_multifile_review_offscreen_window() {
     std::thread::Builder::new()
         .name("conclave-multifile-fixture".into())
         .stack_size(64 * 1024 * 1024)
-        .spawn(exercise_multifile)
+        .spawn(|| exercise_multifile("Review these two synthetic documents."))
         .unwrap()
         .join()
         .unwrap();
 }
 
-fn exercise_multifile() {
+#[test]
+fn native_file_only_review_offscreen_window() {
+    std::thread::Builder::new()
+        .name("conclave-file-only-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| exercise_multifile(""))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_multifile(prompt: &'static str) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("workspace.json"))
         .lock()
@@ -48,7 +59,6 @@ fn exercise_multifile() {
         first_file.display(),
         second_file.display()
     );
-    let prompt = "Review these two synthetic documents.";
     let mut data = Snapshot::default();
     let mut ids = Vec::new();
     for suffix in ["first", "second"] {
@@ -161,12 +171,34 @@ fn exercise_multifile() {
             format!("SHA-256: {hash_a}"),
             format!("SHA-256: {hash_b}"),
             format!("Approval SHA-256: {approval}"),
-            prompt.into(),
+            if prompt.is_empty() {
+                "No caption (files only)".into()
+            } else {
+                prompt.into()
+            },
         ] {
             assert!(
                 painted.iter().any(|t| t.visible() && t.text() == expected),
                 "missing visible review text: {expected}"
             );
+        }
+        if prompt.is_empty() {
+            // Consuming a separately prepared review locally proves no
+            // fabricated caption enters the actual typed Message. The
+            // visible Send remains disabled; no network or journal write.
+            assert_eq!(draft.prompt, "");
+            let (row, approved) = super::DotFilesDraft::open(
+                v.data.account(first).unwrap(),
+                root.clone(),
+                rows.clone(),
+                String::new(),
+            )
+            .unwrap()
+            .approve(v.data.account(first).unwrap())
+            .unwrap();
+            assert_eq!(row.text, "");
+            assert!(row.dot_file_upload.is_some());
+            drop(approved);
         }
         assert!(!v.credentials.contains(first));
         assert!(!v.credentials.contains(second));

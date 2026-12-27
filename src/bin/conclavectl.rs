@@ -1263,8 +1263,7 @@ fn run() -> conclave::Result<()> {
             {
                 return Err(conclave::Error::Invalid("credential"));
             }
-            let mut msg = Message::new(Role::User, (*prompt).into(), None, Delivery::Sending)?;
-            msg.dot_file_upload = Some(journal.clone());
+            let msg = Message::new_dot_file(&a, (*prompt).into(), journal.clone())?;
             let approved = prepared.approve(&a, &msg, &journal.files, true)?;
             store.claim_dot_file_message(&mut data, id, msg.clone())?;
             let result = data.active_account_for(&a, RouteUse::Direct).and_then(|_| {
@@ -1432,14 +1431,13 @@ fn prepare_dot_files(
     conclave::dot_upload::PreparedFiles,
     conclave::DotFileJournal,
 )> {
-    if prompt.trim().is_empty()
-        || prompt.len() > conclave::MAX_TEXT
+    if prompt.len() > conclave::MAX_TEXT
         || files.is_empty()
         || !files.len().is_multiple_of(3)
         || files.len() / 3 > conclave::dot_upload::MAX_FILES
     {
         return Err(conclave::Error::Invalid(
-            "provide prompt and 1-8 file/name/MIME triples",
+            "provide optional caption (empty argument for files only) and 1-8 file/name/MIME triples",
         ));
     }
     let selections: Vec<_> = files
