@@ -25,6 +25,9 @@ pub struct DotObservationMetadata {
     /// prior observations; explicit Cleared hides the old passive card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elicitation: Option<crate::dot_elicitation::PassiveElicitation>,
+    /// Verified message relationship; unobserved target IDs stay hashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<crate::dot_reply::ReplyObservation>,
 }
 fn safe_token(s: &str, max: usize) -> bool {
     !s.is_empty()
@@ -39,7 +42,9 @@ impl DotObservationMetadata {
             && (self.turn_trigger.is_some() || self.thread_turn_id.is_some()))
             || (!self.turn_metadata_observed
                 && self.unsupported_widget_entries.is_none()
-                && self.elicitation.is_none())
+                && self.elicitation.is_none()
+                && self.reply.is_none())
+            || self.reply.as_ref().is_some_and(|r| !r.valid())
             || self
                 .elicitation
                 .as_ref()
@@ -96,6 +101,9 @@ impl DotObservationMetadata {
         if observed.elicitation.is_some() {
             next.elicitation = observed.elicitation.clone();
         }
+        if observed.reply.is_some() {
+            next.reply = observed.reply.clone();
+        }
         next
     }
 }
@@ -103,6 +111,7 @@ pub(crate) fn parse(
     v: &Value,
     widgets: Option<u8>,
     elicitation: Option<crate::dot_elicitation::PassiveElicitation>,
+    reply: Option<crate::dot_reply::ReplyObservation>,
 ) -> Result<Option<DotObservationMetadata>> {
     // The upstream normalizer uses primary message_metadata object when
     // present (including {}); otherwise falls back to metadata. Do not look
@@ -111,7 +120,7 @@ pub(crate) fn parse(
         .get("message_metadata")
         .and_then(Value::as_object)
         .or_else(|| v.get("metadata").and_then(Value::as_object));
-    if fields.is_none() && widgets.is_none() && elicitation.is_none() {
+    if fields.is_none() && widgets.is_none() && elicitation.is_none() && reply.is_none() {
         return Ok(None);
     }
     let hint = DotObservationMetadata {
@@ -128,6 +137,7 @@ pub(crate) fn parse(
             .map(str::to_owned),
         unsupported_widget_entries: widgets,
         elicitation,
+        reply,
     };
     hint.validate()?;
     Ok(Some(hint))

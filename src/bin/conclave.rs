@@ -10384,7 +10384,7 @@ impl View {
             .take()
             .filter(|_| search.is_some());
         let projection = virtual_direct::DirectProjection::new(
-            &messages, authors, &query, filter, current, request,
+            &self.data, &messages, authors, &query, filter, current, request,
         );
         if let Some(timeline) = self
             .virtual_direct
@@ -10498,6 +10498,11 @@ impl View {
             .virtual_direct
             .as_ref()
             .filter(|timeline| !room && self.data.account(id).is_ok_and(|a| timeline.matches(a)));
+        let direct_replies = if !room && virtual_timeline.is_none() {
+            conclave::dot_reply::direct_labels(&self.data, id)
+        } else {
+            BTreeMap::new()
+        };
         let hits = virtual_timeline
             .and_then(|timeline| timeline.search_hits(&query))
             .map_or_else(
@@ -10642,7 +10647,7 @@ impl View {
                             if !room {
                                 let author=m.member.and_then(|member|self.data.account(member).ok()).or_else(||self.data.account(id).ok()).map_or("Agent",|a|a.name.as_str());
                                 let first_in_run=index==0||filtering||messages.get(index.saturating_sub(1)).is_none_or(|prev|prev.role!=m.role||prev.member!=m.member);
-                                return virtual_direct::render_row(m,index,first_in_run,current,rich_start,author,self.dark).into_any_element();
+                                return virtual_direct::render_row(m,index,first_in_run,current,rich_start,author,self.dark,direct_replies.get(&m.id)).into_any_element();
                             }
                             let author = match m.role {
                                 Role::User => "You".into(),

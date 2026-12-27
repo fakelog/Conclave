@@ -557,3 +557,153 @@ fn exercise_remote_deletion() {
     })
     .unwrap();
 }
+
+#[test]
+fn native_verified_reply_quote_scope_and_tombstone() {
+    std::thread::Builder::new()
+        .name("reply-quote-smoke".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_reply_quote)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_reply_quote() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let a = account("reply-direct");
+    let b = account("reply-group");
+    let aid = a.id;
+    let bid = b.id;
+    data.add_account(a.clone()).unwrap();
+    data.add_account(b.clone()).unwrap();
+    let target=verified_message_for_desktop_fixture(&a,&json!({"id":"target-local","room_id":a.remote_room,"account_user_id":"fixture-human","text":"Exact local target phrase"})).unwrap();
+    let source=verified_message_for_desktop_fixture(&a,&json!({"id":"reply-local","room_id":a.remote_room,"account_user_id":"fixture-dot-member","text":"Visible assistant reply","reply_to":{"message_id":"target-local"}})).unwrap();
+    let target_id = target.id;
+    let source_id = source.id;
+    data.append(aid, target).unwrap();
+    data.append(aid, source).unwrap();
+    for n in 0..=super::virtual_direct::VIRTUAL_THRESHOLD {
+        data.append(
+            aid,
+            Message::new(
+                Role::Assistant,
+                format!("Synthetic filler {n}"),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let group = data
+        .create_owned_room("Group reply fixture", vec![bid], RoomMode::Manual)
+        .unwrap();
+    let joined = data.rooms[0].member_epoch(bid).unwrap().joined_at_ms;
+    let group_target=verified_message_for_desktop_fixture(&b,&json!({"id":"target-local","room_id":b.remote_room,"account_user_id":"fixture-human","text":"Private group target phrase"})).unwrap();
+    data.append(bid, group_target).unwrap();
+    let mut group_source=verified_message_for_desktop_fixture(&b,&json!({"id":"group-reply","room_id":b.remote_room,"account_user_id":"fixture-dot-member","text":"Group visible reply","reply_to":{"message_id":"target-local"}})).unwrap();
+    group_source.created_at_ms = joined + 1;
+    let projected = RoomProjection::capture(&data, bid, group, joined).unwrap();
+    let event = CelsiusObservation {
+        account: bid,
+        profile: b.remote_profile.clone().unwrap(),
+        room: b.remote_room.clone().unwrap(),
+        event: CelsiusEvent::Message {
+            message: Box::new(group_source),
+            update: false,
+        },
+    };
+    assert_eq!(
+        projected
+            .merge_celsius(&mut data, event)
+            .unwrap()
+            .group
+            .added,
+        1
+    );
+    let group_id = data.rooms[0].messages[0].id;
+    assert!(data.rooms[0].messages[0].dot_observation.is_none());
+    store.save(&data).unwrap();
+    let durable = std::fs::read(&path).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1400.), px(1000.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle,|_,w,cx|{
+        w.set_view_retention(false);w.render_frame(cx);
+        w.click(button("account",aid),cx);w.render_frame(cx);
+        assert!(view.read(cx).virtual_direct.is_some());
+        let reply=button("dot-reply",source_id);
+        let card=w.find(reply.clone());
+        assert!(card.visible()&&card.role().is_none()&&card.focused().is_none());
+        let quote_text=|w:&gpui_kit::Window,text:&str|texts(w).iter().any(|t|t.text()==text&&t.path().contains(&reply.clone().into()));
+        assert!(quote_text(w,"Reply to a local message"));
+        assert!(quote_text(w,"Exact local target phrase"));
+        let before=view.read(cx).status.clone();w.click(reply.clone(),cx);
+        assert_eq!(view.read(cx).status,before);
+        assert!(view.read(cx).busy.is_empty());
+        // Exact target changes while source stays byte-identical: virtual
+        // row must be remeasured/repainted with new derived local quote.
+        view.update(cx,|v,cx|{
+            v.data.conversations.get_mut(&aid).unwrap().messages.iter_mut().find(|m|m.id==target_id).unwrap().text="Revised local target phrase".into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(quote_text(w,"Revised local target phrase"));
+        assert!(!quote_text(w,"Exact local target phrase"));
+        let mut encoded=serde_json::to_value(&view.read(cx).data).unwrap();
+        let marker=|remote:&str|json!({"scope":{"account":aid,"profile":a.remote_profile,"room":a.remote_room,"workspace":null},"remote_id":remote,"deleted_at_ms":joined+2});
+        encoded["dot_tombstones"]=json!({"rows":[marker("target-local")]});
+        let updated:Snapshot=serde_json::from_value(encoded.clone()).unwrap();updated.validate().unwrap();
+        view.update(cx,|v,cx|{v.data=updated;cx.notify();});
+        for disabled in [false,true]{
+            view.update(cx,|v,cx|{v.virtual_direct_disabled=disabled;cx.notify();});
+            w.render_frame(cx);
+            assert!(quote_text(w,"Reply target unavailable in this local chat"));
+            assert!(!quote_text(w,"Revised local target phrase"));
+        }
+        encoded["dot_tombstones"]["rows"].as_array_mut().unwrap().push(marker("reply-local"));
+        let removed:Snapshot=serde_json::from_value(encoded).unwrap();removed.validate().unwrap();
+        view.update(cx,|v,cx|{v.data=removed;cx.notify();});
+        for disabled in [false,true]{
+            view.update(cx,|v,cx|{v.virtual_direct_disabled=disabled;cx.notify();});
+            w.render_frame(cx);assert!(w.try_find(reply.clone()).is_none());
+        }
+        w.click(button("room",group),cx);w.render_frame(cx);
+        assert!(w.find(button("chat-message",group_id)).visible());
+        assert!(w.try_find(button("dot-reply",group_id)).is_none());
+        assert!(texts(w).iter().all(|text|!text.text().contains("Private group target phrase")));
+        assert!(view.read(cx).credentials.is_empty()&&view.read(cx).busy.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(),durable);
+    }).unwrap();
+}

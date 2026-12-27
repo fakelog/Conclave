@@ -1,0 +1,471 @@
+//! Passive reply relationship observed in an already verified Dot DM.
+//! Independent wire facts: Beeper chatgpt-dots a0b5a40f
+//! client.go 81-94, interactions.go 12-36, connector/replies.go nativeReply.
+//! BotArk MIT MessageBubble.tsx 1038-1063 derives a bounded local quote.
+//! Never persist an unobserved raw remote target ID or copied quote, fetch a
+//! target, submit a reply, or project relationship metadata into a group.
+use crate::{Delivery, Id, Provider, Role, Snapshot, dot::valid_id};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const MAX_QUOTE_CHARS: usize = 140;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReplyKey([u8; 32]);
+impl std::fmt::Debug for ReplyKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplyKey([REDACTED])")
+    }
+}
+impl ReplyKey {
+    fn of(room: &str, message: &str) -> Self {
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(b"conclave-dot-reply-v1\0");
+        for part in [room, message] {
+            hash.update(&(part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        Self(hash.finish().as_ref().try_into().expect("SHA256"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyKind {
+    Direct,
+    ThreadRoot,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReplyObservation {
+    /// Explicit null/empty, distinct from omitted partial metadata.
+    Cleared,
+    Unresolved,
+    Reference {
+        source: ReplyKey,
+        target: ReplyKey,
+        root: Option<ReplyKey>,
+        kind: ReplyKind,
+    },
+}
+impl ReplyObservation {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Reference {
+                source,
+                target,
+                root,
+                kind,
+            } => {
+                source != target
+                    && root.as_ref() != Some(source)
+                    && (*kind != ReplyKind::ThreadRoot || root.as_ref() == Some(target))
+            }
+            _ => true,
+        }
+    }
+}
+
+fn optional_id(value: Option<&Value>) -> Option<Option<&str>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(v) if v.as_str() == Some("") => Some(None),
+        Some(v) => v.as_str().filter(|s| valid_id(s)).map(Some),
+    }
+}
+fn parse_reference(v: &Value, room: &str, source_id: &str) -> Option<ReplyObservation> {
+    let immediate = match v.get("reply_to") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let fields = value.as_object()?;
+            // No third-party quote text, URL, or arbitrary nested ID accepted.
+            // A room field, if unexpectedly supplied, must match exactly.
+            if fields
+                .keys()
+                .any(|k| !matches!(k.as_str(), "message_id" | "room_id"))
+                || fields
+                    .get("room_id")
+                    .is_some_and(|r| r.as_str() != Some(room))
+            {
+                return None;
+            }
+            Some(fields.get("message_id")?.as_str().filter(|s| valid_id(s))?)
+        }
+    };
+    let root = optional_id(v.get("reply_root_message_id"))?;
+    let (target, kind) = match (immediate, root) {
+        (Some(target), _) => (target, ReplyKind::Direct),
+        (None, Some(root)) => (root, ReplyKind::ThreadRoot),
+        (None, None) => return Some(ReplyObservation::Cleared),
+    };
+    let observation = ReplyObservation::Reference {
+        source: ReplyKey::of(room, source_id),
+        target: ReplyKey::of(room, target),
+        root: root.map(|r| ReplyKey::of(room, r)),
+        kind,
+    };
+    observation.valid().then_some(observation)
+}
+pub(crate) fn parse(v: &Value, room: &str, source_id: &str) -> Option<ReplyObservation> {
+    if v.get("reply_to").is_none() && v.get("reply_root_message_id").is_none() {
+        return None;
+    }
+    Some(parse_reference(v, room, source_id).unwrap_or(ReplyObservation::Unresolved))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyDisplay {
+    Unresolved,
+    Resolved { kind: ReplyKind, snippet: String },
+}
+impl ReplyDisplay {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Unresolved => "Reply target unavailable in this local chat",
+            Self::Resolved {
+                kind: ReplyKind::Direct,
+                ..
+            } => "Reply to a local message",
+            Self::Resolved {
+                kind: ReplyKind::ThreadRoot,
+                ..
+            } => "Reply thread root (local message)",
+        }
+    }
+    pub fn snippet(&self) -> Option<&str> {
+        match self {
+            Self::Resolved { snippet, .. } => Some(snippet),
+            _ => None,
+        }
+    }
+}
+fn snippet(text: &str) -> String {
+    // Literal view only, collapse whitespace and strip controls. Never
+    // interpret markdown/links or copy a provider-supplied quote.
+    let mut out = String::new();
+    let mut n = 0;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if c.is_control()
+            || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+        {
+            continue;
+        }
+        let needed = 1 + usize::from(pending_space);
+        if n + needed > MAX_QUOTE_CHARS {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            n += 1;
+            pending_space = false;
+        }
+        out.push(c);
+        n += 1;
+    }
+    if truncated {
+        out.push('…');
+    }
+    if out.is_empty() {
+        "Local message (no text excerpt)".into()
+    } else {
+        out
+    }
+}
+
+/// Resolve solely from the active direct owner's real local current
+/// conversation. No source/target lookup across saved sessions, other
+/// accounts, groups, or tombstones. Duplicate wire IDs are ambiguous.
+/// Eliminate cycles (and chains leading into them) without recursion.
+pub fn direct_labels(state: &Snapshot, id: Id) -> BTreeMap<Id, ReplyDisplay> {
+    let Ok(active) = state.active_account(id, crate::active_route::RouteUse::Direct) else {
+        return BTreeMap::new();
+    };
+    let account = active.account();
+    if account.provider != Provider::Dot || account.remote_profile.is_none() {
+        return BTreeMap::new();
+    }
+    let Some(room) = account.remote_room.as_deref().filter(|r| valid_id(r)) else {
+        return BTreeMap::new();
+    };
+    let messages = state.messages(id);
+    if messages.len() > 10_000
+        || !messages.iter().any(|m| {
+            m.dot_observation
+                .as_ref()
+                .and_then(|o| o.reply.as_ref())
+                .is_some_and(|r| !matches!(r, ReplyObservation::Cleared))
+        })
+    {
+        return BTreeMap::new();
+    }
+    let mut local = BTreeMap::<ReplyKey, Option<usize>>::new();
+    let mut keys = vec![None; messages.len()];
+    for (index, message) in messages.iter().enumerate() {
+        let Some(remote) = message.remote_id.as_deref().filter(|r| valid_id(r)) else {
+            continue;
+        };
+        if message.delivery != Delivery::Accepted
+            || message.role == Role::System
+            || state.dot_message_deleted_at(id, remote).is_some()
+        {
+            continue;
+        }
+        let key = ReplyKey::of(room, remote);
+        keys[index] = Some(key);
+        local
+            .entry(key)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(index));
+    }
+    let mut labels = BTreeMap::new();
+    let mut target = vec![None; messages.len()];
+    let mut remaining = vec![0usize; messages.len()];
+    let mut dependents = vec![Vec::<usize>::new(); messages.len()];
+    for (index, message) in messages.iter().enumerate() {
+        let Some(observed) = message
+            .dot_observation
+            .as_ref()
+            .and_then(|o| o.reply.as_ref())
+        else {
+            continue;
+        };
+        let Some(key) = keys[index] else {
+            continue;
+        };
+        if matches!(observed, ReplyObservation::Cleared) {
+            continue;
+        }
+        labels.insert(message.id, ReplyDisplay::Unresolved);
+        let ReplyObservation::Reference {
+            source,
+            target: reference,
+            root,
+            kind,
+        } = observed
+        else {
+            continue;
+        };
+        if !observed.valid() || *source != key || local.get(source) != Some(&Some(index)) {
+            continue;
+        }
+        let mut edges = BTreeSet::new();
+        let mut complete = true;
+        for reference in std::iter::once(reference).chain(root.iter()) {
+            if let Some(Some(other)) = local.get(reference) {
+                if *other == index {
+                    complete = false;
+                } else {
+                    edges.insert(*other);
+                }
+            } else {
+                complete = false;
+            }
+        }
+        for other in edges {
+            dependents[other].push(index);
+            remaining[index] += 1;
+        }
+        if complete && let Some(Some(other)) = local.get(reference) {
+            target[index] = Some((*other, *kind));
+        }
+    }
+    // Repeatedly remove graph sinks. Nodes in a cycle, and nodes relying
+    // on any such cycle, keep a nonzero count and must remain unresolved.
+    let mut ready = remaining
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, n)| (*n == 0).then_some(ix))
+        .collect::<VecDeque<_>>();
+    while let Some(index) = ready.pop_front() {
+        if let Some((other, kind)) = target[index] {
+            labels.insert(
+                messages[index].id,
+                ReplyDisplay::Resolved {
+                    kind,
+                    snippet: snippet(&messages[other].text),
+                },
+            );
+        }
+        for &dependent in &dependents[index] {
+            remaining[dependent] -= 1;
+            if remaining[dependent] == 0 {
+                ready.push_back(dependent);
+            }
+        }
+    }
+    labels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Account, Message};
+    use serde_json::json;
+    fn state() -> (Snapshot, Account) {
+        let mut a =
+            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some("profile".into());
+        a.remote_room = Some("room".into());
+        let mut s = Snapshot::default();
+        s.add_account(a.clone()).unwrap();
+        (s, a)
+    }
+    fn row(s: &mut Snapshot, a: &Account, id: &str, body: &str, raw: Value) -> Id {
+        let mut m = Message::new(Role::Assistant, body.into(), None, Delivery::Accepted).unwrap();
+        m.remote_id = Some(id.into());
+        m.dot_observation = crate::dot_observation::parse(
+            &json!({}),
+            None,
+            None,
+            parse(&raw, a.remote_room.as_deref().unwrap(), id),
+        )
+        .unwrap();
+        let local = m.id;
+        s.append(a.id, m).unwrap();
+        local
+    }
+    #[test]
+    fn reply_parse_never_retains_raw_unobserved_id_or_quote() {
+        for v in [
+            json!({"reply_to":{"message_id":"self"}}),
+            json!({"reply_to":{"message_id":"other","room_id":"foreign"}}),
+            json!({"reply_to":{"message_id":"other","quote":"PRIVATE"}}),
+            json!({"reply_to":{"message_id":"https://invalid.invalid"}}),
+            json!({"reply_to":{"message_id":42}}),
+            json!({"reply_to":{"message_id":"other"},"reply_root_message_id":"self"}),
+            json!({"reply_to":false,"reply_root_message_id":"other"}),
+        ] {
+            assert_eq!(
+                parse(&v, "room", "self"),
+                Some(ReplyObservation::Unresolved)
+            );
+        }
+        let value=parse(&json!({"reply_to":{"message_id":"UNOBSERVED_PRIVATE_TARGET"},"reply_root_message_id":"UNOBSERVED_PRIVATE_ROOT"}),"room","self").unwrap();
+        assert!(value.valid());
+        let wire = serde_json::to_string(&value).unwrap();
+        assert!(!wire.contains("UNOBSERVED") && !wire.contains("self"));
+        assert_eq!(parse(&json!({}), "room", "self"), None);
+        assert_eq!(
+            parse(
+                &json!({"reply_to":null,"reply_root_message_id":""}),
+                "room",
+                "self"
+            ),
+            Some(ReplyObservation::Cleared)
+        );
+    }
+    #[test]
+    fn reply_graph_same_scope_duplicate_cycle_and_root_fences() {
+        let (mut s, a) = state();
+        let first = row(
+            &mut s,
+            &a,
+            "first",
+            "First local message",
+            json!({"reply_to":{"message_id":"second"}}),
+        );
+        let second = row(
+            &mut s,
+            &a,
+            "second",
+            "Second local message",
+            json!({"reply_to":{"message_id":"first"}}),
+        );
+        let into_cycle = row(
+            &mut s,
+            &a,
+            "third",
+            "Third",
+            json!({"reply_to":{"message_id":"first"}}),
+        );
+        let live = row(&mut s, &a, "live", "Visible \n local content", json!({}));
+        let good = row(
+            &mut s,
+            &a,
+            "good",
+            "Good reply",
+            json!({"reply_to":{"message_id":"live"},"reply_root_message_id":"live"}),
+        );
+        let root = row(
+            &mut s,
+            &a,
+            "root",
+            "Root reply",
+            json!({"reply_root_message_id":"live"}),
+        );
+        let missing_root = row(
+            &mut s,
+            &a,
+            "missing-root",
+            "Root not known",
+            json!({"reply_to":{"message_id":"live"},"reply_root_message_id":"missing"}),
+        );
+        let labels = direct_labels(&s, a.id);
+        for id in [first, second, into_cycle, missing_root] {
+            assert_eq!(labels.get(&id), Some(&ReplyDisplay::Unresolved));
+        }
+        assert_eq!(
+            labels.get(&good),
+            Some(&ReplyDisplay::Resolved {
+                kind: ReplyKind::Direct,
+                snippet: "Visible local content".into()
+            })
+        );
+        assert_eq!(
+            labels.get(&root),
+            Some(&ReplyDisplay::Resolved {
+                kind: ReplyKind::ThreadRoot,
+                snippet: "Visible local content".into()
+            })
+        );
+        assert!(!labels.contains_key(&live));
+        let mut transplanted = s.clone();
+        let foreign = parse(
+            &json!({"reply_to":{"message_id":"live"}}),
+            "foreign-room",
+            "good",
+        )
+        .unwrap();
+        transplanted
+            .conversations
+            .get_mut(&a.id)
+            .unwrap()
+            .messages
+            .iter_mut()
+            .find(|m| m.id == good)
+            .unwrap()
+            .dot_observation
+            .as_mut()
+            .unwrap()
+            .reply = Some(foreign);
+        assert_eq!(
+            direct_labels(&transplanted, a.id).get(&good),
+            Some(&ReplyDisplay::Unresolved)
+        );
+        let mut duplicate = s.clone();
+        row(&mut duplicate, &a, "live", "Duplicate", json!({}));
+        assert_eq!(
+            direct_labels(&duplicate, a.id).get(&good),
+            Some(&ReplyDisplay::Unresolved)
+        );
+        let group = s
+            .create_owned_room("group", vec![a.id], crate::RoomMode::Manual)
+            .unwrap();
+        assert!(direct_labels(&s, a.id).is_empty());
+        s.remove_owned_member(group, a.id).unwrap();
+        assert!(
+            direct_labels(&s, a.id)
+                .get(&good)
+                .unwrap()
+                .snippet()
+                .is_some()
+        );
+    }
+}

@@ -440,12 +440,19 @@ fn normalize_message_with_role(
     } else {
         None
     };
+    let reply = verified_role
+        .filter(|r| matches!(r, Role::Assistant | Role::User))
+        .and_then(|_| crate::dot_reply::parse(v, room, &id));
     let card_only = elicitation
         .as_ref()
         .is_some_and(|e| !matches!(e, crate::dot_elicitation::PassiveElicitation::Cleared));
     let text = string(v, &["/content/text", "/text"]).unwrap_or_default();
     if text.len() > MAX_TEXT
-        || (text.trim().is_empty() && attachments.is_empty() && !card_only && elicitation.is_none())
+        || (text.trim().is_empty()
+            && attachments.is_empty()
+            && !card_only
+            && elicitation.is_none()
+            && reply.is_none())
     {
         return None;
     }
@@ -454,8 +461,10 @@ fn normalize_message_with_role(
             "[Attachment only]"
         } else if card_only {
             "[Interactive request]"
-        } else {
+        } else if elicitation.is_some() {
             "[Interactive request no longer observed]"
+        } else {
+            "[Reply relation observed]"
         }
     } else {
         text
@@ -480,7 +489,8 @@ fn normalize_message_with_role(
     let mut msg = Message::new(role, text.into(), None, Delivery::Accepted).ok()?;
     msg.remote_id = Some(id);
     msg.dot_attachments = attachments;
-    msg.dot_observation = crate::dot_observation::parse(v, widget_entries, elicitation).ok()?;
+    msg.dot_observation =
+        crate::dot_observation::parse(v, widget_entries, elicitation, reply).ok()?;
     msg.created_at_ms = string(v, &["/created_at"])
         .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
         .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok())
@@ -2987,6 +2997,12 @@ impl Snapshot {
                     }
                 }
 
+                let reply_only = row.text == "[Reply relation observed]"
+                    && row.dot_attachments.is_empty()
+                    && row
+                        .dot_observation
+                        .as_ref()
+                        .is_some_and(|o| o.reply.is_some());
                 let card_placeholder = row
                     .dot_observation
                     .as_ref()
@@ -2998,6 +3014,7 @@ impl Snapshot {
                 if prev.text != row.text
                     && prev.member.is_none()
                     && prev.role == Role::Assistant
+                    && !reply_only
                     && (!card_placeholder
                         || matches!(
                             prev.text.as_str(),
@@ -3015,6 +3032,15 @@ impl Snapshot {
                     count.updated += 1;
                 }
             } else {
+                if row.text == "[Reply relation observed]"
+                    && row.dot_attachments.is_empty()
+                    && row
+                        .dot_observation
+                        .as_ref()
+                        .is_some_and(|o| o.reply.is_some())
+                {
+                    continue;
+                }
                 if row.text == "[Interactive request no longer observed]"
                     && row.dot_attachments.is_empty()
                     && row.dot_observation.as_ref().is_some_and(|o| {
@@ -5879,6 +5905,128 @@ mod verified_history_tests {
             assert!(http.primary_observation(&AtomicBool::new(false)).is_err());
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn verified_reply_local_relation_history_update_tombstones_and_no_raw_unknown() {
+        use crate::dot_reply::{ReplyDisplay, ReplyKind, direct_labels};
+        let (a, p, r) = fixture();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let rows = json!({"items":[
+            {"id":"reply","account_user_id":"opaque-dot-member","role":"user","text":"Verified assistant reply","reply_to":{"message_id":"target"},"reply_root_message_id":"target"},
+            {"id":"target","account_user_id":"human-member","role":"assistant","text":"Exact local human phrase"},
+            {"id":"unknown-reply","account_user_id":"human-member","text":"Unresolved user reply","reply_to":{"message_id":"NEVER_STORE_UNKNOWN_TARGET"}}
+        ]});
+        let (root, h) = server(vec![
+            (PROFILE, p.clone()),
+            (ROOM, r.clone()),
+            (HISTORY, rows),
+        ]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        let mut s = Snapshot::default();
+        s.add_account(a.clone()).unwrap();
+        s.merge_dot_page(a.id, http.history_page(None, 32).unwrap())
+            .unwrap();
+        h.join().unwrap();
+        let local = |s: &Snapshot, remote: &str| {
+            s.messages(a.id)
+                .iter()
+                .find(|m| m.remote_id.as_deref() == Some(remote))
+                .unwrap()
+                .id
+        };
+        let source = local(&s, "reply");
+        let unknown = local(&s, "unknown-reply");
+        assert_eq!(
+            direct_labels(&s, a.id).get(&source),
+            Some(&ReplyDisplay::Resolved {
+                kind: ReplyKind::Direct,
+                snippet: "Exact local human phrase".into()
+            })
+        );
+        assert_eq!(
+            direct_labels(&s, a.id).get(&unknown),
+            Some(&ReplyDisplay::Unresolved)
+        );
+        assert!(
+            !serde_json::to_string(&s)
+                .unwrap()
+                .contains("NEVER_STORE_UNKNOWN_TARGET")
+        );
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let event = |row: Value| {
+            parse_page_with_proof(&a, None, 32, &json!({"items":[row]}), Some(&proof)).unwrap()
+        };
+        let legacy=normalize_message(&json!({"id":"legacy","role":"assistant","text":"old","reply_to":{"message_id":"target"}}),"fixture-room").unwrap();
+        assert!(legacy.dot_observation.is_none());
+        assert!(verified_live_message(&proof,&json!({"id":"unknown-actor","account_user_id":"alien","text":"bad","reply_to":{"message_id":"target"}})).is_err());
+        s.merge_dot_page(
+            a.id,
+            event(
+                json!({"id":"reply","account_user_id":"opaque-dot-member","text":"Updated reply"}),
+            ),
+        )
+        .unwrap();
+        assert!(
+            direct_labels(&s, a.id)
+                .get(&source)
+                .unwrap()
+                .snippet()
+                .is_some()
+        );
+        s.merge_dot_page(
+            a.id,
+            event(json!({"id":"reply","account_user_id":"opaque-dot-member","reply_to":null})),
+        )
+        .unwrap();
+        assert!(!direct_labels(&s, a.id).contains_key(&source));
+        assert_eq!(
+            s.messages(a.id)
+                .iter()
+                .find(|m| m.id == source)
+                .unwrap()
+                .text,
+            "Updated reply"
+        );
+        s.merge_dot_page(a.id,event(json!({"id":"reply","account_user_id":"opaque-dot-member","reply_to":{"message_id":"target"}}))).unwrap();
+        assert!(
+            direct_labels(&s, a.id)
+                .get(&source)
+                .unwrap()
+                .snippet()
+                .is_some()
+        );
+        assert_eq!(s.merge_dot_page(a.id,event(json!({"id":"metadata-only-new","account_user_id":"opaque-dot-member","reply_to":{"message_id":"target"}}))).unwrap().added,0);
+        s.merge_dot_page(
+            a.id,
+            event(
+                json!({"id":"target","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:05Z"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            direct_labels(&s, a.id).get(&source),
+            Some(&ReplyDisplay::Unresolved)
+        );
+        s.merge_dot_page(
+            a.id,
+            event(
+                json!({"id":"reply","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:06Z"}),
+            ),
+        )
+        .unwrap();
+        assert!(!direct_labels(&s, a.id).contains_key(&source));
     }
 
     #[test]

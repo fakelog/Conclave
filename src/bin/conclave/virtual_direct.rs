@@ -14,6 +14,7 @@ pub(super) enum ScrollRequest {
 /// A single coherent, borrowed model/search projection. Only the retained
 /// timeline copies messages, author names or query text when they change.
 pub(super) struct DirectProjection<'a> {
+    snapshot: &'a Snapshot,
     messages: &'a [Message],
     authors: BTreeMap<Id, &'a str>,
     query: &'a str,
@@ -23,6 +24,7 @@ pub(super) struct DirectProjection<'a> {
 }
 impl<'a> DirectProjection<'a> {
     pub(super) fn new(
+        snapshot: &'a Snapshot,
         messages: &'a [Message],
         authors: BTreeMap<Id, &'a str>,
         query: &'a str,
@@ -31,6 +33,7 @@ impl<'a> DirectProjection<'a> {
         request: Option<ScrollRequest>,
     ) -> Self {
         Self {
+            snapshot,
             messages,
             authors,
             query,
@@ -53,6 +56,7 @@ pub(super) struct DirectTimeline {
     messages: Arc<[Message]>,
     indices: Arc<[usize]>,
     authors: Arc<BTreeMap<Id, String>>,
+    replies: Arc<BTreeMap<Id, conclave::dot_reply::ReplyDisplay>>,
     filter: bool,
     query: String,
     hits: Vec<Id>,
@@ -95,6 +99,7 @@ impl DirectTimeline {
         cx: &mut Context<View>,
     ) -> Self {
         let DirectProjection {
+            snapshot,
             messages,
             authors,
             query,
@@ -107,6 +112,7 @@ impl DirectTimeline {
         let indices = indices_for(messages, filter, &hits);
         let state = cx.new(|cx| MessageScrollerState::new(indices.len(), cx));
         let rich_start = conclave_markdown::rich_start(messages);
+        let replies = Arc::new(conclave::dot_reply::direct_labels(snapshot, account.id));
         let result = Self {
             account,
             state,
@@ -118,6 +124,7 @@ impl DirectTimeline {
                     .map(|(id, name)| (id, name.to_owned()))
                     .collect(),
             ),
+            replies,
             filter,
             query: query.to_owned(),
             hits,
@@ -148,6 +155,7 @@ impl DirectTimeline {
     }
     pub(super) fn sync(&mut self, projection: DirectProjection<'_>, cx: &mut Context<View>) {
         let DirectProjection {
+            snapshot,
             messages,
             authors,
             query,
@@ -184,6 +192,14 @@ impl DirectTimeline {
         } else {
             self.messages.clone()
         };
+        let next_replies = if source_changed {
+            Arc::new(conclave::dot_reply::direct_labels(
+                snapshot,
+                self.account.id,
+            ))
+        } else {
+            self.replies.clone()
+        };
         let next_indices = if source_changed || filter_changed {
             indices_for(messages, filter, hits)
         } else {
@@ -213,6 +229,9 @@ impl DirectTimeline {
             let new = next_indices[new_ix];
             !authors_changed
                 && self.messages[old] == next_messages[new]
+                // The source can be unchanged while its local quote target
+                // is updated/deleted. Remeasure/paint that dependent row.
+                && self.replies.get(&self.messages[old].id)==next_replies.get(&next_messages[new].id)
                 && first_in_run(&self.messages, old, self.filter)
                     == first_in_run(&next_messages, new, filter)
                 && (old == 0) == (new == 0)
@@ -232,6 +251,7 @@ impl DirectTimeline {
                 (i, unchanged)
             });
         self.messages = next_messages;
+        self.replies = next_replies;
         self.indices = next_indices;
         self.authors = if authors_changed {
             Arc::new(
@@ -302,6 +322,7 @@ impl DirectTimeline {
         let messages = self.messages.clone();
         let indices = self.indices.clone();
         let authors = self.authors.clone();
+        let replies = self.replies.clone();
         let fallback = self.account.name.clone();
         let filter = self.filter;
         let current = self.current;
@@ -340,6 +361,7 @@ impl DirectTimeline {
                                 rich_start,
                                 name,
                                 dark,
+                                replies.get(&message.id),
                             ))
                             .into_any_element()
                     },
@@ -391,6 +413,28 @@ pub(super) fn render_elicitation(
         )
         .test_support()
 }
+fn render_reply(id: Id, reply: &conclave::dot_reply::ReplyDisplay) -> impl IntoElement {
+    v_flex()
+        .id(SharedString::from(format!("dot-reply-{id}")))
+        .min_w_0()
+        .w_full()
+        .gap_1()
+        .p_2()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(LINE))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .child(reply.label().to_owned().test_text(reply.label())),
+        )
+        .when_some(reply.snippet(), |p, snippet| {
+            p.child(div().text_xs().child(snippet.to_owned().test_text(snippet)))
+        })
+        .test_support()
+}
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_row(
     m: &Message,
     index: usize,
@@ -399,6 +443,7 @@ pub(super) fn render_row(
     rich_start: usize,
     author_name: &str,
     dark: bool,
+    reply: Option<&conclave::dot_reply::ReplyDisplay>,
 ) -> impl IntoElement {
     let author = match m.role {
         Role::User => "You",
@@ -474,6 +519,7 @@ pub(super) fn render_row(
                             WHITE
                         }))
                         .gap_1()
+                        .when_some(reply, |p, reply| p.child(render_reply(m.id, reply)))
                         .child(
                             if assistant
                                 && index >= rich_start
