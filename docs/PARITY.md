@@ -7,7 +7,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Rust project, gpui-kit + gpui-fast native shell | Implemented; Linux GUI build/runtime pending |
 | Account list, direct conversation, workspace canvas, workbench | Implemented initial UI; migration ongoing |
 | Atomic local metadata and transcript persistence | Locally verified; no encrypted transcript migration yet |
-| Credential isolation | Session-only, local metadata contains no credential; OS keychain/encrypted vault planned |
+| Credential isolation | Session-only default, explicit Argon2id/XChaCha20-Poly1305 vault; OS keychain migration planned |
 | Dot profile discovery, exact room selection, messages POST/history | Implemented experimental; no live credential testing, rich media/realtime/refresh/profiles/goal management planned |
 | Hermes | OpenAI-compatible text chat implemented; native sessions, SSE tool/approval/stop endpoints, jobs and skills planned |
 | Gemini API | Text request implemented; model discovery, streaming, multimodal and usage planned |

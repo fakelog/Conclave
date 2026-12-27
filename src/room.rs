@@ -162,7 +162,7 @@ impl Room {
         }
         Ok(())
     }
-    pub fn next(&mut self) -> Result<Option<RoomTurn>> {
+    pub fn next_turn(&mut self) -> Result<Option<RoomTurn>> {
         if self.paused.is_some() || self.active.is_some() {
             return Ok(None);
         }
@@ -223,10 +223,10 @@ impl Room {
             self.paused = Some(PauseReason::RevisitLimit);
             return Ok(());
         }
-        if !self.caps.allow_return {
-            if let Some(from) = t.invoked_by {
-                allowed.remove(&from);
-            }
+        if !self.caps.allow_return
+            && let Some(from) = t.invoked_by
+        {
+            allowed.remove(&from);
         }
         if allowed.is_empty() {
             self.paused = Some(PauseReason::RelayReturn);
@@ -294,13 +294,13 @@ mod tests {
         let mut r = Room::new("x", vec![a, b], RoomMode::Autonomous).unwrap();
         r.caps.max_hops = 1;
         r.submit("start".into(), &[a]).unwrap();
-        let t = r.next().unwrap().unwrap();
+        let t = r.next_turn().unwrap().unwrap();
         r.finish(t.id, "pass".into(), &[b]).unwrap();
-        let t = r.next().unwrap().unwrap();
+        let t = r.next_turn().unwrap().unwrap();
         r.finish(t.id, "back".into(), &[a]).unwrap();
         assert_eq!(r.paused, Some(PauseReason::HopLimit));
         r.submit("again".into(), &[a]).unwrap();
-        let t = r.next().unwrap().unwrap();
+        let t = r.next_turn().unwrap().unwrap();
         r.finish(t.id, "[FINAL] done".into(), &[b]).unwrap();
         assert!(r.queue.is_empty());
         assert!(r.messages.last().unwrap().final_deliverable);
@@ -312,8 +312,8 @@ mod tests {
         let mut r = Room::new("x", vec![a, b], RoomMode::Manual).unwrap();
         assert!(r.submit("x".into(), &[Uuid::new_v4()]).is_err());
         r.submit("x".into(), &[a]).unwrap();
-        let t = r.next().unwrap().unwrap();
+        let t = r.next_turn().unwrap().unwrap();
         r.finish(t.id, "pass".into(), &[b]).unwrap();
-        assert!(r.next().unwrap().is_none());
+        assert!(r.next_turn().unwrap().is_none());
     }
 }

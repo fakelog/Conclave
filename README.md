@@ -7,7 +7,7 @@ This repository is under active migration. Commits may precede CI; see [migratio
 ## First vertical slice
 
 - Multi-account roster, local conversations, agent workbench and workspace dashboard.
-- Explicit API credentials held in memory for the session only (never in workspace JSON).
+- Explicit API credentials held in memory, with an optional password-encrypted local vault (never in workspace JSON).
 - HTTP adapters: ChatGPT Dot (experimental native room API), Hermes OpenAI-compatible chat, Gemini API, Grok API and OpenAI-compatible API. Native Grok Bot protocol and other proprietary adapters are not yet ported.
 - Manual and bounded autonomous collaboration rooms with exact @aliases, hop/revisit/turn limits, local stop, and final deliverables.
 - Atomic local snapshot, delivery states, no ambiguous-write retries, bounded HTTP result and incremental SSE parser.
@@ -33,6 +33,6 @@ cargo run --locked --no-default-features --bin dotpoolctl -- providers
 
 ## Privacy and acceptance
 
-Account metadata and transcripts are local plaintext JSON in the user's application-data directory; secret strings are session-only. No telemetry. The native providers have separate exact origin or explicit HTTPS/loopback endpoint validation. No auto-login, session-cookie capture, proxy rotation, or automated CAPTCHA. No live production account was tested. Upstream product features not listed as implemented are not silently simulated.
+Account metadata and transcripts are local plaintext JSON in the user's application-data directory; secret strings are session-only unless explicitly saved into the Argon2id/XChaCha20-Poly1305 vault. OS keychain migration is not yet implemented. No telemetry. The native providers have separate exact origin or explicit HTTPS/loopback endpoint validation. No auto-login, session-cookie capture, proxy rotation, or automated CAPTCHA. No live production account was tested. Upstream product features not listed as implemented are not silently simulated.
 
 The MIT notice from BotArk is preserved in [LICENSE](LICENSE). See [attribution](docs/ATTRIBUTION.md).

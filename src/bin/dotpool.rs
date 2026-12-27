@@ -45,6 +45,8 @@ struct View {
     endpoint: Entity<InputState>,
     model: Entity<InputState>,
     secret: Entity<InputState>,
+    vault_pass: Entity<InputState>,
+    vault_busy: bool,
     composer: Entity<InputState>,
     room_name: Entity<InputState>,
     room_members: BTreeSet<Id>,
@@ -82,6 +84,11 @@ impl View {
                 .placeholder("Session credential")
                 .masked(true)
         });
+        let vault_pass = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Vault passphrase (12+ characters)")
+                .masked(true)
+        });
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Write a message…"));
         let room_name = cx.new(|cx| InputState::new(window, cx).placeholder("Room name"));
         Self {
@@ -95,6 +102,8 @@ impl View {
             endpoint,
             model,
             secret,
+            vault_pass,
+            vault_busy: false,
             composer,
             room_name,
             room_members: BTreeSet::new(),
@@ -152,6 +161,60 @@ impl View {
         };
         self.secret.update(cx, |i, cx| i.set_value("", w, cx));
         cx.notify();
+    }
+    fn vault_action(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+        let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
+        self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
+        let path = self.store.path().with_file_name("credentials.vault");
+        let current = self.credentials.clone();
+        let ids: BTreeSet<Id> = self.data.accounts.iter().map(|a| a.id).collect();
+        self.vault_busy = true;
+        self.status = if save {
+            "Encrypting local vault…".into()
+        } else {
+            "Unlocking local vault…".into()
+        };
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let vault = dotpool::vault::Vault::new(path);
+            if save {
+                let mut merged = if vault.exists() {
+                    vault.open(&password)?
+                } else {
+                    Credentials::default()
+                };
+                merged.merge(current);
+                merged.retain_accounts(&ids);
+                vault.save(&password, &merged)?;
+                Ok(merged)
+            } else {
+                let mut loaded = vault.open(&password)?;
+                loaded.retain_accounts(&ids);
+                Ok(loaded)
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.vault_busy = false;
+                match result {
+                    Ok(credentials) => {
+                        this.credentials.merge(credentials);
+                        this.status = if save {
+                            "Encrypted vault saved".into()
+                        } else {
+                            "Vault unlocked for this session".into()
+                        };
+                    }
+                    Err(e) => this.status = format!("Vault: {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn refresh_dots(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.busy.contains_key(&id) {
@@ -413,7 +476,7 @@ impl View {
         let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) else {
             return;
         };
-        let turn = match room.next() {
+        let turn = match room.next_turn() {
             Ok(Some(t)) => t,
             _ => {
                 self.save();
@@ -1078,27 +1141,65 @@ impl View {
                 panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
             }
         }
-        panel.child(div().flex_1()).child(
-            Button::new("toggle-theme")
-                .label(if self.dark {
-                    "Light appearance"
-                } else {
-                    "Dark appearance"
-                })
-                .on_click(cx.listener(|this, _, w, cx| {
-                    this.dark = !this.dark;
-                    Theme::change(
-                        if this.dark {
-                            ThemeMode::Dark
-                        } else {
-                            ThemeMode::Light
-                        },
-                        Some(w),
-                        cx,
-                    );
-                    cx.notify()
-                })),
-        )
+        panel
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("ENCRYPTED CREDENTIAL VAULT"),
+            )
+            .child(Input::new(&self.vault_pass))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("vault-open")
+                            .label("Unlock")
+                            .disabled(self.vault_busy)
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.vault_action(false, w, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("vault-save")
+                            .label("Save")
+                            .disabled(self.vault_busy)
+                            .on_click(cx.listener(|this, _, w, cx| this.vault_action(true, w, cx))),
+                    ),
+            )
+            .child(
+                Button::new("vault-lock")
+                    .label("Clear session credentials")
+                    .disabled(self.vault_busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.credentials = Credentials::default();
+                        this.status =
+                            "Session credentials cleared. Encrypted vault unchanged.".into();
+                        cx.notify()
+                    })),
+            )
+            .child(
+                Button::new("toggle-theme")
+                    .label(if self.dark {
+                        "Light appearance"
+                    } else {
+                        "Dark appearance"
+                    })
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.dark = !this.dark;
+                        Theme::change(
+                            if this.dark {
+                                ThemeMode::Dark
+                            } else {
+                                ThemeMode::Light
+                            },
+                            Some(w),
+                            cx,
+                        );
+                        cx.notify()
+                    })),
+            )
     }
 }
 impl Render for View {

@@ -140,20 +140,21 @@ impl Account {
         {
             return Err(Error::Invalid("model"));
         }
-        if let Some(room) = &self.remote_room {
-            if room.is_empty() || room.len() > 256 || room.chars().any(char::is_control) {
-                return Err(Error::Invalid("room id"));
-            }
+        if let Some(room) = &self.remote_room
+            && (room.is_empty() || room.len() > 256 || room.chars().any(char::is_control))
+        {
+            return Err(Error::Invalid("room id"));
         }
         Ok(())
     }
 }
 
 /// Deliberately not Serialize or Debug. Session credentials never enter snapshots.
-#[derive(Default)]
-pub struct Credentials(BTreeMap<Id, Zeroizing<String>>);
+#[derive(Default, Clone)]
+pub struct Credentials(pub(crate) BTreeMap<Id, Zeroizing<String>>);
 impl Credentials {
     pub fn set(&mut self, id: Id, value: String) -> Result<()> {
+        let value = Zeroizing::new(value);
         if value.len() > 16384 || value.chars().any(char::is_control) {
             return Err(Error::Invalid("credential"));
         }
@@ -167,11 +168,23 @@ impl Credentials {
     pub fn get(&self, id: Id) -> Option<Zeroizing<String>> {
         self.0.get(&id).cloned()
     }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     pub fn contains(&self, id: Id) -> bool {
         self.0.contains_key(&id)
     }
     pub fn remove(&mut self, id: Id) {
         self.0.remove(&id);
+    }
+    pub fn merge(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+    pub fn retain_accounts(&mut self, ids: &BTreeSet<Id>) {
+        self.0.retain(|id, _| ids.contains(id));
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
