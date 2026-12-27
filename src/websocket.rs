@@ -261,7 +261,7 @@ impl Socket {
         }
         request.headers_mut().insert(
             "User-Agent",
-            "DotPool".parse().map_err(|_| Error::Protocol)?,
+            "Conclave".parse().map_err(|_| Error::Protocol)?,
         );
         if let Some(protocols) = &endpoint.protocols {
             let mut header =

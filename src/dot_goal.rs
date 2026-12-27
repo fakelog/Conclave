@@ -454,7 +454,7 @@ impl Rpc {
         }
     }
     fn initialize(&mut self, cancel: &AtomicBool) -> Result<()> {
-        let _=self.call(1,"initialize",json!({"clientInfo":{"name":"dotpool","title":"DotPool","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),cancel)?;
+        let _=self.call(1,"initialize",json!({"clientInfo":{"name":"conclave","title":"Conclave","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),cancel)?;
         self.send(json!({"jsonrpc":"2.0","method":"initialized"}), cancel)
     }
     fn rate_limits(&mut self, cancel: &AtomicBool) -> Result<DotRateLimits> {
@@ -668,7 +668,7 @@ mod tests {
                 serde_json::from_str(&ws.read().unwrap().into_text().unwrap()).unwrap();
             assert_eq!(init["id"], 1);
             assert_eq!(init["method"], "initialize");
-            assert_eq!(init["params"]["clientInfo"]["name"], "dotpool");
+            assert_eq!(init["params"]["clientInfo"]["name"], "conclave");
             ws.send(tungstenite::Message::Text(
                 json!({"jsonrpc":"2.0","id":1,"result":{}})
                     .to_string()

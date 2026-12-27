@@ -1,4 +1,4 @@
-use dotpool::{
+use conclave::{
     Account, Delivery, Provider, Snapshot, Store,
     schedule::{CalendarRule, Outcome, Schedule},
 };
@@ -22,7 +22,7 @@ fn calendar_manual_send_preserves_distant_utc_slot_and_reopen_never_replays() {
     state.add_account(account.clone()).unwrap();
     // Pick an exact UTC minute 2h in the future, safely outside the
     // near-slot manual-run grace even if fixture startup is delayed.
-    let now = dotpool::now_ms();
+    let now = conclave::now_ms();
     let next_minute = (now / 60_000 + 120) % (24 * 60);
     let rule = CalendarRule::parse_utc(&format!(
         "daily@{:02}:{:02}Z",
@@ -86,9 +86,9 @@ fn calendar_manual_send_preserves_distant_utc_slot_and_reopen_never_replays() {
         listener
     });
     let run_now = || {
-        Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-            .env("DOTPOOL_DATA_PATH", &path)
-            .env("DOTPOOL_API_KEY", "fixture-key")
+        Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+            .env("CONCLAVE_DATA_PATH", &path)
+            .env("CONCLAVE_API_KEY", "fixture-key")
             .args(["schedule-run-now", &sid.to_string()])
             .output()
             .unwrap()
@@ -101,9 +101,9 @@ fn calendar_manual_send_preserves_distant_utc_slot_and_reopen_never_replays() {
     );
     assert!(String::from_utf8_lossy(&first.stdout).contains("Accepted"));
     let listener = worker.join().unwrap();
-    let second = Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-        .env("DOTPOOL_DATA_PATH", &path)
-        .env("DOTPOOL_API_KEY", "fixture-key")
+    let second = Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+        .env("CONCLAVE_DATA_PATH", &path)
+        .env("CONCLAVE_API_KEY", "fixture-key")
         .args(["schedule-tick", &aid.to_string()])
         .output()
         .unwrap();

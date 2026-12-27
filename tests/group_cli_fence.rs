@@ -2,7 +2,7 @@
 //! The synthetic Dot account is pinned to a local rejecting proxy, not
 //! an actual account or external endpoint. A regression reaching any HTTP
 //! transport attempts a loopback connection, which the witness rejects.
-use dotpool::{
+use conclave::{
     Account, Delivery, Message, Provider, Role, RoomMode, Snapshot, Store, schedule::Schedule,
 };
 use std::{
@@ -57,7 +57,7 @@ fn grouped_dot_cli_direct_routes_are_blocked_before_transport_or_local_mutation(
         }
     });
 
-    let now = dotpool::now_ms();
+    let now = conclave::now_ms();
     let mut snapshot = Snapshot::default();
     let mut a = Account::new(
         "synthetic owned Dot",
@@ -80,7 +80,7 @@ fn grouped_dot_cli_direct_routes_are_blocked_before_transport_or_local_mutation(
     )
     .unwrap();
     old.remote_id = Some("fixture-old-message".into());
-    old.dot_attachments.push(dotpool::dot::RemoteAttachment {
+    old.dot_attachments.push(conclave::dot::RemoteAttachment {
         file_id: Some("file-old".into()),
         attachment_id: None,
         name: Some("old.txt".into()),
@@ -105,11 +105,11 @@ fn grouped_dot_cli_direct_routes_are_blocked_before_transport_or_local_mutation(
     let root = dir.path().to_str().unwrap();
     let missing = missing.to_str().unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-            .env("DOTPOOL_DATA_PATH", &db)
+        Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+            .env("CONCLAVE_DATA_PATH", &db)
             // Synthetic non-secret, explicit local rejecting proxy prevents
             // any real account access even if an HTTP guard regresses.
-            .env("DOTPOOL_API_KEY", "fixture-proxy-only-not-real")
+            .env("CONCLAVE_API_KEY", "fixture-proxy-only-not-real")
             .args(args)
             .output()
             .unwrap()

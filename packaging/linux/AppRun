@@ -5,6 +5,6 @@ HERE=${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)}
 export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 if [ "${1:-}" = "--cli" ]; then
     shift
-    exec "$HERE/usr/bin/dotpoolctl" "$@"
+    exec "$HERE/usr/bin/conclavectl" "$@"
 fi
-exec "$HERE/usr/bin/dotpool" "$@"
+exec "$HERE/usr/bin/conclave" "$@"

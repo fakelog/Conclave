@@ -1,4 +1,4 @@
-use dotpool::{
+use conclave::{
     Account, Delivery, Message, Provider, Role, Snapshot, Store,
     schedule::{Outcome, Schedule},
 };
@@ -38,7 +38,7 @@ fn cli_switches_persisted_chats_and_sends_only_selected_history() {
             .unwrap(),
         )
         .unwrap();
-    let now = dotpool::now_ms();
+    let now = conclave::now_ms();
     let mut job = Schedule::new(a, "default target", "must not leak", now, 1, None).unwrap();
     job.next_at_ms = Some(now);
     state.add_schedule(job).unwrap();
@@ -101,9 +101,9 @@ fn cli_switches_persisted_chats_and_sends_only_selected_history() {
     });
     let id = aid.to_string();
     let cli = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-            .env("DOTPOOL_DATA_PATH", &path)
-            .env("DOTPOOL_API_KEY", "fixture-key")
+        let out = Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+            .env("CONCLAVE_DATA_PATH", &path)
+            .env("CONCLAVE_API_KEY", "fixture-key")
             .args(args)
             .output()
             .unwrap();
@@ -134,7 +134,7 @@ fn cli_switches_persisted_chats_and_sends_only_selected_history() {
         Outcome::TargetChanged
     );
     assert_eq!(
-        restored.saved_sessions[&dotpool::sessions::key(aid, None)]
+        restored.saved_sessions[&conclave::sessions::key(aid, None)]
             .messages
             .len(),
         3

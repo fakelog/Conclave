@@ -1,10 +1,10 @@
 extern crate gpui_kit as gpui;
 
-#[path = "dotpool/markdown.rs"]
-mod dotpool_markdown;
-#[path = "dotpool/native.rs"]
-mod dotpool_native;
-use dotpool::{
+#[path = "conclave/markdown.rs"]
+mod conclave_markdown;
+#[path = "conclave/native.rs"]
+mod conclave_native;
+use conclave::{
     Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role,
     RoomMode, SendOutcome, Snapshot, Store,
     cue::Agent as CueAgent,
@@ -34,7 +34,7 @@ use std::{
     },
 };
 
-gpui_kit::actions!(dotpool_nav, [OpenPalette, OpenSearch]);
+gpui_kit::actions!(conclave_nav, [OpenPalette, OpenSearch]);
 
 const SAND: u32 = 0xf3eee5;
 const INK: u32 = 0x292b28;
@@ -54,11 +54,11 @@ enum Selection {
     Schedules,
     Slack,
 }
-fn route_chat_selection(data: &Snapshot, selection: Selection) -> dotpool::Result<Selection> {
+fn route_chat_selection(data: &Snapshot, selection: Selection) -> conclave::Result<Selection> {
     match selection {
         Selection::Account(account) => match data.room_owner(account)? {
-            dotpool::room_ownership::RoomOwner::Direct => Ok(selection),
-            dotpool::room_ownership::RoomOwner::Group(room) => Ok(Selection::Room(room)),
+            conclave::room_ownership::RoomOwner::Direct => Ok(selection),
+            conclave::room_ownership::RoomOwner::Group(room) => Ok(Selection::Room(room)),
         },
         _ => Ok(selection),
     }
@@ -66,7 +66,7 @@ fn route_chat_selection(data: &Snapshot, selection: Selection) -> dotpool::Resul
 #[cfg(test)]
 mod group_navigation_tests {
     use super::{Selection, route_chat_selection};
-    use dotpool::{Account, Provider, RoomMode, Snapshot};
+    use conclave::{Account, Provider, RoomMode, Snapshot};
     #[test]
     fn group_composer_uuid_selection_and_mentions_fail_closed() {
         use super::{GroupRecipients, composer_group_targets};
@@ -183,8 +183,8 @@ enum DotUsageRead {
     Models,
 }
 enum DotUsageResult {
-    Limits(dotpool::dot_goal::DotRateLimits),
-    Models(dotpool::dot_goal::DotModelRoster),
+    Limits(conclave::dot_goal::DotRateLimits),
+    Models(conclave::dot_goal::DotModelRoster),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DotLiveMode {
@@ -200,13 +200,13 @@ impl DotLiveMode {
     }
 }
 enum DotLiveEvent {
-    Sse(dotpool::dot::LiveObservation),
-    Celsius(dotpool::dot_celsius::CelsiusObservation),
+    Sse(conclave::dot::LiveObservation),
+    Celsius(conclave::dot_celsius::CelsiusObservation),
 }
 
 struct DotImageDraft {
     target: Account,
-    image: Arc<dotpool::attachment::PreparedImage>,
+    image: Arc<conclave::attachment::PreparedImage>,
     preview: Arc<Image>,
 }
 /// Session-only reviewed bytes. Only the journal is persisted, never paths or bytes.
@@ -214,8 +214,8 @@ struct DotFilesDraft {
     root: String,
     selection: String,
     prompt: String,
-    prepared: dotpool::dot_upload::PreparedFiles,
-    journal: dotpool::DotFileJournal,
+    prepared: conclave::dot_upload::PreparedFiles,
+    journal: conclave::DotFileJournal,
 }
 impl DotFilesDraft {
     fn open(
@@ -223,8 +223,8 @@ impl DotFilesDraft {
         root: String,
         selection: String,
         prompt: String,
-    ) -> dotpool::Result<Self> {
-        if prompt.trim().is_empty() || prompt.len() > dotpool::MAX_TEXT {
+    ) -> conclave::Result<Self> {
+        if prompt.trim().is_empty() || prompt.len() > conclave::MAX_TEXT {
             return Err(Error::Invalid("nonempty file prompt"));
         }
         if !std::path::Path::new(&root).is_absolute()
@@ -247,10 +247,10 @@ impl DotFilesDraft {
             if !std::path::Path::new(path).is_absolute() || path.chars().any(char::is_control) {
                 return Err(Error::Invalid("absolute file path"));
             }
-            if selected.len() == dotpool::dot_upload::MAX_FILES {
+            if selected.len() == conclave::dot_upload::MAX_FILES {
                 return Err(Error::Limit);
             }
-            selected.push(dotpool::dot_upload::FileSelection {
+            selected.push(conclave::dot_upload::FileSelection {
                 path: std::path::Path::new(path),
                 name,
                 mime_type: mime,
@@ -259,9 +259,9 @@ impl DotFilesDraft {
         if selected.is_empty() {
             return Err(Error::Invalid("select 1–8 generic files"));
         }
-        let scope = dotpool::workspace::Scope::new(&[std::path::PathBuf::from(&root)])?;
-        let prepared = dotpool::dot_upload::PreparedFiles::open(&scope, account, &selected, true)?;
-        let journal = dotpool::DotFileJournal::new(account, &prompt, prepared.receipts())?;
+        let scope = conclave::workspace::Scope::new(&[std::path::PathBuf::from(&root)])?;
+        let prepared = conclave::dot_upload::PreparedFiles::open(&scope, account, &selected, true)?;
+        let journal = conclave::DotFileJournal::new(account, &prompt, prepared.receipts())?;
         Ok(Self {
             root,
             selection,
@@ -279,7 +279,7 @@ impl DotFilesDraft {
     fn approve(
         self,
         account: &Account,
-    ) -> dotpool::Result<(Message, dotpool::dot_upload::ApprovedFiles)> {
+    ) -> conclave::Result<(Message, conclave::dot_upload::ApprovedFiles)> {
         let mut message = Message::new(Role::User, self.prompt, None, Delivery::Sending)?;
         message.dot_file_upload = Some(self.journal.clone());
         let approved = self
@@ -291,7 +291,7 @@ impl DotFilesDraft {
 #[cfg(test)]
 mod dot_file_gui_tests {
     use super::DotFilesDraft;
-    use dotpool::{Account, Provider};
+    use conclave::{Account, Provider};
     fn target() -> Account {
         let mut a = Account::new("Dot", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
         a.remote_profile = Some("profile-fixture".into());
@@ -365,12 +365,12 @@ mod dot_file_gui_tests {
 }
 struct DotSavedPreview {
     target: Account,
-    snapshot: dotpool::download_preview::SavedPreview,
+    snapshot: conclave::download_preview::SavedPreview,
     visible: bool,
     image: Option<Arc<Image>>,
 }
 impl DotSavedPreview {
-    fn new(target: Account, snapshot: dotpool::download_preview::SavedPreview) -> Self {
+    fn new(target: Account, snapshot: conclave::download_preview::SavedPreview) -> Self {
         Self {
             target,
             snapshot,
@@ -383,7 +383,7 @@ impl DotSavedPreview {
             self.visible = false;
             self.image = None;
         } else {
-            if let dotpool::download_preview::SavedPreview::Image(snapshot) = &self.snapshot {
+            if let conclave::download_preview::SavedPreview::Image(snapshot) = &self.snapshot {
                 // Only the normalized, bounded PNG byte snapshot enters GPUI.
                 // No disk reread, URL, or local upload approval is involved.
                 self.image = Some(Arc::new(Image::from_bytes(
@@ -400,11 +400,11 @@ impl DotSavedPreview {
 /// profile, remote room, account identity or later membership epoch.
 struct GroupRecipients {
     room: Id,
-    roster: BTreeMap<Id, (Account, dotpool::MemberEpoch)>,
+    roster: BTreeMap<Id, (Account, conclave::MemberEpoch)>,
     selected: BTreeSet<Id>,
 }
 impl GroupRecipients {
-    fn capture(data: &Snapshot, room: Id) -> dotpool::Result<Self> {
+    fn capture(data: &Snapshot, room: Id) -> conclave::Result<Self> {
         let r = data
             .rooms
             .iter()
@@ -432,7 +432,7 @@ impl GroupRecipients {
         self.room == room
             && Self::capture(data, room).is_ok_and(|fresh| fresh.roster == self.roster)
     }
-    fn toggle(&mut self, member: Id) -> dotpool::Result<()> {
+    fn toggle(&mut self, member: Id) -> conclave::Result<()> {
         if !self.roster.contains_key(&member) {
             return Err(Error::Conflict);
         }
@@ -458,9 +458,9 @@ fn composer_group_targets(
     room: Id,
     text: &str,
     selection: Option<&GroupRecipients>,
-) -> dotpool::Result<Vec<Id>> {
+) -> conclave::Result<Vec<Id>> {
     if group_text_has_explicit_recipient(text) {
-        return dotpool::group_address::group_user_targets(data, room, text);
+        return conclave::group_address::group_user_targets(data, room, text);
     }
     let selection = selection.ok_or(Error::Invalid("choose group recipients or exact @aliases"))?;
     if !selection.matches(data, room) {
@@ -513,7 +513,7 @@ fn direct_hit_step(hits: &[Id], selected: Option<Id>, direction: i32) -> Option<
 #[cfg(test)]
 mod direct_transcript_search_tests {
     use super::{direct_hit_step, direct_message_hits};
-    use dotpool::{Delivery, Message, Role};
+    use conclave::{Delivery, Message, Role};
     #[test]
     fn direct_transcript_exact_local_ids_unicode_and_wrap() {
         let mut late = Message::new(
@@ -553,7 +553,7 @@ struct View {
     room_history_member: Option<Id>,
     room_history_limits: BTreeMap<Id, usize>,
     dot_pane: DotPane,
-    native: dotpool_native::NativeViewState,
+    native: conclave_native::NativeViewState,
     advanced_navigation: bool,
     adding: bool,
     new_provider: Provider,
@@ -571,8 +571,8 @@ struct View {
     direct_search_query: Entity<InputState>,
     direct_search: Option<DirectTranscriptSearch>,
     direct_search_scroll: ScrollHandle,
-    search_results: dotpool::search::Results,
-    search_open: Option<(dotpool::search::Source, Id)>,
+    search_results: conclave::search::Results,
+    search_open: Option<(conclave::search::Source, Id)>,
     search_busy: bool,
     palette_query: Entity<InputState>,
     prompt_query: Entity<InputState>,
@@ -594,7 +594,7 @@ struct View {
     slack_reply: Entity<TextareaState>,
     slack_room: Option<Id>,
     slack_inbox: Option<String>,
-    slack_worker: Option<dotpool::slack::Worker>,
+    slack_worker: Option<conclave::slack::Worker>,
     slack_online: bool,
     slack_posting: bool,
     slack_last_post: Option<(String, String)>,
@@ -629,45 +629,45 @@ struct View {
     dot_image: Option<DotImageDraft>,
     dot_files: Option<DotFilesDraft>,
     dot_saved_preview: Option<DotSavedPreview>,
-    dot_watch: Option<dotpool::dot::Watch>,
+    dot_watch: Option<conclave::dot::Watch>,
     group_watch: Option<(Id, u64, usize, Id)>,
     group_overlap: BTreeSet<Id>,
     group_history_gaps: BTreeMap<Id, String>,
-    group_forward: Option<dotpool::room_forward::ForwardDraft>,
+    group_forward: Option<conclave::room_forward::ForwardDraft>,
     group_recipients: Option<GroupRecipients>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
-    dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
-    dot_goal_observed: Option<(Account, dotpool::dot_goal::GoalObservation)>,
+    dot_threads_observed: Option<(Account, conclave::dot::ThreadRoster)>,
+    dot_goal_observed: Option<(Account, conclave::dot_goal::GoalObservation)>,
     dot_outbox_open: bool,
     dot_outbox_offset: usize,
     dot_outbox_review: Option<(Account, Id)>,
     dot_outbox_archived: bool,
-    dot_usage_limits: Option<(Account, dotpool::dot_goal::DotRateLimits)>,
-    dot_usage_models: Option<(Account, dotpool::dot_goal::DotModelRoster)>,
+    dot_usage_limits: Option<(Account, conclave::dot_goal::DotRateLimits)>,
+    dot_usage_models: Option<(Account, conclave::dot_goal::DotModelRoster)>,
     dot_goal_draft: Entity<TextareaState>,
-    dot_goal_change: Option<(Account, dotpool::dot_goal::GoalChange)>,
-    dot_library_observed: Option<dotpool::dot::LibraryRoster>,
+    dot_goal_change: Option<(Account, conclave::dot_goal::GoalChange)>,
+    dot_library_observed: Option<conclave::dot::LibraryRoster>,
     dot_create_name: Entity<InputState>,
     dot_create_color: Entity<InputState>,
-    dot_create_draft: Option<dotpool::dot::ProfileCreateDraft>,
-    dot_delete_draft: Option<dotpool::dot::DeleteDraft>,
+    dot_create_draft: Option<conclave::dot::ProfileCreateDraft>,
+    dot_delete_draft: Option<conclave::dot::DeleteDraft>,
     dot_page_title: Entity<InputState>,
-    dot_page_layout: dotpool::dot::PageLayout,
-    dot_page_draft: Option<dotpool::dot::PageDraft>,
-    dot_runtime_status: Option<(Account, dotpool::dot::RuntimeObservation)>,
-    dot_runtime_change: Option<dotpool::dot::RuntimeChange>,
+    dot_page_layout: conclave::dot::PageLayout,
+    dot_page_draft: Option<conclave::dot::PageDraft>,
+    dot_runtime_status: Option<(Account, conclave::dot::RuntimeObservation)>,
+    dot_runtime_change: Option<conclave::dot::RuntimeChange>,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
     ds_targets: BTreeMap<Id, Vec<DsTarget>>,
     cue_agents: BTreeMap<Id, Vec<CueAgent>>,
     orca_bots: BTreeMap<Id, Vec<String>>,
-    agy_conversations: BTreeMap<Id, Vec<dotpool::antigravity::Conversation>>,
-    gemweb_conversations: BTreeMap<Id, Vec<dotpool::gemini_web::Conversation>>,
-    orca_chats: BTreeMap<Id, Vec<dotpool::orca::Chat>>,
-    orca_transcripts: BTreeMap<Id, Vec<dotpool::orca::Entry>>,
-    model_catalogs: BTreeMap<Id, dotpool::models::Catalog>,
+    agy_conversations: BTreeMap<Id, Vec<conclave::antigravity::Conversation>>,
+    gemweb_conversations: BTreeMap<Id, Vec<conclave::gemini_web::Conversation>>,
+    orca_chats: BTreeMap<Id, Vec<conclave::orca::Chat>>,
+    orca_transcripts: BTreeMap<Id, Vec<conclave::orca::Entry>>,
+    model_catalogs: BTreeMap<Id, conclave::models::Catalog>,
     hermes_runs: BTreeMap<Id, String>,
     approvals: BTreeMap<Id, BTreeMap<String, Approval>>,
     approving: BTreeSet<(Id, String)>,
@@ -837,7 +837,7 @@ impl View {
             room_history_member: None,
             room_history_limits: BTreeMap::new(),
             dot_pane: DotPane::Chat,
-            native: dotpool_native::NativeViewState::new(window, cx),
+            native: conclave_native::NativeViewState::new(window, cx),
             advanced_navigation: false,
             adding: false,
             new_provider: Provider::Dot,
@@ -937,7 +937,7 @@ impl View {
             dot_create_draft: None,
             dot_delete_draft: None,
             dot_page_title,
-            dot_page_layout: dotpool::dot::PageLayout::Document,
+            dot_page_layout: conclave::dot::PageLayout::Document,
             dot_page_draft: None,
             dot_runtime_status: None,
             dot_runtime_change: None,
@@ -1049,7 +1049,7 @@ impl View {
             return;
         }
         let name = self.session_name.read(cx).value().to_string();
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             if create {
                 next.create_local_session(id, &name)?;
@@ -1104,7 +1104,7 @@ impl View {
         let model = self.api_model.read(cx).value().to_string();
         let temp = self.api_temperature.read(cx).value().to_string();
         let system = self.api_system.read(cx).value().to_string();
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             next.account_mut(id)?
                 .set_generation(&model, &temp, &system)?;
@@ -1127,7 +1127,7 @@ impl View {
         }
         self.dot_delete_draft = None;
         let raw = self.edit_proxy.read(cx).value().to_string();
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             next.account_mut(id)?.set_proxy(&raw)?;
             self.store.save(&next)?;
@@ -1150,7 +1150,7 @@ impl View {
         &mut self,
         next: Credentials,
         expected: &[Account],
-    ) -> dotpool::Result<dotpool::credential_fence::FenceReport> {
+    ) -> conclave::Result<conclave::credential_fence::FenceReport> {
         let mut blocked: BTreeSet<Id> = self
             .data
             .accounts
@@ -1257,7 +1257,7 @@ impl View {
         self.dot_saved_preview = None;
         self.dots.remove(&id);
         let pass = self.secret.read(cx).value().to_string();
-        let result = (|| -> dotpool::Result<_> {
+        let result = (|| -> conclave::Result<_> {
             let pin = [self.data.account(id)?.clone()];
             let mut candidate = self.credentials.clone();
             candidate.set(id, pass)?;
@@ -1282,9 +1282,9 @@ impl View {
         };
         let raw = zeroize::Zeroizing::new(self.secret.read(cx).value().to_string());
         self.secret.update(cx, |i, cx| i.set_value("", w, cx));
-        let result = (|| -> dotpool::Result<_> {
+        let result = (|| -> conclave::Result<_> {
             let mut candidate = self.credentials.clone();
-            let draft = dotpool::dot_credentials::CredentialImport::prepare(&a, raw.as_bytes())?;
+            let draft = conclave::dot_credentials::CredentialImport::prepare(&a, raw.as_bytes())?;
             draft.install(&a, &mut candidate, true)?;
             self.install_credential_map(candidate, &[a])
         })();
@@ -1358,7 +1358,7 @@ impl View {
         };
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            let vault = dotpool::vault::Vault::new(path);
+            let vault = conclave::vault::Vault::new(path);
             if save {
                 let mut merged = if vault.exists() {
                     vault.open(&password)?
@@ -1376,7 +1376,7 @@ impl View {
             }
         });
         cx.spawn(async move |weak, cx| {
-            let result: dotpool::Result<Credentials> = task.await;
+            let result: conclave::Result<Credentials> = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.vault_busy = false;
                 match result {
@@ -1454,7 +1454,7 @@ impl View {
         {
             return;
         }
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             let a = next.account_mut(id)?;
             a.model = model;
@@ -1547,7 +1547,7 @@ impl View {
                     cx.notify();
                     return;
                 }
-                let applied = (|| -> dotpool::Result<String> {
+                let applied = (|| -> conclave::Result<String> {
                     let p = result?;
                     if p.id != d.id
                         || p.room != d.room
@@ -1688,7 +1688,7 @@ impl View {
     fn preview_dot_delete(
         &mut self,
         id: Id,
-        kind: dotpool::dot::DeleteKind,
+        kind: conclave::dot::DeleteKind,
         target_id: String,
         cx: &mut Context<Self>,
     ) {
@@ -1759,8 +1759,8 @@ impl View {
             || self.data.check_dot_delete_unpinned(&draft).is_err()
             || !matches!(
                 (self.dot_pane, draft.kind()),
-                (DotPane::Profiles, dotpool::dot::DeleteKind::Profile)
-                    | (DotPane::Library, dotpool::dot::DeleteKind::Page)
+                (DotPane::Profiles, conclave::dot::DeleteKind::Profile)
+                    | (DotPane::Library, conclave::dot::DeleteKind::Page)
             )
         {
             self.status = "Deletion target changed or is locally pinned; review again".into();
@@ -1795,12 +1795,12 @@ impl View {
             return;
         }
         let path = std::path::PathBuf::from(self.dot_memory_path.read(cx).value().to_string());
-        if let Err(e) = dotpool::dot_memory_snapshot::validate_destination(&path) {
+        if let Err(e) = conclave::dot_memory_snapshot::validate_destination(&path) {
             self.status = e.to_string();
             cx.notify();
             return;
         }
-        let plan = match dotpool::dot_memory_snapshot::FastMemoryPlan::new(&self.data, id) {
+        let plan = match conclave::dot_memory_snapshot::FastMemoryPlan::new(&self.data, id) {
             Ok(plan) => plan,
             Err(e) => {
                 self.status = e.to_string();
@@ -1866,7 +1866,7 @@ impl View {
                 &cancel,
             )?;
             // The UI intentionally keeps no private memory content.
-            Ok::<usize, dotpool::Error>(observed.contents().len())
+            Ok::<usize, conclave::Error>(observed.contents().len())
         });
         cx.spawn(async move |weak,cx| {
             let result=task.await;
@@ -1945,7 +1945,7 @@ impl View {
         if target != a {
             return;
         }
-        self.status = match dotpool::dot::RuntimeChange::new(a, before.clone(), paused) {
+        self.status = match conclave::dot::RuntimeChange::new(a, before.clone(), paused) {
             Ok(change) => {
                 self.dot_runtime_change = Some(change);
                 "Review selected profile runtime change. No request sent.".into()
@@ -2079,7 +2079,7 @@ impl View {
         };
         self.dot_delete_draft = None;
         let title = self.dot_page_title.read(cx).value().to_string();
-        self.status = match dotpool::dot::PageDraft::new(a, &title, self.dot_page_layout) {
+        self.status = match conclave::dot::PageDraft::new(a, &title, self.dot_page_layout) {
             Ok(draft) => {
                 self.dot_page_draft = Some(draft);
                 "Review account-wide page creation; no request sent.".into()
@@ -2187,9 +2187,12 @@ impl View {
             return;
         }
         let change = if clear {
-            dotpool::dot_goal::GoalChange::clear(prior.clone())
+            conclave::dot_goal::GoalChange::clear(prior.clone())
         } else {
-            dotpool::dot_goal::GoalChange::set(prior.clone(), &self.dot_goal_draft.read(cx).value())
+            conclave::dot_goal::GoalChange::set(
+                prior.clone(),
+                &self.dot_goal_draft.read(cx).value(),
+            )
         };
         self.status = match change {
             Ok(change) => {
@@ -2458,7 +2461,7 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let mut merge_error = None;
             while let Ok(event) = rx.recv().await {
-                let applied = weak.update(cx, |this, cx| -> dotpool::Result<()> {
+                let applied = weak.update(cx, |this, cx| -> conclave::Result<()> {
                     if flag.load(Ordering::Acquire)
                         || this.selection != Selection::Account(id)
                         || this.data.require_direct_owner(id).is_err()
@@ -2472,16 +2475,16 @@ impl View {
                     }
                     let mut next = this.data.clone();
                     let (merged, activity) = match event {
-                        DotLiveEvent::Sse(dotpool::dot::LiveObservation::Message(page)) => {
+                        DotLiveEvent::Sse(conclave::dot::LiveObservation::Message(page)) => {
                             (next.merge_dot_page(id, *page)?, None)
                         }
-                        DotLiveEvent::Sse(dotpool::dot::LiveObservation::Activity {
+                        DotLiveEvent::Sse(conclave::dot::LiveObservation::Activity {
                             busy,
                             label,
-                        }) => (dotpool::dot::Merge::default(), Some((busy, label))),
+                        }) => (conclave::dot::Merge::default(), Some((busy, label))),
                         DotLiveEvent::Celsius(observation) => {
                             let activity = match &observation.event {
-                                dotpool::dot_celsius::CelsiusEvent::Activity { busy, label } => {
+                                conclave::dot_celsius::CelsiusEvent::Activity { busy, label } => {
                                     Some((*busy, label.clone()))
                                 }
                                 _ => None,
@@ -2596,7 +2599,7 @@ impl View {
         let Ok(a) = self.data.account(id) else {
             return;
         };
-        match dotpool::dot::Watch::new(a, dotpool::now_ms()) {
+        match conclave::dot::Watch::new(a, conclave::now_ms()) {
             Ok(w) => {
                 self.dot_watch = Some(w);
                 self.status = "Auto-refresh selected Dot every 10 seconds, read only".into();
@@ -2633,7 +2636,7 @@ impl View {
         if self
             .dot_watch
             .as_mut()
-            .is_some_and(|w| w.claim(dotpool::now_ms()))
+            .is_some_and(|w| w.claim(conclave::now_ms()))
         {
             self.refresh_dot_page(id, None, true, cx);
         }
@@ -2692,7 +2695,7 @@ impl View {
                     cx.notify();
                     return;
                 }
-                let merged = (|| -> dotpool::Result<(dotpool::dot::Merge, bool, usize)> {
+                let merged = (|| -> conclave::Result<(conclave::dot::Merge, bool, usize)> {
                     let page = result?;
                     if this.data.require_direct_owner(id).is_err()
                         || this.data.account(id)? != &expected
@@ -2820,7 +2823,7 @@ impl View {
             let c = Adapter::for_account(&a)?;
             if create {
                 let session =
-                    c.hermes_create_session(&a, secret.as_ref().map(|s| s.as_str()), "DotPool")?;
+                    c.hermes_create_session(&a, secret.as_ref().map(|s| s.as_str()), "Conclave")?;
                 Ok::<_, Error>(vec![session])
             } else {
                 c.hermes_sessions(&a, secret.as_ref().map(|s| s.as_str()))
@@ -2935,7 +2938,7 @@ impl View {
                 Ok::<_, Error>(vec![c.hark_create_project(
                     &a,
                     secret.as_ref().map(|s| s.as_str()),
-                    "DotPool",
+                    "Conclave",
                 )?])
             } else {
                 c.hark_projects(&a, secret.as_ref().map(|s| s.as_str()))
@@ -3081,7 +3084,7 @@ impl View {
         {
             return;
         }
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let key = target.key()?;
             let mut next = self.data.clone();
             let old = next.account(id)?.ds_target.clone();
@@ -3141,7 +3144,7 @@ impl View {
         {
             return;
         }
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             let old = next.account(id)?.cue_task.clone();
             next.switch_remote(id, old.as_deref(), &agent.task)?;
@@ -3225,7 +3228,7 @@ impl View {
         })
         .detach();
     }
-    fn select_orca(&mut self, id: Id, chat: dotpool::orca::Chat, cx: &mut Context<Self>) {
+    fn select_orca(&mut self, id: Id, chat: conclave::orca::Chat, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id)
             || self.proxy_locked(id)
             || !self
@@ -3235,7 +3238,7 @@ impl View {
         {
             return;
         }
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             let old = next.account(id)?.orca_session.clone();
             next.switch_remote(id, old.as_deref(), &chat.session)?;
@@ -3322,7 +3325,7 @@ impl View {
     fn select_agy(
         &mut self,
         id: Id,
-        row: dotpool::antigravity::Conversation,
+        row: conclave::antigravity::Conversation,
         cx: &mut Context<Self>,
     ) {
         if self.selection != Selection::Account(id)
@@ -3334,7 +3337,7 @@ impl View {
         {
             return;
         }
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             let old = next.account(id)?.antigravity_conversation.clone();
             next.switch_remote(id, old.as_deref(), &row.id)?;
@@ -3386,7 +3389,7 @@ impl View {
     fn select_gemweb(
         &mut self,
         id: Id,
-        row: dotpool::gemini_web::Conversation,
+        row: conclave::gemini_web::Conversation,
         cx: &mut Context<Self>,
     ) {
         if self.selection != Selection::Account(id)
@@ -3398,7 +3401,7 @@ impl View {
         {
             return;
         }
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             let old = next.account(id)?.gemini_web_conversation.clone();
             next.switch_remote(id, old.as_deref(), &row.id)?;
@@ -3419,7 +3422,7 @@ impl View {
         }
         self.dot_delete_draft = None;
         let input = self.dot_workspace_id.read(cx).value().to_string();
-        let r = (|| -> dotpool::Result<()> {
+        let r = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             next.account_mut(id)?.set_dot_account_id(&input)?;
             self.store.save(&next)?;
@@ -3738,7 +3741,7 @@ impl View {
         let Some(draft) = self.dot_files.take() else {
             return;
         };
-        let approved = (|| -> dotpool::Result<_> {
+        let approved = (|| -> conclave::Result<_> {
             let (msg, approved) = draft.approve(&a)?;
             self.store
                 .claim_dot_file_message(&mut self.data, id, msg.clone())?;
@@ -3818,8 +3821,8 @@ impl View {
         self.status = "Preparing local image preview; no upload…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            let scope = dotpool::workspace::Scope::new(&[root])?;
-            dotpool::attachment::PreparedImage::open(&scope, &file, true)
+            let scope = conclave::workspace::Scope::new(&[root])?;
+            conclave::attachment::PreparedImage::open(&scope, &file, true)
         });
         cx.spawn(async move |weak, cx| {
             let res = task.await;
@@ -3882,7 +3885,7 @@ impl View {
         };
         let text = self.composer.read(cx).value().to_string();
         let image = d.image.clone();
-        let prepared = (|| -> dotpool::Result<Id> {
+        let prepared = (|| -> conclave::Result<Id> {
             let mut m = Message::new(Role::User, text, None, Delivery::Sending)?;
             m.image = Some(image.receipt().clone());
             let mut next = self.data.clone();
@@ -3921,7 +3924,7 @@ impl View {
             let res = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.busy.remove(&id);
-                let result = (|| -> dotpool::Result<bool> {
+                let result = (|| -> conclave::Result<bool> {
                     let mut next = this.data.clone();
                     let accepted = matches!(res, Ok(SendOutcome::Accepted { remote_id: Some(_) }));
                     next.transition(
@@ -4208,7 +4211,7 @@ impl View {
                 .is_some_and(|(target, _)| target.id == id)
     }
     fn ownership_busy_ids(&self) -> BTreeSet<Id> {
-        dotpool::room_dispatch_fence::include_live_lease(
+        conclave::room_dispatch_fence::include_live_lease(
             self.busy.keys().copied(),
             self.dot_live.as_ref().map(|(target, _)| target.id),
         )
@@ -4224,13 +4227,13 @@ impl View {
         }
         let name = self.room_name.read(cx).value().to_string();
         let ids: Vec<_> = self.room_members.iter().copied().collect();
-        let result = (|| -> dotpool::Result<Id> {
+        let result = (|| -> conclave::Result<Id> {
             if ids.iter().any(|id| !self.group_member_available(*id)) {
                 return Err(Error::Conflict);
             }
             let mut next = self.data.clone();
             let busy = self.ownership_busy_ids();
-            dotpool::room_dispatch_fence::prepare_acquisition(&mut next, None, &ids, &busy)?;
+            conclave::room_dispatch_fence::prepare_acquisition(&mut next, None, &ids, &busy)?;
             let id = next.create_owned_room(&name, ids, self.room_mode)?;
             self.store.save(&next)?;
             self.data = next;
@@ -4256,14 +4259,14 @@ impl View {
         {
             return;
         }
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             if add && !self.group_member_available(member) {
                 return Err(Error::Conflict);
             }
             let mut next = self.data.clone();
             let busy = self.ownership_busy_ids();
             if add {
-                dotpool::room_dispatch_fence::prepare_acquisition(
+                conclave::room_dispatch_fence::prepare_acquisition(
                     &mut next,
                     Some(room),
                     &[member],
@@ -4271,7 +4274,7 @@ impl View {
                 )?;
                 next.add_owned_member(room, member)?;
             } else {
-                dotpool::room_dispatch_fence::prepare_release(&mut next, room, &[member], &busy)?;
+                conclave::room_dispatch_fence::prepare_release(&mut next, room, &[member], &busy)?;
                 next.remove_owned_member(room, member)?;
             }
             self.store.save(&next)?;
@@ -4308,7 +4311,7 @@ impl View {
             cx.notify();
             return;
         }
-        let result = (|| -> dotpool::Result<usize> {
+        let result = (|| -> conclave::Result<usize> {
             if !self
                 .group_recipients
                 .as_ref()
@@ -4342,7 +4345,7 @@ impl View {
         {
             return;
         }
-        match dotpool::room_forward::ForwardDraft::prepare(&self.data, room, source, target) {
+        match conclave::room_forward::ForwardDraft::prepare(&self.data, room, source, target) {
             Ok(draft) => {
                 self.group_forward = Some(draft);
                 self.status =
@@ -4407,7 +4410,7 @@ impl View {
             cx.notify();
             return;
         }
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let targets =
                 composer_group_targets(&self.data, id, &text, self.group_recipients.as_ref())?;
             for target in &targets {
@@ -4445,7 +4448,7 @@ impl View {
             self.group_watch = None;
             return;
         }
-        let now = dotpool::now_ms();
+        let now = conclave::now_ms();
         if self.vault_busy || now < due {
             return;
         }
@@ -4539,7 +4542,7 @@ impl View {
         } else {
             after
         };
-        let Ok(mut scan) = dotpool::room_watch_cursor::RoomWatchCursor::capture(
+        let Ok(mut scan) = conclave::room_watch_cursor::RoomWatchCursor::capture(
             &self.data,
             member,
             room,
@@ -4563,11 +4566,11 @@ impl View {
                 if !this.busy.get(&member).is_some_and(|current|Arc::ptr_eq(current,&flag)){return;}
                 this.busy.remove(&member);
                 if flag.load(Ordering::Acquire) || this.selection!=Selection::Room(room) || !this.group_watch.is_some_and(|(id,_,_,g)|id==room&&g==generation) {cx.notify();return;}
-                let merged=(||->dotpool::Result<_>{
+                let merged=(||->conclave::Result<_>{
                     let mut next=this.data.clone();
                     let page=result?;
                     let report=scan.inspect_page(&next,&page)?;
-                    let pending=next.merge_group_observation_page(member,room,page,dotpool::now_ms())?;
+                    let pending=next.merge_group_observation_page(member,room,page,conclave::now_ms())?;
                     let changed=pending.merged;
                     if changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0||pending.newly_pending>0||pending.promoted>0||pending.retired>0{this.store.save(&next)?;this.data=next;}
                     Ok((changed,report,pending.pending_in_epoch))
@@ -4831,7 +4834,7 @@ impl View {
         else {
             return;
         };
-        let approved = match dotpool::mcp::approve(session.server(), tool, args, true) {
+        let approved = match conclave::mcp::approve(session.server(), tool, args, true) {
             Ok(a) => a,
             Err(e) => {
                 self.status = e.to_string();
@@ -4972,14 +4975,14 @@ impl View {
             Selection::Account(id) => self
                 .data
                 .account(id)
-                .and_then(|a| dotpool::export::markdown(&a.name, self.data.messages(id), &names)),
+                .and_then(|a| conclave::export::markdown(&a.name, self.data.messages(id), &names)),
             Selection::Room(id) => self
                 .data
                 .rooms
                 .iter()
                 .find(|r| r.id == id)
                 .ok_or(Error::NotFound)
-                .and_then(|r| dotpool::export::markdown(&r.name, &r.messages, &names)),
+                .and_then(|r| conclave::export::markdown(&r.name, &r.messages, &names)),
             _ => Err(Error::Invalid("select an account or room")),
         };
         match result {
@@ -4990,7 +4993,7 @@ impl View {
                     self.status = if !path.is_absolute() {
                         "Export path must be absolute".into()
                     } else {
-                        match dotpool::export::write_new(&path, &markdown) {
+                        match conclave::export::write_new(&path, &markdown) {
                             Ok(()) => "Markdown exported (new file)".into(),
                             Err(e) => e.to_string(),
                         }
@@ -5020,7 +5023,7 @@ impl View {
         let current = self.composer.read(cx).value().to_string();
         // This button is the user's explicit read authorization. Nothing is
         // sent to any remote account until the separate Send action.
-        match dotpool::workspace::Scope::new(&[root]).and_then(|s| s.read_approved(&file, true)) {
+        match conclave::workspace::Scope::new(&[root]).and_then(|s| s.read_approved(&file, true)) {
             Ok(text) => {
                 let name = file
                     .file_name()
@@ -5028,7 +5031,7 @@ impl View {
                     .unwrap_or("attachment");
                 let content =
                     format!("{current}\n\n[Local file: {name}]\n{text}\n[End local file]");
-                if content.len() > dotpool::MAX_TEXT {
+                if content.len() > conclave::MAX_TEXT {
                     self.status = "File exceeds composer bound".into();
                 } else {
                     self.composer
@@ -5046,11 +5049,11 @@ impl View {
         }
         let app = self.slack_app.read(cx).value().to_string();
         let bot = self.slack_bot.read(cx).value().to_string();
-        match dotpool::slack::Tokens::new(app, bot) {
+        match conclave::slack::Tokens::new(app, bot) {
             Ok(tokens) => {
                 self.slack_app.update(cx, |i, cx| i.set_value("", w, cx));
                 self.slack_bot.update(cx, |i, cx| i.set_value("", w, cx));
-                self.slack_worker = Some(dotpool::slack::Worker::start(tokens));
+                self.slack_worker = Some(conclave::slack::Worker::start(tokens));
                 self.status = "Connecting Slack Socket Mode…".into();
             }
             Err(e) => self.status = e.to_string(),
@@ -5058,7 +5061,7 @@ impl View {
         cx.notify();
     }
     fn slack_poll(&mut self, cx: &mut Context<Self>) {
-        use dotpool::slack::{Route, WorkerEvent};
+        use conclave::slack::{Route, WorkerEvent};
         for _ in 0..8 {
             let result = match self.slack_worker.as_ref() {
                 Some(w) => w.poll(),
@@ -5078,7 +5081,7 @@ impl View {
             };
             match event {
                 WorkerEvent::Connected { identity, decision } => {
-                    let result = (|| -> dotpool::Result<()> {
+                    let result = (|| -> conclave::Result<()> {
                         if self.slack_worker.as_ref().is_none_or(|w| w.stopping()) {
                             return Err(Error::Cancelled);
                         }
@@ -5109,7 +5112,7 @@ impl View {
                         &mut self.data,
                         &identity,
                         &event,
-                        dotpool::now_ms(),
+                        conclave::now_ms(),
                     ) {
                         Ok(route) => {
                             let _ = decision.try_send(true);
@@ -5149,7 +5152,7 @@ impl View {
         if !self.slack_online || self.slack_posting {
             return;
         }
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let room = self
                 .slack_room
                 .ok_or(Error::Invalid("select a local room"))?;
@@ -5324,7 +5327,7 @@ impl View {
             return;
         }
 
-        let now = dotpool::now_ms();
+        let now = conclave::now_ms();
         let due: Vec<_> = self
             .data
             .schedules
@@ -5378,7 +5381,7 @@ impl View {
             });
         match self
             .store
-            .claim_manual(&mut self.data, sid, dotpool::now_ms(), busy, available)
+            .claim_manual(&mut self.data, sid, conclave::now_ms(), busy, available)
         {
             Ok(d) => self.dispatch_schedule(d, cx),
             Err(e) => {
@@ -5387,7 +5390,7 @@ impl View {
             }
         }
     }
-    fn dispatch_schedule(&mut self, d: dotpool::schedule::Dispatch, cx: &mut Context<Self>) {
+    fn dispatch_schedule(&mut self, d: conclave::schedule::Dispatch, cx: &mut Context<Self>) {
         let sid = d.schedule;
         let aid = d.account.id;
         let secret = self.credentials.get(aid);
@@ -5411,7 +5414,7 @@ impl View {
                 this.busy.remove(&aid);
                 this.status = match this
                     .data
-                    .finish_schedule(sid, run, result, dotpool::now_ms())
+                    .finish_schedule(sid, run, result, conclave::now_ms())
                 {
                     Ok(outcome) => format!("Scheduled run: {outcome:?}"),
                     Err(e) => format!("Scheduled result not correlated: {e}"),
@@ -5423,7 +5426,7 @@ impl View {
         .detach();
     }
     fn create_schedule(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let aid = self
                 .schedule_target
                 .ok_or(Error::Invalid("select schedule account"))?;
@@ -5432,12 +5435,12 @@ impl View {
             let prompt = self.schedule_prompt.read(cx).value().to_string();
             let raw = self.schedule_repeat.read(cx).value().trim().to_string();
             let schedule = if raw.contains('@') {
-                dotpool::schedule::Schedule::new_calendar(
+                conclave::schedule::Schedule::new_calendar(
                     account,
                     &name,
                     &prompt,
-                    dotpool::now_ms(),
-                    dotpool::schedule::CalendarRule::parse_utc(&raw)?,
+                    conclave::now_ms(),
+                    conclave::schedule::CalendarRule::parse_utc(&raw)?,
                 )?
             } else {
                 let delay = self
@@ -5452,11 +5455,11 @@ impl View {
                 } else {
                     Some(raw.parse().map_err(|_| Error::Invalid("repeat minutes"))?)
                 };
-                dotpool::schedule::Schedule::new(
+                conclave::schedule::Schedule::new(
                     account,
                     &name,
                     &prompt,
-                    dotpool::now_ms(),
+                    conclave::now_ms(),
                     delay,
                     repeat,
                 )?
@@ -5473,14 +5476,14 @@ impl View {
                     .update(cx, |i, cx| i.set_value("", w, cx));
                 self.schedule_prompt
                     .update(cx, |i, cx| i.set_value("", w, cx));
-                "Schedule enabled while DotPool is running".into()
+                "Schedule enabled while Conclave is running".into()
             }
             Err(e) => e.to_string(),
         };
         cx.notify();
     }
     fn toggle_schedule(&mut self, id: Id, cx: &mut Context<Self>) {
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             if next
                 .schedules
@@ -5492,7 +5495,7 @@ impl View {
             {
                 next.pause_schedule(id)?;
             } else {
-                next.resume_schedule(id, dotpool::now_ms())?;
+                next.resume_schedule(id, conclave::now_ms())?;
             }
             self.store.save(&next)?;
             self.data = next;
@@ -5529,7 +5532,7 @@ impl View {
         cx.notify();
     }
     fn save_schedule_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let id = self.schedule_edit.ok_or(Error::Conflict)?;
             let mut next = self.data.clone();
             next.edit_schedule(
@@ -5551,7 +5554,7 @@ impl View {
         cx.notify();
     }
     fn remove_schedule(&mut self, id: Id, cx: &mut Context<Self>) {
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             next.delete_schedule(id)?;
             self.store.save(&next)?;
@@ -5565,7 +5568,7 @@ impl View {
         cx.notify();
     }
     fn rearm_schedule_once(&mut self, id: Id, cx: &mut Context<Self>) {
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let delay = self
                 .schedule_delay
                 .read(cx)
@@ -5574,7 +5577,7 @@ impl View {
                 .parse()
                 .map_err(|_| Error::Invalid("delay minutes"))?;
             let mut next = self.data.clone();
-            next.rearm_once_schedule(id, dotpool::now_ms(), delay)?;
+            next.rearm_once_schedule(id, conclave::now_ms(), delay)?;
             self.store.save(&next)?;
             self.data = next;
             Ok(())
@@ -5586,11 +5589,11 @@ impl View {
         cx.notify();
     }
     fn schedules_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = dotpool::now_ms();
+        let now = conclave::now_ms();
         v_flex().size_full().min_h_0().gap_3().p_4()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Prompt schedules"))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while DotPool runs. Missed slots skip; no retries. For daily/weekly UTC rules, enter daily@09:30Z or weekly@mon@09:30Z in repeat; first delay is not used. Native Hermes sessions and rooms not yet supported."))
-            .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|dotpool::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. For daily/weekly UTC rules, enter daily@09:30Z or weekly@mon@09:30Z in repeat; first delay is not used. Native Hermes sessions and rooms not yet supported."))
+            .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|conclave::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                 let id=a.id;
                 Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);cx.notify();}))
             }))))
@@ -5829,7 +5832,7 @@ impl View {
         cx.notify();
         let task = cx
             .background_executor()
-            .spawn(async move { dotpool::search::search(&snapshot, &query, 100) });
+            .spawn(async move { conclave::search::search(&snapshot, &query, 100) });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
@@ -5895,7 +5898,7 @@ impl View {
                 }
             )));
         if let Some((source, id)) = &self.search_open {
-            let message = dotpool::search::resolve(&self.data, source, *id);
+            let message = conclave::search::resolve(&self.data, source, *id);
             view = view.child(
                 v_flex()
                     .gap_2()
@@ -5999,7 +6002,7 @@ impl View {
                                 div()
                                     .text_xl()
                                     .font_weight(FontWeight::BOLD)
-                                    .child("◈ DotPool"),
+                                    .child("◈ Conclave"),
                             )
                             .child(
                                 div()
@@ -6204,7 +6207,7 @@ impl View {
                         .child(Button::new("qwen-cn").label("China").on_click(cx.listener(
                             |this, _, w, cx| {
                                 this.endpoint.update(cx, |i, cx| {
-                                    i.set_value(dotpool::regional::QWEN_CN, w, cx)
+                                    i.set_value(conclave::regional::QWEN_CN, w, cx)
                                 });
                                 this.secret.update(cx, |i, cx| i.set_value("", w, cx));
                                 cx.notify();
@@ -6213,7 +6216,7 @@ impl View {
                         .child(Button::new("qwen-intl").label("International").on_click(
                             cx.listener(|this, _, w, cx| {
                                 this.endpoint.update(cx, |i, cx| {
-                                    i.set_value(dotpool::regional::QWEN_INTL, w, cx)
+                                    i.set_value(conclave::regional::QWEN_INTL, w, cx)
                                 });
                                 this.secret.update(cx, |i, cx| i.set_value("", w, cx));
                                 cx.notify();
@@ -6225,11 +6228,11 @@ impl View {
             .child(div().text_sm().child("Model (not applicable for Dot)"))
             .child(Input::new(&self.model))
             .when(
-                !dotpool::regional::preset_models(self.new_provider).is_empty(),
+                !conclave::regional::preset_models(self.new_provider).is_empty(),
                 |v| {
                     v.child(
                         div().flex().flex_wrap().gap_1().children(
-                            dotpool::regional::preset_models(self.new_provider)
+                            conclave::regional::preset_models(self.new_provider)
                                 .iter()
                                 .map(|(id, label)| {
                                     let model = *id;
@@ -6430,7 +6433,7 @@ impl View {
     }
     fn retained_member_rows<'a>(
         &'a self,
-        room: &dotpool::Room,
+        room: &conclave::Room,
         member: Id,
         limit: usize,
     ) -> (usize, Vec<&'a Message>) {
@@ -6478,7 +6481,7 @@ impl View {
         visible.drain(..total.saturating_sub(limit.min(200)));
         (total, visible)
     }
-    fn group_member_status(&self, room: &dotpool::Room, member: Id) -> String {
+    fn group_member_status(&self, room: &conclave::Room, member: Id) -> String {
         if self.data.require_group_owner(room.id, member).is_err() {
             return "ownership conflict".into();
         }
@@ -6667,7 +6670,7 @@ impl View {
         room: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let rich_start = dotpool_markdown::rich_start(messages);
+        let rich_start = conclave_markdown::rich_start(messages);
         let busy = self.busy.contains_key(&id);
         let is_dot = !room
             && self
@@ -6860,7 +6863,7 @@ impl View {
                                 )
                                 .child(
                                     if !room && m.role == Role::Assistant && index >= rich_start {
-                                        dotpool_markdown::render(&m.text, self.dark)
+                                        conclave_markdown::render(&m.text, self.dark)
                                     } else {
                                         div().text_sm().child(m.text.clone())
                                     },
@@ -7087,7 +7090,7 @@ impl View {
         );
         panel.child(div().id("dot-outbox-records").max_h(px(260.)).overflow_y_scroll().child(v_flex().gap_2().children(view.records.into_iter().map(|row|{
             let message=row.id;
-            let unknown=row.state==dotpool::dot_outbox::OutboxState::Unknown;
+            let unknown=row.state==conclave::dot_outbox::OutboxState::Unknown;
             let reviewed=self.dot_outbox_review.as_ref().is_some_and(|(a,mid)|*mid==message&&self.data.account(id).ok()==Some(a));
             let snippet:String=row.text.chars().take(180).collect();
             v_flex().gap_1().border_1().border_color(rgb(LINE)).rounded_md().p_2()
@@ -7127,14 +7130,14 @@ impl View {
         }
     }
     fn prompt_save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             let desc = self
                 .prompt_edit
                 .map(|id| next.prompts.get(id).map(|t| t.draft.description.clone()))
                 .transpose()?
                 .flatten();
-            let draft = dotpool::prompts::PromptDraft::new(
+            let draft = conclave::prompts::PromptDraft::new(
                 &self.prompt_title.read(cx).value(),
                 &self.prompt_body.read(cx).value(),
                 desc,
@@ -7142,9 +7145,9 @@ impl View {
                 Some(self.prompt_alias.read(cx).value().to_string()),
             )?;
             if let Some(id) = self.prompt_edit {
-                next.prompts.update(id, draft, dotpool::now_ms())?;
+                next.prompts.update(id, draft, conclave::now_ms())?;
             } else {
-                next.prompts.create(draft, dotpool::now_ms())?;
+                next.prompts.create(draft, conclave::now_ms())?;
             }
             self.store.save(&next)?;
             self.data = next;
@@ -7160,7 +7163,7 @@ impl View {
         cx.notify();
     }
     fn prompt_insert(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             match self.selection {
                 Selection::Account(id) => {
                     self.data.account(id)?;
@@ -7187,10 +7190,10 @@ impl View {
         cx.notify();
     }
     fn prompt_pin_delete(&mut self, id: Id, pin: Option<bool>, cx: &mut Context<Self>) {
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             if let Some(pinned) = pin {
-                next.prompts.pin(id, pinned, dotpool::now_ms())?;
+                next.prompts.pin(id, pinned, conclave::now_ms())?;
             } else {
                 if self.prompt_edit == Some(id) {
                     return Err(Error::Conflict);
@@ -7288,7 +7291,7 @@ impl View {
                                     ),
                             );
                     }
-                    if !self.group_management && dotpool::sessions::supported(a.provider) {
+                    if !self.group_management && conclave::sessions::supported(a.provider) {
                         let locked = self.proxy_locked(id);
                         panel=panel.child(div().text_sm().child(format!("Local chat: {}",self.data.local_title(id).unwrap_or("Unknown"))))
                             .child(Button::new("local-default").label("Default chat").disabled(locked || a.local_session.is_none()).on_click(cx.listener(move |this,_,w,cx|this.change_local_session(id,None,false,w,cx))))
@@ -7302,7 +7305,7 @@ impl View {
                             .child(Button::new("local-new").label("Create empty local chat").disabled(locked).on_click(cx.listener(move |this,_,w,cx|this.change_local_session(id,None,true,w,cx))))
                             .child(div().text_xs().child("Local transcript only. Switching never sends a request; scheduled prompts remain pinned to their original chat."));
                     }
-                    if dotpool::generation::supported(a.provider) {
+                    if conclave::generation::supported(a.provider) {
                         panel = panel.child(
                             Button::new("api-settings")
                                 .label("Edit text API settings")
@@ -7317,7 +7320,7 @@ impl View {
                                 .child(Button::new("save-api-settings").label("Save generation settings").disabled(self.proxy_locked(id)).on_click(cx.listener(move |this,_,_,cx|this.save_generation(id,cx))));
                         }
                     }
-                    if dotpool::models::supports_discovery(a.provider) {
+                    if conclave::models::supports_discovery(a.provider) {
                         panel = panel
                             .child(div().text_xs().child(format!("Model: {}", a.model)))
                             .child(
@@ -7471,9 +7474,9 @@ impl View {
                                 ))
                                 .child(v_flex().gap_1().children(self.dots.get(&id).filter(|rows|rows.len()>1).into_iter().flatten().filter(|d|!d.primary&&a.remote_profile.as_deref()!=Some(d.id.as_str())).map(|d|{
                                     let target=d.id.clone();
-                                    Button::new(SharedString::from(format!("review-delete-profile-{}",d.id))).label(format!("Review delete {}",d.name)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_delete(id,dotpool::dot::DeleteKind::Profile,target.clone(),cx)))
+                                    Button::new(SharedString::from(format!("review-delete-profile-{}",d.id))).label(format!("Review delete {}",d.name)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_delete(id,conclave::dot::DeleteKind::Profile,target.clone(),cx)))
                                 })))
-                                .when_some(self.dot_delete_draft.as_ref().filter(|draft|draft.matches(a)&&draft.kind()==dotpool::dot::DeleteKind::Profile),|panel,draft|panel
+                                .when_some(self.dot_delete_draft.as_ref().filter(|draft|draft.matches(a)&&draft.kind()==conclave::dot::DeleteKind::Profile),|panel,draft|panel
                                     .child(div().text_xs().child(format!("Permanently delete Dot {:?} ({:?}) in account {:?}, workspace {:?}. No local history deletion.",draft.title(),draft.id(),a.name,a.dot_account_id.as_deref().unwrap_or("credential default"))))
                                     .child(Button::new("delete-profile-confirm").primary().label("Delete reviewed Dot once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_delete(id,cx))))
                                     .child(Button::new("delete-profile-cancel").label("Discard deletion review").on_click(cx.listener(|this,_,_,cx|{this.dot_delete_draft=None;cx.notify();}))))
@@ -7590,7 +7593,7 @@ impl View {
                             panel = panel.when_some(
                                 self.dot_saved_preview.as_ref().filter(|saved| saved.target == *a),
                                 |panel, saved| {
-                                    use dotpool::download_preview::SavedPreview;
+                                    use conclave::download_preview::SavedPreview;
                                     let is_image=matches!(&saved.snapshot,SavedPreview::Image(_));
                                     panel
                                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if is_image {"Last saved PNG/JPEG image"} else {"Last saved plaintext file"}))
@@ -7761,16 +7764,16 @@ impl View {
                             .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
                                 .child(v_flex().gap_1().children(roster.items.iter().filter(|n|n.file_id.is_none()&&n.kind.as_deref().is_none_or(|k|matches!(k,"page"|"document"|"spatial"))).map(|n|{
                                     let target=n.id.clone();
-                                    Button::new(SharedString::from(format!("review-delete-page-{}",n.id))).label(format!("Review delete {}",n.title)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_delete(id,dotpool::dot::DeleteKind::Page,target.clone(),cx)))
+                                    Button::new(SharedString::from(format!("review-delete-page-{}",n.id))).label(format!("Review delete {}",n.title)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_delete(id,conclave::dot::DeleteKind::Page,target.clone(),cx)))
                                 }))))
-                            .when_some(self.dot_delete_draft.as_ref().filter(|draft|draft.matches(a)&&draft.kind()==dotpool::dot::DeleteKind::Page),|panel,draft|panel
+                            .when_some(self.dot_delete_draft.as_ref().filter(|draft|draft.matches(a)&&draft.kind()==conclave::dot::DeleteKind::Page),|panel,draft|panel
                                 .child(div().text_xs().child(format!("Permanently delete page {:?} ({:?}) in account {:?}, workspace {:?}.",draft.title(),draft.id(),a.name,a.dot_account_id.as_deref().unwrap_or("credential default"))))
                                 .child(Button::new("delete-page-confirm").primary().label("Delete reviewed page once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_delete(id,cx))))
                                 .child(Button::new("delete-page-cancel").label("Discard deletion review").on_click(cx.listener(|this,_,_,cx|{this.dot_delete_draft=None;cx.notify();}))))
                             .child(Input::new(&self.dot_page_title))
                             .child(h_flex().gap_1()
-                                .child(Button::new("dot-page-doc").label(if self.dot_page_layout==dotpool::dot::PageLayout::Document{"✓ Document"}else{"Document"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=dotpool::dot::PageLayout::Document;this.dot_page_draft=None;cx.notify();})))
-                                .child(Button::new("dot-page-spatial").label(if self.dot_page_layout==dotpool::dot::PageLayout::Spatial{"✓ Spatial"}else{"Spatial"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=dotpool::dot::PageLayout::Spatial;this.dot_page_draft=None;cx.notify();}))))
+                                .child(Button::new("dot-page-doc").label(if self.dot_page_layout==conclave::dot::PageLayout::Document{"✓ Document"}else{"Document"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=conclave::dot::PageLayout::Document;this.dot_page_draft=None;cx.notify();})))
+                                .child(Button::new("dot-page-spatial").label(if self.dot_page_layout==conclave::dot::PageLayout::Spatial{"✓ Spatial"}else{"Spatial"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=conclave::dot::PageLayout::Spatial;this.dot_page_draft=None;cx.notify();}))))
                             .child(Button::new("dot-page-preview").label("Review new page").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_page(id,cx))))
                             .when_some(self.dot_page_draft.as_ref().filter(|d|d.matches(a)),|panel,draft|panel
                                 .child(div().text_xs().child(format!("Create {} page '{}' in account {}",draft.layout().as_str(),draft.title(),a.name)))
@@ -8294,7 +8297,7 @@ impl View {
                             let exact=self.data.require_group_owner(id,member).is_ok();
                             v_flex().gap_1().border_1().border_color(rgb(LINE)).p_1()
                                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(a.name.clone()))
-                                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Alias: @{}",dotpool::group_address::group_alias(&a.name))))
+                                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Alias: @{}",conclave::group_address::group_alias(&a.name))))
                                 .child(div().text_xs().text_color(rgb(MUTED)).child(self.group_member_status(r,member)))
                                 .when_some(self.group_history_gaps.get(&member),|p,gap|p.child(div().text_xs().text_color(rgb(MUTED)).child(gap.clone())))
                                 .when(!exact,|p|p.child(div().text_xs().child("Ownership conflict: remove from one group to resolve.")))
@@ -8433,7 +8436,7 @@ impl Render for View {
                 .map(|a| a.name.clone())
                 .unwrap_or_default();
             let room = account.and_then(|id| match self.data.room_owner(id) {
-                Ok(dotpool::room_ownership::RoomOwner::Group(room)) => Some(room),
+                Ok(conclave::room_ownership::RoomOwner::Group(room)) => Some(room),
                 _ => None,
             });
             v_flex().p_8().gap_4().size_full()
@@ -8467,8 +8470,8 @@ impl Render for View {
             }
         };
         v_flex()
-            .id("dotpool-root")
-            .key_context("DotPool")
+            .id("conclave-root")
+            .key_context("Conclave")
             .on_action(
                 cx.listener(|this, _: &OpenPalette, w, cx| {
                     this.navigate(Selection::Palette, w, cx)
@@ -8521,17 +8524,15 @@ impl Render for View {
     }
 }
 fn main() {
-    let opened = (|| -> dotpool::Result<(Store, Snapshot)> {
-        let store = std::env::var_os("DOTPOOL_DATA_PATH")
-            .map_or_else(Store::default_path, |p| Ok(Store::new(p.into())))?
-            .lock()?;
+    let opened = (|| -> conclave::Result<(Store, Snapshot)> {
+        let store = Store::configured_path()?.lock()?;
         let data = store.load()?;
         Ok((store, data))
     })();
     let (store, data) = match opened {
         Ok(pair) => pair,
         Err(e) => {
-            eprintln!("DotPool could not open workspace: {e}. Existing data was not changed.");
+            eprintln!("Conclave could not open workspace: {e}. Existing data was not changed.");
             std::process::exit(1);
         }
     };
@@ -8544,18 +8545,18 @@ fn main() {
                 KeyBinding::new(
                     if mac { "cmd-shift-p" } else { "ctrl-shift-p" },
                     OpenPalette,
-                    Some("DotPool"),
+                    Some("Conclave"),
                 ),
                 KeyBinding::new(
                     if mac { "cmd-shift-f" } else { "ctrl-shift-f" },
                     OpenSearch,
-                    Some("DotPool"),
+                    Some("Conclave"),
                 ),
             ]);
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1260.), px(820.)), cx)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("DotPool".into()),
+                    title: Some("Conclave".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -8570,7 +8571,7 @@ fn main() {
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 mod desktop_smoke {
     use super::{DotImageDraft, Selection, View};
-    use dotpool::{Account, Delivery, Message, Provider, Role, Snapshot, Store};
+    use conclave::{Account, Delivery, Message, Provider, Role, Snapshot, Store};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
         AppContext as _, Bounds, Image, ImageFormat, WindowBounds, WindowOptions,
@@ -8583,7 +8584,7 @@ mod desktop_smoke {
         // GPUI's debug test thread defaults to a 2 MiB stack. The actual
         // deeply nested native view needs a larger test-only rendering stack.
         std::thread::Builder::new()
-            .name("dotpool-render-fixture".into())
+            .name("conclave-render-fixture".into())
             .stack_size(64 * 1024 * 1024)
             .spawn(render_dot_fixture)
             .expect("render test thread")
@@ -8605,7 +8606,7 @@ mod desktop_smoke {
         .unwrap();
         let id = a.id;
         data.add_account(a).unwrap();
-        let profile=dotpool::dot::parse_profile(&serde_json::json!({"id":"fixture-dot","display_name":"Ada","messaging_room_id":"fixture-room","active_root_thread_id":"fixture-thread","is_primary":true})).unwrap();
+        let profile=conclave::dot::parse_profile(&serde_json::json!({"id":"fixture-dot","display_name":"Ada","messaging_room_id":"fixture-room","active_root_thread_id":"fixture-thread","is_primary":true})).unwrap();
         data.choose_dot(id, &profile).unwrap();
         let mut user = Message::new(
             Role::User,
@@ -8624,7 +8625,7 @@ mod desktop_smoke {
         )
         .unwrap();
         reply.remote_id = Some("fixture-reply".into());
-        reply.dot_attachments.push(dotpool::dot::RemoteAttachment {
+        reply.dot_attachments.push(conclave::dot::RemoteAttachment {
             attachment_id: Some("attachment-a".into()),
             file_id: Some("file-example".into()),
             name: Some("report.pdf".into()),
@@ -8636,7 +8637,7 @@ mod desktop_smoke {
         image::RgbImage::from_pixel(120, 80, image::Rgb([49, 92, 81]))
             .write_to(&mut raw, image::ImageFormat::Png)
             .unwrap();
-        let image = dotpool::attachment::PreparedImage::decode(&raw.into_inner()).unwrap();
+        let image = conclave::attachment::PreparedImage::decode(&raw.into_inner()).unwrap();
         let preview = Arc::new(Image::from_bytes(ImageFormat::Png, image.png().to_vec()));
         let target = data.account(id).unwrap().clone();
         let mut cx = gpui_kit::HeadlessAppContext::with_platform(
@@ -8700,24 +8701,24 @@ mod desktop_smoke {
             output.pixels().any(|p| p.0 != output.get_pixel(0, 0).0),
             "window cannot be a blank frame"
         );
-        if let Some(path) = std::env::var_os("DOTPOOL_SMOKE_SCREENSHOT") {
+        if let Some(path) = std::env::var_os("CONCLAVE_SMOKE_SCREENSHOT") {
             output.save(path).unwrap();
         }
         println!(
-            "DotPool real offscreen window logical 1400x1000, physical {:?}, scale {scale}; synthetic local history; no credential",
+            "Conclave real offscreen window logical 1400x1000, physical {:?}, scale {scale}; synthetic local history; no credential",
             output.dimensions()
         );
     }
 }
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
-#[path = "../gui_tests/dotpool_navigation_smoke.rs"]
+#[path = "../gui_tests/conclave_navigation_smoke.rs"]
 mod desktop_navigation_smoke;
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
-#[path = "../gui_tests/dotpool_file_review_smoke.rs"]
+#[path = "../gui_tests/conclave_file_review_smoke.rs"]
 mod desktop_file_review_smoke;
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
-#[path = "../gui_tests/dotpool_outbox_smoke.rs"]
+#[path = "../gui_tests/conclave_outbox_smoke.rs"]
 mod desktop_outbox_smoke;

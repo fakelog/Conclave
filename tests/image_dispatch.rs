@@ -1,5 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use dotpool::{Account, Provider, Snapshot, Store};
+use conclave::{Account, Provider, Snapshot, Store};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -33,9 +33,9 @@ fn explicit_image_hash_then_real_http_and_no_later_reupload() {
         .save(&state)
         .unwrap();
     let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-            .env("DOTPOOL_DATA_PATH", &path)
-            .env("DOTPOOL_API_KEY", "fixture-key")
+        Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+            .env("CONCLAVE_DATA_PATH", &path)
+            .env("CONCLAVE_API_KEY", "fixture-key")
             .args(args)
             .output()
             .unwrap()
@@ -44,7 +44,7 @@ fn explicit_image_hash_then_real_http_and_no_later_reupload() {
     let file = source.to_str().unwrap();
     let preview = cli(&["image-preview", root, file]);
     assert!(preview.status.success());
-    let meta: dotpool::attachment::ImageReceipt = serde_json::from_slice(&preview.stdout).unwrap();
+    let meta: conclave::attachment::ImageReceipt = serde_json::from_slice(&preview.stdout).unwrap();
     let rejected = cli(&["send-image", &id, root, file, "wrong", "inspect"]);
     assert!(!rejected.status.success());
     assert!(listener.accept().is_err());

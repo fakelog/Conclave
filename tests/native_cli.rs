@@ -1,4 +1,4 @@
-use dotpool::{Account, Provider, Snapshot, Store, dot_native_journal::NativeMode};
+use conclave::{Account, Provider, Snapshot, Store, dot_native_journal::NativeMode};
 use std::process::Command;
 
 #[test]
@@ -58,9 +58,9 @@ fn cli_requires_review_and_local_journal_is_account_scoped() {
         .save(&state)
         .unwrap();
     let cmd = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-            .env("DOTPOOL_DATA_PATH", &path)
-            .env_remove("DOTPOOL_API_KEY")
+        Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+            .env("CONCLAVE_DATA_PATH", &path)
+            .env_remove("CONCLAVE_API_KEY")
             .args(args)
             .output()
             .unwrap()

@@ -1,4 +1,4 @@
-use dotpool::{
+use conclave::{
     Account, Error, Id, Provider, RoomMode, Snapshot, Store,
     dot_native_journal::NativeMode,
     room_dispatch_fence::{prepare_acquisition, prepare_release},
@@ -6,8 +6,8 @@ use dotpool::{
 };
 use std::{collections::BTreeSet, process::Command};
 
-fn profile(id: &str, room: &str) -> dotpool::RemoteDot {
-    dotpool::dot::parse_profile(&serde_json::json!({
+fn profile(id: &str, room: &str) -> conclave::RemoteDot {
+    conclave::dot::parse_profile(&serde_json::json!({
         "id":id, "messaging_room_id":room, "display_name":id,
         "active_root_thread_id":"native-fixture-thread"
     }))
@@ -62,7 +62,7 @@ fn schedules_paused_during_membership_and_rearmed_only_after_explicit_release() 
     let mut s = Snapshot::default();
     let a = account(&mut s, "alpha", true);
     let b = account(&mut s, "beta", true);
-    let now = dotpool::now_ms();
+    let now = conclave::now_ms();
     let add = |s: &mut Snapshot, id, repeat| {
         let target = s.account(id).unwrap().clone();
         s.add_schedule(Schedule::new(target, "job", "fixture", now, 1, repeat).unwrap())
@@ -140,7 +140,7 @@ fn native_active_claim_blocks_acquisition_preparation_without_partial_pause() {
     let mut s = Snapshot::default();
     let a = account(&mut s, "alpha", true);
     let target = s.account(a).unwrap().clone();
-    let now = dotpool::now_ms();
+    let now = conclave::now_ms();
     s.add_schedule(Schedule::new(target.clone(), "active", "fixture", now, 5, Some(10)).unwrap())
         .unwrap();
     let _claim = s
@@ -182,10 +182,10 @@ fn native_cli_refuses_grouped_missing_or_unknown_owner_before_credentials_and_re
     let missing = Id::new_v4().to_string();
     let direct = direct.to_string();
     let run = |args: &[&str], reason: &str| {
-        let o = Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-            .env("DOTPOOL_DATA_PATH", &path)
+        let o = Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+            .env("CONCLAVE_DATA_PATH", &path)
             // Never supply a credential, even if an owner guard regresses.
-            .env_remove("DOTPOOL_API_KEY")
+            .env_remove("CONCLAVE_API_KEY")
             .args(args)
             .output()
             .unwrap();

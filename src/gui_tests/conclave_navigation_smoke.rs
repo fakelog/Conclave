@@ -1,6 +1,6 @@
 // Synthetic UI regression: all operations are local click dispatch or draft edits.
 use super::{DotPane, Selection, View};
-use dotpool::{Account, Provider, Snapshot, Store};
+use conclave::{Account, Provider, Snapshot, Store};
 use gpui_kit::{
     AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions,
     component::{Theme, ThemeMode},
@@ -12,7 +12,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 #[test]
 fn native_dot_navigation_offscreen_window() {
     std::thread::Builder::new()
-        .name("dotpool-navigation-fixture".into())
+        .name("conclave-navigation-fixture".into())
         .stack_size(64 * 1024 * 1024)
         .spawn(exercise_navigation)
         .expect("navigation test thread")
@@ -32,7 +32,7 @@ fn exercise_navigation() {
         let id = a.id;
         ids.push(id);
         data.add_account(a).unwrap();
-        let profile = dotpool::dot::parse_profile(&serde_json::json!({
+        let profile = conclave::dot::parse_profile(&serde_json::json!({
             "id":format!("fixture-{suffix}"),
             "display_name":suffix,
             "messaging_room_id":format!("fixture-room-{suffix}"),
@@ -170,7 +170,7 @@ fn exercise_navigation() {
 #[test]
 fn native_group_membership_offscreen_window() {
     std::thread::Builder::new()
-        .name("dotpool-group-navigation-fixture".into())
+        .name("conclave-group-navigation-fixture".into())
         .stack_size(64 * 1024 * 1024)
         .spawn(exercise_group_membership)
         .expect("group navigation test thread")
@@ -179,7 +179,7 @@ fn native_group_membership_offscreen_window() {
 }
 
 fn exercise_group_membership() {
-    use dotpool::{
+    use conclave::{
         Delivery, Message, Role, RoomMode,
         dot_celsius::{CelsiusEvent, CelsiusObservation},
         room_async_projection::RoomProjection,
@@ -196,7 +196,7 @@ fn exercise_group_membership() {
         let id = a.id;
         ids.push(id);
         data.add_account(a).unwrap();
-        let profile = dotpool::dot::parse_profile(&serde_json::json!({
+        let profile = conclave::dot::parse_profile(&serde_json::json!({
             "id":format!("fixture-profile-{id}"),
             "display_name":suffix,
             "messaging_room_id":format!("fixture-room-{id}"),
@@ -515,7 +515,7 @@ fn exercise_group_membership() {
         .capture_screenshot(handle)
         .expect("actual offscreen group frame");
     assert!(output.pixels().any(|p| p.0 != output.get_pixel(0, 0).0));
-    if let Some(path) = std::env::var_os("DOTPOOL_GROUP_SMOKE_SCREENSHOT") {
+    if let Some(path) = std::env::var_os("CONCLAVE_GROUP_SMOKE_SCREENSHOT") {
         output.save(path).unwrap();
     }
 
@@ -601,7 +601,7 @@ fn exercise_group_membership() {
             .pixels()
             .any(|p| p.0 != final_output.get_pixel(0, 0).0)
     );
-    if let Some(path) = std::env::var_os("DOTPOOL_GROUP_RESTORED_SCREENSHOT") {
+    if let Some(path) = std::env::var_os("CONCLAVE_GROUP_RESTORED_SCREENSHOT") {
         final_output.save(path).unwrap();
     }
     println!(
@@ -614,7 +614,7 @@ fn exercise_group_membership() {
 #[test]
 fn native_direct_transcript_search_offscreen_window() {
     std::thread::Builder::new()
-        .name("dotpool-direct-search-fixture".into())
+        .name("conclave-direct-search-fixture".into())
         .stack_size(64 * 1024 * 1024)
         .spawn(exercise_direct_transcript_search)
         .expect("search fixture thread")
@@ -622,7 +622,7 @@ fn native_direct_transcript_search_offscreen_window() {
         .expect("search fixture completed");
 }
 fn exercise_direct_transcript_search() {
-    use dotpool::{Delivery, Message, Role};
+    use conclave::{Delivery, Message, Role};
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("workspace.json"))
         .lock()
@@ -768,7 +768,7 @@ fn exercise_direct_transcript_search() {
             .pixels()
             .any(|pixel| pixel.0 != output.get_pixel(0, 0).0)
     );
-    if let Some(path) = std::env::var_os("DOTPOOL_DIRECT_SEARCH_SMOKE_SCREENSHOT") {
+    if let Some(path) = std::env::var_os("CONCLAVE_DIRECT_SEARCH_SMOKE_SCREENSHOT") {
         output.save(path).unwrap();
     }
     cx.update_window(handle, |_, window, cx| {

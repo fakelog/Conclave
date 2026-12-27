@@ -341,7 +341,7 @@ fn client(a: &Account) -> Result<Client> {
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
-        .user_agent(concat!("DotPool/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("Conclave/", env!("CARGO_PKG_VERSION")));
     if let Some(proxy) = &a.proxy {
         builder = builder.proxy(
             reqwest::Proxy::all(validate_proxy(proxy)?.as_str())

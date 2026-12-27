@@ -99,7 +99,7 @@ impl Session {
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(60))
-            .user_agent("DotPool MCP")
+            .user_agent("Conclave MCP")
             .build()
             .map_err(|_| Error::Transport)?;
         let mut s = Self {
@@ -108,7 +108,7 @@ impl Session {
             session: None,
             protocol: "2025-03-26".into(),
         };
-        let (reply,session)=s.post(Some("initialize"),Some(json!({"protocolVersion":s.protocol,"capabilities":{},"clientInfo":{"name":"DotPool","version":env!("CARGO_PKG_VERSION")}})))?;
+        let (reply,session)=s.post(Some("initialize"),Some(json!({"protocolVersion":s.protocol,"capabilities":{},"clientInfo":{"name":"Conclave","version":env!("CARGO_PKG_VERSION")}})))?;
         let protocol = reply
             .get("protocolVersion")
             .and_then(Value::as_str)

@@ -1,4 +1,4 @@
-use dotpool::{
+use conclave::{
     Account, Delivery, DotFileJournal, Error, Message, Provider, Role, SendOutcome, Snapshot,
     Store, dot_upload::FileReceipt,
 };
@@ -176,7 +176,7 @@ fn manifest_pin_receipt_limits_and_legacy_state() {
     let mut oversize = Vec::new();
     for i in 0..3 {
         let mut f = receipt(&format!("{i}.pdf"));
-        f.bytes = dotpool::dot_upload::MAX_FILE_BYTES;
+        f.bytes = conclave::dot_upload::MAX_FILE_BYTES;
         oversize.push(f);
     }
     assert!(DotFileJournal::new(&a, "one", &oversize).is_err());
@@ -198,7 +198,7 @@ fn scoped_history_retains_journal_when_room_changes() {
             .finish_dot_file_message(&mut state, a.id, &m, Err(Error::Transport))
             .is_err()
     );
-    let profile=dotpool::dot::parse_profile(&serde_json::json!({"id":"dot-other","messaging_room_id":"room-other","display_name":"Other"})).unwrap();
+    let profile=conclave::dot::parse_profile(&serde_json::json!({"id":"dot-other","messaging_room_id":"room-other","display_name":"Other"})).unwrap();
     state.choose_dot(a.id, &profile).unwrap();
     store.save(&state).unwrap();
     let restored = store.load().unwrap();
@@ -217,9 +217,9 @@ fn scoped_history_retains_journal_when_room_changes() {
     assert!(bad.validate().is_err());
 }
 fn cli(path: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-        .env("DOTPOOL_DATA_PATH", path)
-        .env_remove("DOTPOOL_API_KEY")
+    Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+        .env("CONCLAVE_DATA_PATH", path)
+        .env_remove("CONCLAVE_API_KEY")
         .args(args)
         .output()
         .unwrap()

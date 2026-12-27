@@ -1,8 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=DotPool
-Comment=Native Dot workspace
-Exec=dotpool
-Icon=dotpool
-Terminal=false
-Categories=Utility;

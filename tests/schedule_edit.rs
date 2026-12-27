@@ -1,4 +1,4 @@
-use dotpool::{
+use conclave::{
     Account, Delivery, Provider, Snapshot, Store,
     schedule::{CalendarRule, Outcome, Schedule},
 };
@@ -93,7 +93,7 @@ fn edit_pauses_preserves_history_target_and_calendar_and_requires_explicit_resum
     assert_eq!(second.message.text, "revised prompt");
     assert_ne!(second.run, first.run);
     state
-        .finish_schedule(sid, second.run, Err(dotpool::Error::Transport), due)
+        .finish_schedule(sid, second.run, Err(conclave::Error::Transport), due)
         .unwrap();
     state.pause_schedule(sid).unwrap();
     state.delete_schedule(sid).unwrap();
@@ -121,7 +121,7 @@ fn unconsumed_once_requires_new_delay_but_consumed_once_cannot_be_rearmed() {
         .unwrap()
         .unwrap();
     state
-        .finish_schedule(sid, d.run, Err(dotpool::Error::Transport), 25 * MINUTE)
+        .finish_schedule(sid, d.run, Err(conclave::Error::Transport), 25 * MINUTE)
         .unwrap();
     assert!(state.edit_schedule(sid, "edited again", "again").is_err());
     assert!(state.rearm_once_schedule(sid, 30 * MINUTE, 5).is_err());
@@ -145,7 +145,7 @@ fn cli_edit_persists_pause_and_tick_never_connects_to_fixture() {
     let mut state = Snapshot::default();
     state.add_account(account.clone()).unwrap();
     let mut schedule = Schedule::new(account.clone(), "old", "old", 0, 1, Some(10)).unwrap();
-    schedule.next_at_ms = Some(dotpool::now_ms());
+    schedule.next_at_ms = Some(conclave::now_ms());
     let sid = state.add_schedule(schedule).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.json");
@@ -154,9 +154,9 @@ fn cli_edit_persists_pause_and_tick_never_connects_to_fixture() {
         store.save(&state).unwrap();
     }
     let cmd = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-            .env("DOTPOOL_DATA_PATH", &path)
-            .env("DOTPOOL_API_KEY", "local-fixture")
+        Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+            .env("CONCLAVE_DATA_PATH", &path)
+            .env("CONCLAVE_API_KEY", "local-fixture")
             .args(args)
             .output()
             .unwrap()

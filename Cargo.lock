@@ -1666,7 +1666,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "dotpool"
+name = "conclave"
 version = "0.1.0"
 dependencies = [
  "argon2",

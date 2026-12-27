@@ -1,4 +1,4 @@
-use dotpool::{
+use conclave::{
     Account, Delivery, Provider, Snapshot, Store,
     schedule::{Outcome, Schedule},
 };
@@ -24,12 +24,12 @@ fn cli_tick_claims_exactly_once_and_persists_reply_with_same_run_id() {
         account,
         "due",
         "scheduled fixture prompt",
-        dotpool::now_ms(),
+        conclave::now_ms(),
         1,
         None,
     )
     .unwrap();
-    job.next_at_ms = Some(dotpool::now_ms());
+    job.next_at_ms = Some(conclave::now_ms());
     state.add_schedule(job).unwrap();
     {
         let store = Store::new(path.clone()).lock().unwrap();
@@ -83,9 +83,9 @@ fn cli_tick_claims_exactly_once_and_persists_reply_with_same_run_id() {
         listener
     });
     let tick = || {
-        Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-            .env("DOTPOOL_DATA_PATH", &path)
-            .env("DOTPOOL_API_KEY", "fixture-key")
+        Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+            .env("CONCLAVE_DATA_PATH", &path)
+            .env("CONCLAVE_API_KEY", "fixture-key")
             .args(["schedule-tick", &aid.to_string()])
             .output()
             .unwrap()

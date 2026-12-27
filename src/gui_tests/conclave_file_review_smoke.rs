@@ -1,7 +1,7 @@
 //! Actual GPUI pointer/renderer fixture. Only synthetic files and local input
 //! states are used; no credentials, provider connections or uploads.
 use super::{DotPane, Selection, View};
-use dotpool::{Account, Provider, Snapshot, Store};
+use conclave::{Account, Provider, Snapshot, Store};
 use gpui_kit::{
     AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions,
     base::test_support::texts,
@@ -14,7 +14,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 #[test]
 fn native_multifile_review_offscreen_window() {
     std::thread::Builder::new()
-        .name("dotpool-multifile-fixture".into())
+        .name("conclave-multifile-fixture".into())
         .stack_size(64 * 1024 * 1024)
         .spawn(exercise_multifile)
         .unwrap()
@@ -62,7 +62,7 @@ fn exercise_multifile() {
         let id = a.id;
         ids.push(id);
         data.add_account(a).unwrap();
-        let profile = dotpool::dot::parse_profile(&serde_json::json!({
+        let profile = conclave::dot::parse_profile(&serde_json::json!({
             "id":format!("fixture-profile-{suffix}"),
             "display_name":suffix,
             "messaging_room_id":format!("fixture-room-{suffix}"),
@@ -180,7 +180,7 @@ fn exercise_multifile() {
         }
         image.dimensions()
     };
-    let dimensions = capture_screen(&mut cx, "DOTPOOL_FILE_REVIEW_SMOKE_SCREENSHOT");
+    let dimensions = capture_screen(&mut cx, "CONCLAVE_FILE_REVIEW_SMOKE_SCREENSHOT");
     // Rewriting the on-disk source does not change the already reviewed bytes.
     std::fs::write(&first_file, b"changed-on-disk").unwrap();
     cx.update_window(handle, |_, window, cx| {
@@ -213,7 +213,7 @@ fn exercise_multifile() {
         assert!(v.data.messages(first).is_empty());
     })
     .unwrap();
-    capture_screen(&mut cx, "DOTPOOL_FILE_EDITED_SMOKE_SCREENSHOT");
+    capture_screen(&mut cx, "CONCLAVE_FILE_EDITED_SMOKE_SCREENSHOT");
     cx.update_window(handle, |_, window, cx| {
         window.click(SharedString::from(format!("account-{second}")), cx);
         assert!(
@@ -243,7 +243,7 @@ fn exercise_multifile() {
         );
     })
     .unwrap();
-    capture_screen(&mut cx, "DOTPOOL_FILE_CLEARED_SMOKE_SCREENSHOT");
+    capture_screen(&mut cx, "CONCLAVE_FILE_CLEARED_SMOKE_SCREENSHOT");
     println!(
         "Native multi-file Media: actual review click, two visible SHA/name/MIME/size rows, pinned prompt and approval digest, edited input invalidation, offline Send disabled, target switch clears; physical {dimensions:?}; no credentials/network/storage mutation."
     );

@@ -24,11 +24,11 @@ const MAX_RICH_BYTES_PER_FRAME: usize = 256 * 1024;
 
 /// Only the bounded recent tail is rich-rendered. All older messages retain
 /// original plain text until transcript virtualization is implemented.
-pub(super) fn rich_start(messages: &[dotpool::Message]) -> usize {
+pub(super) fn rich_start(messages: &[conclave::Message]) -> usize {
     let mut bytes = 0usize;
     let mut count = 0usize;
     for (i, m) in messages.iter().enumerate().rev() {
-        if m.role == dotpool::Role::Assistant {
+        if m.role == conclave::Role::Assistant {
             bytes = bytes.saturating_add(m.text.len());
             count += 1;
             if bytes > MAX_RICH_BYTES_PER_FRAME || count > MAX_RICH_MESSAGES {
@@ -371,11 +371,11 @@ mod tests {
     #[test]
     fn total_transcript_rich_budget_is_bounded() {
         let message = |text: String| {
-            dotpool::Message::new(
-                dotpool::Role::Assistant,
+            conclave::Message::new(
+                conclave::Role::Assistant,
                 text,
                 None,
-                dotpool::Delivery::Accepted,
+                conclave::Delivery::Accepted,
             )
             .unwrap()
         };

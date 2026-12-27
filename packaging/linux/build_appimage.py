@@ -130,7 +130,7 @@ def copy(src, dest, mode):
 
 
 def stage(args, appdir):
-    gui, cli = appdir / "usr/bin/dotpool", appdir / "usr/bin/dotpoolctl"
+    gui, cli = appdir / "usr/bin/conclave", appdir / "usr/bin/conclavectl"
     copy(regular(args.gui), gui, 0o755)
     copy(regular(args.cli), cli, 0o755)
     for path in (gui, cli):
@@ -154,19 +154,19 @@ def stage(args, appdir):
         raise ValueError("library roots must be directories")
     host, glibc = closure([gui, cli, *(item[0] for item in bundle.values())], args.arch, bundle, roots)
     for name, (_, notice) in bundle.items():
-        copy(notice, appdir / "usr/share/licenses/dotpool" / (name + ".txt"), 0o644)
+        copy(notice, appdir / "usr/share/licenses/conclave" / (name + ".txt"), 0o644)
     copy(HERE / "AppRun", appdir / "AppRun", 0o755)
-    copy(HERE / "dotpool.desktop", appdir / "dotpool.desktop", 0o644)
-    copy(HERE / "dotpool.desktop", appdir / "usr/share/applications/dotpool.desktop", 0o644)
-    copy(HERE / "dotpool.svg", appdir / "dotpool.svg", 0o644)
-    copy(HERE / "dotpool.svg", appdir / "usr/share/icons/hicolor/scalable/apps/dotpool.svg", 0o644)
-    (appdir / ".DirIcon").symlink_to("dotpool.svg")
-    copy(HERE.parent.parent / "LICENSE", appdir / "usr/share/licenses/dotpool/LICENSE", 0o644)
-    report = {"architecture": args.arch, "version": args.version, "minimum_detected_glibc": glibc,
+    copy(HERE / "conclave.desktop", appdir / "conclave.desktop", 0o644)
+    copy(HERE / "conclave.desktop", appdir / "usr/share/applications/conclave.desktop", 0o644)
+    copy(HERE / "conclave.svg", appdir / "conclave.svg", 0o644)
+    copy(HERE / "conclave.svg", appdir / "usr/share/icons/hicolor/scalable/apps/conclave.svg", 0o644)
+    (appdir / ".DirIcon").symlink_to("conclave.svg")
+    copy(HERE.parent.parent / "LICENSE", appdir / "usr/share/licenses/conclave/LICENSE", 0o644)
+    report = {"application": "Conclave", "architecture": args.arch, "version": args.version, "minimum_detected_glibc": glibc,
               "host_dt_needed": host, "bundled_sonames": sorted(bundle),
               "gui_sha256": digest(gui), "cli_sha256": digest(cli)}
-    (appdir / "usr/share/dotpool").mkdir(parents=True)
-    (appdir / "usr/share/dotpool/runtime-dependencies.json").write_text(
+    (appdir / "usr/share/conclave").mkdir(parents=True)
+    (appdir / "usr/share/conclave/runtime-dependencies.json").write_text(
         json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     return report
 
@@ -189,9 +189,9 @@ def appimage(args):
     runtime = verified(args.runtime, args.runtime_sha256)
     for path in (tool, runtime):
         check_executable(path, args.arch)
-    with tempfile.TemporaryDirectory(prefix=".dotpool-appimage-", dir=output.parent) as temp:
+    with tempfile.TemporaryDirectory(prefix=".conclave-appimage-", dir=output.parent) as temp:
         temp = Path(temp)
-        appdir = temp / "DotPool.AppDir"
+        appdir = temp / "Conclave.AppDir"
         appdir.mkdir()
         report = stage(args, appdir)
         temporary_tool = temp / "appimagetool.AppImage"
@@ -203,7 +203,7 @@ def appimage(args):
         verified(temporary_runtime, args.runtime_sha256)
         # Pin runtime explicitly: appimagetool must not retrieve "latest".
         # Disable automatic AppStream checks; no update information/signing.
-        artifact = temp / "DotPool.AppImage"
+        artifact = temp / "Conclave.AppImage"
         env = {**os.environ, "APPIMAGE_EXTRACT_AND_RUN": "1", "ARCH": args.arch,
                "VERSION": args.version, "LC_ALL": "C"}
         subprocess.run([str(temporary_tool), "--no-appstream", "--runtime-file",

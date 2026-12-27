@@ -227,7 +227,7 @@ impl Session {
         }
     }
     fn initialize(&mut self, cancel: &AtomicBool) -> Result<()> {
-        self.call(1, "initialize", json!({"clientInfo":{"name":"dotpool","title":"DotPool","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), cancel)?;
+        self.call(1, "initialize", json!({"clientInfo":{"name":"conclave","title":"Conclave","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), cancel)?;
         self.send(json!({"jsonrpc":"2.0","method":"initialized"}), cancel)
     }
     fn read_bound(
@@ -925,7 +925,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 recv(&mut ws),
-                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"dotpool","title":"DotPool","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}})
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"conclave","title":"Conclave","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}})
             );
             result(&mut ws, 1, json!({}));
             assert_eq!(

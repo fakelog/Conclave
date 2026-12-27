@@ -1,5 +1,6 @@
 [package]
-name = "dotpool"
+name = "conclave"
+default-run = "conclave"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
@@ -41,13 +42,13 @@ rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 
 [[bin]]
-name = "dotpool"
-path = "src/bin/dotpool.rs"
+name = "conclave"
+path = "src/bin/conclave.rs"
 required-features = ["desktop"]
 
 [[bin]]
-name = "dotpoolctl"
-path = "src/bin/dotpoolctl.rs"
+name = "conclavectl"
+path = "src/bin/conclavectl.rs"
 
 [profile.dev]
 debug = 0

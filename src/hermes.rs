@@ -196,7 +196,7 @@ impl Adapter {
             .client
             .post(u)
             .header("Accept", "text/event-stream")
-            .header("X-Hermes-Session-Key", format!("dotpool:{}", a.id))
+            .header("X-Hermes-Session-Key", format!("conclave:{}", a.id))
             .json(&json!({"message":text,"model":a.model}));
         if !key.is_empty() {
             req = req.bearer_auth(key)

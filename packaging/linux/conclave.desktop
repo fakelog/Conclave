@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Conclave
+Comment=Native multi-agent workspace for Dot
+Exec=conclave
+Icon=conclave
+Terminal=false
+Categories=Utility;

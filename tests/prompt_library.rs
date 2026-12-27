@@ -1,5 +1,5 @@
-use dotpool::prompts::{MAX_BODY_BYTES, MAX_TEMPLATES, PromptDraft, PromptLibrary};
-use dotpool::{Account, Provider, Snapshot, Store};
+use conclave::prompts::{MAX_BODY_BYTES, MAX_TEMPLATES, PromptDraft, PromptLibrary};
+use conclave::{Account, Provider, Snapshot, Store};
 
 fn draft(title: &str, body: &str, alias: &str) -> PromptDraft {
     PromptDraft::new(title, body, None, Some("Work".into()), Some(alias.into())).unwrap()
@@ -150,9 +150,9 @@ fn cli_crud_is_local_and_requires_delete_confirmation() {
             .unwrap();
     }
     let cmd = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-            .env("DOTPOOL_DATA_PATH", &path)
-            .env("DOTPOOL_API_KEY", "only-local-fixture")
+        Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+            .env("CONCLAVE_DATA_PATH", &path)
+            .env("CONCLAVE_API_KEY", "only-local-fixture")
             .args(args)
             .output()
             .unwrap()

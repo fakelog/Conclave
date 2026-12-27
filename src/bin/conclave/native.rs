@@ -1,7 +1,7 @@
 //! Separate direct-only GPUI native App-Server mode. No Calpico composer,
 //! transcript merging, implicit native thread creation, or retry.
 use super::*;
-use dotpool::{
+use conclave::{
     dot_native::{NativeThreadObservation, NativeThreadTarget, NativeTurnDraft, NativeTurnEvent},
     dot_native_journal::{NativeMode, NativeRecord, NativeState},
 };
@@ -200,7 +200,7 @@ fn prepare_removal(
     target: &NativeThreadTarget,
     record: Id,
     generation: Id,
-) -> dotpool::Result<RemovalReview> {
+) -> conclave::Result<RemovalReview> {
     if supported_account(state, account.id)? != *account
         || NativeThreadTarget::new(account, target.thread())? != *target
     {
@@ -223,7 +223,7 @@ fn removal_candidate(
     account: &Account,
     target: &NativeThreadTarget,
     generation: Id,
-) -> dotpool::Result<Snapshot> {
+) -> conclave::Result<Snapshot> {
     if &review.account != account || &review.target != target || review.generation != generation {
         return Err(Error::Conflict);
     }
@@ -336,7 +336,7 @@ fn valid_option(s: &str, max: usize) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
-fn supported_account(state: &Snapshot, id: Id) -> dotpool::Result<Account> {
+fn supported_account(state: &Snapshot, id: Id) -> conclave::Result<Account> {
     state.require_direct_owner(id)?;
     let a = state.account(id)?;
     a.validate()?;
@@ -367,7 +367,7 @@ fn reviewed_target(
     account: &Account,
     typed: &str,
     selected: Option<&(Account, NativeThreadTarget)>,
-) -> dotpool::Result<NativeThreadTarget> {
+) -> conclave::Result<NativeThreadTarget> {
     let target = NativeThreadTarget::new(account, typed)?;
     if selected != Some(&(account.clone(), target.clone())) {
         return Err(Error::Conflict);
@@ -399,7 +399,7 @@ impl View {
         {
             return;
         }
-        let result = (|| -> dotpool::Result<_> {
+        let result = (|| -> conclave::Result<_> {
             let account = self.data.account(id)?;
             let (target, roster) = self.dot_usage_models.as_ref().ok_or(Error::NotFound)?;
             if target != account || account.proxy.is_some() || account.dot_account_id.is_some() {
@@ -461,7 +461,7 @@ impl View {
         }
         true
     }
-    fn native_account(&self, id: Id) -> dotpool::Result<Account> {
+    fn native_account(&self, id: Id) -> conclave::Result<Account> {
         if self.selection != Selection::Account(id)
             || self.dot_pane != DotPane::Native
             || self.group_management
@@ -482,7 +482,7 @@ impl View {
         cx: &mut Context<Self>,
         observed: Option<String>,
     ) {
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let a = self.native_account(id)?;
             let raw = observed.unwrap_or_else(|| self.native.thread.read(cx).value().to_string());
             let target = NativeThreadTarget::new(&a, &raw)?;
@@ -520,7 +520,7 @@ impl View {
         id: Id,
         intent: Intent,
         cx: &Context<Self>,
-    ) -> dotpool::Result<Review> {
+    ) -> conclave::Result<Review> {
         let account = self.native_account(id)?;
         let model = self.native.model.read(cx).value().to_string();
         if !valid_option(&model, 160) {
@@ -578,7 +578,7 @@ impl View {
         cx.notify();
     }
     fn native_read(&mut self, id: Id, cx: &mut Context<Self>) {
-        let result = (|| -> dotpool::Result<_> {
+        let result = (|| -> conclave::Result<_> {
             let account = self.native_account(id)?;
             let target = reviewed_target(
                 &account,
@@ -708,14 +708,14 @@ impl View {
             cx.notify();
             return;
         };
-        let result = (|| -> dotpool::Result<_> {
+        let result = (|| -> conclave::Result<_> {
             if self.native_account(id)? != review.account {
                 return Err(Error::Conflict);
             }
             let target = review.target.as_ref().ok_or(Error::Conflict)?;
             self.store.claim_native_turn(
                 &mut self.data,
-                dotpool::dot_native_commit::NativeClaimSpec {
+                conclave::dot_native_commit::NativeClaimSpec {
                     account: &review.account,
                     thread: target.thread(),
                     mode,
@@ -723,7 +723,7 @@ impl View {
                     effort: &review.effort,
                     prompt: &review.prompt,
                 },
-                dotpool::now_ms(),
+                conclave::now_ms(),
             )
         })();
         let claim = match result {
@@ -781,9 +781,9 @@ impl View {
         cx.spawn(async move|weak,cx|{
             let mut failed=false;
             while let Ok((event,ack))=rx.recv().await{
-                let applied=weak.update(cx,|this,cx|->dotpool::Result<()>{
+                let applied=weak.update(cx,|this,cx|->conclave::Result<()>{
                     if !this.native_lease_matches(id,&flag){return Err(Error::Conflict);}
-                    this.store.commit_native_event(&mut this.data,&expected,local_id,&target,event,dotpool::now_ms())?;
+                    this.store.commit_native_event(&mut this.data,&expected,local_id,&target,event,conclave::now_ms())?;
                     cx.notify();
                     Ok(())
                 });
@@ -796,11 +796,11 @@ impl View {
             let _=weak.update(cx,|this,cx|{
                 if !this.native_lease_matches(id,&flag){return;}
                 let outcome=if failed {
-                    this.store.mark_native_unknown(&mut this.data,local_id,&target,dotpool::now_ms())
+                    this.store.mark_native_unknown(&mut this.data,local_id,&target,conclave::now_ms())
                 }else {
-                    match this.store.commit_native_finish(&mut this.data,&expected,local_id,&target,result,dotpool::now_ms()){
+                    match this.store.commit_native_finish(&mut this.data,&expected,local_id,&target,result,conclave::now_ms()){
                         Ok(state)=>Ok(state),
-                        Err(e)=>{let _=this.store.mark_native_unknown(&mut this.data,local_id,&target,dotpool::now_ms());Err(e)},
+                        Err(e)=>{let _=this.store.mark_native_unknown(&mut this.data,local_id,&target,conclave::now_ms());Err(e)},
                     }
                 };
                 this.native_end_lease(id,&flag);
@@ -852,7 +852,7 @@ impl View {
         let Some(review) = self.native.removal_review.take() else {
             return;
         };
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             let account = self.native_account(id)?;
             let target = reviewed_target(
                 &account,
@@ -893,7 +893,7 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = (|| -> dotpool::Result<()> {
+        let result = (|| -> conclave::Result<()> {
             if self.selection != Selection::Account(id)
                 || self.dot_pane != DotPane::Native
                 || self.group_management
@@ -1303,7 +1303,7 @@ mod tests {
         JOURNAL_PAGE_SIZE, JournalFilter, journal_page, journal_threads, prepare_removal,
         removal_candidate, reviewed_target, supported_account,
     };
-    use dotpool::{
+    use conclave::{
         dot_native::{
             NativeMessageObservation, NativeToolObservation, NativeTurnEvent, NativeTurnObservation,
         },
@@ -1311,8 +1311,8 @@ mod tests {
     };
 
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
-    use dotpool::Store;
-    use dotpool::{Account, Id, Provider, RoomMode, Snapshot, dot_native::NativeThreadTarget};
+    use conclave::Store;
+    use conclave::{Account, Id, Provider, RoomMode, Snapshot, dot_native::NativeThreadTarget};
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     use gpui_kit::{
         AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions,
@@ -1412,7 +1412,7 @@ mod tests {
         } else if terminal == NativeState::Unknown {
             state
                 .native_journal
-                .finish(id, target, Err(dotpool::Error::Transport), now + 2)
+                .finish(id, target, Err(conclave::Error::Transport), now + 2)
                 .unwrap();
         }
         id
@@ -1512,11 +1512,11 @@ mod tests {
         let foreign = record(&mut data, &b, "native-one", NativeState::Completed, 30);
         data.append(
             one,
-            dotpool::Message::new(
-                dotpool::Role::User,
+            conclave::Message::new(
+                conclave::Role::User,
                 "separate Calpico fixture".into(),
                 None,
-                dotpool::Delivery::Accepted,
+                conclave::Delivery::Accepted,
             )
             .unwrap(),
         )
@@ -1793,5 +1793,5 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
-#[path = "../../gui_tests/dotpool_model_roster_smoke.rs"]
+#[path = "../../gui_tests/conclave_model_roster_smoke.rs"]
 mod model_roster_smoke;

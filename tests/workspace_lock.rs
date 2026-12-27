@@ -1,4 +1,4 @@
-use dotpool::{Snapshot, Store};
+use conclave::{Snapshot, Store};
 use std::process::Command;
 #[test]
 fn cli_refuses_to_write_while_another_process_holds_workspace() {
@@ -7,8 +7,8 @@ fn cli_refuses_to_write_while_another_process_holds_workspace() {
     let owner = Store::new(path.clone()).lock().unwrap();
     owner.save(&Snapshot::default()).unwrap();
     let before = std::fs::read(&path).unwrap();
-    let blocked = Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-        .env("DOTPOOL_DATA_PATH", &path)
+    let blocked = Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+        .env("CONCLAVE_DATA_PATH", &path)
         .args([
             "add",
             "hermes",
@@ -22,8 +22,8 @@ fn cli_refuses_to_write_while_another_process_holds_workspace() {
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("locked"));
     assert_eq!(std::fs::read(&path).unwrap(), before);
     drop(owner);
-    let accepted = Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-        .env("DOTPOOL_DATA_PATH", &path)
+    let accepted = Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+        .env("CONCLAVE_DATA_PATH", &path)
         .args([
             "add",
             "hermes",

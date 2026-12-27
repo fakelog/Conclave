@@ -7,15 +7,48 @@ use std::{
 };
 use uuid::Uuid;
 pub const MAX_STORE_BYTES: u64 = 32 * 1024 * 1024;
+/// Resolve defaults without copying, merging or deleting user data. An
+/// existing legacy workspace/vault is used only if the new location has
+/// neither; all existing lock/validation rules still apply.
+fn select_workspace(current: &Path, legacy: &Path) -> Result<PathBuf> {
+    fn populated(dir: &Path) -> Result<bool> {
+        for name in ["workspace.json", "credentials.vault"] {
+            match fs::symlink_metadata(dir.join(name)) {
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(Error::Local),
+            }
+        }
+        Ok(false)
+    }
+    let dir = if populated(current)? || !populated(legacy)? {
+        current
+    } else {
+        legacy
+    };
+    Ok(dir.join("workspace.json"))
+}
 pub struct Store {
     path: PathBuf,
     lease: Option<fs::File>,
 }
 impl Store {
     pub fn default_path() -> Result<Self> {
-        let dirs =
+        let current =
+            directories::ProjectDirs::from("dev", "Conclave", "Conclave").ok_or(Error::Local)?;
+        let legacy =
             directories::ProjectDirs::from("dev", "DotPool", "DotPool").ok_or(Error::Local)?;
-        Ok(Self::new(dirs.data_local_dir().join("workspace.json")))
+        Ok(Self::new(select_workspace(
+            current.data_local_dir(),
+            legacy.data_local_dir(),
+        )?))
+    }
+    /// An existing explicit workspace remains available through the legacy
+    /// environment variable. New installations use the Conclave directory.
+    pub fn configured_path() -> Result<Self> {
+        std::env::var_os("CONCLAVE_DATA_PATH")
+            .or_else(|| std::env::var_os("DOTPOOL_DATA_PATH"))
+            .map_or_else(Self::default_path, |p| Ok(Self::new(p.into())))
     }
     pub fn new(path: PathBuf) -> Self {
         Self { path, lease: None }
@@ -176,7 +209,7 @@ impl Store {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         fs::create_dir_all(parent).map_err(|_| Error::Local)?;
-        let tmp = parent.join(format!(".dotpool-{}.tmp", Uuid::new_v4()));
+        let tmp = parent.join(format!(".conclave-{}.tmp", Uuid::new_v4()));
         let result = (|| {
             let mut options = OpenOptions::new();
             options.create_new(true).write(true);
@@ -207,6 +240,39 @@ impl Store {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn renamed_workspace_prefers_existing_data_without_copy_or_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join("conclave");
+        let legacy = root.path().join("dotpool");
+        assert_eq!(
+            select_workspace(&current, &legacy).unwrap(),
+            current.join("workspace.json")
+        );
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("workspace.json"), b"legacy").unwrap();
+        fs::write(legacy.join("credentials.vault"), b"legacy-vault").unwrap();
+        assert_eq!(
+            select_workspace(&current, &legacy).unwrap(),
+            legacy.join("workspace.json")
+        );
+        fs::create_dir(&current).unwrap();
+        assert_eq!(
+            select_workspace(&current, &legacy).unwrap(),
+            legacy.join("workspace.json")
+        );
+        fs::write(current.join("workspace.json"), b"new").unwrap();
+        assert_eq!(
+            select_workspace(&current, &legacy).unwrap(),
+            current.join("workspace.json")
+        );
+        assert_eq!(fs::read(legacy.join("workspace.json")).unwrap(), b"legacy");
+        assert_eq!(
+            fs::read(legacy.join("credentials.vault")).unwrap(),
+            b"legacy-vault"
+        );
+    }
+
     use super::*;
     use crate::{Account, Message, Provider, Role};
     #[test]

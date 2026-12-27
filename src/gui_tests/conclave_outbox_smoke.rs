@@ -1,7 +1,7 @@
 //! Native offscreen local-only Outbox interaction. Synthetic fixture only;
 //! never install credentials, invoke a provider action, or fetch history.
 use super::{DotPane, Selection, View};
-use dotpool::{Account, Delivery, Id, Message, Provider, Role, Snapshot, Store};
+use conclave::{Account, Delivery, Id, Message, Provider, Role, Snapshot, Store};
 use gpui_kit::{
     AppContext as _, Bounds, Entity, ScrollDelta, SharedString, WindowBounds, WindowOptions,
     component::{Theme, ThemeMode},
@@ -13,7 +13,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 #[test]
 fn native_dot_outbox_offscreen_window() {
     std::thread::Builder::new()
-        .name("dotpool-outbox-fixture".into())
+        .name("conclave-outbox-fixture".into())
         .stack_size(64 * 1024 * 1024)
         .spawn(exercise_outbox)
         .expect("outbox test thread")
@@ -275,7 +275,7 @@ fn exercise_outbox() {
         .capture_screenshot(handle)
         .expect("real WGPU Outbox frame");
     assert!(output.pixels().any(|p| p.0 != output.get_pixel(0, 0).0));
-    if let Some(path) = std::env::var_os("DOTPOOL_OUTBOX_SMOKE_SCREENSHOT") {
+    if let Some(path) = std::env::var_os("CONCLAVE_OUTBOX_SMOKE_SCREENSHOT") {
         output.save(path).unwrap();
     }
     println!(

@@ -14,12 +14,12 @@ use std::{
 use zeroize::Zeroizing;
 
 pub const NATIVE_CLI_USAGE: &str = concat!(
-    "dotpoolctl dot-native-thread-read <account-id> <native-thread-id> (direct owner; DOTPOOL_API_KEY)\n",
-    "dotpoolctl dot-native-thread-start <account-id> <model> (interactive review, no retry)\n",
-    "dotpoolctl dot-native-thread-resume <account-id> <native-thread-id> <model> (interactive review)\n",
-    "dotpoolctl dot-native-turn <account-id> <native-thread-id> <existing-or-resume> <model> <effort> <prompt> (interactive review; private local journal)\n",
-    "dotpoolctl dot-native-journal <account-id> [native-thread-id] (private local journal, no network)\n",
-    "dotpoolctl dot-native-forget <account-id> <record-id> confirm-delete (terminal local journal only)\n",
+    "conclavectl dot-native-thread-read <account-id> <native-thread-id> (direct owner; CONCLAVE_API_KEY)\n",
+    "conclavectl dot-native-thread-start <account-id> <model> (interactive review, no retry)\n",
+    "conclavectl dot-native-thread-resume <account-id> <native-thread-id> <model> (interactive review)\n",
+    "conclavectl dot-native-turn <account-id> <native-thread-id> <existing-or-resume> <model> <effort> <prompt> (interactive review; private local journal)\n",
+    "conclavectl dot-native-journal <account-id> [native-thread-id] (private local journal, no network)\n",
+    "conclavectl dot-native-forget <account-id> <record-id> confirm-delete (terminal local journal only)\n",
 );
 
 fn parse_id(raw: &str) -> Result<Id> {
@@ -59,7 +59,7 @@ fn account_for_native(state: &Snapshot, id: Id) -> Result<Account> {
     Ok(a.clone())
 }
 fn credential(a: &Account) -> Result<Zeroizing<String>> {
-    let secret = std::env::var("DOTPOOL_API_KEY").ok().map(Zeroizing::new);
+    let secret = crate::api_key_from_env();
     Adapter::cred(a, secret.as_ref().map(|s| s.as_str()))?;
     secret.ok_or(Error::MissingCredential)
 }

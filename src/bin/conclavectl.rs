@@ -1,12 +1,12 @@
 //! Scriptable smoke/administration entry point. No secrets in command arguments.
-use dotpool::{Account, Adapter, Delivery, Message, Provider, Role, SendOutcome, Store};
+use conclave::{Account, Adapter, Delivery, Message, Provider, Role, SendOutcome, Store};
 use std::{env, process::ExitCode, sync::atomic::AtomicBool};
 use uuid::Uuid;
 fn usage() {
     println!(
-        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl image-preview <approved-root> <image-file>\ndotpoolctl dot-outbox <account-id> [offset] (local delivery journal)\ndotpoolctl dot-outbox-archive <account-id> <unknown-message-id> confirm-local-review (local marker only)\ndotpoolctl dot-files-preview <account-id> <approved-root> <prompt> <file> <display-name> <mime> [more triples]\ndotpoolctl dot-send-files <account-id> <approved-root> <approval-sha256> <prompt> <file> <display-name> <mime> [more triples] (DOTPOOL_API_KEY)\ndotpoolctl send-image <account-id> <approved-root> <image-file> <approved-image-sha256> <prompt> (DOTPOOL_API_KEY)\ndotpoolctl dot-workspace <account-id> <workspace-id-or-default>\ndotpoolctl dot-download <account-id> <remote-message-id> <file-id> <new-output-path> (DOTPOOL_API_KEY)\ndotpoolctl dots <account-id> (DOTPOOL_API_KEY)\ndotpoolctl dot-profile-create <account-id> <name> [color] (interactive review; DOTPOOL_API_KEY)\ndotpoolctl dot-rate-limits <account-id>\ndotpoolctl dot-model-roster <account-id>\ndotpoolctl dot-delete <account-id> <profile-or-page> <target-id> (interactive review)\ndotpoolctl dot-select <account-id> <profile-id> (DOTPOOL_API_KEY)\ndotpoolctl dot-library-download <account-id> <observed-node-id> <observed-file-id> <new-output-path> (DOTPOOL_API_KEY)\ndotpoolctl dot-memory-export <account-id> (explicit private account/workspace memories to stdout)\ndotpoolctl dot-memory-snapshot <account-id> <new-absolute-md-path> confirm-private-export (global account/workspace memories, selected exact root goal if supported, local room cache)\ndotpoolctl dot-runtime-status <account-id> (read-only)\ndotpoolctl dot-runtime-change <account-id> <profile-id> <expected-running-or-paused> <pause-or-resume>\ndotpoolctl dot-library <account-id> (read-only, DOTPOOL_API_KEY)\ndotpoolctl dot-page-create <account-id> <document-or-spatial> <title> (explicit create)\ndotpoolctl dot-threads <account-id> (read-only, DOTPOOL_API_KEY)\ndotpoolctl dot-goal <account-id> (read-only, DOTPOOL_API_KEY)\ndotpoolctl dot-goal-set <account-id> <thread-id> <expected-goal-sha256> <goal>\ndotpoolctl dot-goal-clear <account-id> <thread-id> <expected-goal-sha256>\ndotpoolctl dot-celsius <account-id> (one bounded observation session)\ndotpoolctl dot-live <account-id> (single bounded subscription, DOTPOOL_API_KEY)\ndotpoolctl dot-history <account-id> [after-message-id] (DOTPOOL_API_KEY)\ndotpoolctl chats <account-id>\ndotpoolctl chat-new <account-id> <title>\ndotpoolctl chat-select <account-id> <default-or-session-id>\ndotpoolctl prompts [query]\ndotpoolctl prompt-add <title> <trigger-or-dash> <category-or-dash> <body>\ndotpoolctl prompt-edit <id> <title> <trigger-or-dash> <category-or-dash> <body>\ndotpoolctl prompt-show <id>\ndotpoolctl prompt-pin <id> <yes-or-no>\ndotpoolctl prompt-delete <id> confirm-delete\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-calendar <account-id> <name> <daily@HH:MMZ-or-weekly@mon@HH:MMZ> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl schedule-edit <schedule-id> <name> <prompt> (saves paused)\ndotpoolctl schedule-rearm-once <schedule-id> <delay-minutes> (paused unconsumed once only)\ndotpoolctl schedule-history <schedule-id>\ndotpoolctl schedule-delete <schedule-id> confirm-delete (paused or consumed only)\ndotpoolctl gemweb-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl gemweb-select <account-id> <conversation-id>\ndotpoolctl gemweb-history <account-id>\ndotpoolctl agy-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl agy-select <account-id> <conversation-id>\ndotpoolctl agy-history <account-id>\ndotpoolctl orca-bots <account-id>\ndotpoolctl orca-chats <account-id> <bot>\ndotpoolctl orca-select <account-id> <bot> <session>\ndotpoolctl orca-history <account-id>\ndotpoolctl cue-agents <account-id> (DOTPOOL_API_KEY = Manus API key)\ndotpoolctl cue-select <account-id> <agent-id>\ndotpoolctl cue-history <account-id>\ndotpoolctl cue-stop <account-id>\ndotpoolctl ds-targets <account-id> (DOTPOOL_API_KEY = explicit Cookie)\ndotpoolctl ds-select <account-id> <bot:id-or-room:id>\ndotpoolctl ds-history <account-id>\ndotpoolctl settings <account-id> <model> <temperature-or-default> <system-instruction>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
+        "conclavectl status\nconclavectl providers\nconclavectl add <provider> <name> <endpoint> <model>\nconclavectl image-preview <approved-root> <image-file>\nconclavectl dot-outbox <account-id> [offset] (local delivery journal)\nconclavectl dot-outbox-archive <account-id> <unknown-message-id> confirm-local-review (local marker only)\nconclavectl dot-files-preview <account-id> <approved-root> <prompt> <file> <display-name> <mime> [more triples]\nconclavectl dot-send-files <account-id> <approved-root> <approval-sha256> <prompt> <file> <display-name> <mime> [more triples] (CONCLAVE_API_KEY)\nconclavectl send-image <account-id> <approved-root> <image-file> <approved-image-sha256> <prompt> (CONCLAVE_API_KEY)\nconclavectl dot-workspace <account-id> <workspace-id-or-default>\nconclavectl dot-download <account-id> <remote-message-id> <file-id> <new-output-path> (CONCLAVE_API_KEY)\nconclavectl dots <account-id> (CONCLAVE_API_KEY)\nconclavectl dot-profile-create <account-id> <name> [color] (interactive review; CONCLAVE_API_KEY)\nconclavectl dot-rate-limits <account-id>\nconclavectl dot-model-roster <account-id>\nconclavectl dot-delete <account-id> <profile-or-page> <target-id> (interactive review)\nconclavectl dot-select <account-id> <profile-id> (CONCLAVE_API_KEY)\nconclavectl dot-library-download <account-id> <observed-node-id> <observed-file-id> <new-output-path> (CONCLAVE_API_KEY)\nconclavectl dot-memory-export <account-id> (explicit private account/workspace memories to stdout)\nconclavectl dot-memory-snapshot <account-id> <new-absolute-md-path> confirm-private-export (global account/workspace memories, selected exact root goal if supported, local room cache)\nconclavectl dot-runtime-status <account-id> (read-only)\nconclavectl dot-runtime-change <account-id> <profile-id> <expected-running-or-paused> <pause-or-resume>\nconclavectl dot-library <account-id> (read-only, CONCLAVE_API_KEY)\nconclavectl dot-page-create <account-id> <document-or-spatial> <title> (explicit create)\nconclavectl dot-threads <account-id> (read-only, CONCLAVE_API_KEY)\nconclavectl dot-goal <account-id> (read-only, CONCLAVE_API_KEY)\nconclavectl dot-goal-set <account-id> <thread-id> <expected-goal-sha256> <goal>\nconclavectl dot-goal-clear <account-id> <thread-id> <expected-goal-sha256>\nconclavectl dot-celsius <account-id> (one bounded observation session)\nconclavectl dot-live <account-id> (single bounded subscription, CONCLAVE_API_KEY)\nconclavectl dot-history <account-id> [after-message-id] (CONCLAVE_API_KEY)\nconclavectl chats <account-id>\nconclavectl chat-new <account-id> <title>\nconclavectl chat-select <account-id> <default-or-session-id>\nconclavectl prompts [query]\nconclavectl prompt-add <title> <trigger-or-dash> <category-or-dash> <body>\nconclavectl prompt-edit <id> <title> <trigger-or-dash> <category-or-dash> <body>\nconclavectl prompt-show <id>\nconclavectl prompt-pin <id> <yes-or-no>\nconclavectl prompt-delete <id> confirm-delete\nconclavectl schedules\nconclavectl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\nconclavectl schedule-calendar <account-id> <name> <daily@HH:MMZ-or-weekly@mon@HH:MMZ> <prompt>\nconclavectl schedule-run-now <schedule-id> (CONCLAVE_API_KEY)\nconclavectl schedule-tick <account-id>  (CONCLAVE_API_KEY environment; only that account)\nconclavectl schedule-pause <schedule-id>\nconclavectl schedule-resume <schedule-id>\nconclavectl schedule-edit <schedule-id> <name> <prompt> (saves paused)\nconclavectl schedule-rearm-once <schedule-id> <delay-minutes> (paused unconsumed once only)\nconclavectl schedule-history <schedule-id>\nconclavectl schedule-delete <schedule-id> confirm-delete (paused or consumed only)\nconclavectl gemweb-list <account-id> (CONCLAVE_API_KEY = credential JSON)\nconclavectl gemweb-select <account-id> <conversation-id>\nconclavectl gemweb-history <account-id>\nconclavectl agy-list <account-id> (CONCLAVE_API_KEY = credential JSON)\nconclavectl agy-select <account-id> <conversation-id>\nconclavectl agy-history <account-id>\nconclavectl orca-bots <account-id>\nconclavectl orca-chats <account-id> <bot>\nconclavectl orca-select <account-id> <bot> <session>\nconclavectl orca-history <account-id>\nconclavectl cue-agents <account-id> (CONCLAVE_API_KEY = Manus API key)\nconclavectl cue-select <account-id> <agent-id>\nconclavectl cue-history <account-id>\nconclavectl cue-stop <account-id>\nconclavectl ds-targets <account-id> (CONCLAVE_API_KEY = explicit Cookie)\nconclavectl ds-select <account-id> <bot:id-or-room:id>\nconclavectl ds-history <account-id>\nconclavectl settings <account-id> <model> <temperature-or-default> <system-instruction>\nconclavectl models <account-id>  (CONCLAVE_API_KEY environment)\nconclavectl search <query>\nconclavectl proxy <account-id> <proxy-url-or-direct>\nconclavectl send <account-id> <message>    (CONCLAVE_API_KEY environment)\nCONCLAVE_DATA_PATH overrides the local metadata path. No automatic retry."
     );
-    eprint!("{}", dotpool::dot_native_cli::NATIVE_CLI_USAGE);
+    eprint!("{}", conclave::dot_native_cli::NATIVE_CLI_USAGE);
 }
 fn main() -> ExitCode {
     match run() {
@@ -17,14 +17,12 @@ fn main() -> ExitCode {
         }
     }
 }
-fn run() -> dotpool::Result<()> {
+fn run() -> conclave::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
-    let store = env::var_os("DOTPOOL_DATA_PATH")
-        .map_or_else(Store::default_path, |p| Ok(Store::new(p.into())))?
-        .lock()?;
+    let store = Store::configured_path()?.lock()?;
     let mut data = store.load()?;
     let native_args: Vec<_> = args.iter().map(String::as_str).collect();
-    if dotpool::dot_native_cli::handle_native_cli(&mut data, &store, &native_args)? {
+    if conclave::dot_native_cli::handle_native_cli(&mut data, &store, &native_args)? {
         return Ok(());
     }
     match args
@@ -53,9 +51,9 @@ fn run() -> dotpool::Result<()> {
         }
         ["add", p, name, url, model] => {
             let p: Provider = serde_json::from_value(serde_json::Value::String((*p).into()))
-                .map_err(|_| dotpool::Error::Invalid("provider"))?;
+                .map_err(|_| conclave::Error::Invalid("provider"))?;
             if !p.supported() {
-                return Err(dotpool::Error::Unsupported);
+                return Err(conclave::Error::Unsupported);
             }
             let a = Account::new(name, p, url, model)?;
             let id = a.id;
@@ -64,34 +62,38 @@ fn run() -> dotpool::Result<()> {
             println!("{id}");
         }
         ["image-preview", root, file] => {
-            let scope = dotpool::workspace::Scope::new(&[std::path::PathBuf::from(root)])?;
-            let image =
-                dotpool::attachment::PreparedImage::open(&scope, std::path::Path::new(file), true)?;
+            let scope = conclave::workspace::Scope::new(&[std::path::PathBuf::from(root)])?;
+            let image = conclave::attachment::PreparedImage::open(
+                &scope,
+                std::path::Path::new(file),
+                true,
+            )?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(image.receipt()).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(image.receipt())
+                    .map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-outbox", id] | ["dot-outbox", id, _] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let offset = args
                 .get(2)
                 .map(|v| {
                     v.parse::<usize>()
-                        .map_err(|_| dotpool::Error::Invalid("offset"))
+                        .map_err(|_| conclave::Error::Invalid("offset"))
                 })
                 .transpose()?
                 .unwrap_or(0);
-            let view = data.dot_outbox(id, offset, dotpool::dot_outbox::MAX_OUTBOX_PAGE, true)?;
+            let view = data.dot_outbox(id, offset, conclave::dot_outbox::MAX_OUTBOX_PAGE, true)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&view).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&view).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-outbox-archive", id, message, "confirm-local-review"] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let mid =
-                Uuid::parse_str(message).map_err(|_| dotpool::Error::Invalid("message id"))?;
+                Uuid::parse_str(message).map_err(|_| conclave::Error::Invalid("message id"))?;
             let at = store.archive_dot_unknown(&mut data, id, mid, true)?;
             println!(
                 "{}",
@@ -99,7 +101,7 @@ fn run() -> dotpool::Result<()> {
             );
         }
         ["dot-workspace", id, workspace] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.account_mut(id)?
                 .set_dot_account_id(if *workspace == "default" {
                     ""
@@ -110,19 +112,17 @@ fn run() -> dotpool::Result<()> {
             println!("Dot workspace route saved");
         }
         ["dot-download", id, message, file, output] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
             let target = data.dot_download_target(id, message, file)?;
             let destination = std::path::Path::new(output);
             if destination
                 .try_exists()
-                .map_err(|_| dotpool::Error::Local)?
+                .map_err(|_| conclave::Error::Local)?
             {
-                return Err(dotpool::Error::Conflict);
+                return Err(conclave::Error::Conflict);
             }
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let downloaded = Adapter::for_account(a)?.dot_download(
                 a,
                 secret.as_ref().map(|s| s.as_str()),
@@ -133,34 +133,30 @@ fn run() -> dotpool::Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(downloaded.receipt())
-                    .map_err(|_| dotpool::Error::Local)?
+                    .map_err(|_| conclave::Error::Local)?
             );
         }
         ["dots", id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let rows =
                 Adapter::for_account(a)?.dot_profiles(a, secret.as_ref().map(|s| s.as_str()))?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&rows).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&rows).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-profile-create", id, name] | ["dot-profile-create", id, name, _] => {
             use std::io::{IsTerminal, Write};
             if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-                return Err(dotpool::Error::Invalid(
+                return Err(conclave::Error::Invalid(
                     "profile creation requires interactive review",
                 ));
             }
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let adapter = Adapter::for_account(a)?;
             let cancel = AtomicBool::new(false);
             let draft = adapter.dot_preview_create_profile_color(
@@ -182,13 +178,13 @@ fn run() -> dotpool::Result<()> {
             eprint!("Type CREATE to approve exactly one request: ");
             std::io::stderr()
                 .flush()
-                .map_err(|_| dotpool::Error::Local)?;
+                .map_err(|_| conclave::Error::Local)?;
             let mut confirm = String::new();
             std::io::stdin()
                 .read_line(&mut confirm)
-                .map_err(|_| dotpool::Error::Local)?;
+                .map_err(|_| conclave::Error::Local)?;
             if confirm.trim() != "CREATE" {
-                return Err(dotpool::Error::Cancelled);
+                return Err(conclave::Error::Cancelled);
             }
             let receipt = adapter
                 .dot_create_profile(a, secret.as_ref().map(|s| s.as_str()), draft, &cancel)
@@ -199,15 +195,13 @@ fn run() -> dotpool::Result<()> {
                 })?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&receipt).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&receipt).map_err(|_| conclave::Error::Local)?
             );
         }
         [command @ ("dot-rate-limits" | "dot-model-roster"), id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let secret = secret.as_ref().map(|s| s.as_str());
             let adapter = Adapter::for_account(a)?;
             let cancel = AtomicBool::new(false);
@@ -218,27 +212,25 @@ fn run() -> dotpool::Result<()> {
             };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&result.map_err(|_| dotpool::Error::Local)?)
-                    .map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&result.map_err(|_| conclave::Error::Local)?)
+                    .map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-delete", id, kind, target_id] => {
             use std::io::{IsTerminal, Write};
             if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-                return Err(dotpool::Error::Invalid(
+                return Err(conclave::Error::Invalid(
                     "deletion requires interactive review",
                 ));
             }
             let kind = match *kind {
-                "profile" => dotpool::dot::DeleteKind::Profile,
-                "page" => dotpool::dot::DeleteKind::Page,
-                _ => return Err(dotpool::Error::Invalid("deletion target kind")),
+                "profile" => conclave::dot::DeleteKind::Profile,
+                "page" => conclave::dot::DeleteKind::Page,
+                _ => return Err(conclave::Error::Invalid("deletion target kind")),
             };
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let adapter = Adapter::for_account(a)?;
             let cancel = AtomicBool::new(false);
             let draft = adapter.dot_preview_delete(
@@ -260,13 +252,13 @@ fn run() -> dotpool::Result<()> {
             eprint!("Type DELETE to approve exactly one request: ");
             std::io::stderr()
                 .flush()
-                .map_err(|_| dotpool::Error::Local)?;
+                .map_err(|_| conclave::Error::Local)?;
             let mut confirm = String::new();
             std::io::stdin()
                 .read_line(&mut confirm)
-                .map_err(|_| dotpool::Error::Local)?;
+                .map_err(|_| conclave::Error::Local)?;
             if confirm.trim() != "DELETE" {
-                return Err(dotpool::Error::Cancelled);
+                return Err(conclave::Error::Cancelled);
             }
             let receipt = adapter
                 .dot_delete_reviewed(a, secret.as_ref().map(|s| s.as_str()), draft, &cancel)
@@ -277,16 +269,14 @@ fn run() -> dotpool::Result<()> {
                 })?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&receipt).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&receipt).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-select", id, profile] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let p = Adapter::for_account(&a)?.dot_profile(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),
@@ -296,22 +286,20 @@ fn run() -> dotpool::Result<()> {
             store.save(&data)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&p).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&p).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-library-download", id, node, file, output] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
             let destination = std::path::Path::new(output);
             if destination
                 .try_exists()
-                .map_err(|_| dotpool::Error::Local)?
+                .map_err(|_| conclave::Error::Local)?
             {
-                return Err(dotpool::Error::Conflict);
+                return Err(conclave::Error::Conflict);
             }
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let secret = secret.as_ref().map(|s| s.as_str());
             let adapter = Adapter::for_account(a)?;
             let roster = adapter.dot_library(a, secret, 25)?;
@@ -320,17 +308,15 @@ fn run() -> dotpool::Result<()> {
             item.save_new(destination)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(item.receipt()).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(item.receipt()).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-memory-snapshot", id, output, "confirm-private-export"] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let path = std::path::Path::new(output);
-            dotpool::dot_memory_snapshot::validate_destination(path)?;
-            let plan = dotpool::dot_memory_snapshot::FastMemoryPlan::new(&data, id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            conclave::dot_memory_snapshot::validate_destination(path)?;
+            let plan = conclave::dot_memory_snapshot::FastMemoryPlan::new(&data, id)?;
+            let secret = conclave::api_key_from_env();
             let doc = plan.collect(secret.as_ref().map(|s| s.as_str()), &AtomicBool::new(false))?;
             doc.save_new(path)?;
             println!(
@@ -341,11 +327,9 @@ fn run() -> dotpool::Result<()> {
             );
         }
         ["dot-memory-export", id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let observed = Adapter::for_account(a)?.dot_account_memories(
                 a,
                 secret.as_ref().map(|s| s.as_str()),
@@ -360,77 +344,69 @@ fn run() -> dotpool::Result<()> {
                 "memories": observed.contents().collect::<Vec<_>>()
             });
             serde_json::to_writer_pretty(std::io::stdout().lock(), &output)
-                .map_err(|_| dotpool::Error::Local)?;
+                .map_err(|_| conclave::Error::Local)?;
             println!();
         }
         ["dot-runtime-status", id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let status = Adapter::for_account(a)?
                 .dot_runtime_status(a, secret.as_ref().map(|s| s.as_str()))?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&status).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&status).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-runtime-change", id, profile, expected, desired] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
             let expected = match *expected {
                 "running" => false,
                 "paused" => true,
-                _ => return Err(dotpool::Error::Invalid("expected runtime state")),
+                _ => return Err(conclave::Error::Invalid("expected runtime state")),
             };
             let paused = match *desired {
                 "pause" => true,
                 "resume" => false,
-                _ => return Err(dotpool::Error::Invalid("runtime change")),
+                _ => return Err(conclave::Error::Invalid("runtime change")),
             };
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let secret = secret.as_ref().map(|s| s.as_str());
             let adapter = Adapter::for_account(a)?;
             let status = adapter.dot_runtime_status(a, secret)?;
             if status.profile != *profile || status.paused != expected {
-                return Err(dotpool::Error::Conflict);
+                return Err(conclave::Error::Conflict);
             }
-            let change = dotpool::dot::RuntimeChange::new(a, status, paused)?;
+            let change = conclave::dot::RuntimeChange::new(a, status, paused)?;
             let confirmed =
                 adapter.dot_change_runtime(a, secret, change, &AtomicBool::new(false))?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&confirmed).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&confirmed).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-library", id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let roster =
                 Adapter::for_account(a)?.dot_library(a, secret.as_ref().map(|s| s.as_str()), 25)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&roster).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&roster).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-page-create", id, layout, title] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
             let layout = match *layout {
-                "document" => dotpool::dot::PageLayout::Document,
-                "spatial" => dotpool::dot::PageLayout::Spatial,
-                _ => return Err(dotpool::Error::Invalid("page layout")),
+                "document" => conclave::dot::PageLayout::Document,
+                "spatial" => conclave::dot::PageLayout::Spatial,
+                _ => return Err(conclave::Error::Invalid("page layout")),
             };
-            let draft = dotpool::dot::PageDraft::new(a, title, layout)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let draft = conclave::dot::PageDraft::new(a, title, layout)?;
+            let secret = conclave::api_key_from_env();
             let receipt = Adapter::for_account(a)?.dot_create_page(
                 a,
                 secret.as_ref().map(|s| s.as_str()),
@@ -439,28 +415,24 @@ fn run() -> dotpool::Result<()> {
             )?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&receipt).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&receipt).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-threads", id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let rows =
                 Adapter::for_account(a)?.dot_threads(a, secret.as_ref().map(|s| s.as_str()))?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&rows).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&rows).map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-goal", id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let goal = Adapter::for_account(a)?.dot_goal(
                 a,
                 secret.as_ref().map(|s| s.as_str()),
@@ -471,26 +443,24 @@ fn run() -> dotpool::Result<()> {
                 serde_json::to_string_pretty(
                     &serde_json::json!({"observation":goal,"sha256":goal.fingerprint()?})
                 )
-                .map_err(|_| dotpool::Error::Local)?
+                .map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-goal-set", id, thread, sha, _] | ["dot-goal-clear", id, thread, sha] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let secret = secret.as_ref().map(|s| s.as_str());
             let adapter = Adapter::for_account(a)?;
             let cancel = AtomicBool::new(false);
             let prior = adapter.dot_goal(a, secret, &cancel)?;
             if prior.thread != *thread || prior.fingerprint()? != *sha {
-                return Err(dotpool::Error::Conflict);
+                return Err(conclave::Error::Conflict);
             }
             let change = if let Some(desired) = args.get(4) {
-                dotpool::dot_goal::GoalChange::set(prior, desired)?
+                conclave::dot_goal::GoalChange::set(prior, desired)?
             } else {
-                dotpool::dot_goal::GoalChange::clear(prior)?
+                conclave::dot_goal::GoalChange::clear(prior)?
             };
             let goal = adapter.dot_change_goal(a, secret, &change, &cancel)?;
             println!(
@@ -498,22 +468,20 @@ fn run() -> dotpool::Result<()> {
                 serde_json::to_string_pretty(
                     &serde_json::json!({"observation":goal,"sha256":goal.fingerprint()?})
                 )
-                .map_err(|_| dotpool::Error::Local)?
+                .map_err(|_| conclave::Error::Local)?
             );
         }
         ["dot-celsius", id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let n = Adapter::for_account(&a)?.dot_celsius(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),
                 &AtomicBool::new(false),
                 |event| {
-                    if let dotpool::dot_celsius::CelsiusEvent::Activity { busy, label } =
+                    if let conclave::dot_celsius::CelsiusEvent::Activity { busy, label } =
                         &event.event
                     {
                         println!("{}", serde_json::json!({"busy":busy,"label":label}));
@@ -531,19 +499,17 @@ fn run() -> dotpool::Result<()> {
             println!("{}", serde_json::json!({"observed":n,"stream":"closed"}));
         }
         ["dot-live", id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let n = Adapter::for_account(&a)?.dot_live(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),
                 &AtomicBool::new(false),
                 |event| {
                     match event {
-                        dotpool::dot::LiveObservation::Message(page) => {
+                        conclave::dot::LiveObservation::Message(page) => {
                             let mut next = data.clone();
                             let merged = next.merge_dot_page(id, *page)?;
                             if merged.added > 0 || merged.updated > 0 {
@@ -552,7 +518,7 @@ fn run() -> dotpool::Result<()> {
                             }
                             println!("{}", serde_json::json!({"message_merge":merged}));
                         }
-                        dotpool::dot::LiveObservation::Activity { busy, label } => {
+                        conclave::dot::LiveObservation::Activity { busy, label } => {
                             println!("{}", serde_json::json!({"busy":busy,"label":label}))
                         }
                     }
@@ -562,7 +528,7 @@ fn run() -> dotpool::Result<()> {
             println!("{}", serde_json::json!({"observed":n,"stream":"closed"}));
         }
         ["dot-history", id] | ["dot-history", id, _] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
             let after = args.get(2).map(String::as_str);
@@ -572,13 +538,11 @@ fn run() -> dotpool::Result<()> {
                     .iter()
                     .any(|m| m.remote_id.as_deref() == Some(after))
             {
-                return Err(dotpool::Error::Invalid(
+                return Err(conclave::Error::Invalid(
                     "cursor not observed in this Dot room",
                 ));
             }
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let page = Adapter::for_account(&a)?.dot_history_page(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),
@@ -596,10 +560,11 @@ fn run() -> dotpool::Result<()> {
             );
         }
         ["chats", id] => {
-            let account = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let account =
+                Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(account)?;
-            if !dotpool::sessions::supported(a.provider) {
-                return Err(dotpool::Error::Unsupported);
+            if !conclave::sessions::supported(a.provider) {
+                return Err(conclave::Error::Unsupported);
             }
             println!(
                 "{}",
@@ -607,17 +572,19 @@ fn run() -> dotpool::Result<()> {
             );
         }
         ["chat-new", id, title] => {
-            let account = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let account =
+                Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let session = data.create_local_session(account, title)?;
             store.save(&data)?;
             println!("{session}");
         }
         ["chat-select", id, session] => {
-            let account = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let account =
+                Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let session = if *session == "default" {
                 None
             } else {
-                Some(Uuid::parse_str(session).map_err(|_| dotpool::Error::Invalid("session id"))?)
+                Some(Uuid::parse_str(session).map_err(|_| conclave::Error::Invalid("session id"))?)
             };
             data.select_local_session(account, session)?;
             store.save(&data)?;
@@ -628,72 +595,72 @@ fn run() -> dotpool::Result<()> {
             let rows = data.prompts.search(query)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&rows).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&rows).map_err(|_| conclave::Error::Local)?
             );
         }
         ["prompt-add", title, alias, category, body] => {
-            let draft = dotpool::prompts::PromptDraft::new(
+            let draft = conclave::prompts::PromptDraft::new(
                 title,
                 body,
                 None,
                 (*category != "-").then(|| category.to_string()),
                 (*alias != "-").then(|| alias.to_string()),
             )?;
-            let id = data.prompts.create(draft, dotpool::now_ms())?;
+            let id = data.prompts.create(draft, conclave::now_ms())?;
             store.save(&data)?;
             println!("{id}");
         }
         ["prompt-edit", id, title, alias, category, body] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("prompt id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("prompt id"))?;
             let description = data.prompts.get(id)?.draft.description.clone();
-            let draft = dotpool::prompts::PromptDraft::new(
+            let draft = conclave::prompts::PromptDraft::new(
                 title,
                 body,
                 description,
                 (*category != "-").then(|| category.to_string()),
                 (*alias != "-").then(|| alias.to_string()),
             )?;
-            data.prompts.update(id, draft, dotpool::now_ms())?;
+            data.prompts.update(id, draft, conclave::now_ms())?;
             store.save(&data)?;
         }
         ["prompt-show", id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("prompt id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("prompt id"))?;
             print!("{}", data.prompts.get(id)?.draft.body);
         }
         ["prompt-pin", id, flag @ ("yes" | "no")] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("prompt id"))?;
-            data.prompts.pin(id, *flag == "yes", dotpool::now_ms())?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("prompt id"))?;
+            data.prompts.pin(id, *flag == "yes", conclave::now_ms())?;
             store.save(&data)?;
         }
         ["prompt-delete", id, "confirm-delete"] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("prompt id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("prompt id"))?;
             data.prompts.delete(id)?;
             store.save(&data)?;
         }
         ["schedules"] => println!(
             "{}",
-            serde_json::to_string_pretty(&data.schedules).map_err(|_| dotpool::Error::Local)?
+            serde_json::to_string_pretty(&data.schedules).map_err(|_| conclave::Error::Local)?
         ),
         ["schedule-add", id, name, delay, repeat, prompt] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let account = data.account(aid)?.clone();
             let delay = delay
                 .parse()
-                .map_err(|_| dotpool::Error::Invalid("delay minutes"))?;
+                .map_err(|_| conclave::Error::Invalid("delay minutes"))?;
             let repeat = if *repeat == "once" {
                 None
             } else {
                 Some(
                     repeat
                         .parse()
-                        .map_err(|_| dotpool::Error::Invalid("repeat minutes"))?,
+                        .map_err(|_| conclave::Error::Invalid("repeat minutes"))?,
                 )
             };
-            let job = dotpool::schedule::Schedule::new(
+            let job = conclave::schedule::Schedule::new(
                 account,
                 name,
                 prompt,
-                dotpool::now_ms(),
+                conclave::now_ms(),
                 delay,
                 repeat,
             )?;
@@ -702,14 +669,14 @@ fn run() -> dotpool::Result<()> {
             println!("{sid}");
         }
         ["schedule-calendar", id, name, rule, prompt] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let account = data.account(aid)?.clone();
-            let calendar = dotpool::schedule::CalendarRule::parse_utc(rule)?;
-            let job = dotpool::schedule::Schedule::new_calendar(
+            let calendar = conclave::schedule::CalendarRule::parse_utc(rule)?;
+            let job = conclave::schedule::Schedule::new_calendar(
                 account,
                 name,
                 prompt,
-                dotpool::now_ms(),
+                conclave::now_ms(),
                 calendar,
             )?;
             let sid = data.add_schedule(job)?;
@@ -717,64 +684,61 @@ fn run() -> dotpool::Result<()> {
             println!("{sid}");
         }
         [command @ ("schedule-pause" | "schedule-resume"), id] => {
-            let sid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("schedule id"))?;
+            let sid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("schedule id"))?;
             if *command == "schedule-pause" {
                 data.pause_schedule(sid)?;
             } else {
-                data.resume_schedule(sid, dotpool::now_ms())?;
+                data.resume_schedule(sid, conclave::now_ms())?;
             }
             store.save(&data)?;
         }
         ["schedule-edit", id, name, prompt] => {
-            let sid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("schedule id"))?;
+            let sid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("schedule id"))?;
             data.edit_schedule(sid, name, prompt)?;
             store.save(&data)?;
             println!("Schedule edited and paused; explicit reauthorization required.");
         }
         ["schedule-rearm-once", id, delay] => {
-            let sid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("schedule id"))?;
+            let sid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("schedule id"))?;
             let delay = delay
                 .parse()
-                .map_err(|_| dotpool::Error::Invalid("delay minutes"))?;
-            data.rearm_once_schedule(sid, dotpool::now_ms(), delay)?;
+                .map_err(|_| conclave::Error::Invalid("delay minutes"))?;
+            data.rearm_once_schedule(sid, conclave::now_ms(), delay)?;
             store.save(&data)?;
         }
         ["schedule-history", id] => {
-            let sid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("schedule id"))?;
+            let sid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("schedule id"))?;
             let schedule = data
                 .schedules
                 .iter()
                 .find(|s| s.id == sid)
-                .ok_or(dotpool::Error::NotFound)?;
+                .ok_or(conclave::Error::NotFound)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&schedule.history)
-                    .map_err(|_| dotpool::Error::Local)?
+                    .map_err(|_| conclave::Error::Local)?
             );
         }
         ["schedule-delete", id, "confirm-delete"] => {
-            let sid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("schedule id"))?;
+            let sid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("schedule id"))?;
             data.delete_schedule(sid)?;
             store.save(&data)?;
         }
         ["schedule-run-now", id] => {
-            let sid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("schedule id"))?;
+            let sid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("schedule id"))?;
             let account = data
                 .schedules
                 .iter()
                 .find(|s| s.id == sid)
-                .ok_or(dotpool::Error::NotFound)?
+                .ok_or(conclave::Error::NotFound)?
                 .target
                 .clone();
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env().filter(|s| !s.trim().is_empty());
             let available = secret.is_some()
                 || account.provider == Provider::Hermes
                     && account.base_url.starts_with("http://127.0.0.1:");
             let dispatch =
-                store.claim_manual(&mut data, sid, dotpool::now_ms(), false, available)?;
+                store.claim_manual(&mut data, sid, conclave::now_ms(), false, available)?;
             let result = Adapter::for_account(&dispatch.account).and_then(|adapter| {
                 adapter.send(
                     &dispatch.account,
@@ -784,21 +748,18 @@ fn run() -> dotpool::Result<()> {
                     &AtomicBool::new(false),
                 )
             });
-            let outcome = data.finish_schedule(sid, dispatch.run, result, dotpool::now_ms())?;
+            let outcome = data.finish_schedule(sid, dispatch.run, result, conclave::now_ms())?;
             store.save(&data)?;
             println!("{sid} {outcome:?}");
         }
         ["schedule-tick", id] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let account = data.account(aid)?.clone();
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env().filter(|s| !s.trim().is_empty());
             let available = secret.is_some()
                 || account.provider == Provider::Hermes
                     && account.base_url.starts_with("http://127.0.0.1:");
-            let now = dotpool::now_ms();
+            let now = conclave::now_ms();
             let due: Vec<_> = data
                 .schedules
                 .iter()
@@ -807,7 +768,7 @@ fn run() -> dotpool::Result<()> {
                 .collect();
             for sid in due {
                 let Some(dispatch) =
-                    store.claim_due(&mut data, sid, dotpool::now_ms(), false, available)?
+                    store.claim_due(&mut data, sid, conclave::now_ms(), false, available)?
                 else {
                     println!("{sid} skipped");
                     continue;
@@ -821,17 +782,16 @@ fn run() -> dotpool::Result<()> {
                         &AtomicBool::new(false),
                     )
                 });
-                let outcome = data.finish_schedule(sid, dispatch.run, result, dotpool::now_ms())?;
+                let outcome =
+                    data.finish_schedule(sid, dispatch.run, result, conclave::now_ms())?;
                 store.save(&data)?;
                 println!("{sid} {outcome:?}");
             }
         }
         [command @ ("gemweb-list" | "gemweb-history"), id] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let adapter = Adapter::for_account(a)?;
             let value = if *command == "gemweb-list" {
                 serde_json::to_value(
@@ -844,20 +804,18 @@ fn run() -> dotpool::Result<()> {
             };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&value.map_err(|_| dotpool::Error::Local)?)
-                    .map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&value.map_err(|_| conclave::Error::Local)?)
+                    .map_err(|_| conclave::Error::Local)?
             );
         }
         ["gemweb-select", id, conversation] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?.clone();
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let rows = Adapter::for_account(&a)?
                 .gemweb_conversations(&a, secret.as_ref().map(|s| s.as_str()))?;
             if !rows.iter().any(|r| r.id == *conversation) {
-                return Err(dotpool::Error::NotFound);
+                return Err(conclave::Error::NotFound);
             }
             data.switch_remote(aid, a.gemini_web_conversation.as_deref(), conversation)?;
             data.account_mut(aid)?.gemini_web_conversation = Some((*conversation).into());
@@ -865,11 +823,9 @@ fn run() -> dotpool::Result<()> {
             println!("Gemini Web conversation selected");
         }
         [command @ ("agy-list" | "agy-history"), id] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let adapter = Adapter::for_account(a)?;
             let value = if *command == "agy-list" {
                 serde_json::to_value(
@@ -880,20 +836,18 @@ fn run() -> dotpool::Result<()> {
             };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&value.map_err(|_| dotpool::Error::Local)?)
-                    .map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&value.map_err(|_| conclave::Error::Local)?)
+                    .map_err(|_| conclave::Error::Local)?
             );
         }
         ["agy-select", id, conversation] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?.clone();
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let rows = Adapter::for_account(&a)?
                 .agy_conversations(&a, secret.as_ref().map(|s| s.as_str()))?;
             if !rows.iter().any(|r| r.id == *conversation) {
-                return Err(dotpool::Error::NotFound);
+                return Err(conclave::Error::NotFound);
             }
             data.switch_remote(aid, a.antigravity_conversation.as_deref(), conversation)?;
             data.account_mut(aid)?.antigravity_conversation = Some((*conversation).into());
@@ -901,7 +855,7 @@ fn run() -> dotpool::Result<()> {
             println!("Antigravity conversation selected");
         }
         [command @ ("orca-bots" | "orca-history"), id] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?;
             let c = Adapter::for_account(a)?;
             let stop = AtomicBool::new(false);
@@ -912,27 +866,27 @@ fn run() -> dotpool::Result<()> {
             };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&value.map_err(|_| dotpool::Error::Local)?)
-                    .map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&value.map_err(|_| conclave::Error::Local)?)
+                    .map_err(|_| conclave::Error::Local)?
             );
         }
         ["orca-chats", id, bot] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?;
             let chats = Adapter::for_account(a)?.orca_chats(a, bot, &AtomicBool::new(false))?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&chats).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&chats).map_err(|_| conclave::Error::Local)?
             );
         }
         ["orca-select", id, bot, session] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?.clone();
             let chats = Adapter::for_account(&a)?.orca_chats(&a, bot, &AtomicBool::new(false))?;
             let chat = chats
                 .into_iter()
                 .find(|c| c.session == *session)
-                .ok_or(dotpool::Error::NotFound)?;
+                .ok_or(conclave::Error::NotFound)?;
             data.switch_remote(aid, a.orca_session.as_deref(), &chat.session)?;
             let a = data.account_mut(aid)?;
             a.orca_bot = Some(chat.bot);
@@ -941,11 +895,9 @@ fn run() -> dotpool::Result<()> {
             println!("Orca session selected");
         }
         [command @ ("cue-agents" | "cue-history" | "cue-stop"), id] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let adapter = Adapter::for_account(a)?;
             if *command == "cue-stop" {
                 adapter.cue_stop(a, secret.as_ref().map(|s| s.as_str()))?;
@@ -962,23 +914,21 @@ fn run() -> dotpool::Result<()> {
                 };
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&value.map_err(|_| dotpool::Error::Local)?)
-                        .map_err(|_| dotpool::Error::Local)?
+                    serde_json::to_string_pretty(&value.map_err(|_| conclave::Error::Local)?)
+                        .map_err(|_| conclave::Error::Local)?
                 );
             }
         }
         ["cue-select", id, agent_id] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?.clone();
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let agents =
                 Adapter::for_account(&a)?.cue_agents(&a, secret.as_ref().map(|s| s.as_str()))?;
             let agent = agents
                 .into_iter()
                 .find(|r| r.id == *agent_id)
-                .ok_or(dotpool::Error::NotFound)?;
+                .ok_or(conclave::Error::NotFound)?;
             data.switch_remote(aid, a.cue_task.as_deref(), &agent.task)?;
             let a = data.account_mut(aid)?;
             a.cue_agent = Some(agent.id);
@@ -987,11 +937,9 @@ fn run() -> dotpool::Result<()> {
             println!("Cue task selected");
         }
         [command @ ("ds-targets" | "ds-history"), id] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let adapter = Adapter::for_account(a)?;
             let value = if *command == "ds-targets" {
                 serde_json::to_value(adapter.ds_targets(a, secret.as_ref().map(|s| s.as_str()))?)
@@ -1000,24 +948,22 @@ fn run() -> dotpool::Result<()> {
             };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&value.map_err(|_| dotpool::Error::Local)?)
-                    .map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&value.map_err(|_| conclave::Error::Local)?)
+                    .map_err(|_| conclave::Error::Local)?
             );
         }
         ["ds-select", id, key] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(aid)?.clone();
-            dotpool::dsbot::parse_target(key)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            conclave::dsbot::parse_target(key)?;
+            let secret = conclave::api_key_from_env();
             let targets =
                 Adapter::for_account(&a)?.ds_targets(&a, secret.as_ref().map(|s| s.as_str()))?;
             if !targets
                 .iter()
                 .any(|t| t.key().ok().as_deref() == Some(*key))
             {
-                return Err(dotpool::Error::NotFound);
+                return Err(conclave::Error::NotFound);
             }
             data.switch_remote(aid, a.ds_target.as_deref(), key)?;
             data.account_mut(aid)?.ds_target = Some((*key).into());
@@ -1025,39 +971,37 @@ fn run() -> dotpool::Result<()> {
             println!("DS Bot target selected");
         }
         ["settings", id, model, temp, system] => {
-            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let aid = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.account_mut(aid)?.set_generation(model, temp, system)?;
             store.save(&data)?;
             println!("API settings saved");
         }
         ["models", id] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             let a = data.account(id)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             let models = Adapter::for_account(a)?.models(a, secret.as_ref().map(|s| s.as_str()))?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&models).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&models).map_err(|_| conclave::Error::Local)?
             );
         }
         ["search", query] => {
-            let result = dotpool::search::search(&data, query, 100)?;
+            let result = conclave::search::search(&data, query, 100)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&result).map_err(|_| dotpool::Error::Local)?
+                serde_json::to_string_pretty(&result).map_err(|_| conclave::Error::Local)?
             );
         }
         ["proxy", id, route] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.account_mut(id)?
                 .set_proxy(if *route == "direct" { "" } else { route })?;
             store.save(&data)?;
             println!("Network route saved");
         }
         ["dot-files-preview", id, root, prompt, files @ ..] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
             let a = data.account(id)?;
             let (prepared, journal) = prepare_dot_files(a, root, prompt, files)?;
@@ -1065,7 +1009,7 @@ fn run() -> dotpool::Result<()> {
                 "account_name":a.name, "endpoint":a.base_url,"proxy":a.proxy,
                 "prompt":prompt, "journal":journal,
                 "warning":"Raw files (including embedded metadata) will be uploaded only after exact manifest approval"
-            })).map_err(|_|dotpool::Error::Local)?);
+            })).map_err(|_|conclave::Error::Local)?);
             drop(prepared);
         }
         [
@@ -1076,22 +1020,19 @@ fn run() -> dotpool::Result<()> {
             prompt,
             files @ ..,
         ] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
             let (prepared, journal) = prepare_dot_files(&a, root, prompt, files)?;
             if *sha != journal.approval_sha256 {
-                return Err(dotpool::Error::Conflict);
+                return Err(conclave::Error::Conflict);
             }
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new)
-                .ok_or(dotpool::Error::MissingCredential)?;
+            let secret = conclave::api_key_from_env().ok_or(conclave::Error::MissingCredential)?;
             if secret.trim().is_empty()
                 || secret.len() > 16384
                 || secret.chars().any(char::is_control)
             {
-                return Err(dotpool::Error::Invalid("credential"));
+                return Err(conclave::Error::Invalid("credential"));
             }
             let mut msg = Message::new(Role::User, (*prompt).into(), None, Delivery::Sending)?;
             msg.dot_file_upload = Some(journal.clone());
@@ -1105,24 +1046,25 @@ fn run() -> dotpool::Result<()> {
                     "{}",
                     serde_json::json!({"status":"accepted","remote_id":remote_id})
                 ),
-                _ => return Err(dotpool::Error::Protocol),
+                _ => return Err(conclave::Error::Protocol),
             }
         }
         ["send-image", id, root, file, sha, prompt] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
-            if !dotpool::attachment::supported(a.provider) {
-                return Err(dotpool::Error::Unsupported);
+            if !conclave::attachment::supported(a.provider) {
+                return Err(conclave::Error::Unsupported);
             }
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
+            let secret = conclave::api_key_from_env()
                 .filter(|s| !s.trim().is_empty())
-                .map(zeroize::Zeroizing::new)
-                .ok_or(dotpool::Error::MissingCredential)?;
-            let scope = dotpool::workspace::Scope::new(&[std::path::PathBuf::from(root)])?;
-            let image =
-                dotpool::attachment::PreparedImage::open(&scope, std::path::Path::new(file), true)?;
+                .ok_or(conclave::Error::MissingCredential)?;
+            let scope = conclave::workspace::Scope::new(&[std::path::PathBuf::from(root)])?;
+            let image = conclave::attachment::PreparedImage::open(
+                &scope,
+                std::path::Path::new(file),
+                true,
+            )?;
             let approval = image.approve(sha)?;
             let adapter = Adapter::for_account(&a)?;
             let mut msg = Message::new(Role::User, (*prompt).into(), None, Delivery::Sending)?;
@@ -1154,7 +1096,7 @@ fn run() -> dotpool::Result<()> {
                         .conversations
                         .get_mut(&id)
                         .and_then(|c| c.messages.iter_mut().find(|m| m.id == mid))
-                        .ok_or(dotpool::Error::Conflict)?;
+                        .ok_or(conclave::Error::Conflict)?;
                     m.remote_id = Some(remote_id.clone());
                     store.save(&data)?;
                     println!(
@@ -1165,7 +1107,7 @@ fn run() -> dotpool::Result<()> {
                 Ok(SendOutcome::Accepted { .. }) => {
                     data.transition(id, mid, Delivery::Unknown)?;
                     store.save(&data)?;
-                    return Err(dotpool::Error::Protocol);
+                    return Err(conclave::Error::Protocol);
                 }
                 Err(e) => {
                     data.transition(id, mid, Delivery::Unknown)?;
@@ -1175,7 +1117,7 @@ fn run() -> dotpool::Result<()> {
             }
         }
         ["send", id, text] => {
-            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.require_direct_owner(id)?;
             let a = data.account(id)?.clone();
             let adapter = Adapter::for_account(&a)?;
@@ -1183,9 +1125,7 @@ fn run() -> dotpool::Result<()> {
             let mid = data.append(id, msg)?;
             data.transition(id, mid, Delivery::Sending)?;
             store.save(&data)?;
-            let secret = env::var("DOTPOOL_API_KEY")
-                .ok()
-                .map(zeroize::Zeroizing::new);
+            let secret = conclave::api_key_from_env();
             match adapter.send(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),
@@ -1196,7 +1136,7 @@ fn run() -> dotpool::Result<()> {
                 Ok(SendOutcome::Reply(_)) if a.provider == Provider::Dot => {
                     data.transition(id, mid, Delivery::Unknown)?;
                     store.save(&data)?;
-                    return Err(dotpool::Error::Protocol);
+                    return Err(conclave::Error::Protocol);
                 }
                 Ok(SendOutcome::Reply(text)) => {
                     data.transition(id, mid, Delivery::Accepted)?;
@@ -1209,7 +1149,7 @@ fn run() -> dotpool::Result<()> {
                 }
                 Ok(SendOutcome::Accepted { remote_id }) => {
                     if a.provider == Provider::Dot {
-                        let remote = remote_id.as_deref().filter(|r| dotpool::dot::valid_id(r));
+                        let remote = remote_id.as_deref().filter(|r| conclave::dot::valid_id(r));
                         if remote.is_none()
                             || data
                                 .messages(id)
@@ -1218,7 +1158,7 @@ fn run() -> dotpool::Result<()> {
                         {
                             data.transition(id, mid, Delivery::Unknown)?;
                             store.save(&data)?;
-                            return Err(dotpool::Error::Protocol);
+                            return Err(conclave::Error::Protocol);
                         }
                     }
                     data.transition(id, mid, Delivery::Accepted)?;
@@ -1226,7 +1166,7 @@ fn run() -> dotpool::Result<()> {
                         data.conversations
                             .get_mut(&id)
                             .and_then(|c| c.messages.iter_mut().find(|m| m.id == mid))
-                            .ok_or(dotpool::Error::Conflict)?
+                            .ok_or(conclave::Error::Conflict)?
                             .remote_id = remote_id.clone();
                     }
                     store.save(&data)?;
@@ -1243,7 +1183,7 @@ fn run() -> dotpool::Result<()> {
             }
         }
         [] | ["--help"] | ["help"] => usage(),
-        _ => return Err(dotpool::Error::Invalid("arguments; use --help")),
+        _ => return Err(conclave::Error::Invalid("arguments; use --help")),
     }
     Ok(())
 }
@@ -1253,14 +1193,17 @@ fn prepare_dot_files(
     root: &str,
     prompt: &str,
     files: &[&str],
-) -> dotpool::Result<(dotpool::dot_upload::PreparedFiles, dotpool::DotFileJournal)> {
+) -> conclave::Result<(
+    conclave::dot_upload::PreparedFiles,
+    conclave::DotFileJournal,
+)> {
     if prompt.trim().is_empty()
-        || prompt.len() > dotpool::MAX_TEXT
+        || prompt.len() > conclave::MAX_TEXT
         || files.is_empty()
         || !files.len().is_multiple_of(3)
-        || files.len() / 3 > dotpool::dot_upload::MAX_FILES
+        || files.len() / 3 > conclave::dot_upload::MAX_FILES
     {
-        return Err(dotpool::Error::Invalid(
+        return Err(conclave::Error::Invalid(
             "provide prompt and 1-8 file/name/MIME triples",
         ));
     }
@@ -1268,14 +1211,14 @@ fn prepare_dot_files(
         .as_chunks::<3>()
         .0
         .iter()
-        .map(|f| dotpool::dot_upload::FileSelection {
+        .map(|f| conclave::dot_upload::FileSelection {
             path: std::path::Path::new(f[0]),
             name: f[1],
             mime_type: f[2],
         })
         .collect();
-    let scope = dotpool::workspace::Scope::new(&[std::path::PathBuf::from(root)])?;
-    let prepared = dotpool::dot_upload::PreparedFiles::open(&scope, account, &selections, true)?;
-    let journal = dotpool::DotFileJournal::new(account, prompt, prepared.receipts())?;
+    let scope = conclave::workspace::Scope::new(&[std::path::PathBuf::from(root)])?;
+    let prepared = conclave::dot_upload::PreparedFiles::open(&scope, account, &selections, true)?;
+    let journal = conclave::DotFileJournal::new(account, prompt, prepared.receipts())?;
     Ok((prepared, journal))
 }

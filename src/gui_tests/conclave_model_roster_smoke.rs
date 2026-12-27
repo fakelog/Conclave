@@ -1,7 +1,7 @@
 //! Actual native GPUI pointer/render regression, using only injected synthetic
 //! account-scoped typed observations. No token, connection, send or approval.
 use super::{DotPane, Selection, View};
-use dotpool::{
+use conclave::{
     Account, Provider, Snapshot, Store,
     dot_goal::{DotCatalogModel, DotModelRoster, DotReasoningEffort},
 };
@@ -199,7 +199,7 @@ fn exercise_model_roster() {
         }
         image.dimensions()
     };
-    capture_frame(&mut cx, "DOTPOOL_MODEL_ROSTER_SMOKE_SCREENSHOT");
+    capture_frame(&mut cx, "CONCLAVE_MODEL_ROSTER_SMOKE_SCREENSHOT");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("native-model-fixture-row-id-ultra", cx);
@@ -229,7 +229,7 @@ fn exercise_model_roster() {
         assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
     })
     .unwrap();
-    let dimensions = capture_frame(&mut cx, "DOTPOOL_MODEL_NATIVE_SMOKE_SCREENSHOT");
+    let dimensions = capture_frame(&mut cx, "CONCLAVE_MODEL_NATIVE_SMOKE_SCREENSHOT");
     cx.update_window(handle, |_, window, cx| {
         window.click(SharedString::from(format!("account-{second}")), cx);
         window.render_frame(cx);

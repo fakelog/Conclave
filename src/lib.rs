@@ -1,4 +1,4 @@
-//! Native DotPool workspace. Portions of the designs and protocols are adapted
+//! Native Conclave workspace. Portions of the designs and protocols are adapted
 //! from BotArk (MIT, Copyright (c) 2026 BotHub contributors).
 #![forbid(unsafe_code)]
 pub mod antigravity;
@@ -57,6 +57,14 @@ pub use provider::*;
 pub use room::*;
 pub use store::*;
 use thiserror::Error;
+/// Explicit CLI credentials, with the former environment name accepted for
+/// existing user scripts. Never falls back on a malformed new variable.
+pub fn api_key_from_env() -> Option<zeroize::Zeroizing<String>> {
+    std::env::var_os("CONCLAVE_API_KEY")
+        .or_else(|| std::env::var_os("DOTPOOL_API_KEY"))
+        .and_then(|s| s.into_string().ok())
+        .map(zeroize::Zeroizing::new)
+}
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -80,7 +88,7 @@ pub enum Error {
     NotFound,
     #[error("operation would violate workspace state")]
     Conflict,
-    #[error("workspace is locked by another DotPool process")]
+    #[error("workspace is locked by another Conclave process")]
     WorkspaceLocked,
     #[error("local data could not be read or written")]
     Local,

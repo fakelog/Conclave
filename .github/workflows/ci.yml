@@ -1,4 +1,4 @@
-name: DotPool CI
+name: Conclave CI
 on:
   push:
     branches: [main]
@@ -40,5 +40,5 @@ jobs:
           components: clippy
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libudev-dev libgl1-mesa-dev
-      - run: cargo check --locked --bin dotpool
-      - run: cargo build --locked --bin dotpool
+      - run: cargo check --locked --bin conclave
+      - run: cargo build --locked --bin conclave

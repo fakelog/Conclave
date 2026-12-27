@@ -1,6 +1,6 @@
 //! A caller cannot bypass durable Native ownership by sending a false
 //! in-memory busy flag to the core Calpico claim APIs. No adapters called.
-use dotpool::{
+use conclave::{
     Account, Delivery, DotFileJournal, Error, Id, Message, Provider, Role, Snapshot, Store,
     dot_native_journal::NativeMode,
     dot_upload::FileReceipt,
@@ -27,7 +27,7 @@ fn durable_native_claim_blocks_calpico_files_and_manual_schedules_and_skips_time
     let store = Store::new(temp.path().join("snapshot.json"))
         .lock()
         .unwrap();
-    let now = dotpool::now_ms();
+    let now = conclave::now_ms();
     let mut state = Snapshot::default();
     let a = add(&mut state, "alpha");
     let b = add(&mut state, "beta");

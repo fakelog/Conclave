@@ -1,6 +1,6 @@
 # Attribution
 
-DotPool is a Rust rewrite inspired by and adapting portions of BotArk:
+Conclave is a Rust rewrite inspired by and adapting portions of BotArk:
 https://github.com/qybaihe/botark at bb0d6f532abedaf8362d4b4e9c1eaf165643b58c.
 
 The original MIT license is included at repository root (Copyright (c) 2026 BotHub contributors).

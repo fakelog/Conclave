@@ -1,12 +1,12 @@
-use dotpool::{Account, Delivery, Message, Provider, Role, Snapshot, Store};
+use conclave::{Account, Delivery, Message, Provider, Role, Snapshot, Store};
 use std::{
     path::Path,
     process::{Command, Output},
 };
 fn cli(path: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dotpoolctl"))
-        .env("DOTPOOL_DATA_PATH", path)
-        .env_remove("DOTPOOL_API_KEY")
+    Command::new(env!("CARGO_BIN_EXE_conclavectl"))
+        .env("CONCLAVE_DATA_PATH", path)
+        .env_remove("CONCLAVE_API_KEY")
         .args(args)
         .output()
         .unwrap()

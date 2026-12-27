@@ -1,4 +1,4 @@
-"""Offline staging checks. Does not start DotPool or touch an account."""
+"""Offline staging checks. Does not start Conclave or touch an account."""
 import json
 import os
 from pathlib import Path
@@ -25,14 +25,26 @@ class PackageTests(unittest.TestCase):
             result = self.command("--appdir", root)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
+            self.assertEqual(report["application"], "Conclave")
             self.assertEqual(report["architecture"], platform.machine())
             self.assertIn("libc.so.6", report["host_dt_needed"])
             self.assertEqual(report["bundled_sonames"], [])
-            for name in ("AppRun", "dotpool.desktop", "dotpool.svg",
-                         "usr/bin/dotpool", "usr/bin/dotpoolctl",
-                         "usr/share/licenses/dotpool/LICENSE",
-                         "usr/share/dotpool/runtime-dependencies.json"):
-                self.assertTrue((root / name).is_file(), name)
+            expected = {"AppRun", "conclave.desktop", "conclave.svg", ".DirIcon",
+                        "usr/bin/conclave", "usr/bin/conclavectl",
+                        "usr/share/applications/conclave.desktop",
+                        "usr/share/icons/hicolor/scalable/apps/conclave.svg",
+                        "usr/share/licenses/conclave/LICENSE",
+                        "usr/share/conclave/runtime-dependencies.json"}
+            actual = {p.relative_to(root).as_posix() for p in root.rglob("*")
+                      if p.is_file() or p.is_symlink()}
+            self.assertEqual(actual, expected)
+            self.assertEqual((root / ".DirIcon").readlink(), Path("conclave.svg"))
+            desktop = (root / "conclave.desktop").read_text()
+            for field in ("Name=Conclave", "Exec=conclave", "Icon=conclave"):
+                self.assertIn(field, desktop.splitlines())
+            self.assertEqual((root / "usr/share/applications/conclave.desktop").read_text(), desktop)
+            self.assertEqual((root / "usr/share/licenses/conclave/LICENSE").read_bytes(),
+                             (SCRIPT.parent.parent.parent / "LICENSE").read_bytes())
             env = {k: v for k, v in os.environ.items() if k != "APPDIR"}
             self.assertEqual(subprocess.run([str(root / "AppRun")], env=env).returncode, 0)
             self.assertEqual(subprocess.run([str(root / "AppRun"), "--cli"], env=env).returncode, 1)

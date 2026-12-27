@@ -114,6 +114,8 @@ fn run(a: &Account, args: &[&str], cancel: &AtomicBool, timeout: Duration) -> Re
     let mut child = Command::new(binary)
         .args(args)
         .arg("--json")
+        .env_remove("CONCLAVE_API_KEY")
+        .env_remove("CONCLAVE_DATA_PATH")
         .env_remove("DOTPOOL_API_KEY")
         .env_remove("DOTPOOL_DATA_PATH")
         .stdin(Stdio::null())

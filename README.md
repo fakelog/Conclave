@@ -1,4 +1,4 @@
-# DotPool
+# Conclave
 
 A native desktop workspace for AI agents, built in Rust with GPUI Kit and GPUI Fast. Manage your ChatGPT Dot accounts, conversations and groups from one place.
 
@@ -27,7 +27,7 @@ cargo run --locked
 For the command-line interface:
 
 ```sh
-cargo run --locked --no-default-features --bin dotpoolctl -- status
+cargo run --locked --no-default-features --bin conclavectl -- status
 cargo test --locked --no-default-features
 ```
 
@@ -35,7 +35,7 @@ Linux distribution uses AppImage. See [the packaging instructions](packaging/lin
 
 ## Data and credentials
 
-Conversations and settings are stored locally. Credentials are session-only unless explicitly saved to the encrypted vault. Review a remote action before sending; an uncertain delivery is not automatically retried.
+Conversations and settings are stored locally. Existing workspaces from earlier versions remain accessible; set `CONCLAVE_DATA_PATH` to select a different workspace. Credentials are session-only unless explicitly saved to the encrypted vault. Review a remote action before sending; an uncertain delivery is not automatically retried.
 
 The ChatGPT Dot integration is experimental. Local tests use synthetic fixtures rather than real accounts. This is not an official OpenAI application.
 

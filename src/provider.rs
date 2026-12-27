@@ -150,7 +150,7 @@ impl Adapter {
             .no_proxy()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
-            .user_agent(concat!("DotPool/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("Conclave/", env!("CARGO_PKG_VERSION")));
         if let Some(proxy) = &route {
             builder = builder.proxy(
                 reqwest::Proxy::all(proxy.as_str())
