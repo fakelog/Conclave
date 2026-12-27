@@ -1,9 +1,9 @@
 //! Synthetic credentials only, no room selected remotely or provider I/O.
-use super::View;
+use super::{DotPane, Selection, View};
 use conclave::{Account, Provider, Snapshot, Store};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions, px, size,
-    test::TestWindowExt,
+    AppContext as _, Bounds, Entity, Focusable as _, SharedString, WindowBounds, WindowOptions, px,
+    size, test::TestWindowExt,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
@@ -204,5 +204,154 @@ fn exercise() {
         assert!(!v.status.contains("PRIVATE_METADATA"));
     })
     .unwrap();
-    assert_eq!(std::fs::read(path).unwrap(), baseline);
+    assert_eq!(std::fs::read(&path).unwrap(), baseline);
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    exercise_credential_draft_scope(&mut cx, handle, &view, a, b, &baseline);
+}
+
+/// Actual inspector/Settings navigation, masked typing and local route edits.
+/// All values and changed routes are synthetic; no provider connection.
+fn exercise_credential_draft_scope(
+    cx: &mut gpui_kit::HeadlessAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<View>,
+    a: conclave::Id,
+    b: conclave::Id,
+    baseline: &[u8],
+) {
+    let input = cx.update(|app| view.read(app).secret.clone());
+    let generation = cx.update(|app| {
+        (
+            view.read(app).credentials.generation(a),
+            view.read(app).credentials.generation(b),
+        )
+    });
+    let open_connection = |cx: &mut gpui_kit::HeadlessAppContext| {
+        cx.update_window(handle, |_, w, app| {
+            w.render_frame(app);
+            if view.read(app).app_settings_open {
+                w.click("app-settings-back", app);
+            }
+            if view.read(app).selection != Selection::Account(a) || view.read(app).room_creating {
+                w.click(SharedString::from(format!("account-{a}")), app);
+            }
+            if !view.read(app).inspector {
+                w.click("conversation-identity-pill", app);
+            }
+            if w.try_find("dot-pane-Settings").is_none() {
+                w.click("workbench-category-Overview", app);
+            }
+            super::open_inspector_section(w, "dot-pane-Settings", app);
+            super::reveal_inspector_section(w, "unlock", app);
+            assert!(w.find("unlock").visible());
+            assert!(view.read(app).dot_pane == DotPane::Settings);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let type_draft = |w: &mut gpui_kit::Window, app: &mut gpui_kit::App| {
+        input.read(app).focus_handle(app).focus(w, app);
+        w.input("synthetic-unsubmitted-draft", app);
+        assert!(!input.read(app).value().is_empty());
+    };
+    for exit in [
+        "dot-pane-Settings",
+        "workbench-category-Memory",
+        "workbench-category-Pages",
+        "toggle-inspector",
+        "close-workbench",
+        "app-settings-open",
+        "new-room",
+    ] {
+        open_connection(cx);
+        cx.update_window(handle, |_, w, app| {
+            assert!(input.read(app).value().is_empty());
+            input.read(app).focus_handle(app).focus(w, app);
+            w.press("ctrl-z", app);
+            assert!(
+                input.read(app).value().is_empty(),
+                "abandoned credential must not be undoable"
+            );
+            type_draft(w, app);
+            if exit == "dot-pane-Settings" {
+                super::reveal_inspector_section(w, exit, app);
+            }
+            w.click(exit, app);
+            assert!(
+                input.read(app).value().is_empty(),
+                "masked draft survived leaving {exit}"
+            );
+            view.update(app, |v, cx| {
+                // A stale review opener cannot consume invisible input.
+                assert!(!v.install_account_route_idle(a, cx));
+                v.open_account_install(a, false, w, cx);
+                assert!(v.install_account_dialog.is_none());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    open_connection(cx);
+    cx.update_window(handle, |_, w, app| {
+        type_draft(w, app);
+        // Failed/unchanged route edits are not successful scope changes.
+        view.update(app, |v, cx| {
+            v.edit_proxy
+                .update(cx, |i, cx| i.set_value("invalid-proxy", w, cx))
+        });
+        super::reveal_inspector_section(w, "save-proxy", app);
+        w.click("save-proxy", app);
+        assert!(!input.read(app).value().is_empty());
+        view.update(app, |v, cx| {
+            v.edit_proxy
+                .update(cx, |i, cx| i.set_value("http://127.0.0.1:18081", w, cx))
+        });
+        w.click("save-proxy", app);
+        assert!(view.read(app).data.account(a).unwrap().proxy.is_some());
+        assert!(input.read(app).value().is_empty());
+        // Restore the same local fixture's original route explicitly.
+        w.click("save-proxy", app);
+        assert!(view.read(app).data.account(a).unwrap().proxy.is_none());
+        type_draft(w, app);
+        view.update(app, |v, cx| {
+            v.dot_workspace_id
+                .update(cx, |i, cx| i.set_value("fixture-workspace-changed", w, cx))
+        });
+        super::reveal_inspector_section(w, "dot-workspace-save", app);
+        w.click("dot-workspace-save", app);
+        assert_eq!(
+            view.read(app)
+                .data
+                .account(a)
+                .unwrap()
+                .dot_account_id
+                .as_deref(),
+            Some("fixture-workspace-changed")
+        );
+        assert!(input.read(app).value().is_empty());
+        view.update(app, |v, cx| {
+            v.dot_workspace_id
+                .update(cx, |i, cx| i.set_value("fixture-workspace", w, cx))
+        });
+        w.click("dot-workspace-save", app);
+        assert_eq!(
+            view.read(app)
+                .data
+                .account(a)
+                .unwrap()
+                .dot_account_id
+                .as_deref(),
+            Some("fixture-workspace")
+        );
+        let v = view.read(app);
+        assert_eq!(
+            (v.credentials.generation(a), v.credentials.generation(b)),
+            generation
+        );
+        assert!(v.busy.is_empty() && v.dot_watch.is_none() && v.dot_live.is_none());
+        assert!(v.install_account_dialog.is_none());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+    })
+    .unwrap();
 }
