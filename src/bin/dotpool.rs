@@ -638,28 +638,142 @@ impl View {
         .detach();
     }
     fn set_dot(&mut self, id: Id, d: RemoteDot, cx: &mut Context<Self>) {
-        if self.busy.contains_key(&id) {
-            return;
-        }
-        let old = self
-            .data
-            .account(id)
-            .ok()
-            .and_then(|a| a.remote_room.clone());
-        if let Err(e) = self.data.switch_remote(id, old.as_deref(), &d.room) {
-            self.status = e.to_string();
+        if self.proxy_locked(id)
+            || self.selection != Selection::Account(id)
+            || !self.composer.read(cx).value().trim().is_empty()
+        {
+            self.status = "Finish the current operation and clear or save your draft before switching Dot profiles.".into();
             cx.notify();
             return;
         }
-        if let Ok(a) = self.data.account_mut(id) {
-            a.remote_profile = Some(d.id);
-            a.remote_room = Some(d.room);
-            self.status = format!("Selected {}", d.name);
-            self.save();
-        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Verifying exact Dot profile and room…".into();
         cx.notify();
+        let requested = d.clone();
+        let expected = a.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_profile(
+                &a,
+                secret.as_ref().map(|s| s.as_str()),
+                &requested.id,
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire) {
+                    cx.notify();
+                    return;
+                }
+                let applied = (|| -> dotpool::Result<String> {
+                    let p = result?;
+                    if p.id != d.id
+                        || p.room != d.room
+                        || this.data.account(id)? != &expected
+                        || this.selection != Selection::Account(id)
+                        || !this.composer.read(cx).value().trim().is_empty()
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    let mut next = this.data.clone();
+                    next.choose_dot(id, &p)?;
+                    this.store.save(&next)?;
+                    this.data = next;
+                    this.search_open = None;
+                    this.search_results = Default::default();
+                    Ok(p.name)
+                })();
+                this.status = match applied {
+                    Ok(name) => format!("Selected confirmed Dot: {name}"),
+                    Err(e) => format!(
+                        "Profile not changed: {e}. Rediscover profiles if the room changed."
+                    ),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn refresh_dot_page(&mut self, id: Id, after: Option<String>, cx: &mut Context<Self>) {
+        if self.proxy_locked(id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        if let Some(cursor) = &after
+            && !self
+                .data
+                .messages(id)
+                .iter()
+                .any(|m| m.remote_id.as_ref() == Some(cursor))
+        {
+            self.status = "History cursor not observed in this room".into();
+            cx.notify();
+            return;
+        }
+        let secret = self.credentials.get(id);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Reading selected Dot room…".into();
+        cx.notify();
+        let expected = a.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_history_page(
+                &a,
+                secret.as_ref().map(|s| s.as_str()),
+                after.as_deref(),
+                32,
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire) {
+                    cx.notify();
+                    return;
+                }
+                let merged = (|| -> dotpool::Result<(dotpool::dot::Merge, bool, usize)> {
+                    let page = result?;
+                    if this.data.account(id)? != &expected {
+                        return Err(Error::Conflict);
+                    }
+                    let more = page.has_more();
+                    let skipped = page.skipped();
+                    let mut next = this.data.clone();
+                    let count = next.merge_dot_page(id, page)?;
+                    this.store.save(&next)?;
+                    this.data = next;
+                    Ok((count, more, skipped))
+                })();
+                this.status = match merged {
+                    Ok((count, more, skipped)) => format!(
+                        "Dot history: {} new, {} updated, {} skipped; more: {}",
+                        count.added, count.updated, skipped, more
+                    ),
+                    Err(e) => format!("Dot history unchanged: {e}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn refresh_history(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self
+            .data
+            .account(id)
+            .is_ok_and(|a| a.provider == Provider::Dot)
+        {
+            self.refresh_dot_page(id, None, cx);
+            return;
+        }
         if self.busy.contains_key(&id) {
             return;
         }
@@ -3436,37 +3550,69 @@ impl View {
                         }
                     }
                     if a.provider == Provider::Dot {
-                        panel =
-                            panel
-                                .child(
-                                    Button::new("list-dots")
-                                        .label("Discover Dot profiles")
-                                        .disabled(self.busy.contains_key(&id))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                        panel = panel
+                            .child(
+                                Button::new("list-dots")
+                                    .label("Discover Dot profiles")
+                                    .disabled(self.busy.contains_key(&id))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
                                             this.refresh_dots(id, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("refresh-room")
-                                        .label("Refresh room history")
-                                        .disabled(
-                                            self.busy.contains_key(&id) || a.remote_room.is_none(),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.refresh_history(id, cx)
-                                        })),
-                                )
-                                .child(v_flex().gap_2().children(
-                                    self.dots.get(&id).into_iter().flatten().cloned().map(|d| {
-                                        let label = d.name.clone();
-                                        let elem = d.id.clone();
-                                        Button::new(SharedString::from(format!("dot-{elem}")))
-                                            .label(label)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                Button::new("refresh-room")
+                                    .label("Refresh room history")
+                                    .disabled(
+                                        self.busy.contains_key(&id) || a.remote_room.is_none(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.refresh_history(id, cx)
+                                    })),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                "Selected profile: {} • room: {}",
+                                a.remote_profile.as_deref().unwrap_or("none"),
+                                a.remote_room.as_deref().unwrap_or("none")
+                            )))
+                            .when_some(
+                                self.data
+                                    .messages(id)
+                                    .iter()
+                                    .rev()
+                                    .find_map(|m| m.remote_id.clone()),
+                                |panel, cursor| {
+                                    panel.child(
+                                        Button::new("dot-after")
+                                            .label("Check after last observed message")
+                                            .disabled(self.proxy_locked(id))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_dot(id, d.clone(), cx)
-                                            }))
-                                    }),
-                                ));
+                                                this.refresh_dot_page(id, Some(cursor.clone()), cx)
+                                            })),
+                                    )
+                                },
+                            )
+                            .child(v_flex().gap_2().children(
+                                self.dots.get(&id).into_iter().flatten().cloned().map(|d| {
+                                    let label = format!(
+                                        "{}{}{}",
+                                        d.name,
+                                        if d.primary { " • primary" } else { "" },
+                                        if d.paused == Some(true) {
+                                            " • paused"
+                                        } else {
+                                            ""
+                                        }
+                                    );
+                                    let elem = d.id.clone();
+                                    Button::new(SharedString::from(format!("dot-{elem}")))
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_dot(id, d.clone(), cx)
+                                        }))
+                                }),
+                            ));
                     }
                     if a.provider == Provider::Hermes {
                         panel = panel
