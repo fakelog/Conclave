@@ -4676,29 +4676,70 @@ mod tests {
         let adapter = Adapter::for_account(&a).unwrap();
         let http = DotHttp::new(&adapter, &a, Some("synthetic-download-token")).unwrap();
         let cases = [
-            ("200 OK", "", "complete", None),
-            ("200 OK", "", "", None),
+            ("200 OK", "Content-Length: 8\r\n", "complete", None),
+            ("200 OK", "Content-Length: 0\r\n", "", None),
             (
                 "206 Partial Content",
-                "Content-Range: bytes 0-3/8\r\n",
+                "Content-Range: bytes 0-3/8\r\nContent-Length: 4\r\n",
                 "part",
                 Some("protocol"),
             ),
-            ("204 No Content", "", "", Some("protocol")),
+            (
+                "204 No Content",
+                "Content-Length: 0\r\n",
+                "",
+                Some("protocol"),
+            ),
             (
                 "200 OK",
-                "Content-Range: bytes 0-3/8\r\n",
+                "Content-Range: bytes 0-3/8\r\nContent-Length: 4\r\n",
                 "part",
                 Some("protocol"),
             ),
-            ("200 OK", "Content-Range: \r\n", "part", Some("protocol")),
+            (
+                "200 OK",
+                "Content-Range: \r\nContent-Length: 4\r\n",
+                "part",
+                Some("protocol"),
+            ),
             (
                 "403 Forbidden",
-                "cf-mitigated: challenge\r\n",
+                "cf-mitigated: challenge\r\nContent-Length: 0\r\n",
                 "",
                 Some("forbidden"),
             ),
-            ("404 Not Found", "", "", Some("not-found")),
+            (
+                "404 Not Found",
+                "Content-Length: 0\r\n",
+                "",
+                Some("not-found"),
+            ),
+            // Whole-response HTTP framing must also complete successfully.
+            ("200 OK", "Content-Length: 8\r\n", "part", Some("transport")),
+            (
+                "200 OK",
+                "Transfer-Encoding: chunked\r\n",
+                "4\r\npart\r\n",
+                Some("transport"),
+            ),
+            (
+                "200 OK",
+                "Transfer-Encoding: chunked\r\n",
+                "8\r\npart",
+                Some("transport"),
+            ),
+            (
+                "200 OK",
+                "Transfer-Encoding: chunked\r\n",
+                "4\r\npart\r\nz\r\n",
+                Some("transport"),
+            ),
+            (
+                "200 OK",
+                "Transfer-Encoding: chunked\r\n",
+                "8\r\ncomplete\r\n0\r\n\r\n",
+                Some("chunked"),
+            ),
         ];
         for send_bearer in [false, true] {
             for (status, headers, body, wanted) in cases {
@@ -4758,7 +4799,7 @@ mod tests {
                         }
                     }
                     assert_eq!(saw_bearer, send_bearer);
-                    write!(socket, "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    write!(socket, "HTTP/1.1 {status}\r\n{headers}Content-Type: text/plain\r\nConnection: close\r\n\r\n{body}").unwrap();
                 });
                 let observed = fetch_file(&http, &target, resolved, &AtomicBool::new(false));
                 worker.join().unwrap();
@@ -4767,6 +4808,15 @@ mod tests {
                         let downloaded = observed.unwrap();
                         assert_eq!(downloaded.receipt().bytes, body.len());
                         assert_eq!(downloaded.bytes, body.as_bytes());
+                    }
+                    Some("transport") => assert!(
+                        matches!(observed, Err(Error::Transport)),
+                        "{status} {headers} {body:?}"
+                    ),
+                    Some("chunked") => {
+                        let downloaded = observed.unwrap();
+                        assert_eq!(downloaded.receipt().bytes, 8);
+                        assert_eq!(downloaded.bytes, b"complete");
                     }
                     Some("protocol") => assert!(
                         matches!(observed, Err(Error::Protocol)),
