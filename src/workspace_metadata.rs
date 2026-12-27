@@ -87,7 +87,15 @@ impl MetadataReview {
         for room in &state.rooms {
             if !valid_name(&room.name)
                 || !group_ids.insert(room.id)
-                || room.members.is_empty()
+                // Releasing the final member archives the group without
+                // deleting its history. An empty current roster is valid;
+                // never infer former members from history/provenance.
+                || (room.members.is_empty()
+                    && (room.active.is_some()
+                        || !room.queue.is_empty()
+                        || !room.visits.is_empty()
+                        || !room.member_epochs.is_empty()
+                        || !room.member_deliveries.is_empty()))
                 || room.members.len() > 512
             {
                 return Err(Error::Conflict);
@@ -244,6 +252,53 @@ mod tests {
         )
         .unwrap();
         (s, id, direct)
+    }
+    #[test]
+    fn final_member_exit_exports_empty_archived_roster_not_former_members_or_history() {
+        let (mut state, former, direct) = fixture();
+        let group = state.rooms[0].id;
+        let epoch = state.rooms[0].member_epoch(former).unwrap();
+        state.rooms[0].messages.push(
+            Message::new(
+                Role::Assistant,
+                "PRIVATE-ARCHIVED-GROUP-TEXT".into(),
+                Some(former),
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        );
+        state.remove_owned_member(group, former).unwrap();
+        assert!(state.require_direct_owner(former).is_ok());
+        assert!(state.require_direct_owner(direct).is_ok());
+        assert!(state.rooms[0].members.is_empty());
+        assert_eq!(state.rooms[0].messages.len(), 1);
+        state.validate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archived-roster.json");
+        let review = MetadataReview::prepare_at(&state, &path, 123).unwrap();
+        let json: Value = serde_json::from_str(review.json()).unwrap();
+        assert_eq!(json["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            json["groups"],
+            serde_json::json!([{
+                "id":group, "name":"Review group", "members":[], "mode":"manual"
+            }])
+        );
+        assert!(!review.json().contains("PRIVATE-ARCHIVED-GROUP-TEXT"));
+        assert!(!review.json().contains("PRIVATE-CHAT"));
+        assert!(!review.json().contains("PRIVATE-PROFILE"));
+        review
+            .save(&state, &review.summary().approval_sha256)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), review.json());
+        assert_eq!(state.rooms[0].messages[0].member, Some(former));
+        // Empty is not a loophole to export a malformed active membership.
+        let mut malformed = state;
+        malformed.rooms[0].member_epochs.insert(former, epoch);
+        assert!(
+            MetadataReview::prepare_at(&malformed, &dir.path().join("malformed.json"), 123)
+                .is_err()
+        );
     }
     #[test]
     fn allowlist_exact_review_and_private_exclusive_file() {
