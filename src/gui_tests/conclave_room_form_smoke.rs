@@ -164,6 +164,21 @@ fn exercise(width: f32, height: f32, empty: bool, long: bool, screenshot: &str) 
             w.click(element("pick-room", last), cx);
             assert!(view.read(cx).room_members.contains(&last));
             assert_eq!(w.find(element("pick-room", last)).checked(), Some(true));
+            // A partly clipped button is not sufficient: scroll to its full extent.
+            for _ in 0..5 {
+                w.scroll(
+                    "room-form-scroll",
+                    ScrollDelta::Pixels(point(px(0.), px(-150.))),
+                    cx,
+                );
+                w.render_frame(cx);
+            }
+            let submit = w.find("create-room").bounds();
+            let pane = w.find("room-form-scroll").bounds();
+            assert!(
+                submit.origin.y >= pane.origin.y
+                    && submit.origin.y + submit.size.height <= pane.origin.y + pane.size.height
+            );
         } else if empty {
             assert!(w.find("room-form-add-bot").visible());
         } else {

@@ -1550,6 +1550,7 @@ fn exercise_sidebar_layout(
     drop(opening);
     let view = view_cell.borrow_mut().take().unwrap();
     let button = |prefix: &str, id| SharedString::from(format!("{prefix}-{id}"));
+    let persisted = cx.update(|app| std::fs::read(view.read(app).store.path()).unwrap());
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         for stable in [
@@ -1608,17 +1609,28 @@ fn exercise_sidebar_layout(
         assert!(window.find(button("room", groups[0])).visible());
         // Native modal keeps the prior workspace visible and pins the
         // original unfiltered model indices, including all owned routes.
-        let persisted = std::fs::read(view.read(cx).store.path()).unwrap();
         window.click("command-palette", cx);
         assert!(view.read(cx).selection == Selection::Workspace);
         assert!(view.read(cx).command_palette.is_some());
         window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         assert!(window.find("command").visible());
         window.input("Direct assistant 01", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         let command = view.read(cx).command_palette.as_ref().unwrap().1.clone();
         assert_eq!(command.read(cx).matched_count(), 1);
         assert_eq!(command.read(cx).selected_index().unwrap().row, 5);
         window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         assert!(view.read(cx).selection == Selection::Account(directs[0]));
         assert!(view.read(cx).command_palette.is_none());
 
@@ -1626,12 +1638,24 @@ fn exercise_sidebar_layout(
         // all direct accounts, not the visible row 0.
         window.click("command-palette", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         window.input("Team 01", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         let command = view.read(cx).command_palette.as_ref().unwrap().1.clone();
         assert_eq!(command.read(cx).matched_count(), 1);
         let group_path = gpui_kit::component::IndexPath::new(5 + direct_count);
         assert_eq!(command.read(cx).selected_index(), Some(group_path));
         window.click(group_path, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         assert!(view.read(cx).selection == Selection::Room(groups[0]));
         assert!(view.read(cx).command_palette.is_none());
 
@@ -1639,13 +1663,25 @@ fn exercise_sidebar_layout(
         // navigating or mutating the local workspace.
         window.click("command-palette", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         window.input("not a matching command", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         let command = view.read(cx).command_palette.as_ref().unwrap().1.clone();
         assert_eq!(command.read(cx).matched_count(), 0);
         window.press("escape", cx);
         assert!(view.read(cx).command_palette.is_some());
         assert!(command.read(cx).query(cx).is_empty());
         window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         assert!(view.read(cx).command_palette.is_none());
         assert!(view.read(cx).selection == Selection::Room(groups[0]));
         assert_eq!(
