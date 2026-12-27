@@ -1982,6 +1982,37 @@ impl<'a> DotHttp<'a> {
             None,
         )?)?)
     }
+    fn primary_observation(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<crate::dot_primary::PrimaryObservation> {
+        use crate::dot_primary::{PrimaryObservation, PrimarySelection};
+        let secret = Adapter::cred(self.account, self.secret)?;
+        crate::dot_room_proof::check_account_hint(self.account, secret)?;
+        let get = |parts: &[&str]| -> Result<Value> {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            let url = path(&self.root, parts)?;
+            let value = Adapter::json(self.adapter.request(
+                self.account,
+                self.secret,
+                url,
+                reqwest::Method::GET,
+                None,
+            )?)?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            Ok(value)
+        };
+        let Some(selection) = PrimarySelection::parse(&get(&["tbo", "primary"])?)? else {
+            return Ok(PrimaryObservation::unavailable(self.account, secret));
+        };
+        let profile = selection.verify_profile(&get(&["tbo", "by-thread", selection.thread()])?)?;
+        let room = get(&["messaging", "rooms", selection.room()])?;
+        selection.observed(self.account, secret, profile, &room)
+    }
     fn profile_creation_roster(&self) -> Result<Vec<Profile>> {
         let mut u = path(&self.root, &["tbo"])?;
         u.query_pairs_mut().append_pair("limit", "25");
@@ -2469,6 +2500,16 @@ impl Adapter {
     }
     pub fn dot_profiles(&self, a: &Account, secret: Option<&str>) -> Result<Vec<Profile>> {
         DotHttp::new(self, a, secret)?.profiles()
+    }
+    /// Explicit account/workspace diagnostic. Read-only, independent of the
+    /// existing roster and selected profile; no automatic fallback/selection.
+    pub fn dot_primary_observation(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<crate::dot_primary::PrimaryObservation> {
+        DotHttp::new(self, a, secret)?.primary_observation(cancel)
     }
     pub fn dot_profile(&self, a: &Account, secret: Option<&str>, id: &str) -> Result<Profile> {
         DotHttp::new(self, a, secret)?.profile(id)
@@ -5083,6 +5124,12 @@ mod verified_history_tests {
         (a, p, r)
     }
     fn server(steps: Vec<(&'static str, Value)>) -> (url::Url, thread::JoinHandle<()>) {
+        server_with_workspace(steps, None)
+    }
+    fn server_with_workspace(
+        steps: Vec<(&'static str, Value)>,
+        workspace: Option<&'static str>,
+    ) -> (url::Url, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = url::Url::parse(&format!(
@@ -5111,6 +5158,7 @@ mod verified_history_tests {
                 reader.read_line(&mut line).unwrap();
                 assert_eq!(line.trim(), path);
                 let mut auth = false;
+                let (mut account_header, mut expected_header) = (false, false);
                 loop {
                     line.clear();
                     reader.read_line(&mut line).unwrap();
@@ -5120,8 +5168,18 @@ mod verified_history_tests {
                     assert!(!line.is_empty());
                     auth |= line
                         .eq_ignore_ascii_case("authorization: Bearer synthetic-proof-token\r\n");
+                    if let Some(ws) = workspace {
+                        account_header |=
+                            line.eq_ignore_ascii_case(&format!("chatgpt-account-id: {ws}\r\n"));
+                        expected_header |= line.eq_ignore_ascii_case(&format!(
+                            "x-openai-expected-account-id: {ws}\r\n"
+                        ));
+                    }
                 }
                 assert!(auth);
+                if workspace.is_some() {
+                    assert!(account_header && expected_header);
+                }
                 let (body, ty) = if path.contains("/live HTTP/1.1") {
                     (doc.as_str().unwrap().to_owned(), "text/event-stream")
                 } else {
@@ -5137,6 +5195,165 @@ mod verified_history_tests {
     const ROOM: &str = "GET /backend-api/messaging/rooms/fixture-room HTTP/1.1";
     const HISTORY: &str =
         "GET /backend-api/messaging/rooms/fixture-room/messages?limit=32 HTTP/1.1";
+    const PRIMARY: &str = "GET /backend-api/tbo/primary HTTP/1.1";
+    const BY_THREAD: &str = "GET /backend-api/tbo/by-thread/fixture-thread HTTP/1.1";
+    fn primary_selection() -> Value {
+        json!({"selection":{"available":true,"aeon_id":"fixture-aeon","messaging_room_id":"fixture-room","thread_id":"fixture-thread"}})
+    }
+    #[test]
+    fn primary_observation_exact_account_workspace_without_selection_or_roster_change() {
+        use crate::dot_primary::PrimaryStatus;
+        let (mut a, p, r) = fixture();
+        a.remote_profile = Some("different-selected-profile".into());
+        a.remote_room = Some("different-selected-room".into());
+        a.dot_account_id = Some("fixture-workspace".into());
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let before = serde_json::to_vec(&state).unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        for echoed in [true, false] {
+            let mut profile = p.clone();
+            if !echoed {
+                profile
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("active_root_thread_id");
+            }
+            let (root, h) = server_with_workspace(
+                vec![
+                    (PRIMARY, primary_selection()),
+                    (BY_THREAD, profile),
+                    (ROOM, r.clone()),
+                ],
+                Some("fixture-workspace"),
+            );
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("synthetic-proof-token"),
+                root,
+            };
+            let observed = http.primary_observation(&AtomicBool::new(false)).unwrap();
+            assert!(
+                matches!(observed.status(),PrimaryStatus::Available{profile,room,thread,thread_echoed,..} if profile=="fixture-aeon"&&room=="fixture-room"&&thread=="fixture-thread"&&*thread_echoed==echoed)
+            );
+            assert!(observed.matches(&a, "synthetic-proof-token"));
+            assert!(!observed.matches(&a, "different"));
+            let mut changed = a.clone();
+            changed.remote_room = Some("fixture-room".into());
+            assert!(!observed.matches(&changed, "synthetic-proof-token"));
+            assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+            h.join().unwrap();
+        }
+    }
+    #[test]
+    fn primary_unavailable_and_invalid_selection_never_falls_back_or_selects() {
+        use crate::dot_primary::PrimaryStatus;
+        let (mut a, _, _) = fixture();
+        a.remote_profile = None;
+        a.remote_room = None;
+        let adapter = Adapter::for_account(&a).unwrap();
+        for (doc, unavailable) in [
+            (json!({"selection":null}), true),
+            (json!({"selection":{"available":false}}), true),
+            (json!({}), false),
+            (json!({"selection":{}}), false),
+            (json!({"selection":{"available":"true"}}), false),
+            (
+                json!({"selection":{"available":true,"aeon_id":"fixture-aeon","messaging_room_id":"fixture-room","thread_id":"../escape"}}),
+                false,
+            ),
+            (
+                json!({"selection":{"available":true,"aeon_id":"fixture-aeon","messaging_room_id":"fixture-room"}}),
+                false,
+            ),
+        ] {
+            let (root, h) = server(vec![(PRIMARY, doc)]);
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("synthetic-proof-token"),
+                root,
+            };
+            let result = http.primary_observation(&AtomicBool::new(false));
+            if unavailable {
+                assert!(matches!(
+                    result.unwrap().status(),
+                    PrimaryStatus::Unavailable
+                ));
+            } else {
+                assert!(result.is_err());
+            }
+            h.join().unwrap();
+            assert!(a.remote_profile.is_none() && a.remote_room.is_none());
+        }
+        let (root, h) = server(vec![]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        assert!(matches!(
+            http.primary_observation(&AtomicBool::new(true)),
+            Err(Error::Cancelled)
+        ));
+        h.join().unwrap();
+    }
+    #[test]
+    fn primary_conflicting_profile_or_room_or_member_stops_read_sequence() {
+        let (a, p, r) = fixture();
+        let adapter = Adapter::for_account(&a).unwrap();
+        for (field, value) in [
+            ("id", json!("other-aeon")),
+            ("messaging_room_id", json!("other-room")),
+            ("messagingRoomId", json!("other-room")),
+            ("status", json!("paused")),
+            ("active_root_thread_id", json!("different-thread")),
+            ("activeRootThreadId", json!("different-thread")),
+            ("active_root_thread_id", json!(5)),
+        ] {
+            let mut wrong = p.clone();
+            wrong[field] = value;
+            let (root, h) = server(vec![(PRIMARY, primary_selection()), (BY_THREAD, wrong)]);
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("synthetic-proof-token"),
+                root,
+            };
+            assert!(http.primary_observation(&AtomicBool::new(false)).is_err());
+            h.join().unwrap();
+        }
+        for (field, value) in [
+            ("type", json!("GROUP")),
+            ("app_source", json!("other")),
+            ("id", json!("other-room")),
+            ("aeon_id", json!("other-aeon")),
+            ("members", json!([{"account_user_id":"human-member"}])),
+            (
+                "members",
+                json!([{"account_user_id":"human-member","aeon_id":"fixture-aeon"},{"account_user_id":"human-member"}]),
+            ),
+        ] {
+            let mut wrong = r.clone();
+            wrong[field] = value;
+            let (root, h) = server(vec![
+                (PRIMARY, primary_selection()),
+                (BY_THREAD, p.clone()),
+                (ROOM, wrong),
+            ]);
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("synthetic-proof-token"),
+                root,
+            };
+            assert!(http.primary_observation(&AtomicBool::new(false)).is_err());
+            h.join().unwrap();
+        }
+    }
+
     #[test]
     fn verified_sse_preflight_and_actorless_tombstone_then_unknown_actor_stops() {
         let (a, p, r) = fixture();

@@ -3032,13 +3032,68 @@ fn exercise_verified_history_guards(width: f32, height: f32) {
             w.click(button, cx);
             assert!(view.read(cx).dot_live.is_none());
         }
+        // The profile diagnostic is explicit and independent of the roster.
+        crate::open_inspector_section(w,"dot-pane-Dots",cx);
+        let control=w.find("inspect-dot-primary");
+        assert_eq!(control.role(),Some(AxRole::Button));
+        assert_eq!(control.label(),Some("Inspect primary Dot (read only)"));
+        assert_eq!(control.disabled(),Some(true));
+        crate::reveal_inspector_section(w,"inspect-dot-primary",cx);
+        w.click("inspect-dot-primary",cx);
+        assert!(view.read(cx).dot_primary_pending.is_none());
+        assert!(view.read(cx).dot_primary_observed.is_none());
+        assert!(view.read(cx).busy.is_empty());
+        // Pure typed local fixture only: never click enabled network action.
+        view.update(cx,|v,cx|{
+            v.credentials.set(id,"synthetic-primary-token".into()).unwrap();
+            let account=v.data.account(id).unwrap();
+            let observed=conclave::dot_primary::primary_observation_for_desktop_fixture(
+                account,"synthetic-primary-token",
+                &serde_json::json!({"selection":{"available":true,"aeon_id":"observed-other-profile","messaging_room_id":"observed-other-room","thread_id":"observed-thread"}}),
+                &serde_json::json!({"id":"observed-other-profile","messaging_room_id":"observed-other-room","status":"active","display_name":"Other Primary"}),
+                &serde_json::json!({"type":"DM","app_source":"chatgpt:messaging","id":"observed-other-room","aeon_id":"observed-other-profile","members":[{"account_user_id":"opaque-dot","aeon_id":"observed-other-profile"},{"account_user_id":"human"}]})
+            ).unwrap();
+            v.dot_primary_observed=Some((v.credentials.generation(id).unwrap(),observed));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("dot-primary-observation").is_some());
+        use gpui_kit::base::test_support::texts;
+        let painted=texts(w);
+        assert!(painted.iter().any(|text|text.text().contains("Observed primary: Other Primary")));
+        assert!(painted.iter().any(|text|text.text().contains("Thread: observed-thread (selection only; not echoed)")));
+        assert!(painted.iter().all(|text|!text.text().contains("synthetic-primary-token")));
+        assert!(view.read(cx).dots.get(&id).is_none());
+        assert_eq!(view.read(cx).data.account(id).unwrap().remote_profile.as_deref(),Some("fixture-aeon"));
+        view.update(cx,|v,cx|{
+            v.credentials.set(id,"synthetic-replacement-token".into()).unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("dot-primary-observation").is_none());
+        assert!(view.read(cx).dot_primary_observed.is_none());
+        view.update(cx,|v,cx|{
+            let account=v.data.account(id).unwrap();
+            let observed=conclave::dot_primary::primary_observation_for_desktop_fixture(
+                account,"synthetic-replacement-token",&serde_json::json!({"selection":null}),
+                &serde_json::Value::Null,&serde_json::Value::Null
+            ).unwrap();
+            v.dot_primary_observed=Some((v.credentials.generation(id).unwrap(),observed));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(texts(w).iter().any(|text|text.text().contains("No available primary Dot reported")));
         w.click("app-settings-open", cx);
         assert!(w.try_find("dot-verified-history").is_none());
+        assert!(w.try_find("dot-primary-observation").is_none());
+        assert!(w.try_find("inspect-dot-primary").is_none());
         assert!(w.try_find("dot-live").is_none());
         assert!(w.try_find("dot-celsius-live").is_none());
         w.click(SharedString::from(format!("room-{room}")), cx);
         assert!(view.read(cx).selection == Selection::Room(room));
         assert!(w.try_find("dot-verified-history").is_none());
+        assert!(w.try_find("dot-primary-observation").is_none());
+        assert!(w.try_find("inspect-dot-primary").is_none());
         assert!(w.try_find("dot-live").is_none());
         assert!(w.try_find("dot-celsius-live").is_none());
         assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);

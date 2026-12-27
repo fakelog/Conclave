@@ -1111,6 +1111,8 @@ struct View {
     busy: BTreeMap<Id, Arc<AtomicBool>>,
     streaming: BTreeMap<Id, String>,
     dots: BTreeMap<Id, Vec<RemoteDot>>,
+    dot_primary_observed: Option<(Id, conclave::dot_primary::PrimaryObservation)>,
+    dot_primary_pending: Option<(Account, Id, Arc<AtomicBool>)>,
     dot_image: Option<DotImageDraft>,
     dot_files: Option<DotFilesDraft>,
     dot_saved_preview: Option<DotSavedPreview>,
@@ -1595,6 +1597,8 @@ impl View {
             busy: BTreeMap::new(),
             streaming: BTreeMap::new(),
             dots: BTreeMap::new(),
+            dot_primary_observed: None,
+            dot_primary_pending: None,
             dot_image: None,
             dot_files: None,
             dot_saved_preview: None,
@@ -2278,6 +2282,98 @@ impl View {
             Err(e) => e.to_string(),
         };
         cx.notify();
+    }
+    fn primary_observation_allowed(&self, id: Id) -> bool {
+        self.other_profile_runtime_route(id)
+            && !self.proxy_locked(id)
+            && self.dot_live.is_none()
+            && self.credentials.contains(id)
+            && self
+                .data
+                .account(id)
+                .is_ok_and(|a| a.provider == Provider::Dot)
+    }
+    fn primary_observation_current(
+        &self,
+        generation: Id,
+        observation: &conclave::dot_primary::PrimaryObservation,
+    ) -> bool {
+        let id = observation.account_id();
+        self.other_profile_runtime_route(id)
+            && self.credentials.generation(id) == Some(generation)
+            && self.data.account(id).is_ok_and(|a| {
+                self.credentials
+                    .get(id)
+                    .is_some_and(|secret| observation.matches(a, secret.as_str()))
+            })
+    }
+    fn clear_primary_observation(&mut self) {
+        self.dot_primary_observed = None;
+        if let Some((_, _, flag)) = self.dot_primary_pending.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+    fn inspect_dot_primary(&mut self, id: Id, cx: &mut Context<Self>) {
+        if !self.primary_observation_allowed(id) {
+            return;
+        }
+        let Ok(a) = self
+            .data
+            .active_account(id, conclave::active_route::RouteUse::Direct)
+            .map(|a| a.account().clone())
+        else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            return;
+        };
+        let Some(generation) = self.credentials.generation(id) else {
+            return;
+        };
+        self.clear_primary_observation();
+        let flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = flag.clone();
+        let expected = a.clone();
+        self.dot_primary_pending = Some((a.clone(), generation, flag.clone()));
+        self.busy.insert(id, flag.clone());
+        self.status = "Reading account primary Dot, profile and exact room…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_primary_observation(
+                &a,
+                Some(secret.as_str()),
+                &worker_flag,
+            )
+        });
+        cx.spawn(async move|weak,cx|{
+            let result=task.await;
+            let _=weak.update(cx,|this,cx|{
+                if !this.busy.get(&id).is_some_and(|current|Arc::ptr_eq(current,&flag)){return;}
+                this.busy.remove(&id);
+                if !this.dot_primary_pending.as_ref().is_some_and(|(_,_,current)|Arc::ptr_eq(current,&flag)){
+                    cx.notify();return;
+                }
+                this.dot_primary_pending=None;
+                if flag.load(Ordering::Acquire)
+                    ||!this.other_profile_runtime_route(id)
+                    ||this.data.account(id).ok()!=Some(&expected)
+                    ||this.credentials.generation(id)!=Some(generation)
+                {cx.notify();return;}
+                match result{
+                    Ok(observation) if this.primary_observation_current(generation,&observation)=>{
+                        this.status=if matches!(observation.status(),conclave::dot_primary::PrimaryStatus::Unavailable){
+                            "No available primary Dot reported. Roster and selection unchanged.".into()
+                        }else{
+                            "Primary Dot verified as an observation only. Roster and selection unchanged.".into()
+                        };
+                        this.dot_primary_observed=Some((generation,observation));
+                    }
+                    Ok(_)=>this.status="Primary observation discarded: account or credential changed.".into(),
+                    Err(e)=>this.status=format!("Primary Dot not observed: {e}. No fallback; roster and selection unchanged."),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
     fn refresh_dots(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.other_profile_runtime_in_flight || self.busy.contains_key(&id) {
@@ -7767,6 +7863,7 @@ impl View {
             self.close_install_review(w, cx);
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.
+            self.clear_primary_observation();
             self.prompt_fill = None;
             self.workspace_artifacts = false;
             self.artifact_open = None;
@@ -11974,6 +12071,7 @@ impl View {
             self.stop_dot_watch();
         }
         if self.dot_pane != pane {
+            self.clear_primary_observation();
             self.dot_delete_draft = None;
             self.dot_saved_preview = None;
         }
@@ -12712,6 +12810,24 @@ impl View {
                                             this.refresh_dots(id, cx)
                                         })),
                                 )
+                                .child(Button::new("inspect-dot-primary").small()
+                                    .label("Inspect primary Dot (read only)")
+                                    .disabled(!self.primary_observation_allowed(id))
+                                    .on_click(cx.listener(move|this,_,_,cx|this.inspect_dot_primary(id,cx))))
+                                .when_some(self.dot_primary_observed.as_ref().filter(|(generation,observation)|self.primary_observation_current(*generation,observation)),|panel,(_,observed)|{
+                                    use conclave::dot_primary::PrimaryStatus;
+                                    let rendered=|value:String|value.clone().test_text(value);
+                                    let card=match observed.status(){
+                                        PrimaryStatus::Unavailable=>v_flex().gap_1().child(div().text_sm().child(rendered("No available primary Dot reported".into()))),
+                                        PrimaryStatus::Available{name,profile,room,thread,thread_echoed,subject_hint}=>v_flex().gap_1()
+                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(rendered(format!("Observed primary: {name}"))))
+                                            .child(div().text_xs().child(rendered(format!("Profile: {profile}"))))
+                                            .child(div().text_xs().child(rendered(format!("Room: {room}"))))
+                                            .child(div().text_xs().child(rendered(format!("Thread: {thread} ({})",if *thread_echoed{"echoed by profile"}else{"selection only; not echoed"}))))
+                                            .child(div().text_xs().child(rendered(format!("DM participants verified. Local subject hint: {} (not an auth proof).",if *subject_hint==conclave::dot_room_proof::SubjectHint::Consistent{"consistent"}else{"unavailable"})))),
+                                    };
+                                    panel.child(card.id("dot-primary-observation").child(div().text_xs().text_color(rgb(MUTED)).child(rendered("Observation only. Existing roster and selected Dot are unchanged.".into()))).test_support())
+                                })
                                 .when(self.group_management,|p|p.child(div().text_xs().child("Remote profile selection is pinned while grouped; leave the group before changing it.")))
                                 .child(v_flex().gap_2().children(
                                     self.dots.get(&id).into_iter().flatten().map(|d| {
@@ -13603,6 +13719,24 @@ impl Render for View {
         {
             self.other_profile_runtime_draft = None;
         }
+        let primary_stale =
+            self.dot_primary_observed
+                .as_ref()
+                .is_some_and(|(generation, observation)| {
+                    !self.primary_observation_current(*generation, observation)
+                })
+                || self
+                    .dot_primary_pending
+                    .as_ref()
+                    .is_some_and(|(a, generation, _)| {
+                        !self.other_profile_runtime_route(a.id)
+                            || self.data.account(a.id).ok() != Some(a)
+                            || self.credentials.generation(a.id) != Some(*generation)
+                    });
+        if primary_stale {
+            self.clear_primary_observation();
+        }
+
         let workbench_narrow = window.viewport_size().width < px(1200.);
         // The memory editor is intentionally ephemeral. Clear it whenever
         // the exact direct owner/pane is gone, including alternate navigation.
