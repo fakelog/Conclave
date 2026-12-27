@@ -1268,6 +1268,17 @@ fn fetch_file(
     } else if !response.status().is_success() {
         return Err(Error::Http(response.status().as_u16()));
     }
+    // This GET requests a whole object, never a byte range. A successful
+    // status class alone cannot certify a complete file (206 may be partial,
+    // 204 has no representation). Reject unsolicited range evidence even
+    // with status 200 before creating a receipt or inspecting any body.
+    if response.status() != reqwest::StatusCode::OK
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        return Err(Error::Protocol);
+    }
     if response.content_length().is_some_and(|n| n > MAX_DOWNLOAD) {
         return Err(Error::Limit);
     }
@@ -4648,6 +4659,128 @@ mod tests {
                 .unwrap()
                 .contains("signature")
         );
+    }
+    #[test]
+    fn whole_download_requires_http_200_without_unsolicited_range() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+            time::{Duration, Instant},
+        };
+        let (mut s, id) = fixture();
+        let a = s.account(id).unwrap().clone();
+        let page = parse_page(&a, None, 32, &json!({"items":[{"id":"msg","role":"assistant","content":{"attachments":[{"file_id":"file-1"}]}}]})).unwrap();
+        s.merge_dot_page(id, page).unwrap();
+        let target = s.dot_download_target(id, "msg", "file-1").unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp::new(&adapter, &a, Some("synthetic-download-token")).unwrap();
+        let cases = [
+            ("200 OK", "", "complete", None),
+            ("200 OK", "", "", None),
+            (
+                "206 Partial Content",
+                "Content-Range: bytes 0-3/8\r\n",
+                "part",
+                Some("protocol"),
+            ),
+            ("204 No Content", "", "", Some("protocol")),
+            (
+                "200 OK",
+                "Content-Range: bytes 0-3/8\r\n",
+                "part",
+                Some("protocol"),
+            ),
+            ("200 OK", "Content-Range: \r\n", "part", Some("protocol")),
+            (
+                "403 Forbidden",
+                "cf-mitigated: challenge\r\n",
+                "",
+                Some("forbidden"),
+            ),
+            ("404 Not Found", "", "", Some("not-found")),
+        ];
+        for send_bearer in [false, true] {
+            for (status, headers, body, wanted) in cases {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let mut resolved = resolve_download_metadata(
+                    &json!({"id":"file-1","download_url":if send_bearer {
+                        "https://chatgpt.com/backend-api/estuary/content?id=fixture"
+                    } else {"https://files.oaiusercontent.com/file?sig=fixture"}}),
+                    "file-1",
+                    Some("room-a"),
+                )
+                .unwrap();
+                assert_eq!(resolved.send_bearer, send_bearer);
+                // Test-only origin replacement: production only allows the
+                // real verified HTTPS route and known signed storage hosts.
+                resolved.url =
+                    url::Url::parse(&format!("http://{}/object", listener.local_addr().unwrap()))
+                        .unwrap();
+                let worker = thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((socket, _)) => break socket,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(e) => panic!("{e}"),
+                        }
+                    };
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), "GET /object HTTP/1.1");
+                    let mut saw_bearer = false;
+                    loop {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        assert!(!line.is_empty());
+                        let lower = line.to_ascii_lowercase();
+                        assert!(!lower.starts_with("range:"));
+                        if lower.starts_with("authorization:") {
+                            assert_eq!(
+                                lower.trim(),
+                                "authorization: bearer synthetic-download-token"
+                            );
+                            saw_bearer = true;
+                        }
+                    }
+                    assert_eq!(saw_bearer, send_bearer);
+                    write!(socket, "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                });
+                let observed = fetch_file(&http, &target, resolved, &AtomicBool::new(false));
+                worker.join().unwrap();
+                match wanted {
+                    None => {
+                        let downloaded = observed.unwrap();
+                        assert_eq!(downloaded.receipt().bytes, body.len());
+                        assert_eq!(downloaded.bytes, body.as_bytes());
+                    }
+                    Some("protocol") => assert!(
+                        matches!(observed, Err(Error::Protocol)),
+                        "{status} {headers}"
+                    ),
+                    Some("forbidden") if send_bearer => {
+                        assert!(matches!(observed, Err(Error::DotChallenge)))
+                    }
+                    Some("forbidden") => assert!(matches!(observed, Err(Error::Http(403)))),
+                    Some("not-found") => assert!(matches!(observed, Err(Error::Http(404)))),
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
     #[test]
     fn verified_room_metadata_mime_fallback_on_actual_storage_loopback() {
