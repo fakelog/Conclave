@@ -5,6 +5,7 @@ use dotpool::{
     grok::Agent as GrokAgent,
     hark::Project as HarkProject,
     hermes::{Approval, Event as HermesEvent, Session as HermesSession},
+    mcp::{Server as McpServer, Session as McpSession, Tool as McpTool},
 };
 use gpui_kit::{
     base::Disableable as _,
@@ -38,6 +39,7 @@ enum Selection {
     Workspace,
     Account(Id),
     Room(Id),
+    Mcp,
 }
 struct View {
     store: Store,
@@ -54,6 +56,15 @@ struct View {
     vault_busy: bool,
     composer: Entity<InputState>,
     room_name: Entity<InputState>,
+    mcp_name: Entity<InputState>,
+    mcp_endpoint: Entity<InputState>,
+    mcp_args: Entity<InputState>,
+    mcp_selected: Option<Id>,
+    mcp_sessions: BTreeMap<Id, McpSession>,
+    mcp_tools: BTreeMap<Id, Vec<McpTool>>,
+    mcp_tool: Option<String>,
+    mcp_preview: Option<(Id, String, serde_json::Value)>,
+    mcp_result: String,
     room_members: BTreeSet<Id>,
     room_mode: RoomMode,
     room_creating: bool,
@@ -103,6 +114,14 @@ impl View {
         });
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Write a message…"));
         let room_name = cx.new(|cx| InputState::new(window, cx).placeholder("Room name"));
+        let mcp_name = cx.new(|cx| InputState::new(window, cx).placeholder("MCP server name"));
+        let mcp_endpoint =
+            cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:PORT/mcp"));
+        let mcp_args = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("{}")
+                .placeholder("Tool arguments (JSON object)")
+        });
         Self {
             store,
             data,
@@ -118,6 +137,15 @@ impl View {
             vault_busy: false,
             composer,
             room_name,
+            mcp_name,
+            mcp_endpoint,
+            mcp_args,
+            mcp_selected: None,
+            mcp_sessions: BTreeMap::new(),
+            mcp_tools: BTreeMap::new(),
+            mcp_tool: None,
+            mcp_preview: None,
+            mcp_result: String::new(),
             room_members: BTreeSet::new(),
             room_mode: RoomMode::Manual,
             room_creating: false,
@@ -940,6 +968,232 @@ impl View {
             "Stopped locally. A previously submitted remote request may still finish.".into();
         cx.notify();
     }
+    fn mcp_add(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let name = self.mcp_name.read(cx).value().to_string();
+        let endpoint = self.mcp_endpoint.read(cx).value().to_string();
+        match McpServer::new(&name, &endpoint) {
+            Ok(s) => {
+                if self.data.mcp_servers.len() >= 64 {
+                    self.status = "MCP server limit".into();
+                } else {
+                    self.mcp_selected = Some(s.id);
+                    self.data.mcp_servers.push(s);
+                    self.mcp_name.update(cx, |i, cx| i.set_value("", w, cx));
+                    self.mcp_endpoint.update(cx, |i, cx| i.set_value("", w, cx));
+                    self.save();
+                    self.status = "MCP server added; connect explicitly".into();
+                }
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+        cx.notify();
+    }
+    fn mcp_connect(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let Some(server) = self.data.mcp_servers.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Connecting MCP and listing tools…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let session = McpSession::connect(server)?;
+            let tools = session.list_tools()?;
+            Ok::<_, Error>((session, tools))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                match result {
+                    Ok((session, tools)) => {
+                        if !flag.load(Ordering::Acquire) {
+                            this.status = format!("MCP: {} tools available", tools.len());
+                            this.mcp_sessions.insert(id, session);
+                            this.mcp_tools.insert(id, tools);
+                        }
+                    }
+                    Err(e) => this.status = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn mcp_prepare(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some(tool)) = (self.mcp_selected, self.mcp_tool.clone()) else {
+            return;
+        };
+        let text = self.mcp_args.read(cx).value().to_string();
+        if text.len() > 128 * 1024 {
+            self.status = "MCP arguments too large".into();
+            cx.notify();
+            return;
+        }
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(args) if args.is_object() => {
+                self.mcp_preview = Some((id, tool, args));
+                self.status = "Review exact tool and arguments, then approve once".into();
+            }
+            _ => {
+                self.mcp_preview = None;
+                self.status = "Arguments must be a JSON object".into();
+            }
+        }
+        cx.notify();
+    }
+    fn mcp_execute(&mut self, cx: &mut Context<Self>) {
+        let Some((id, name, args)) = self.mcp_preview.take() else {
+            return;
+        };
+        if self.busy.contains_key(&id) {
+            self.status = "MCP server busy".into();
+            cx.notify();
+            return;
+        }
+        let Some(session) = self.mcp_sessions.get(&id).cloned() else {
+            return;
+        };
+        let Some(tool) = self
+            .mcp_tools
+            .get(&id)
+            .and_then(|ts| ts.iter().find(|t| t.name == name))
+        else {
+            return;
+        };
+        let approved = match dotpool::mcp::approve(session.server(), tool, args, true) {
+            Ok(a) => a,
+            Err(e) => {
+                self.status = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Approved once • invoking MCP tool".into();
+        self.mcp_result.clear();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { session.call(approved) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                match result {
+                    Ok(v) => {
+                        if !flag.load(Ordering::Acquire) {
+                            this.mcp_result = serde_json::to_string_pretty(&v).unwrap_or_default();
+                            this.status =
+                                "MCP result received; not automatically sent to any agent".into();
+                        }
+                    }
+                    Err(e) => this.status = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn mcp_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.mcp_selected;
+        let mut panel=v_flex().size_full().p_6().gap_3().child(div().text_xl().font_weight(FontWeight::BOLD).child("MCP Workspace")).child(div().text_sm().text_color(rgb(MUTED)).child("Explicit loopback Streamable HTTP servers. Every tool invocation requires an exact one-time approval.")).child(Input::new(&self.mcp_name)).child(Input::new(&self.mcp_endpoint)).child(Button::new("mcp-add").primary().label("Add MCP server").on_click(cx.listener(|this,_,w,cx|this.mcp_add(w,cx))))
+        .child(h_flex().gap_2().children(self.data.mcp_servers.iter().map(|s|{let id=s.id;Button::new(SharedString::from(format!("mcp-{id}"))).label(s.name.clone()).when(selected==Some(id),|b|b.primary()).on_click(cx.listener(move|this,_,_,cx|{this.mcp_selected=Some(id);this.mcp_tool=None;this.mcp_preview=None;cx.notify()}))})));
+        if let Some(id) = selected {
+            panel = panel.child(
+                Button::new("mcp-connect")
+                    .label("Connect / list tools")
+                    .disabled(self.busy.contains_key(&id))
+                    .on_click(cx.listener(move |this, _, _, cx| this.mcp_connect(id, cx))),
+            );
+            if let Some(tools) = self.mcp_tools.get(&id) {
+                panel = panel.child(
+                    div()
+                        .id("mcp-tool-list")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .child(v_flex().gap_2().children(tools.iter().map(|t| {
+                            let name = t.name.clone();
+                            let selected = self.mcp_tool.as_ref() == Some(&name);
+                            v_flex()
+                                .child(
+                                    Button::new(SharedString::from(format!("mcp-tool-{name}")))
+                                        .label(name.clone())
+                                        .when(selected, |b| b.primary())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.mcp_tool = Some(name.clone());
+                                            this.mcp_preview = None;
+                                            cx.notify()
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(t.description.clone()),
+                                )
+                        }))),
+                )
+            }
+            if let Some(tool) = &self.mcp_tool {
+                panel = panel
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Tool: {tool}")),
+                    )
+                    .child(Input::new(&self.mcp_args))
+                    .child(
+                        Button::new("mcp-prepare")
+                            .label("Prepare call")
+                            .on_click(cx.listener(|this, _, _, cx| this.mcp_prepare(cx))),
+                    );
+            }
+            if let Some((_, name, args)) = &self.mcp_preview {
+                panel = panel.child(
+                    v_flex()
+                        .border_1()
+                        .border_color(rgb(ACCENT))
+                        .rounded_lg()
+                        .p_3()
+                        .gap_2()
+                        .child(div().text_sm().child(format!("Approve once: {name}")))
+                        .child(div().text_sm().child(args.to_string()))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("mcp-confirm")
+                                        .primary()
+                                        .label("Approve once & run")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.mcp_execute(cx)),
+                                        ),
+                                )
+                                .child(Button::new("mcp-deny").label("Cancel").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.mcp_preview = None;
+                                        cx.notify()
+                                    }),
+                                )),
+                        ),
+                );
+            }
+        }
+        panel.child(
+            div()
+                .id("mcp-result")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(div().text_sm().child(self.mcp_result.clone())),
+        )
+    }
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accounts = self.data.accounts.clone();
         let rooms = self.data.rooms.clone();
@@ -984,6 +1238,16 @@ impl View {
                     .label("Workspace")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.selection = Selection::Workspace;
+                        this.adding = false;
+                        this.room_creating = false;
+                        cx.notify()
+                    })),
+            )
+            .child(
+                Button::new("mcp-workspace")
+                    .label("MCP Workspace")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.selection = Selection::Mcp;
                         this.adding = false;
                         this.room_creating = false;
                         cx.notify()
@@ -1719,7 +1983,7 @@ impl View {
                         .child(div().text_sm().child(format!("Pause: {:?}", r.paused)));
                 }
             }
-            Selection::Workspace => {
+            Selection::Workspace | Selection::Mcp => {
                 panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
             }
         }
@@ -1793,6 +2057,7 @@ impl Render for View {
         } else {
             match self.selection {
                 Selection::Workspace => self.dashboard(cx).into_any_element(),
+                Selection::Mcp => self.mcp_view(cx).into_any_element(),
                 Selection::Account(id) => match self.data.account(id) {
                     Ok(a) => self
                         .chat(a.name.clone(), id, self.data.messages(id), false, cx)

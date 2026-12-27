@@ -274,6 +274,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub saved_sessions: BTreeMap<String, Conversation>,
     pub rooms: Vec<crate::room::Room>,
+    #[serde(default)]
+    pub mcp_servers: Vec<crate::mcp::Server>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -283,6 +285,7 @@ impl Default for Snapshot {
             conversations: BTreeMap::new(),
             saved_sessions: BTreeMap::new(),
             rooms: vec![],
+            mcp_servers: vec![],
         }
     }
 }
@@ -318,6 +321,16 @@ impl Snapshot {
                 return Err(Error::Conflict);
             }
             validate_messages(&c.messages, &ids)?;
+        }
+        if self.mcp_servers.len() > 64 {
+            return Err(Error::Limit);
+        }
+        let mut servers = BTreeSet::new();
+        for server in &self.mcp_servers {
+            server.validate()?;
+            if !servers.insert(server.id) {
+                return Err(Error::Conflict);
+            }
         }
         let mut room_ids = BTreeSet::new();
         for room in &self.rooms {

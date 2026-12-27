@@ -4,6 +4,7 @@
 pub mod grok;
 pub mod hark;
 pub mod hermes;
+pub mod mcp;
 pub mod model;
 pub mod provider;
 pub mod room;

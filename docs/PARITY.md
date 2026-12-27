@@ -18,7 +18,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | OpenAI-compatible API | Real local HTTP integration test passed |
 | Manual rooms and capped auto @relay | Initial implementation; tests cover hop and final conditions; no unbounded relay |
 | Workspace file scope | Read-only approval primitive, no GUI context upload or adversarial concurrent directory replacement guarantee |
-| MCP Hub, tool approval, local scoped MCP | Planned |
+| MCP Hub, tool approval, local scoped MCP | Loopback Streamable HTTP initialize/session/tools/list/call with explicit one-time call and args preview implemented; stdio launch, remote authenticated MCP, room context and long-lived SSE session recovery planned |
 | Slack Socket Mode | Planned |
 | Room goals/task strip, artifact gallery | Basic status and finals only |
 | Outbox states, no auto retry on ambiguous POST | Core locally verified |
