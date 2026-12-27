@@ -125,6 +125,10 @@ struct View {
     dot_goal_observed: Option<(Account, dotpool::dot_goal::GoalObservation)>,
     dot_goal_draft: Entity<TextareaState>,
     dot_goal_change: Option<(Account, dotpool::dot_goal::GoalChange)>,
+    dot_library_observed: Option<dotpool::dot::LibraryRoster>,
+    dot_page_title: Entity<InputState>,
+    dot_page_layout: dotpool::dot::PageLayout,
+    dot_page_draft: Option<dotpool::dot::PageDraft>,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
@@ -244,6 +248,7 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Approved absolute folder"));
         let workspace_file =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
+        let dot_page_title = cx.new(|cx| InputState::new(window, cx).placeholder("New page title"));
         let dot_goal_draft = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("New goal text; review before applying")
         });
@@ -333,6 +338,10 @@ impl View {
             dot_goal_observed: None,
             dot_goal_draft,
             dot_goal_change: None,
+            dot_library_observed: None,
+            dot_page_title,
+            dot_page_layout: dotpool::dot::PageLayout::Document,
+            dot_page_draft: None,
             hermes_sessions: BTreeMap::new(),
             hark_projects: BTreeMap::new(),
             grok_agents: BTreeMap::new(),
@@ -529,6 +538,8 @@ impl View {
         self.dot_threads_observed = None;
         self.dot_goal_observed = None;
         self.dot_goal_change = None;
+        self.dot_library_observed = None;
+        self.dot_page_draft = None;
         let pass = self.secret.read(cx).value().to_string();
         self.status = match self.credentials.set(id, pass) {
             Ok(()) => "Session credential updated".into(),
@@ -548,6 +559,8 @@ impl View {
         self.dot_threads_observed = None;
         self.dot_goal_observed = None;
         self.dot_goal_change = None;
+        self.dot_library_observed = None;
+        self.dot_page_draft = None;
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
         let path = self.store.path().with_file_name("credentials.vault");
@@ -762,6 +775,106 @@ impl View {
             });
         })
         .detach();
+    }
+    fn read_dot_library(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.dot_library_observed = None;
+        self.status = "Reading account-wide pages and files…".into();
+        cx.notify();
+        let expected = a.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_library(&a, Some(secret.as_str()), 25)
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire)
+                    || this.selection != Selection::Account(id)
+                    || this.data.account(id).ok() != Some(&expected)
+                {
+                    cx.notify();
+                    return;
+                }
+                this.status = match result {
+                    Ok(roster) => {
+                        let n = roster.items.len();
+                        this.dot_library_observed = Some(roster);
+                        format!("{n} account library nodes observed")
+                    }
+                    Err(e) => e.to_string(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn preview_dot_page(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id) else {
+            return;
+        };
+        let title = self.dot_page_title.read(cx).value().to_string();
+        self.status = match dotpool::dot::PageDraft::new(a, &title, self.dot_page_layout) {
+            Ok(draft) => {
+                self.dot_page_draft = Some(draft);
+                "Review account-wide page creation; no request sent.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn create_dot_page(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(draft) = self.dot_page_draft.take() else {
+            return;
+        };
+        if !draft.matches(&a) {
+            self.status = "Page review target changed; review again".into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        self.dot_library_observed = None;
+        self.dot_page_title
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Creating one reviewed page in selected account…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_create_page(&a, Some(secret.as_str()), draft, &flag)
+        });
+        cx.spawn(async move|weak,cx|{
+            let result=task.await;
+            let _=weak.update(cx,|this,cx|{
+                this.busy.remove(&id);
+                this.status=match result{Ok(receipt)=>format!("Page accepted: {} • {}. Refresh account library.",receipt.id,receipt.requested_title),Err(e)=>format!("Page creation not confirmed: {e}. Read library before trying again; no retry.")};cx.notify();
+            });
+        }).detach();
     }
     fn read_dot_threads(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
@@ -4315,6 +4428,21 @@ impl View {
                                     Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx)))
                                 })
                             )))
+                            .child(div().text_sm().child("Account Pages and Files"))
+                            .child(div().text_xs().child("Library is workspace-wide, not restricted to the selected Dot room."))
+                            .child(Button::new("dot-library-read").label("Refresh account library").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_library(id,cx))))
+                            .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
+                                .child(div().text_xs().child(format!("{} nodes • more: {}",roster.items.len(),roster.has_more)))
+                                .child(div().id("dot-library-nodes").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().map(|node|div().text_xs().child(format!("{} • {} • {}",node.title,node.kind.as_deref().unwrap_or("unknown"),node.id)))))))
+                            .child(Input::new(&self.dot_page_title))
+                            .child(h_flex().gap_1()
+                                .child(Button::new("dot-page-doc").label(if self.dot_page_layout==dotpool::dot::PageLayout::Document{"✓ Document"}else{"Document"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=dotpool::dot::PageLayout::Document;this.dot_page_draft=None;cx.notify();})))
+                                .child(Button::new("dot-page-spatial").label(if self.dot_page_layout==dotpool::dot::PageLayout::Spatial{"✓ Spatial"}else{"Spatial"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=dotpool::dot::PageLayout::Spatial;this.dot_page_draft=None;cx.notify();}))))
+                            .child(Button::new("dot-page-preview").label("Review new page").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_page(id,cx))))
+                            .when_some(self.dot_page_draft.as_ref().filter(|d|d.matches(a)),|panel,draft|panel
+                                .child(div().text_xs().child(format!("Create {} page '{}' in account {}",draft.layout().as_str(),draft.title(),a.name)))
+                                .child(Button::new("dot-page-confirm").primary().label("Create reviewed page once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.create_dot_page(id,w,cx))))
+                                .child(Button::new("dot-page-cancel").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.dot_page_draft=None;cx.notify();}))))
                             .child(div().text_sm().child("Dot threads and active goal"))
                             .child(Button::new("dot-threads-read").label("Read threads").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_threads(id,cx))))
                             .when_some(self.dot_threads_observed.as_ref().filter(|(target,_)|target==a),|panel,(_,roster)|panel
@@ -5073,6 +5201,7 @@ fn main() {
 mod desktop_smoke {
     use super::{DotImageDraft, Selection, View};
     use dotpool::{Account, Delivery, Message, Provider, Role, Snapshot, Store};
+    use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
         AppContext as _, Bounds, Image, ImageFormat, WindowBounds, WindowOptions,
         component::{Theme, ThemeMode},
