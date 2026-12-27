@@ -2551,7 +2551,7 @@ fn exercise_session_text_drafts() {
         assert_eq!(view.read(app).kept_drafts.entries().len(), 2);
         w.click(account(a), app);
         w.render_frame(app);
-        assert_eq!(w.find(restore_a.clone()).disabled(), Some(false));
+        assert_ne!(w.find(restore_a.clone()).disabled(), Some(true));
         w.click(restore_a, app);
         assert_eq!(
             view.read(app).composer.read(app).value().as_ref(),

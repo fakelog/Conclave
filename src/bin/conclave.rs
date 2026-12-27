@@ -6,6 +6,8 @@ mod conclave_markdown;
 mod conclave_native;
 #[path = "conclave/prompt_variables.rs"]
 mod prompt_variables;
+#[path = "conclave/saved_document.rs"]
+mod saved_document;
 #[path = "conclave/virtual_direct.rs"]
 mod virtual_direct;
 use conclave::{
@@ -501,6 +503,7 @@ mod dot_file_gui_tests {
     }
 }
 struct DotSavedPreview {
+    snapshot_id: Id,
     target: Account,
     snapshot: conclave::download_preview::SavedPreview,
     visible: bool,
@@ -509,6 +512,7 @@ struct DotSavedPreview {
 impl DotSavedPreview {
     fn new(target: Account, snapshot: conclave::download_preview::SavedPreview) -> Self {
         Self {
+            snapshot_id: Id::new_v4(),
             target,
             snapshot,
             visible: false,
@@ -803,6 +807,7 @@ struct View {
     dot_image: Option<DotImageDraft>,
     dot_files: Option<DotFilesDraft>,
     dot_saved_preview: Option<DotSavedPreview>,
+    saved_document: Option<saved_document::SavedDocumentDialog>,
     dot_watch: Option<conclave::dot::Watch>,
     group_watch: Option<(Id, u64, usize, Id)>,
     group_overlap: BTreeSet<Id>,
@@ -1189,6 +1194,7 @@ impl View {
             dot_image: None,
             dot_files: None,
             dot_saved_preview: None,
+            saved_document: None,
             dot_watch: None,
             group_watch: None,
             group_overlap: BTreeSet::new(),
@@ -1308,7 +1314,11 @@ impl View {
     }
     fn open_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
-        if self.add_dialog.is_some() || self.command_palette.is_some() || self.vault_busy {
+        if self.add_dialog.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.vault_busy
+        {
             return;
         }
         if self.app_settings_has_draft(cx) {
@@ -6752,6 +6762,7 @@ impl View {
             || self.adding
             || self.room_creating
             || self.workbench_tool.is_some()
+            || self.saved_document.is_some()
         {
             return;
         }
@@ -9577,6 +9588,9 @@ impl View {
     // These local-only surfaces keep their existing reviewed operation handlers.
     fn open_workbench_tool(&mut self, page: WorkbenchPage, w: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
+        if self.saved_document.is_some() {
+            return;
+        }
         let selection = self.selection;
         if !self.workbench_tool_route_ok(page, selection) {
             self.status = "Select the appropriate conversation before opening this tool.".into();
@@ -11062,6 +11076,8 @@ impl View {
                                 |panel, saved| {
                                     use conclave::download_preview::SavedPreview;
                                     let is_image=matches!(&saved.snapshot,SavedPreview::Image(_));
+                                    let is_markdown=matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()=="text/markdown");
+                                    let snapshot_id=saved.snapshot_id;
                                     panel
                                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if is_image {"Last saved PNG/JPEG image"} else {"Last saved plaintext file"}))
                                         .child(div().text_xs().child(saved.snapshot.path().display().to_string()))
@@ -11084,6 +11100,9 @@ impl View {
                                                     cx.notify();
                                                 }
                                             })))
+                                        .when(is_markdown,|panel|panel.child(Button::new("dot-saved-document-open")
+                                            .label("Open saved Markdown document")
+                                            .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
                                         .child(Button::new("dot-saved-preview-discard").label("Discard local preview").on_click(cx.listener(|this,_,_,cx| {
                                             this.dot_saved_preview = None;
                                             cx.notify();
@@ -11736,6 +11755,7 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workbench_narrow = window.viewport_size().width < px(1200.);
+        self.invalidate_saved_document(window, cx);
         self.sync_virtual_direct(cx);
         if self.prompt_fill.as_ref().is_some_and(|fill| {
             self.prompt_fill_target(cx).ok() != Some(&fill.account)
@@ -12190,3 +12210,7 @@ mod desktop_add_form_accessibility_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_virtual_direct_smoke.rs"]
 mod desktop_virtual_direct_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_saved_document_smoke.rs"]
+mod desktop_saved_document_smoke;

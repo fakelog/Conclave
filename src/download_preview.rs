@@ -118,14 +118,16 @@ pub struct SavedTextPreview {
     path: PathBuf,
     text: zeroize::Zeroizing<String>,
     sha256: String,
+    mime_type: String,
 }
 impl SavedTextPreview {
     // Only the successful Downloaded save path calls this. It takes the same
     // immutable bytes and provider receipt that save_new actually wrote.
     pub(crate) fn after_save(path: &Path, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
+        let mime = receipt.mime_type.as_deref()?;
         if !matches!(
-            receipt.mime_type.as_deref(),
-            Some("text/plain" | "text/markdown" | "text/csv" | "application/json")
+            mime,
+            "text/plain" | "text/markdown" | "text/csv" | "application/json"
         ) || !exact_saved_source(path, receipt, bytes, MAX_PREVIEW_BYTES)
         {
             return None;
@@ -143,6 +145,7 @@ impl SavedTextPreview {
             path: path.to_path_buf(),
             text: zeroize::Zeroizing::new(text.to_owned()),
             sha256: receipt.sha256.clone(),
+            mime_type: mime.to_owned(),
         })
     }
     pub fn path(&self) -> &Path {
@@ -150,6 +153,11 @@ impl SavedTextPreview {
     }
     pub fn text(&self) -> &str {
         &self.text
+    }
+    /// The verified receipt's exact allowlisted MIME. Never inferred from a
+    /// filename or from markup contained in an ordinary plaintext file.
+    pub fn mime_type(&self) -> &str {
+        &self.mime_type
     }
     pub fn sha256(&self) -> &str {
         &self.sha256
@@ -260,6 +268,25 @@ mod tests {
         assert!(SavedTextPreview::after_save(&path, &receipt, b"different local file").is_none());
         assert!(SavedTextPreview::after_save(Path::new("relative.txt"), &receipt, bytes).is_none());
         assert!(SavedTextPreview::after_save(&temp.path().join("../x"), &receipt, bytes).is_none());
+    }
+    #[test]
+    fn text_snapshot_preserves_only_receipt_mime_not_filename_guess() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"# Safe document
+
+![inert](https://example.invalid/image.png)";
+        let path = dir.path().join("document.bin");
+        std::fs::write(&path, bytes).unwrap();
+        let markdown =
+            SavedTextPreview::after_save(&path, &receipt("text/markdown", bytes), bytes).unwrap();
+        assert_eq!(markdown.mime_type(), "text/markdown");
+        assert_eq!(markdown.text().as_bytes(), bytes);
+        let path = dir.path().join("plain.md");
+        std::fs::write(&path, bytes).unwrap();
+        let plain =
+            SavedTextPreview::after_save(&path, &receipt("text/plain", bytes), bytes).unwrap();
+        assert_eq!(plain.mime_type(), "text/plain");
+        assert_eq!(plain.text(), markdown.text());
     }
     #[test]
     fn refuses_html_binary_controls_and_preview_complexity() {

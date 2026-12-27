@@ -701,6 +701,33 @@ pub struct Downloaded {
     receipt: DownloadReceipt,
     bytes: Vec<u8>,
 }
+/// Test-only synthetic saved-text bridge. It cannot contact a provider; the
+/// desktop smoke must still use the real exclusive pinned save operation.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn downloaded_text_for_desktop_fixture(mime: &str, bytes: Vec<u8>) -> Result<Downloaded> {
+    if !matches!(mime, "text/plain" | "text/markdown")
+        || bytes.len() > crate::download_preview::MAX_PREVIEW_BYTES
+    {
+        return Err(Error::Invalid("desktop text fixture"));
+    }
+    let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(Downloaded {
+        receipt: DownloadReceipt {
+            message_id: Some("fixture-message".into()),
+            library_node_id: None,
+            file_id: "fixture-file".into(),
+            bytes: bytes.len(),
+            sha256,
+            mime_type: Some(mime.into()),
+        },
+        bytes,
+    })
+}
 impl Downloaded {
     pub fn receipt(&self) -> &DownloadReceipt {
         &self.receipt
