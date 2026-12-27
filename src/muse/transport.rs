@@ -342,6 +342,52 @@ impl Assembler {
         }
     }
 }
+enum Traffic {
+    Prederived { send: Cipher, recv: Cipher },
+    VerifiedNoise(Box<snow::TransportState>),
+}
+impl Traffic {
+    fn needs_rehandshake(&self) -> bool {
+        match self {
+            Self::Prederived { send, recv } => send.nonce >= REKEY_AT || recv.nonce >= REKEY_AT,
+            Self::VerifiedNoise(state) => {
+                state.sending_nonce() >= REKEY_AT || state.receiving_nonce() >= REKEY_AT
+            }
+        }
+    }
+    fn seal(&mut self, plain: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::Prederived { send, .. } => send.seal(plain),
+            Self::VerifiedNoise(state) => {
+                if plain.len() > MAX_CIPHERTEXT - 16 {
+                    return Err(Error::Limit);
+                }
+                let mut out = vec![0; plain.len() + 16];
+                let n = state
+                    .write_message(plain, &mut out)
+                    .map_err(|_| Error::Protocol)?;
+                out.truncate(n);
+                Ok(out)
+            }
+        }
+    }
+    fn open(&mut self, encrypted: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::Prederived { recv, .. } => recv.open(encrypted),
+            Self::VerifiedNoise(state) => {
+                if !(16..=MAX_CIPHERTEXT).contains(&encrypted.len()) {
+                    return Err(Error::Protocol);
+                }
+                let mut out = vec![0; encrypted.len()];
+                let n = state
+                    .read_message(encrypted, &mut out)
+                    .map_err(|_| Error::Protocol)?;
+                out.truncate(n);
+                Ok(out)
+            }
+        }
+    }
+}
 struct Pending {
     headers: bool,
     bytes: usize,
@@ -349,8 +395,7 @@ struct Pending {
 /// Session-local transport. Construction requires distinct already derived
 /// traffic keys; no public network path uses this until handshake trust exists.
 pub struct Transport {
-    send: Cipher,
-    recv: Cipher,
+    traffic: Traffic,
     assembler: Assembler,
     next_stream: u64,
     pending: BTreeMap<u64, Pending>,
@@ -365,16 +410,27 @@ impl Transport {
             return Err(Error::Protocol);
         }
         Ok(Self {
-            send: Cipher::new(&send)?,
-            recv: Cipher::new(&recv)?,
+            traffic: Traffic::Prederived {
+                send: Cipher::new(&send)?,
+                recv: Cipher::new(&recv)?,
+            },
             assembler: Assembler::default(),
             next_stream: 1,
             pending: BTreeMap::new(),
             dead: false,
         })
     }
+    pub(crate) fn from_verified_noise(state: snow::TransportState) -> Self {
+        Self {
+            traffic: Traffic::VerifiedNoise(Box::new(state)),
+            assembler: Assembler::default(),
+            next_stream: 1,
+            pending: BTreeMap::new(),
+            dead: false,
+        }
+    }
     pub fn needs_rehandshake(&self) -> bool {
-        self.dead || self.send.nonce >= REKEY_AT || self.recv.nonce >= REKEY_AT
+        self.dead || self.traffic.needs_rehandshake()
     }
     pub fn request(&mut self, request: Request<'_>) -> Result<(u64, Vec<Vec<u8>>)> {
         if self.needs_rehandshake() {
@@ -391,7 +447,7 @@ impl Transport {
         let result = (|| {
             let mut encrypted = vec![];
             for chunk in chunks {
-                encrypted.push(self.send.seal(&chunk)?);
+                encrypted.push(self.traffic.seal(&chunk)?);
             }
             Ok::<_, Error>(encrypted)
         })();
@@ -418,7 +474,7 @@ impl Transport {
             return Err(Error::Protocol);
         }
         let result = (|| {
-            let plain = self.recv.open(encrypted)?;
+            let plain = self.traffic.open(encrypted)?;
             let Some(payload) = self.assembler.push(&plain)? else {
                 return Ok(None);
             };
