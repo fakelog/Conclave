@@ -13582,10 +13582,12 @@ impl View {
                                         .child({
                                             let caption=self.composer.read(cx).value();
                                             let display=if caption.is_empty() {"No caption (image only)".to_owned()} else if caption.trim().is_empty() {format!("Whitespace-only caption ({} bytes, kept verbatim)",caption.len())} else {caption.to_string()};
-                                            div().id("dot-image-caption-review").text_xs().child(display.clone().test_text(display)).test_support()
+                                            div().id("dot-image-caption-review").max_h(px(76.)).flex_shrink_0().overflow_y_scroll().text_xs().child(display.clone().test_text(display)).test_support()
                                         })
-                                        .when_some(conclave::DotImageApproval::new(a,&self.composer.read(cx).value(),receipt).ok(),|p,approval|
-                                            p.child(div().id("dot-image-approval-digest").text_xs().child(format!("Approval SHA-256: {}",approval.approval_sha256())).test_support()))
+                                        .when_some(conclave::DotImageApproval::new(a,&self.composer.read(cx).value(),receipt).ok(),|p,approval|{
+                                            let digest=format!("Approval SHA-256: {}",approval.approval_sha256());
+                                            p.child(div().id("dot-image-approval-digest").text_xs().child(digest.clone().test_text(digest)).test_support())
+                                        })
                                         .child(
                                             Button::new("dot-send-image")
                                                 .label(if self.composer.read(cx).value().is_empty() {"Send reviewed image only"} else {"Send reviewed image + caption"})

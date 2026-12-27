@@ -567,6 +567,21 @@ fn exercise_image_picker_preview() {
     let frame = cx.capture_screenshot(handle).unwrap();
     assert!(frame.pixels().any(|p| p.0 != frame.get_pixel(0, 0).0));
     cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            // Synthetic session for enabled-state only: never click Send.
+            v.credentials
+                .set(id, "synthetic-image-fixture-only".into())
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).composer.read(cx).value().is_empty());
+        assert_ne!(w.find("dot-send-image").disabled(), Some(true));
+        assert!(view.read(cx).data.messages(id).is_empty());
+        view.update(cx, |v, cx| {
+            v.credentials.remove(id);
+            cx.notify();
+        });
         w.render_frame(cx);
         w.click("dot-picker-image-discard", cx);
         assert!(view.read(cx).picked_image().is_none() && view.read(cx).dot_image.is_none());

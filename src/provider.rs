@@ -296,10 +296,12 @@ impl Adapter {
         mut delta: impl FnMut(&str),
     ) -> Result<SendOutcome> {
         a.validate()?;
-        if history
-            .iter()
-            .any(|m| m.id == request_id && (m.image.is_some() || m.dot_file_upload.is_some()))
-        {
+        if history.iter().any(|m| {
+            m.id == request_id
+                && (m.image.is_some()
+                    || m.dot_image_approval.is_some()
+                    || m.dot_file_upload.is_some())
+        }) {
             return Err(Error::Conflict);
         }
         if a.provider.asynchronous() {
@@ -442,10 +444,12 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<SendOutcome> {
         a.validate()?;
-        if history
-            .iter()
-            .any(|m| m.id == request_id && (m.image.is_some() || m.dot_file_upload.is_some()))
-        {
+        if history.iter().any(|m| {
+            m.id == request_id
+                && (m.image.is_some()
+                    || m.dot_image_approval.is_some()
+                    || m.dot_file_upload.is_some())
+        }) {
             return Err(Error::Conflict);
         }
         if !a.provider.supported() {
