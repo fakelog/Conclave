@@ -4,7 +4,7 @@ use std::{env, process::ExitCode, sync::atomic::AtomicBool};
 use uuid::Uuid;
 fn usage() {
     println!(
-        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
+        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
     );
 }
 fn main() -> ExitCode {
@@ -57,9 +57,17 @@ fn run() -> dotpool::Result<()> {
             store.save(&data)?;
             println!("{id}");
         }
+        ["proxy", id, route] => {
+            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            data.account_mut(id)?
+                .set_proxy(if *route == "direct" { "" } else { route })?;
+            store.save(&data)?;
+            println!("Network route saved");
+        }
         ["send", id, text] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
             let a = data.account(id)?.clone();
+            let adapter = Adapter::for_account(&a)?;
             let msg = Message::new(Role::User, (*text).into(), None, Delivery::Pending)?;
             let mid = data.append(id, msg)?;
             data.transition(id, mid, Delivery::Sending)?;
@@ -67,7 +75,7 @@ fn run() -> dotpool::Result<()> {
             let secret = env::var("DOTPOOL_API_KEY")
                 .ok()
                 .map(zeroize::Zeroizing::new);
-            match Adapter::new()?.send(
+            match adapter.send(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),
                 data.messages(id),

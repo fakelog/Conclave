@@ -36,6 +36,7 @@ impl Adapter {
         if a.provider != Provider::GrokBot {
             return Err(Error::Unsupported);
         }
+        self.check_route(a)?;
         let key = Self::cred(a, secret)?;
         let url = path(
             &validate_endpoint(a.provider, &a.base_url)?,

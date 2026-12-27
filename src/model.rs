@@ -126,6 +126,9 @@ pub struct Account {
     pub hark_project: Option<String>,
     #[serde(default)]
     pub grok_agent: Option<String>,
+    /// Explicit, credential-free network route; None means direct, never environment proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 impl Account {
     pub fn new(name: &str, provider: Provider, base_url: &str, model: &str) -> Result<Self> {
@@ -140,14 +143,27 @@ impl Account {
             hermes_session: None,
             hark_project: None,
             grok_agent: None,
+            proxy: None,
         };
         account.validate()?;
         Ok(account)
+    }
+    pub fn set_proxy(&mut self, raw: &str) -> Result<()> {
+        let route = if raw.trim().is_empty() {
+            None
+        } else {
+            Some(crate::provider::validate_proxy(raw.trim())?.to_string())
+        };
+        self.proxy = route;
+        Ok(())
     }
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty() || self.name.len() > 100 || self.name.chars().any(char::is_control)
         {
             return Err(Error::Invalid("account name"));
+        }
+        if let Some(proxy) = &self.proxy {
+            crate::provider::validate_proxy(proxy)?;
         }
         if self.provider.supported() {
             crate::provider::validate_endpoint(self.provider, &self.base_url)?;

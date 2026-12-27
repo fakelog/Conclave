@@ -51,6 +51,33 @@ pub fn validate_endpoint(p: Provider, raw: &str) -> Result<Url> {
     }
     Ok(u)
 }
+/// Proxy routes are deliberately separate from endpoints and credentials.
+pub fn validate_proxy(raw: &str) -> Result<Url> {
+    if raw.len() > 512
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.contains('\\')
+        || raw.contains('@')
+    {
+        return Err(Error::Invalid(
+            "proxy URL must not contain credentials or whitespace",
+        ));
+    }
+    let u = Url::parse(raw).map_err(|_| Error::Invalid("proxy URL"))?;
+    if !matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h")
+        || u.host_str().is_none()
+        || u.port_or_known_default().is_none_or(|p| p == 0)
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || !matches!(u.path(), "" | "/")
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(Error::Invalid(
+            "proxy requires HTTP(S) or SOCKS5(H) host and port, no path or credentials",
+        ));
+    }
+    Ok(u)
+}
 pub(crate) fn path(base: &Url, segments: &[&str]) -> Result<Url> {
     let mut u = base.clone();
     {
@@ -84,21 +111,41 @@ pub enum SendOutcome {
     Accepted { remote_id: Option<String> },
 }
 /// One client per operation, no ambient browser cookies, no cross-account reuse.
-/// Proxy environment is not inherited. Explicit proxy policy is a future mode.
+/// Proxy environment is not inherited. An explicit proxy applies to every request,
+/// with no direct fallback.
 pub struct Adapter {
     pub(crate) client: Client,
+    route: Option<Url>,
 }
 impl Adapter {
     pub fn new() -> Result<Self> {
-        let client = Client::builder()
+        Self::with_route(None)
+    }
+    pub fn for_account(account: &Account) -> Result<Self> {
+        account.validate()?;
+        Self::with_route(account.proxy.as_deref().map(validate_proxy).transpose()?)
+    }
+    fn with_route(route: Option<Url>) -> Result<Self> {
+        let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
-            .user_agent(concat!("DotPool/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| Error::Transport)?;
-        Ok(Self { client })
+            .user_agent(concat!("DotPool/", env!("CARGO_PKG_VERSION")));
+        if let Some(proxy) = &route {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy.as_str())
+                    .map_err(|_| Error::Invalid("proxy configuration"))?,
+            );
+        }
+        let client = builder.build().map_err(|_| Error::Transport)?;
+        Ok(Self { client, route })
+    }
+    pub(crate) fn check_route(&self, account: &Account) -> Result<()> {
+        if account.proxy.as_deref().map(validate_proxy).transpose()? != self.route {
+            return Err(Error::Invalid("adapter does not match account proxy"));
+        }
+        Ok(())
     }
     pub(crate) fn checked(r: std::result::Result<Response, reqwest::Error>) -> Result<Response> {
         let res = r.map_err(|_| Error::Transport)?;
@@ -140,6 +187,7 @@ impl Adapter {
         method: reqwest::Method,
         body: Option<Value>,
     ) -> Result<Response> {
+        self.check_route(a)?;
         let key = Self::cred(a, secret)?;
         let mut req = self
             .client
@@ -638,6 +686,142 @@ mod tests {
             .unwrap();
         assert!(matches!(got,SendOutcome::Reply(s) if s=="fixture answer"));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn account_proxy_routes_and_refuses_mismatch() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::thread;
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0").unwrap();
+        destination.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/v1", destination.local_addr().unwrap());
+        let mut account = Account::new(
+            "proxy fixture",
+            Provider::OpenAiCompatible,
+            &endpoint,
+            "mock",
+        )
+        .unwrap();
+        account
+            .set_proxy(&format!("http://{}", proxy.local_addr().unwrap()))
+            .unwrap();
+        let message =
+            Message::new(Role::User, "route test".into(), None, Delivery::Pending).unwrap();
+        let send = |adapter: &Adapter, a: &Account| {
+            adapter.send(
+                a,
+                Some("fixture-key"),
+                std::slice::from_ref(&message),
+                Uuid::new_v4(),
+                &AtomicBool::new(false),
+            )
+        };
+        assert!(matches!(
+            send(&Adapter::new().unwrap(), &account),
+            Err(Error::Invalid(_))
+        ));
+        assert!(destination.accept().is_err());
+        let route = Adapter::for_account(&account).unwrap();
+        let direct = Account::new("direct", Provider::OpenAiCompatible, &endpoint, "mock").unwrap();
+        assert!(matches!(send(&route, &direct), Err(Error::Invalid(_))));
+        let expected = format!("POST {endpoint}/chat/completions HTTP/1.1");
+        proxy.set_nonblocking(true).unwrap();
+        let worker = thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let mut socket = loop {
+                match proxy.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(5) =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("proxy not reached: {e}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), expected);
+            let mut content_length = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["messages"][0]["content"],
+                "route test"
+            );
+            let result = r#"{"choices":[{"message":{"content":"proxy answer"}}]}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", result.len(), result).unwrap();
+        });
+        let result = send(&route, &account).unwrap();
+        assert!(matches!(result, SendOutcome::Reply(ref t) if t == "proxy answer"));
+        worker.join().unwrap();
+        assert!(destination.accept().is_err());
+        // Closed proxy is a transport error, never a direct request.
+        assert!(matches!(send(&route, &account), Err(Error::Transport)));
+        assert!(destination.accept().is_err());
+    }
+
+    #[test]
+    fn proxy_configuration_is_credential_free_and_backward_compatible() {
+        for raw in [
+            "http://name:password@host:80",
+            "http://host/path",
+            "socks5://host",
+            "http://host:0",
+            "ftp://host:1",
+            "http://host?token=abc",
+            "http://host#fragment",
+            "http://host\t:80",
+        ] {
+            assert!(validate_proxy(raw).is_err(), "{raw}");
+        }
+        for raw in [
+            "http://localhost:3128",
+            "https://proxy.example:443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://[::1]:1080",
+        ] {
+            assert!(validate_proxy(raw).is_ok(), "{raw}");
+        }
+        let mut account = Account::new(
+            "legacy",
+            Provider::Hermes,
+            Provider::Hermes.default_url(),
+            "hermes",
+        )
+        .unwrap();
+        let original = serde_json::to_value(&account).unwrap();
+        assert!(original.get("proxy").is_none());
+        assert!(
+            serde_json::from_value::<Account>(original)
+                .unwrap()
+                .proxy
+                .is_none()
+        );
+        account.set_proxy("socks5h://127.0.0.1:1080").unwrap();
+        let before = account.proxy.clone();
+        assert!(account.set_proxy("https://user:secret@host").is_err());
+        assert_eq!(account.proxy, before);
+        account.set_proxy("").unwrap();
+        assert!(account.proxy.is_none());
     }
 
     #[test]

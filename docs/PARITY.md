@@ -7,6 +7,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Rust project, gpui-kit + gpui-fast native shell | Implemented; Linux GUI build/runtime pending |
 | Account list, direct conversation, workspace canvas, workbench | Implemented initial UI; Linux native cargo check and build passed at stage 4; runtime/other OS pending |
 | Atomic local metadata and transcript persistence | Locally verified; no encrypted transcript migration yet |
+| Per-account network routing | Explicit HTTP(S)/SOCKS5(H) URL, no credentials in config, no ambient proxy or direct fallback; CLI and native UI configuration implemented; proxy fixture verification pending |
 | Credential isolation | Session-only default, explicit Argon2id/XChaCha20-Poly1305 vault; OS keychain migration planned |
 | Dot profile discovery, exact room selection, messages POST/history | Implemented experimental; no live credential testing, rich media/realtime/refresh/profiles/goal management planned |
 | Hermes | OpenAI-compatible chat and native session list/create/select/history, correlated SSE events, explicit once/deny approval and confirmed stop implemented; live Hermes acceptance, jobs and skills planned |

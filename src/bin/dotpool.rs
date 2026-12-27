@@ -51,6 +51,8 @@ struct View {
     name: Entity<InputState>,
     endpoint: Entity<InputState>,
     model: Entity<InputState>,
+    new_proxy: Entity<InputState>,
+    edit_proxy: Entity<InputState>,
     secret: Entity<InputState>,
     vault_pass: Entity<InputState>,
     vault_busy: bool,
@@ -105,6 +107,9 @@ impl View {
                 .default_value(Provider::Dot.default_url())
         });
         let model = cx.new(|cx| InputState::new(window, cx).placeholder("Model"));
+        let new_proxy = cx.new(|cx| InputState::new(window, cx).placeholder("Optional proxy URL"));
+        let edit_proxy =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New proxy URL (blank = direct)"));
         let secret = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Session credential")
@@ -141,6 +146,8 @@ impl View {
             name,
             endpoint,
             model,
+            new_proxy,
+            edit_proxy,
             secret,
             vault_pass,
             vault_busy: false,
@@ -193,7 +200,8 @@ impl View {
         let n = self.name.read(cx).value().to_string();
         let e = self.endpoint.read(cx).value().to_string();
         let m = self.model.read(cx).value().to_string();
-        match Account::new(&n, self.new_provider, &e, &m).and_then(|a| {
+        match Account::new(&n, self.new_provider, &e, &m).and_then(|mut a| {
+            a.set_proxy(self.new_proxy.read(cx).value().as_ref())?;
             let id = a.id;
             self.credentials
                 .set(id, self.secret.read(cx).value().to_string())?;
@@ -206,10 +214,40 @@ impl View {
                 self.status = "Account added. Credentials are kept only for this session.".into();
                 self.save();
                 self.name.update(cx, |i, cx| i.set_value("", w, cx));
+                self.new_proxy.update(cx, |i, cx| i.set_value("", w, cx));
+                self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
                 self.secret.update(cx, |i, cx| i.set_value("", w, cx));
             }
             Err(e) => self.status = e.to_string(),
         }
+        cx.notify();
+    }
+    fn proxy_locked(&self, id: Id) -> bool {
+        self.busy.contains_key(&id)
+            || self.data.rooms.iter().any(|r| {
+                r.members.contains(&id)
+                    && (self.busy.contains_key(&r.id) || r.active.is_some() || !r.queue.is_empty())
+            })
+    }
+    fn save_proxy(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) {
+            return;
+        }
+        let raw = self.edit_proxy.read(cx).value().to_string();
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            next.account_mut(id)?.set_proxy(&raw)?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => {
+                self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
+                "Account network route saved".into()
+            }
+            Err(e) => e.to_string(),
+        };
         cx.notify();
     }
     fn unlock(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
@@ -288,7 +326,7 @@ impl View {
         self.status = "Loading available Dot profiles…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            Adapter::new().and_then(|c| c.dots(&a, secret.as_ref().map(|s| s.as_str())))
+            Adapter::for_account(&a).and_then(|c| c.dots(&a, secret.as_ref().map(|s| s.as_str())))
         });
         cx.spawn(async move |weak, cx| {
             let res = task.await;
@@ -346,7 +384,7 @@ impl View {
         self.status = "Refreshing remote room history…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            Adapter::new().and_then(|c| {
+            Adapter::for_account(&a).and_then(|c| {
                 if a.provider == Provider::Hermes {
                     c.hermes_history(&a, secret.as_ref().map(|s| s.as_str()))
                 } else if a.provider == Provider::Hark {
@@ -405,7 +443,7 @@ impl View {
         self.status = "Reading Hermes sessions…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            let c = Adapter::new()?;
+            let c = Adapter::for_account(&a)?;
             if create {
                 let session =
                     c.hermes_create_session(&a, secret.as_ref().map(|s| s.as_str()), "DotPool")?;
@@ -478,7 +516,7 @@ impl View {
         };
         let secret = self.credentials.get(id);
         let task = cx.background_executor().spawn(async move {
-            Adapter::new()?.hermes_approval(
+            Adapter::for_account(&a)?.hermes_approval(
                 &a,
                 secret.as_ref().map(|s| s.as_str()),
                 &approval,
@@ -520,7 +558,7 @@ impl View {
         self.status = "Loading Hark projects…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            let c = Adapter::new()?;
+            let c = Adapter::for_account(&a)?;
             if create {
                 Ok::<_, Error>(vec![c.hark_create_project(
                     &a,
@@ -588,7 +626,7 @@ impl View {
         self.status = "Loading Grok Bot agents…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            Adapter::new()?.grok_agents(&a, secret.as_ref().map(|s| s.as_str()))
+            Adapter::for_account(&a)?.grok_agents(&a, secret.as_ref().map(|s| s.as_str()))
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
@@ -686,7 +724,7 @@ impl View {
         cx.notify();
         let (tx, rx) = async_channel::bounded::<HermesEvent>(64);
         let task = cx.background_executor().spawn(async move {
-            let adapter = Adapter::new()?;
+            let adapter = Adapter::for_account(&a)?;
             if a.provider == Provider::Hermes && a.hermes_session.is_some() {
                 let text = history
                     .iter()
@@ -891,7 +929,7 @@ impl View {
         let model_prompt = turn.prompt;
         let task = cx.background_executor().spawn(async move {
             let message = Message::new(Role::User, model_prompt, None, Delivery::Pending)?;
-            Adapter::new()?.send(
+            Adapter::for_account(&account)?.send(
                 &account,
                 secret.as_ref().map(|s| s.as_str()),
                 &[message],
@@ -958,7 +996,7 @@ impl View {
         {
             let secret = self.credentials.get(id);
             let task = cx.background_executor().spawn(async move {
-                Adapter::new()?.hermes_stop(&a, secret.as_ref().map(|s| s.as_str()), &run)
+                Adapter::for_account(&a)?.hermes_stop(&a, secret.as_ref().map(|s| s.as_str()), &run)
             });
             cx.spawn(async move |weak, cx| {
                 let result = task.await;
@@ -1366,8 +1404,9 @@ impl View {
                 Button::new(SharedString::from(format!("account-{id}")))
                     .label(text)
                     .when(selected, |b| b.primary())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, w, cx| {
                         this.selection = Selection::Account(id);
+                        this.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
                         this.adding = false;
                         this.room_creating = false;
                         cx.notify()
@@ -1458,6 +1497,12 @@ impl View {
             .child(Input::new(&self.endpoint))
             .child(div().text_sm().child("Model (not applicable for Dot)"))
             .child(Input::new(&self.model))
+            .child(
+                div()
+                    .text_sm()
+                    .child("Per-account HTTP(S) / SOCKS5(H) proxy (optional, no credentials)"),
+            )
+            .child(Input::new(&self.new_proxy))
             .child(div().text_sm().child("Credential • masked, session-only"))
             .child(Input::new(&self.secret))
             .child(
@@ -1797,27 +1842,41 @@ impl View {
         match self.selection {
             Selection::Account(id) => {
                 if let Ok(a) = self.data.account(id) {
-                    panel = panel
-                        .child(div().text_sm().child(a.provider.label()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(a.base_url.clone()),
-                        )
-                        .child(div().text_sm().child(if self.credentials.contains(id) {
-                            "Session credential present"
-                        } else {
-                            "No session credential"
-                        }))
-                        .child(Input::new(&self.secret))
-                        .child(
-                            Button::new("unlock")
-                                .label("Set session credential")
-                                .on_click(
-                                    cx.listener(move |this, _, w, cx| this.unlock(id, w, cx)),
-                                ),
-                        );
+                    panel =
+                        panel
+                            .child(div().text_sm().child(a.provider.label()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(a.base_url.clone()),
+                            )
+                            .child(div().text_xs().child(format!(
+                                "Route: {}",
+                                a.proxy.as_deref().unwrap_or("direct")
+                            )))
+                            .child(Input::new(&self.edit_proxy))
+                            .child(
+                                Button::new("save-proxy")
+                                    .label("Apply network route")
+                                    .disabled(self.proxy_locked(id))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.save_proxy(id, w, cx)
+                                    })),
+                            )
+                            .child(div().text_sm().child(if self.credentials.contains(id) {
+                                "Session credential present"
+                            } else {
+                                "No session credential"
+                            }))
+                            .child(Input::new(&self.secret))
+                            .child(
+                                Button::new("unlock")
+                                    .label("Set session credential")
+                                    .on_click(
+                                        cx.listener(move |this, _, w, cx| this.unlock(id, w, cx)),
+                                    ),
+                            );
                     if a.provider == Provider::Dot {
                         panel =
                             panel

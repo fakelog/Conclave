@@ -190,6 +190,7 @@ impl Adapter {
                 .ok_or(Error::Invalid("select Hermes session"))?,
         )?;
         let u = path(&root(a)?, &["api", "sessions", id, "chat", "stream"])?;
+        self.check_route(a)?;
         let key = Self::cred(a, secret)?;
         let mut req = self
             .client

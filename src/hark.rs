@@ -69,6 +69,7 @@ impl Adapter {
         if a.provider != Provider::Hark {
             return Err(Error::Unsupported);
         }
+        self.check_route(a)?;
         let auth = cookie(secret.ok_or(Error::MissingCredential)?)?;
         let mut u = path(&validate_endpoint(a.provider, &a.base_url)?, parts)?;
         if !query.is_empty() {
