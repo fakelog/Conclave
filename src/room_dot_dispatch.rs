@@ -45,6 +45,20 @@ impl DotRoomDispatch {
         &self.message
     }
 
+    /// Unit-test transport injection only: consume the same immutable
+    /// dispatch capability and hand its exact pinned input to private DotHttp.
+    #[cfg(test)]
+    pub(crate) fn send_via_fixture(
+        self,
+        send: impl FnOnce(&Account, &Message) -> Result<SendOutcome>,
+    ) -> DotRoomCompletion {
+        let result = send(&self.account, &self.message);
+        DotRoomCompletion {
+            dispatch: self,
+            result,
+        }
+    }
+
     /// Existing native Dot adapter, fixed provider/room/profile/route and
     /// exact journaled user message UUID. No implicit observation or retries.
     pub fn send(self, secret: Option<&str>, cancel: &AtomicBool) -> DotRoomCompletion {

@@ -1,0 +1,678 @@
+//! Explicit owner-gated native App-Server CLI. A separate durable journal
+//! is committed before turn/start and after each observed event. No Calpico
+//! transcript, implicit thread creation/resume, retry, or credential storage.
+use crate::{
+    Account, Adapter, Delivery, Error, Id, Provider, Result, Snapshot, Store,
+    dot_native::{NativeThreadTarget, NativeTurnDraft, NativeTurnEvent, NativeTurnObservation},
+    dot_native_journal::{NativeClaim, NativeMode},
+    now_ms,
+};
+use std::{
+    io::{BufRead, IsTerminal, Read, Write},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use zeroize::Zeroizing;
+
+pub const NATIVE_CLI_USAGE: &str = concat!(
+    "dotpoolctl dot-native-thread-read <account-id> <native-thread-id> (direct owner; DOTPOOL_API_KEY)\n",
+    "dotpoolctl dot-native-thread-start <account-id> <model> (interactive review, no retry)\n",
+    "dotpoolctl dot-native-thread-resume <account-id> <native-thread-id> <model> (interactive review)\n",
+    "dotpoolctl dot-native-turn <account-id> <native-thread-id> <existing-or-resume> <model> <effort> <prompt> (interactive review; private local journal)\n",
+    "dotpoolctl dot-native-journal <account-id> [native-thread-id] (private local journal, no network)\n",
+    "dotpoolctl dot-native-forget <account-id> <record-id> confirm-delete (terminal local journal only)\n",
+);
+
+fn parse_id(raw: &str) -> Result<Id> {
+    Id::parse_str(raw).map_err(|_| Error::Invalid("local UUID"))
+}
+fn valid_option(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+fn account_for_native(state: &Snapshot, id: Id) -> Result<Account> {
+    state.require_direct_owner(id)?;
+    let a = state.account(id)?;
+    a.validate()?;
+    if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
+        return Err(Error::Unsupported);
+    }
+    if state.native_journal.active_account(id)
+        || state
+            .messages(id)
+            .iter()
+            .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
+        || state.saved_sessions.values().any(|c| {
+            c.account == id
+                && c.messages
+                    .iter()
+                    .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
+        })
+        || state
+            .schedules
+            .iter()
+            .any(|s| s.target.id == id && s.pending())
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(a.clone())
+}
+fn credential(a: &Account) -> Result<Zeroizing<String>> {
+    let secret = std::env::var("DOTPOOL_API_KEY").ok().map(Zeroizing::new);
+    Adapter::cred(a, secret.as_ref().map(|s| s.as_str()))?;
+    secret.ok_or(Error::MissingCredential)
+}
+fn confirm(action: &str, word: &str) -> Result<()> {
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Err(Error::Invalid(
+            "native mutation requires interactive review",
+        ));
+    }
+    eprintln!("{action}");
+    eprint!("Type {word} to approve exactly one explicit operation: ");
+    std::io::stderr().flush().map_err(|_| Error::Local)?;
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .take(64)
+        .read_line(&mut line)
+        .map_err(|_| Error::Local)?;
+    if !line.ends_with('\n') || line.trim_end_matches(['\r', '\n']) != word {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
+    serde_json::to_writer_pretty(std::io::stdout().lock(), value).map_err(|_| Error::Local)?;
+    println!();
+    Ok(())
+}
+
+struct ReviewedTurn<'a> {
+    account: Account,
+    thread: &'a str,
+    mode: NativeMode,
+    model: &'a str,
+    effort: &'a str,
+    prompt: &'a str,
+}
+impl<'a> ReviewedTurn<'a> {
+    fn new(
+        state: &Snapshot,
+        id: Id,
+        thread: &'a str,
+        mode: NativeMode,
+        model: &'a str,
+        effort: &'a str,
+        prompt: &'a str,
+    ) -> Result<Self> {
+        let account = account_for_native(state, id)?;
+        // Validate the exact review parameters before any network or journal mutation.
+        NativeTurnDraft::new(
+            NativeThreadTarget::new(&account, thread)?,
+            model,
+            effort,
+            prompt,
+        )?;
+        Ok(Self {
+            account,
+            thread,
+            mode,
+            model,
+            effort,
+            prompt,
+        })
+    }
+    fn review(&self) -> Result<()> {
+        confirm(
+            &format!(
+                "Send exactly one native text turn for account {:?} ({}), authenticated default App-Server route, native thread {:?}, mode {:?}, model {:?}, effort {:?}. No Calpico fallback.\nPrompt (escaped): {:?}\nAn interrupted connection may leave an unknown remote outcome; do not automatically resend.",
+                self.account.name,
+                self.account.id,
+                self.thread,
+                self.mode,
+                self.model,
+                self.effort,
+                self.prompt
+            ),
+            "TURN",
+        )
+    }
+}
+struct TurnExecution {
+    id: Id,
+    remote_error: Option<Error>,
+}
+
+fn commit_candidate(state: &mut Snapshot, store: &Store, candidate: Snapshot) -> Result<()> {
+    store.save(&candidate)?;
+    *state = candidate;
+    Ok(())
+}
+
+/// Generic boundary for fixture tests: production supplies only the exact
+/// native adapter methods passed to this one-shot dispatcher. Never exports
+/// a reusable send callback or reloads an old claim.
+fn execute_turn(
+    state: &mut Snapshot,
+    store: &Store,
+    reviewed: &ReviewedTurn<'_>,
+    cancel: &AtomicBool,
+    on_claim: impl FnOnce(Id),
+    invoke: impl FnOnce(
+        &Account,
+        &NativeClaim,
+        &AtomicBool,
+        &mut dyn FnMut(NativeTurnEvent),
+    ) -> Result<NativeTurnObservation>,
+) -> Result<TurnExecution> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    if account_for_native(state, reviewed.account.id)? != reviewed.account {
+        return Err(Error::Conflict);
+    }
+    let mut candidate = state.clone();
+    let claim = candidate.native_journal.claim(
+        &reviewed.account,
+        reviewed.thread,
+        reviewed.mode,
+        reviewed.model,
+        reviewed.effort,
+        reviewed.prompt,
+        now_ms(),
+    )?;
+    let id = claim.id();
+    let target = claim.draft().target().clone();
+    // No transport if this atomic claim fails.
+    commit_candidate(state, store, candidate)?;
+    on_claim(id);
+    let mut persistence_error = None;
+    let result = invoke(&reviewed.account, &claim, cancel, &mut |event| {
+        if persistence_error.is_some() {
+            return;
+        }
+        let update = (|| {
+            state.require_direct_owner(reviewed.account.id)?;
+            if state.account(reviewed.account.id)? != &reviewed.account {
+                return Err(Error::Conflict);
+            }
+            let mut next = state.clone();
+            next.native_journal.event(id, &target, event, now_ms())?;
+            commit_candidate(state, store, next)
+        })();
+        if let Err(e) = update {
+            persistence_error = Some(e);
+            // The same-socket native adapter may request one interrupt if
+            // already accepted; never initiate a second turn to recover.
+            cancel.store(true, Ordering::Release);
+        }
+    });
+    if let Some(e) = persistence_error {
+        // Preserve any last durable evidence, classify remaining active
+        // claim unknown if possible. A failed save still leaves restart
+        // recovery to classify the previous durable active claim.
+        let mut next = state.clone();
+        if next
+            .native_journal
+            .finish(id, &target, Err(Error::Local), now_ms())
+            .is_ok()
+        {
+            let _ = commit_candidate(state, store, next);
+        }
+        return Err(e);
+    }
+    let mut next = state.clone();
+    // Keep original error for CLI exit status. Journal interprets any error
+    // conservatively unless an exact terminal interrupt event was saved.
+    let (journal_result, error) = match result {
+        Ok(out) => (Ok(out), None),
+        Err(e) => (Err(Error::Transport), Some(e)),
+    };
+    // The adapter returns Cancelled after exact terminal interrupt statuses.
+    let journal_result = if matches!(error, Some(Error::Cancelled)) {
+        Err(Error::Cancelled)
+    } else {
+        journal_result
+    };
+    if let Err(e) = next
+        .native_journal
+        .finish(id, &target, journal_result, now_ms())
+    {
+        let mut unknown = state.clone();
+        if unknown
+            .native_journal
+            .finish(id, &target, Err(Error::Protocol), now_ms())
+            .is_ok()
+        {
+            let _ = commit_candidate(state, store, unknown);
+        }
+        return Err(e);
+    }
+    commit_candidate(state, store, next)?;
+    Ok(TurnExecution {
+        id,
+        remote_error: error,
+    })
+}
+
+/// Handle only the explicit native command namespace. Unknown native commands
+/// fail instead of falling through into any other provider or Calpico path.
+pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> Result<bool> {
+    if !args.first().is_some_and(|s| s.starts_with("dot-native-")) {
+        return Ok(false);
+    }
+    let cancel = AtomicBool::new(false);
+    match args {
+        ["dot-native-thread-read", raw, thread] => {
+            let a = account_for_native(state, parse_id(raw)?)?;
+            let target = NativeThreadTarget::new(&a, thread)?;
+            let secret = credential(&a)?;
+            let observation = Adapter::for_account(&a)?.dot_native_thread_read(
+                &a,
+                Some(secret.as_str()),
+                &target,
+                &cancel,
+            )?;
+            print_json(&observation)?;
+        }
+        ["dot-native-thread-start", raw, model] => {
+            let a = account_for_native(state, parse_id(raw)?)?;
+            if !valid_option(model, 160) {
+                return Err(Error::Invalid("native model"));
+            }
+            confirm(
+                &format!(
+                    "Create one new native thread for account {:?} ({}), default App-Server route, model {:?}. If acknowledgement is lost a remote thread may exist; no automatic retry.",
+                    a.name, a.id, model
+                ),
+                "CREATE",
+            )?;
+            let secret = credential(&a)?;
+            let observation = Adapter::for_account(&a)?
+                .dot_native_thread_start(&a, Some(secret.as_str()), model, &cancel)
+                .inspect_err(|_| {
+                    eprintln!("Native thread creation not confirmed; do not automatically retry.")
+                })?;
+            print_json(&observation)?;
+        }
+        ["dot-native-thread-resume", raw, thread, model] => {
+            let a = account_for_native(state, parse_id(raw)?)?;
+            let target = NativeThreadTarget::new(&a, thread)?;
+            if !valid_option(model, 160) {
+                return Err(Error::Invalid("native model"));
+            }
+            confirm(
+                &format!(
+                    "Resume exact existing native thread {:?} for account {:?} ({}), default App-Server route, model {:?}. No thread creation or message send.",
+                    thread, a.name, a.id, model
+                ),
+                "RESUME",
+            )?;
+            let secret = credential(&a)?;
+            let observation = Adapter::for_account(&a)?.dot_native_thread_resume(
+                &a,
+                Some(secret.as_str()),
+                &target,
+                model,
+                &cancel,
+            )?;
+            print_json(&observation)?;
+        }
+        ["dot-native-turn", raw, thread, mode, model, effort, prompt] => {
+            let mode = match *mode {
+                "existing" => NativeMode::ExistingThread,
+                "resume" => NativeMode::ExplicitResume,
+                _ => return Err(Error::Invalid("native turn mode")),
+            };
+            let reviewed =
+                ReviewedTurn::new(state, parse_id(raw)?, thread, mode, model, effort, prompt)?;
+            reviewed.review()?;
+            let secret = credential(&reviewed.account)?;
+            let adapter = Adapter::for_account(&reviewed.account)?;
+            let run = execute_turn(
+                state,
+                store,
+                &reviewed,
+                &cancel,
+                |id| eprintln!("Durable native claim {id}; no automatic retry."),
+                |a, claim, cancel, event| match claim.mode() {
+                    NativeMode::ExistingThread => adapter.dot_native_turn(
+                        a,
+                        Some(secret.as_str()),
+                        claim.draft(),
+                        cancel,
+                        event,
+                    ),
+                    NativeMode::ExplicitResume => adapter.dot_native_turn_resumed(
+                        a,
+                        Some(secret.as_str()),
+                        claim.draft(),
+                        cancel,
+                        event,
+                    ),
+                },
+            )?;
+            print_json(state.native_journal.get(run.id)?)?;
+            if let Some(e) = run.remote_error {
+                eprintln!(
+                    "Native turn ended with an error; inspect the persisted journal status, never assume it was not delivered."
+                );
+                return Err(e);
+            }
+        }
+        ["dot-native-journal", raw] | ["dot-native-journal", raw, _] => {
+            let id = parse_id(raw)?;
+            state.require_direct_owner(id)?;
+            if state.account(id)?.provider != Provider::Dot {
+                return Err(Error::Unsupported);
+            }
+            let thread = args.get(2).copied();
+            if thread.is_some_and(|s| !crate::dot::valid_id(s)) {
+                return Err(Error::Invalid("native thread ID"));
+            }
+            let records: Vec<_> = state
+                .native_journal
+                .records()
+                .iter()
+                .filter(|r| r.account() == id && thread.is_none_or(|t| r.thread() == t))
+                .collect();
+            print_json(&records)?;
+        }
+        ["dot-native-forget", raw, record, "confirm-delete"] => {
+            let id = parse_id(raw)?;
+            state.require_direct_owner(id)?;
+            if state.account(id)?.provider != Provider::Dot {
+                return Err(Error::Unsupported);
+            }
+            let record = parse_id(record)?;
+            if state.native_journal.get(record)?.account() != id {
+                return Err(Error::Conflict);
+            }
+            let mut candidate = state.clone();
+            candidate.native_journal.remove(record)?;
+            commit_candidate(state, store, candidate)?;
+        }
+        _ => return Err(Error::Invalid("native CLI command; see usage")),
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        RoomMode,
+        dot_native::{NativeInterruptStatus, NativeMessageObservation},
+        dot_native_journal::{InterruptProgress, NativeState},
+    };
+    fn fixture() -> (tempfile::TempDir, Store, Snapshot, Id) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state.json")).lock().unwrap();
+        let mut state = Snapshot::default();
+        let mut a = Account::new(
+            "fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            Provider::Dot.default_model(),
+        )
+        .unwrap();
+        a.remote_profile = Some("profile-fixture".into());
+        a.remote_room = Some("room-fixture".into());
+        let id = a.id;
+        state.add_account(a).unwrap();
+        store.save(&state).unwrap();
+        (dir, store, state, id)
+    }
+    fn raw(store: &Store) -> Snapshot {
+        serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap()
+    }
+    fn review(state: &Snapshot, id: Id, mode: NativeMode) -> ReviewedTurn<'static> {
+        ReviewedTurn::new(
+            state,
+            id,
+            "native-thread",
+            mode,
+            "fixture-model",
+            "medium",
+            "local fixture prompt",
+        )
+        .unwrap()
+    }
+    #[test]
+    fn claim_and_each_event_are_on_disk_before_next_transport_step() {
+        let (_dir, store, mut state, id) = fixture();
+        let reviewed = review(&state, id, NativeMode::ExplicitResume);
+        let cancel = AtomicBool::new(false);
+        let run = execute_turn(
+            &mut state,
+            &store,
+            &reviewed,
+            &cancel,
+            |claim| {
+                assert_eq!(
+                    raw(&store).native_journal.get(claim).unwrap().state(),
+                    NativeState::Claimed
+                )
+            },
+            |account, claim, _, event| {
+                assert_eq!(account.id, id);
+                assert_eq!(claim.mode(), NativeMode::ExplicitResume);
+                assert_eq!(
+                    raw(&store).native_journal.get(claim.id()).unwrap().state(),
+                    NativeState::Claimed
+                );
+                event(NativeTurnEvent::Accepted {
+                    turn_id: "turn".into(),
+                });
+                let persisted = raw(&store);
+                assert_eq!(
+                    persisted.native_journal.get(claim.id()).unwrap().state(),
+                    NativeState::Accepted
+                );
+                assert_eq!(
+                    persisted
+                        .native_journal
+                        .get(claim.id())
+                        .unwrap()
+                        .remote_turn_id(),
+                    Some("turn")
+                );
+                assert!(persisted.messages(id).is_empty());
+                event(NativeTurnEvent::Message(NativeMessageObservation {
+                    item_id: "reply".into(),
+                    text: "part".into(),
+                }));
+                assert_eq!(
+                    raw(&store)
+                        .native_journal
+                        .get(claim.id())
+                        .unwrap()
+                        .messages()[0]
+                        .text,
+                    "part"
+                );
+                Ok(NativeTurnObservation {
+                    target: claim.draft().target().clone(),
+                    turn_id: "turn".into(),
+                    messages: vec![NativeMessageObservation {
+                        item_id: "reply".into(),
+                        text: "part final".into(),
+                    }],
+                    tools: vec![],
+                })
+            },
+        )
+        .unwrap();
+        assert!(run.remote_error.is_none());
+        let persisted = store.load().unwrap();
+        let row = persisted.native_journal.get(run.id).unwrap();
+        assert_eq!(row.state(), NativeState::Completed);
+        assert_eq!(row.messages()[0].text, "part final");
+        assert!(persisted.messages(id).is_empty());
+        assert!(persisted.schedules.is_empty());
+    }
+    #[test]
+    fn failed_claim_never_dispatches_and_event_failure_consumes_claim_unknown() {
+        let (_dir, store, mut state, id) = fixture();
+        let reviewed = review(&state, id, NativeMode::ExistingThread);
+        let backup = store.path().with_extension("backup");
+        std::fs::rename(store.path(), &backup).unwrap();
+        std::fs::create_dir(store.path()).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(
+            execute_turn(
+                &mut state,
+                &store,
+                &reviewed,
+                &cancel,
+                |_| panic!("claim cannot succeed"),
+                |_, _, _, _| panic!("transport cannot run")
+            )
+            .is_err()
+        );
+        assert!(state.native_journal.is_empty());
+        std::fs::remove_dir(store.path()).unwrap();
+        std::fs::rename(&backup, store.path()).unwrap();
+        let result = execute_turn(
+            &mut state,
+            &store,
+            &reviewed,
+            &cancel,
+            |_| {},
+            |_, claim, cancel, event| {
+                event(NativeTurnEvent::Accepted {
+                    turn_id: "turn".into(),
+                });
+                assert_eq!(
+                    raw(&store).native_journal.get(claim.id()).unwrap().state(),
+                    NativeState::Accepted
+                );
+                event(NativeTurnEvent::Accepted {
+                    turn_id: "different".into(),
+                });
+                assert!(cancel.load(Ordering::Acquire));
+                event(NativeTurnEvent::Message(NativeMessageObservation {
+                    item_id: "ignored".into(),
+                    text: "ignored".into(),
+                }));
+                Err(Error::Cancelled)
+            },
+        );
+        assert!(result.is_err());
+        let persisted = store.load().unwrap();
+        let row = &persisted.native_journal.records()[0];
+        assert_eq!(row.state(), NativeState::Unknown);
+        assert_eq!(row.remote_turn_id(), Some("turn"));
+        assert!(row.messages().is_empty());
+        assert!(!persisted.native_journal.active_account(id));
+        assert_eq!(persisted.native_journal.records().len(), 1);
+    }
+    #[test]
+    fn cancel_ack_only_vs_exact_interrupt_terminal_are_persisted_without_replay() {
+        for terminal in [false, true] {
+            let (_dir, store, mut state, id) = fixture();
+            let reviewed = review(&state, id, NativeMode::ExistingThread);
+            let run = execute_turn(
+                &mut state,
+                &store,
+                &reviewed,
+                &AtomicBool::new(false),
+                |_| {},
+                |_, claim, _, event| {
+                    event(NativeTurnEvent::Accepted {
+                        turn_id: "turn".into(),
+                    });
+                    event(NativeTurnEvent::InterruptStatus {
+                        turn_id: "turn".into(),
+                        status: NativeInterruptStatus::RequestSent,
+                    });
+                    event(NativeTurnEvent::InterruptStatus {
+                        turn_id: "turn".into(),
+                        status: NativeInterruptStatus::Acknowledged,
+                    });
+                    assert_eq!(
+                        raw(&store)
+                            .native_journal
+                            .get(claim.id())
+                            .unwrap()
+                            .interrupt(),
+                        InterruptProgress::Acknowledged
+                    );
+                    if terminal {
+                        event(NativeTurnEvent::InterruptStatus {
+                            turn_id: "turn".into(),
+                            status: NativeInterruptStatus::ConfirmedInterrupted,
+                        });
+                        assert_eq!(
+                            raw(&store).native_journal.get(claim.id()).unwrap().state(),
+                            NativeState::Interrupted
+                        );
+                    }
+                    Err(Error::Cancelled)
+                },
+            )
+            .unwrap();
+            assert!(matches!(run.remote_error, Some(Error::Cancelled)));
+            let persisted = store.load().unwrap();
+            assert_eq!(
+                persisted.native_journal.get(run.id).unwrap().state(),
+                if terminal {
+                    NativeState::Interrupted
+                } else {
+                    NativeState::Unknown
+                }
+            );
+            assert_eq!(persisted.native_journal.records().len(), 1);
+        }
+    }
+    #[test]
+    fn direct_owner_and_exact_route_preflight_block_mutations_and_reads() {
+        let (_dir, store, mut state, id) = fixture();
+        assert!(
+            ReviewedTurn::new(
+                &state,
+                id,
+                "room-fixture",
+                NativeMode::ExistingThread,
+                "m",
+                "low",
+                "text"
+            )
+            .is_err()
+        );
+        state
+            .create_owned_room("group", vec![id], RoomMode::Manual)
+            .unwrap();
+        store.save(&state).unwrap();
+        let account = id.to_string();
+        assert!(matches!(
+            handle_native_cli(
+                &mut state,
+                &store,
+                &["dot-native-thread-read", &account, "native-thread"]
+            ),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            handle_native_cli(
+                &mut state,
+                &store,
+                &[
+                    "dot-native-turn",
+                    &account,
+                    "native-thread",
+                    "existing",
+                    "m",
+                    "low",
+                    "text"
+                ]
+            ),
+            Err(Error::Conflict)
+        ));
+        assert!(state.native_journal.is_empty());
+        assert!(!handle_native_cli(&mut state, &store, &["status"]).unwrap());
+        assert!(handle_native_cli(&mut state, &store, &["dot-native-unrecognized"]).is_err());
+    }
+}

@@ -3539,3 +3539,7 @@ mod tests {
         assert!(parse_page(&a, Some("old"), 32, &v).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "dot_group_http_tests.rs"]
+mod group_http_tests;
