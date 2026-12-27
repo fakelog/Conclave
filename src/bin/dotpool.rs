@@ -5347,7 +5347,7 @@ mod desktop_smoke {
         );
         cx.update(gpui_kit::init);
         cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
-        let opening = cx.update(|cx| {
+        let opening = cx.update(move |cx| {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -5359,8 +5359,8 @@ mod desktop_smoke {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
-                    cx.new(|cx| {
+                move |window, cx| {
+                    cx.new(move |cx| {
                         let mut view = View::new(store, data, window, cx);
                         view.selection = Selection::Account(id);
                         view.dots.insert(id, vec![profile]);

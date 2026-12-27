@@ -779,6 +779,54 @@ fn read_live(
     }
     Ok(count)
 }
+/// Actual observed pause state on the selected profile. Unknown state is
+/// never guessed from status text. Pausing a runtime is not cancellation of
+/// one turn and does not erase local schedules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuntimeObservation {
+    pub profile: String,
+    pub room: String,
+    pub paused: bool,
+}
+fn runtime_observation(a: &Account, p: &Profile) -> Result<RuntimeObservation> {
+    let (profile, room) = target(a)?;
+    if p.id != profile || p.room != room {
+        return Err(Error::Conflict);
+    }
+    Ok(RuntimeObservation {
+        profile: profile.into(),
+        room: room.into(),
+        paused: p.paused.ok_or(Error::Protocol)?,
+    })
+}
+#[derive(Debug, Clone)]
+pub struct RuntimeChange {
+    account: Account,
+    before: RuntimeObservation,
+    desired_paused: bool,
+}
+impl RuntimeChange {
+    pub fn new(a: &Account, before: RuntimeObservation, desired_paused: bool) -> Result<Self> {
+        let (profile, room) = target(a)?;
+        if before.profile != profile || before.room != room || before.paused == desired_paused {
+            return Err(Error::Conflict);
+        }
+        Ok(Self {
+            account: a.clone(),
+            before,
+            desired_paused,
+        })
+    }
+    pub fn matches(&self, a: &Account) -> bool {
+        &self.account == a
+    }
+    pub fn before(&self) -> &RuntimeObservation {
+        &self.before
+    }
+    pub fn desired_paused(&self) -> bool {
+        self.desired_paused
+    }
+}
 /// Library is account/workspace-scoped, not a particular Dot room. Keep only
 /// display metadata and stable identities; never persist signed download URLs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1167,6 +1215,55 @@ impl<'a> DotHttp<'a> {
         }
         Ok(p)
     }
+    fn runtime_status(&self) -> Result<RuntimeObservation> {
+        let (profile, _) = target(self.account)?;
+        runtime_observation(self.account, &self.profile(profile)?)
+    }
+    fn change_runtime(
+        &self,
+        change: RuntimeChange,
+        cancel: &AtomicBool,
+    ) -> Result<RuntimeObservation> {
+        if !change.matches(self.account) {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let current = self.runtime_status()?;
+        if current != change.before {
+            return Err(Error::Conflict);
+        }
+        let route = if change.desired_paused {
+            "pause"
+        } else {
+            "resume"
+        };
+        let url = path(
+            &self.root,
+            &["tbo", &change.before.profile, "runtime", route],
+        )?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        // One explicit write; do not infer success from arbitrary status/JSON
+        // or automatically resume after pause. Verify the freshly fetched state.
+        let _ = self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::POST,
+            Some(json!({})),
+        )?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let observed = self.runtime_status()?;
+        if observed.paused != change.desired_paused {
+            return Err(Error::Conflict);
+        }
+        Ok(observed)
+    }
     fn library(&self, limit: usize) -> Result<LibraryRoster> {
         if !(1..=25).contains(&limit) {
             return Err(Error::Invalid("library limit"));
@@ -1291,6 +1388,22 @@ impl Adapter {
     }
     pub fn dot_profile(&self, a: &Account, secret: Option<&str>, id: &str) -> Result<Profile> {
         DotHttp::new(self, a, secret)?.profile(id)
+    }
+    pub fn dot_runtime_status(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+    ) -> Result<RuntimeObservation> {
+        DotHttp::new(self, a, secret)?.runtime_status()
+    }
+    pub fn dot_change_runtime(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        change: RuntimeChange,
+        cancel: &AtomicBool,
+    ) -> Result<RuntimeObservation> {
+        DotHttp::new(self, a, secret)?.change_runtime(change, cancel)
     }
     pub fn dot_library(
         &self,
@@ -2097,6 +2210,22 @@ mod tests {
         ] {
             assert!(accepted_message(&v, "room", id).is_err());
         }
+    }
+    #[test]
+    fn runtime_observation_and_exact_review() {
+        let (s, id) = fixture();
+        let a = s.account(id).unwrap();
+        let mut p = profile("dot-a", "room-a");
+        p.paused = None;
+        assert!(runtime_observation(a, &p).is_err());
+        p.paused = Some(false);
+        let before = runtime_observation(a, &p).unwrap();
+        assert!(!before.paused);
+        assert!(RuntimeChange::new(a, before.clone(), false).is_err());
+        let change = RuntimeChange::new(a, before, true).unwrap();
+        assert!(change.matches(a) && change.desired_paused());
+        p.room = "other".into();
+        assert!(runtime_observation(a, &p).is_err());
     }
     #[test]
     fn real_library_http_list_create_and_stale_download_fence() {
