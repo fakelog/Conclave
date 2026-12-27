@@ -348,6 +348,218 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert_eq!(std::fs::read(&source_path).unwrap(), original.as_bytes());
     })
     .unwrap();
+    // Standard viewport exercises the separately approved local composer
+    // transfer. Compact retains the existing offline review regression.
+    if width > 1200. {
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.dot_goal_observed = Some((destination.clone(), before.clone()));
+                v.credentials
+                    .set(dest, "synthetic-fixture-only".into())
+                    .unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            reveal(w, "workbench-scroll", "dot-memory-plan-migration", cx);
+            w.click("dot-memory-plan-migration", cx);
+            reveal(w, "memory-migration-dialog", target(dest), cx);
+            w.click(target(dest), cx);
+            reveal(
+                w,
+                "memory-migration-dialog",
+                "memory-migration-review-text",
+                cx,
+            );
+            w.click("memory-migration-review-text", cx);
+            reveal(
+                w,
+                "memory-migration-dialog",
+                "memory-migration-confirm-text",
+                cx,
+            );
+            w.click("memory-migration-confirm-text", cx);
+            // Whitespace is still an existing composer, never silently
+            // erased by transferring another account's private memory.
+            view.update(cx, |v, cx| {
+                v.composer.update(cx, |i, cx| i.set_value(" ", w, cx));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("memory-migration-review-text-transfer").disabled(),
+                Some(true)
+            );
+            view.update(cx, |v, cx| {
+                v.composer.update(cx, |i, cx| i.set_value("", w, cx));
+                let a = v.data.account(source).unwrap().clone();
+                // Synthetic selected paths: no file read or native portal
+                // needed to prove the existing chooser capability blocks.
+                let (picked, rows) =
+                    super::PickedDotFiles::prepare(a, vec![dir.path().join("chosen.txt")]).unwrap();
+                v.picked_dot_files = Some(picked);
+                v.dot_files_input
+                    .update(cx, |i, cx| i.set_value(rows, w, cx));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("memory-migration-review-text-transfer").disabled(),
+                Some(true)
+            );
+            view.update(cx, |v, cx| {
+                assert!(v.picked_dot_files.is_some());
+                assert!(!v.dot_files_input.read(cx).value().is_empty());
+                v.discard_dot_files(w, cx);
+            });
+            let draft = view.update(cx, |v, cx| {
+                let pin = conclave::local_drafts::RoutePin::capture(
+                    &v.data,
+                    &v.credentials,
+                    conclave::local_drafts::DraftTarget::Direct(dest),
+                )
+                .unwrap();
+                let id = v
+                    .kept_drafts
+                    .keep(pin, "older private draft".into())
+                    .unwrap();
+                cx.notify();
+                id
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("memory-migration-review-text-transfer").disabled(),
+                Some(true)
+            );
+            view.update(cx, |v, cx| {
+                v.kept_drafts.discard(draft).unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            reveal(
+                w,
+                "memory-migration-dialog",
+                "memory-migration-review-text-transfer",
+                cx,
+            );
+            w.click("memory-migration-review-text-transfer", cx);
+            let review = view
+                .read(cx)
+                .memory_migration_dialog
+                .as_ref()
+                .unwrap()
+                .text_transfer_review
+                .as_ref()
+                .unwrap();
+            assert_ne!(review.approval_sha256(), review.summary().approval_sha256);
+            let expected = review.text().to_owned();
+            assert!(expected.ends_with("Changed source editor"));
+            assert!(view.read(cx).composer.read(cx).value().is_empty());
+            assert!(view.read(cx).data.messages(dest).is_empty());
+            view.update(cx, |v, cx| {
+                let (picked, rows) = super::PickedDotFiles::prepare(
+                    v.data.account(source).unwrap().clone(),
+                    vec![dir.path().join("chosen-late.txt")],
+                )
+                .unwrap();
+                v.picked_dot_files = Some(picked);
+                v.dot_files_input
+                    .update(cx, |i, cx| i.set_value(rows, w, cx));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("memory-migration-open-text-draft").disabled(),
+                Some(true)
+            );
+            view.update(cx, |v, cx| {
+                v.discard_dot_files(w, cx);
+                // Exact credential generation changed even when old bytes
+                // were restored. The open review must close, not transfer.
+                v.credentials
+                    .set(dest, "different-before-transfer".into())
+                    .unwrap();
+                v.credentials
+                    .set(dest, "synthetic-fixture-only".into())
+                    .unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).memory_migration_dialog.is_none());
+            assert!(view.read(cx).selection == super::Selection::Account(source));
+            assert!(view.read(cx).composer.read(cx).value().is_empty());
+        })
+        .unwrap();
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            reveal(w, "workbench-scroll", "dot-memory-plan-migration", cx);
+            w.click("dot-memory-plan-migration", cx);
+            reveal(w, "memory-migration-dialog", target(dest), cx);
+            w.click(target(dest), cx);
+            reveal(
+                w,
+                "memory-migration-dialog",
+                "memory-migration-review-text",
+                cx,
+            );
+            w.click("memory-migration-review-text", cx);
+            reveal(
+                w,
+                "memory-migration-dialog",
+                "memory-migration-confirm-text",
+                cx,
+            );
+            w.click("memory-migration-confirm-text", cx);
+            reveal(
+                w,
+                "memory-migration-dialog",
+                "memory-migration-review-text-transfer",
+                cx,
+            );
+            w.click("memory-migration-review-text-transfer", cx);
+            let expected = view
+                .read(cx)
+                .memory_migration_dialog
+                .as_ref()
+                .unwrap()
+                .text_transfer_review
+                .as_ref()
+                .unwrap()
+                .text()
+                .to_owned();
+            reveal(
+                w,
+                "memory-migration-dialog",
+                "memory-migration-open-text-draft",
+                cx,
+            );
+            w.click("memory-migration-open-text-draft", cx);
+            assert!(view.read(cx).memory_migration_dialog.is_none());
+            let v = view.read(cx);
+            assert!(v.selection == super::Selection::Account(dest) && v.dot_pane == DotPane::Chat);
+            assert_eq!(v.composer.read(cx).value().as_ref(), expected);
+            assert!(v.restored_draft.is_some() && !v.restored_draft_stale());
+            assert!(v.data.messages(dest).is_empty() && v.data.messages(source).is_empty());
+            assert!(v.data.dot_unsent.is_empty() && v.busy.is_empty() && v.dot_live.is_none());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+            assert_eq!(std::fs::read(&source_path).unwrap(), original.as_bytes());
+            // Even same secret after intervening rotation must quarantine the
+            // memory draft before ordinary Send/Queue can reach transport.
+            view.update(cx, |v, cx| {
+                v.credentials.set(dest, "different-fixture".into()).unwrap();
+                v.credentials
+                    .set(dest, "synthetic-fixture-only".into())
+                    .unwrap();
+                assert!(v.restored_draft_stale());
+                assert!(!v.restored_draft_send_ok(cx));
+                cx.notify();
+            });
+        })
+        .unwrap();
+    }
     println!(
         "Offline migration native WGPU {:?}: explicit destination and root pin, independent goal/text reviewed digests, stale source/observation/editor closure, no transport/persistence",
         frame.dimensions()

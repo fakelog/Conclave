@@ -1,4 +1,4 @@
-//! Offline memory plans plus one separately reviewed root-goal restore. Memory text never sends.
+//! Offline memory plans, separately reviewed root-goal restore, and local composer transfer. No automatic memory text send.
 use super::*;
 #[cfg(test)]
 use conclave::dot_goal::GoalChange;
@@ -6,8 +6,8 @@ use conclave::{
     dot_goal::GoalObservation,
     dot_memory_snapshot::{
         MemoryGoalMigrationReview, MemoryGoalRestoreReview, MemoryMigrationDestination,
-        MemoryMigrationSource, MemoryMigrationSummary, MemoryTextMigrationReview,
-        OfflineMemoryGoalPlan, OfflineMemoryTextPlan,
+        MemoryMigrationSource, MemoryMigrationSummary, MemoryTextDraftReview,
+        MemoryTextMigrationReview, OfflineMemoryGoalPlan, OfflineMemoryTextPlan,
     },
 };
 use gpui_kit::component::{
@@ -33,6 +33,7 @@ pub(super) struct MemoryMigrationDialog {
     pub(super) goal_plan: Option<OfflineMemoryGoalPlan>,
     pub(super) goal_restore_review: Option<MemoryGoalRestoreReview>,
     pub(super) text_plan: Option<OfflineMemoryTextPlan>,
+    pub(super) text_transfer_review: Option<MemoryTextDraftReview>,
     goal_feedback: Option<(String, bool)>,
     text_feedback: Option<(String, bool)>,
 }
@@ -52,8 +53,12 @@ impl View {
         if account.id == source || account.provider != Provider::Dot {
             return Some("Not a distinct Dot account");
         }
-        if self.data.require_direct_owner(account.id).is_err() {
-            return Some("Owned by a group");
+        if self
+            .data
+            .active_account_for(account, conclave::active_route::RouteUse::Direct)
+            .is_err()
+        {
+            return Some("Direct account route unavailable");
         }
         if account.proxy.is_some() || account.dot_account_id.is_some() {
             return Some("Exact workspace/proxy goal route unsupported");
@@ -103,6 +108,8 @@ impl View {
         cx: &Context<Self>,
     ) -> bool {
         self.dot_memory_edit_allowed(d.source)
+            && self.install_account_dialog.is_none()
+            && self.clear_account_dialog.is_none()
             && self.dot_memory_draft_origin.as_ref().is_some_and(|o| {
                 o.matches(&self.data, d.source)
                     && o.summary().approval_sha256 == d.source_approval
@@ -111,6 +118,9 @@ impl View {
             && self.dot_memory_source_path.read(cx).value().as_ref() == d.source_path
             && sha_text(&self.dot_memory_edit_text.read(cx).value()) == d.edited_sha256
             && d.goal_restore_review
+                .as_ref()
+                .is_none_or(|r| r.credential_matches(&self.credentials))
+            && d.text_transfer_review
                 .as_ref()
                 .is_none_or(|r| r.credential_matches(&self.credentials))
             && d.destination.as_ref().is_none_or(|(a, goal)| {
@@ -151,6 +161,7 @@ impl View {
             || self.command_palette.is_some()
             || self.rename_dialog.is_some()
             || self.install_account_dialog.is_some()
+            || self.clear_account_dialog.is_some()
             || self.saved_document.is_some()
         {
             return;
@@ -273,6 +284,7 @@ impl View {
             goal_plan: None,
             goal_restore_review: None,
             text_plan: None,
+            text_transfer_review: None,
             goal_feedback: None,
             text_feedback: None,
         });
@@ -319,6 +331,7 @@ impl View {
             d.goal_plan = None;
             d.goal_restore_review = None;
             d.text_plan = None;
+            d.text_transfer_review = None;
             d.goal_feedback = None;
             d.text_feedback = None;
             d.goal_input.update(cx, |i, cx| i.set_value("", w, cx));
@@ -663,6 +676,7 @@ impl View {
         {
             d.text_review = None;
             d.text_plan = None;
+            d.text_transfer_review = None;
             d.text_preview.update(cx, |i, cx| i.set_value("", w, cx));
             d.text_feedback = Some(match result {
                 Ok(review) => {
@@ -737,6 +751,186 @@ impl View {
             });
             cx.notify();
         }
+    }
+    fn memory_text_transfer_reason(&self, a: &Account, cx: &Context<Self>) -> Option<&'static str> {
+        if self
+            .data
+            .active_account_for(a, conclave::active_route::RouteUse::Direct)
+            .is_err()
+        {
+            return Some("Direct destination route unavailable");
+        }
+        if self.credentials.generation(a.id).is_none() {
+            return Some("Unlock the destination session explicitly first");
+        }
+        // A native chooser grant, including a pending/invalidated grant,
+        // cannot disappear because of automatic navigation to another account.
+        if self.generic_files_pending(cx) {
+            return Some("Finish or discard chosen files first");
+        }
+        // Never overwrite a current draft/preview, even whitespace, or
+        // bypass older queued/kept destination work (including aliases).
+        if self.app_settings_has_draft(cx)
+            || !self.composer.read(cx).value().is_empty()
+            || self.restored_draft.is_some()
+        {
+            return Some("Finish the existing composer or preview first");
+        }
+        let same = |other: &Account| {
+            other.id == a.id || conclave::room_dispatch_fence::dot_alias(a, other)
+        };
+        if self
+            .data
+            .accounts
+            .iter()
+            .filter(|other| same(other))
+            .any(|other| {
+                self.proxy_locked(other.id)
+                    || self.native.has_job_for(other.id)
+                    || self
+                        .dot_watch
+                        .as_ref()
+                        .is_some_and(|watch| watch.account() == other.id)
+                    || self.dot_watch_leases.contains_key(&other.id)
+                    || self.group_observation_leases.contains_key(&other.id)
+                    || self
+                        .dot_live
+                        .as_ref()
+                        .is_some_and(|(target, _)| same(target))
+            })
+            || self
+                .data
+                .dot_unsent
+                .items()
+                .iter()
+                .any(|item| same(item.target()))
+        {
+            return Some("Resolve destination work and unsent queue first");
+        }
+        if self.kept_drafts.entries().iter().any(|draft| {
+            if let conclave::local_drafts::DraftTarget::Direct(id) = draft.pin().target() {
+                self.data.account(id).is_ok_and(same)
+            } else {
+                false
+            }
+        }) {
+            return Some("Resolve the destination's kept or quarantined draft first");
+        }
+        None
+    }
+    fn review_memory_text_transfer(&mut self, dialog_id: DialogId, cx: &mut Context<Self>) {
+        let result = (|| -> conclave::Result<MemoryTextDraftReview> {
+            let d = self
+                .memory_migration_dialog
+                .as_ref()
+                .filter(|d| d.handle == dialog_id && self.migration_dialog_scope_current(d, cx))
+                .ok_or(Error::Conflict)?;
+            let (a, _) = d.destination.as_ref().ok_or(Error::Conflict)?;
+            if self.memory_text_transfer_reason(a, cx).is_some() {
+                return Err(Error::Conflict);
+            }
+            let d = self
+                .memory_migration_dialog
+                .as_mut()
+                .ok_or(Error::Conflict)?;
+            let plan = d.text_plan.take().ok_or(Error::Conflict)?;
+            if d.text_preview.read(cx).value().as_ref() != plan.text() {
+                return Err(Error::Conflict);
+            }
+            let (a, g) = d.destination.as_ref().ok_or(Error::Conflict)?;
+            let origin = self
+                .dot_memory_draft_origin
+                .as_ref()
+                .ok_or(Error::Conflict)?;
+            let path = std::path::PathBuf::from(&d.source_path);
+            let edited = self.dot_memory_edit_text.read(cx).value();
+            plan.prepare_draft_transfer(
+                &self.data,
+                MemoryMigrationSource::new(origin, d.source, &path, &edited),
+                MemoryMigrationDestination::new(a.id, a, g),
+                &self.credentials,
+            )
+        })();
+        if let Some(d) = self
+            .memory_migration_dialog
+            .as_mut()
+            .filter(|d| d.handle == dialog_id)
+        {
+            d.text_transfer_review = None;
+            d.text_feedback = Some(match result {
+                Ok(review) => {
+                    d.text_transfer_review = Some(review);
+                    ("Review the exact text and destination. Confirm only opens a local composer, leaving the source editor. Nothing sent.".into(), false)
+                }
+                Err(e) => (
+                    format!("Destination draft review blocked: {e}. Review again."),
+                    true,
+                ),
+            });
+            cx.notify();
+        }
+    }
+    fn open_reviewed_memory_text_draft(
+        &mut self,
+        dialog_id: DialogId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = (|| -> conclave::Result<_> {
+            let d = self
+                .memory_migration_dialog
+                .as_ref()
+                .filter(|d| d.handle == dialog_id && self.migration_dialog_scope_current(d, cx))
+                .ok_or(Error::Conflict)?;
+            let (a, _) = d.destination.as_ref().ok_or(Error::Conflict)?;
+            if self.memory_text_transfer_reason(a, cx).is_some() {
+                return Err(Error::Conflict);
+            }
+            let d = self
+                .memory_migration_dialog
+                .as_mut()
+                .ok_or(Error::Conflict)?;
+            let review = d.text_transfer_review.take().ok_or(Error::Conflict)?;
+            if d.text_preview.read(cx).value().as_ref() != review.text() {
+                return Err(Error::Conflict);
+            }
+            let (a, g) = d.destination.as_ref().ok_or(Error::Conflict)?;
+            let origin = self
+                .dot_memory_draft_origin
+                .as_ref()
+                .ok_or(Error::Conflict)?;
+            let path = std::path::PathBuf::from(&d.source_path);
+            let edited = self.dot_memory_edit_text.read(cx).value();
+            let approved = review.approval_sha256().to_owned();
+            let (pin, text) = review.confirm(
+                &self.data,
+                MemoryMigrationSource::new(origin, d.source, &path, &edited),
+                MemoryMigrationDestination::new(a.id, a, g),
+                &self.credentials,
+                &approved,
+            )?;
+            Ok((a.id, pin, text))
+        })();
+        match result {
+            Ok((id, pin, text)) => {
+                self.navigate(Selection::Account(id), w, cx);
+                if self.selection == Selection::Account(id)
+                    && !self.group_management
+                    && self.dot_pane == DotPane::Chat
+                    && self.current_draft_pin().ok().as_ref() == Some(&pin)
+                    && self.composer.read(cx).value().is_empty()
+                {
+                    self.restored_draft = Some((pin, false));
+                    self.composer
+                        .update(cx, |i, cx| i.set_value(text.as_str(), w, cx));
+                    self.status = "Memory text placed in exact destination composer. Review and choose Send or Queue yourself. Nothing sent, no retention verified.".into();
+                } else {
+                    self.status = "Destination route changed; no text transferred.".into();
+                }
+            }
+            Err(e) => self.status = format!("Destination draft not opened: {e}. Nothing sent."),
+        }
+        cx.notify();
     }
     fn migration_summary(summary: &MemoryMigrationSummary) -> impl IntoElement {
         v_flex()
@@ -849,7 +1043,8 @@ impl View {
                 .text_review
                 .as_ref()
                 .map(|r| r.summary())
-                .or_else(|| d.text_plan.as_ref().map(|p| p.summary()));
+                .or_else(|| d.text_plan.as_ref().map(|p| p.summary()))
+                .or_else(|| d.text_transfer_review.as_ref().map(|r| r.summary()));
             body=body
                 .child(v_flex().gap_1().child(div().text_xs().child(format!("Destination: {} · {}",a.name,a.id)))
                     .child(div().text_xs().child(format!("Profile: {} · Room: {}",before.profile,before.room)))
@@ -895,6 +1090,21 @@ impl View {
                         .when(d.text_review.is_some(),|p|p.child(Button::new("memory-migration-confirm-text").primary().label("Confirm offline text plan")
                             .disabled(!d.text_review.as_ref().is_some_and(|r|r.text()==d.text_preview.read(cx).value().as_ref()))
                             .on_click(cx.listener(move|this,_,w,cx|this.confirm_memory_text_plan(dialog_id,w,cx)))))
+                        .when(d.text_plan.is_some(), |p| p.child(v_flex().gap_1()
+                            .child(div().text_xs().text_color(muted).child(self.memory_text_transfer_reason(a,cx).unwrap_or("Optional local composer transfer; this closes the source editor without sending.")))
+                            .child(Button::new("memory-migration-review-text-transfer").label("Review destination composer transfer")
+                                .disabled(self.memory_text_transfer_reason(a,cx).is_some())
+                                .on_click(cx.listener(move|this,_,_,cx|this.review_memory_text_transfer(dialog_id,cx))))))
+                        .when_some(d.text_transfer_review.as_ref(), |p,review| p
+                            .child(v_flex().id("memory-migration-text-transfer-summary").gap_1()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Local composer transfer — separate approval"))
+                                .child(div().text_xs().child(format!("Destination: {} · room {}",a.id,before.room)))
+                                .child(div().text_xs().child(format!("Transfer approval SHA-256: {}",review.approval_sha256())))
+                                .child(div().text_xs().text_color(muted).child("Leaves the source editor and opens the exact destination with this text as an unsent draft. No goal change, journal row, server request or automatic send. Any later explicit Dot Send uses the regular verified room route; no memory retention is asserted."))
+                                .test_support())
+                            .child(Button::new("memory-migration-open-text-draft").primary().label("Open reviewed destination draft")
+                                .disabled(self.memory_text_transfer_reason(a,cx).is_some() || !review.credential_matches(&self.credentials) || review.text()!=d.text_preview.read(cx).value().as_ref())
+                                .on_click(cx.listener(move|this,_,w,cx|this.open_reviewed_memory_text_draft(dialog_id,w,cx)))))
                         .when_some(d.text_feedback.as_ref(),|p,(msg,error)|p.child(div().id("memory-migration-text-feedback").text_sm().text_color(if *error{cx.theme().danger}else{muted}).child(msg.clone()).test_support()))));
         }
         body.test_support().into_any_element()

@@ -386,9 +386,9 @@ fn read_local_source(path: &Path) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(text.to_owned()))
 }
 fn local_account(state: &Snapshot, id: Id) -> Result<&Account> {
-    state.require_direct_owner(id)?;
-    let a = state.account(id)?;
-    a.validate()?;
+    let a = state
+        .active_account(id, crate::active_route::RouteUse::Direct)?
+        .account();
     if a.provider != Provider::Dot
         || !a.remote_profile.as_deref().is_some_and(valid_id)
         || !a.remote_room.as_deref().is_some_and(valid_id)
@@ -1046,13 +1046,92 @@ mod migration {
         pub fn before(&self) -> &GoalObservation {
             self.0.before()
         }
+        /// Separate review to move exact text into the destination's local composer.
+        /// No transport, journal write, credential reading or goal change.
+        pub fn prepare_draft_transfer(
+            self,
+            state: &Snapshot,
+            source: MemoryMigrationSource<'_>,
+            destination: MemoryMigrationDestination<'_>,
+            credentials: &crate::Credentials,
+        ) -> Result<MemoryTextDraftReview> {
+            self.0.binding.recheck(state, source, destination)?;
+            state.active_account_for(
+                &self.0.binding.destination_account,
+                crate::active_route::RouteUse::Direct,
+            )?;
+            let target = self.summary().destination_account;
+            let generation = credentials
+                .generation(target)
+                .ok_or(Error::MissingCredential)?;
+            let pin = crate::local_drafts::RoutePin::capture(
+                state,
+                credentials,
+                crate::local_drafts::DraftTarget::Direct(target),
+            )?;
+            let approval_sha256 = approval_hash(&[
+                b"conclave.local-memory-composer-transfer.v1",
+                self.summary().approval_sha256.as_bytes(),
+                generation.as_bytes(),
+            ]);
+            Ok(MemoryTextDraftReview {
+                offline: self,
+                pin,
+                generation,
+                approval_sha256,
+            })
+        }
+    }
+    pub struct MemoryTextDraftReview {
+        offline: OfflineMemoryTextPlan,
+        pin: crate::local_drafts::RoutePin,
+        generation: Id,
+        approval_sha256: String,
+    }
+    impl MemoryTextDraftReview {
+        pub fn summary(&self) -> &MemoryMigrationSummary {
+            self.offline.summary()
+        }
+        pub fn text(&self) -> &str {
+            self.offline.text()
+        }
+        pub fn approval_sha256(&self) -> &str {
+            &self.approval_sha256
+        }
+        pub fn credential_matches(&self, credentials: &crate::Credentials) -> bool {
+            credentials.generation(self.summary().destination_account) == Some(self.generation)
+        }
+        /// A local draft, not a send authorization. The caller must verify
+        /// empty composer/no pending previews or older retained work and
+        /// navigate normally before installing the exact pinned text.
+        pub fn confirm(
+            self,
+            state: &Snapshot,
+            source: MemoryMigrationSource<'_>,
+            destination: MemoryMigrationDestination<'_>,
+            credentials: &crate::Credentials,
+            approved: &str,
+        ) -> Result<(crate::local_drafts::RoutePin, Zeroizing<String>)> {
+            if approved != self.approval_sha256
+                || !self.credential_matches(credentials)
+                || !self.pin.matches(state, credentials)
+            {
+                return Err(Error::Conflict);
+            }
+            self.offline.0.binding.recheck(state, source, destination)?;
+            state.active_account_for(
+                &self.offline.0.binding.destination_account,
+                crate::active_route::RouteUse::Direct,
+            )?;
+            Ok((self.pin, self.offline.0.text))
+        }
     }
 }
 pub use migration::{
     AuthorizedMemoryGoalRestore, MemoryGoalMigrationReview, MemoryGoalRestoreReview,
     MemoryMigrationDestination, MemoryMigrationExecution, MemoryMigrationOperation,
-    MemoryMigrationSource, MemoryMigrationSummary, MemoryTextMigrationReview,
-    OfflineMemoryGoalPlan, OfflineMemoryTextPlan,
+    MemoryMigrationSource, MemoryMigrationSummary, MemoryTextDraftReview,
+    MemoryTextMigrationReview, OfflineMemoryGoalPlan, OfflineMemoryTextPlan,
 };
 
 /// Reject invalid/existing destinations before any private remote read.
@@ -1895,6 +1974,70 @@ mod tests {
             )
             .unwrap()
     }
+    #[test]
+    fn memory_text_transfer_is_local_exact_and_generation_bound() {
+        use crate::local_drafts::{DraftTarget, RoutePin};
+        let f = MigrationFixture::new();
+        let edited = "literal edited fixture";
+        let original = serde_json::to_vec(&f.state).unwrap();
+        let mut creds = crate::Credentials::default();
+        let prepare = |creds: &crate::Credentials| {
+            let review =
+                MemoryTextMigrationReview::prepare(&f.state, f.source(edited), f.dest()).unwrap();
+            let sha = review.summary().approval_sha256.clone();
+            review
+                .confirm(&f.state, f.source(edited), f.dest(), &sha)
+                .unwrap()
+                .prepare_draft_transfer(&f.state, f.source(edited), f.dest(), creds)
+        };
+        assert!(prepare(&creds).is_err());
+        creds.set(f.destination_id, "fixture-a".into()).unwrap();
+        let review = prepare(&creds).unwrap();
+        assert_ne!(review.approval_sha256(), review.summary().approval_sha256);
+        let offline_sha = review.summary().approval_sha256.clone();
+        assert!(
+            review
+                .confirm(&f.state, f.source(edited), f.dest(), &creds, &offline_sha)
+                .is_err()
+        );
+        let review = prepare(&creds).unwrap();
+        let sha = review.approval_sha256().to_owned();
+        creds.set(f.destination_id, "fixture-b".into()).unwrap();
+        creds.set(f.destination_id, "fixture-a".into()).unwrap();
+        assert!(
+            review
+                .confirm(&f.state, f.source(edited), f.dest(), &creds, &sha)
+                .is_err()
+        );
+        let review = prepare(&creds).unwrap();
+        let sha = review.approval_sha256().to_owned();
+        std::fs::write(&f.source_path, b"changed file").unwrap();
+        assert!(
+            review
+                .confirm(&f.state, f.source(edited), f.dest(), &creds, &sha)
+                .is_err()
+        );
+        std::fs::write(&f.source_path, &f.source_bytes).unwrap();
+        let review = prepare(&creds).unwrap();
+        let sha = review.approval_sha256().to_owned();
+        let expected = review.text().to_owned();
+        let (pin, text) = review
+            .confirm(&f.state, f.source(edited), f.dest(), &creds, &sha)
+            .unwrap();
+        assert_eq!(text.as_str(), expected);
+        assert_eq!(pin.target(), DraftTarget::Direct(f.destination_id));
+        assert!(
+            pin == RoutePin::capture(&f.state, &creds, DraftTarget::Direct(f.destination_id))
+                .unwrap()
+        );
+        creds.remove(f.destination_id);
+        creds.set(f.destination_id, "fixture-a".into()).unwrap();
+        assert!(!pin.matches(&f.state, &creds));
+        assert_eq!(serde_json::to_vec(&f.state).unwrap(), original);
+        assert_eq!(std::fs::read(&f.source_path).unwrap(), f.source_bytes);
+        assert!(f.state.messages(f.destination_id).is_empty());
+    }
+
     #[test]
     fn remote_goal_restore_review_is_separate_and_credential_generation_pinned() {
         let f = MigrationFixture::new();

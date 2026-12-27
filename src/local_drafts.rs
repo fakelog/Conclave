@@ -1,6 +1,6 @@
 //! In-memory only, text-only drafts. No serialization, files, network or retry.
 use crate::{Account, Credentials, Error, Id, Provider, Result, Snapshot};
-use ring::digest::{Context, SHA256, digest};
+use ring::digest::{Context, SHA256};
 use zeroize::Zeroizing;
 
 pub const MAX_DRAFTS: usize = 32;
@@ -50,20 +50,21 @@ impl RoutePin {
             {
                 return Err(Error::Invalid("select exact Dot profile and room"));
             }
-            let secret = credentials
-                .get(account.id)
+            let generation = credentials
+                .generation(account.id)
                 .ok_or(Error::MissingCredential)?;
             part(
                 hash,
                 &serde_json::to_vec(account).map_err(|_| Error::Local)?,
             );
-            part(hash, digest(&SHA256, secret.as_bytes()).as_ref());
+            part(hash, generation.as_bytes());
             Ok(())
         }
         let label = match target {
             DraftTarget::Direct(id) => {
-                state.require_direct_owner(id)?;
-                let account = state.account(id)?;
+                let account = state
+                    .active_account(id, crate::active_route::RouteUse::Direct)?
+                    .account();
                 part(&mut hash, b"direct");
                 member(&mut hash, account, credentials)?;
                 account.name.clone()
@@ -86,11 +87,13 @@ impl RoutePin {
                         .map_err(|_| Error::Local)?,
                 );
                 for id in &room.members {
-                    state.require_group_owner(room.id, *id)?;
+                    let account = state
+                        .active_account(*id, crate::active_route::RouteUse::Group(room.id))?
+                        .account();
                     let epoch = room.member_epoch(*id)?;
                     part(&mut hash, epoch.id.as_bytes());
                     part(&mut hash, &epoch.joined_at_ms.to_be_bytes());
-                    member(&mut hash, state.account(*id)?, credentials)?;
+                    member(&mut hash, account, credentials)?;
                 }
                 room.name.clone()
             }
@@ -307,7 +310,7 @@ mod tests {
         assert!(store.restore(old_group, &pg, &state, &credentials).is_err());
         state.remove_owned_member(group, a).unwrap();
         store.reconcile(&state, &credentials);
-        assert!(pa.matches(&state, &credentials));
+        assert!(!pa.matches(&state, &credentials));
         assert!(store.restore(direct, &pa, &state, &credentials).is_err());
         assert!(store.entries().iter().all(KeptDraft::quarantined));
         assert_eq!(store.entries()[0].text(), "old DM");
