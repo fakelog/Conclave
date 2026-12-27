@@ -1074,6 +1074,7 @@ fn exercise_prompt_variable_fill() {
                 .reviewed
                 .as_ref()
                 .unwrap()
+                .expanded
                 .text,
             expanded
         );
@@ -1085,6 +1086,7 @@ fn exercise_prompt_variable_fill() {
                 .reviewed
                 .as_ref()
                 .unwrap()
+                .expanded
                 .cursor,
             cursor
         );
