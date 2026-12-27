@@ -2147,6 +2147,7 @@ impl Snapshot {
         a.remote_profile = Some(p.id.clone());
         a.remote_room = Some(p.room.clone());
         next.require_direct_owner(id)?;
+        next.reconcile_unsent_routes();
         next.validate()?;
         *self = next;
         Ok(())

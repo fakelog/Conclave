@@ -308,7 +308,7 @@ impl Account {
 
 /// Deliberately not Serialize or Debug. Session credentials never enter snapshots.
 #[derive(Default, Clone)]
-pub struct Credentials(pub(crate) BTreeMap<Id, Zeroizing<String>>);
+pub struct Credentials(pub(crate) BTreeMap<Id, Zeroizing<String>>, BTreeMap<Id, Id>);
 impl Credentials {
     pub fn set(&mut self, id: Id, value: String) -> Result<()> {
         let value = Zeroizing::new(value);
@@ -316,9 +316,13 @@ impl Credentials {
             return Err(Error::Invalid("credential"));
         }
         if value.trim().is_empty() {
-            self.0.remove(&id);
+            self.remove(id);
         } else {
-            self.0.insert(id, Zeroizing::new(value.trim().to_owned()));
+            let normalized = value.trim();
+            if self.0.get(&id).is_none_or(|old| old.as_str() != normalized) {
+                self.1.insert(id, Id::new_v4());
+                self.0.insert(id, Zeroizing::new(normalized.to_owned()));
+            }
         }
         Ok(())
     }
@@ -336,12 +340,39 @@ impl Credentials {
     }
     pub fn remove(&mut self, id: Id) {
         self.0.remove(&id);
+        self.1.remove(&id);
     }
     pub fn merge(&mut self, other: Self) {
-        self.0.extend(other.0);
+        for (id, value) in other.0 {
+            if self.0.get(&id) != Some(&value) {
+                self.0.insert(id, value);
+                self.1.insert(id, Id::new_v4());
+            }
+        }
     }
     pub fn retain_accounts(&mut self, ids: &BTreeSet<Id>) {
         self.0.retain(|id, _| ids.contains(id));
+        self.1.retain(|id, _| ids.contains(id));
+    }
+    /// Random session generation, independent of credential contents.
+    /// Never reconstruct or persist it in a credential vault.
+    pub fn generation(&self, id: Id) -> Option<Id> {
+        self.0.get(&id)?;
+        self.1.get(&id).copied()
+    }
+    pub(crate) fn rebase_generations(&mut self, previous: &Self) {
+        self.1 = self
+            .0
+            .iter()
+            .map(|(id, value)| {
+                let generation = if previous.0.get(id) == Some(value) {
+                    previous.generation(*id).unwrap_or_else(Id::new_v4)
+                } else {
+                    Id::new_v4()
+                };
+                (*id, generation)
+            })
+            .collect();
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,6 +583,11 @@ pub struct Snapshot {
         skip_serializing_if = "crate::local_settings::LocalSettings::is_default"
     )]
     pub local_settings: crate::local_settings::LocalSettings,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::dot_unsent::UnsentQueue::is_empty"
+    )]
+    pub dot_unsent: crate::dot_unsent::UnsentQueue,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -570,6 +606,7 @@ impl Default for Snapshot {
             native_journal: Default::default(),
             group_pending: Default::default(),
             local_settings: Default::default(),
+            dot_unsent: Default::default(),
         }
     }
 }
@@ -707,6 +744,7 @@ impl Snapshot {
         self.prompts.validate()?;
         self.native_journal.validate()?;
         self.group_pending.validate_for_snapshot(self)?;
+        self.dot_unsent.validate_for_snapshot(self)?;
         if self
             .native_journal
             .records()

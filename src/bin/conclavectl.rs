@@ -208,6 +208,7 @@ fn run() -> conclave::Result<()> {
                 } else {
                     workspace
                 })?;
+            data.reconcile_unsent_routes();
             store.save(&data)?;
             println!("Dot workspace route saved");
         }
@@ -1087,6 +1088,7 @@ fn run() -> conclave::Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
             data.account_mut(id)?
                 .set_proxy(if *route == "direct" { "" } else { route })?;
+            data.reconcile_unsent_routes();
             store.save(&data)?;
             println!("Network route saved");
         }

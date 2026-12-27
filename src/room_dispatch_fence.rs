@@ -50,7 +50,7 @@ pub fn require_group_member(s: &Snapshot, room: Id, member: Id) -> Result<()> {
     s.require_group_owner(room, member)
 }
 
-fn pending_account(s: &Snapshot, id: Id) -> bool {
+pub(crate) fn pending_account(s: &Snapshot, id: Id) -> bool {
     s.native_journal.active_account(id)
         || s.messages(id)
             .iter()

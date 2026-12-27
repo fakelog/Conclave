@@ -197,6 +197,7 @@ impl Snapshot {
         }
         let id = room.id;
         self.rooms.push(room);
+        self.reconcile_unsent_routes();
         Ok(id)
     }
 
@@ -220,6 +221,7 @@ impl Snapshot {
         let mut staged = self.clone();
         staged.rooms[i] = next;
         staged.reconcile_group_observations()?;
+        staged.reconcile_unsent_routes();
         staged.validate()?;
         *self = staged;
         Ok(())
@@ -254,6 +256,7 @@ impl Snapshot {
         let mut staged = self.clone();
         staged.rooms[i] = next;
         staged.reconcile_group_observations()?;
+        staged.reconcile_unsent_routes();
         staged.validate()?;
         *self = staged;
         Ok(())

@@ -43,7 +43,7 @@ impl Store {
         &self,
         state: &mut Snapshot,
         current: &mut Credentials,
-        next_credentials: Credentials,
+        mut next_credentials: Credentials,
         expected_accounts: &[Account],
         blocked_accounts: &BTreeSet<Id>,
     ) -> Result<FenceReport> {
@@ -124,6 +124,7 @@ impl Store {
         }
         // Last step only, after durable pause. Errors above leave both inputs
         // unchanged and the rejected cloned secrets are zeroized on drop.
+        next_credentials.rebase_generations(current);
         *current = next_credentials;
         Ok(report)
     }

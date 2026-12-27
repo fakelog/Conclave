@@ -1,0 +1,771 @@
+//! Durable local UNSENT text queue, distinct from the observed delivery journal.
+//! Adapted from BotArk MIT shared/outbox.ts target/size/order model. No transport,
+//! automatic dispatch, retry, hidden send or credential material on disk.
+use crate::{
+    Account, Credentials, Delivery, Error, Id, Message, Provider, Result, Role, Snapshot, Store,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const MAX_ITEMS: usize = 100;
+pub const MAX_PER_ACCOUNT: usize = 50;
+pub const MAX_TEXT_BYTES: usize = 32_000;
+pub const MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnsentItem {
+    id: Id,
+    target: Account,
+    text: String,
+    created_at_ms: u64,
+    // Random identifier from in-memory Credentials (not a credential hash).
+    // A restarted process necessarily assigns a different generation.
+    credential_generation: Option<Id>,
+    revision: Id,
+    #[serde(default)]
+    route_invalidated: bool,
+}
+impl UnsentItem {
+    pub fn id(&self) -> Id {
+        self.id
+    }
+    pub fn target(&self) -> &Account {
+        &self.target
+    }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn created_at_ms(&self) -> u64 {
+        self.created_at_ms
+    }
+    pub fn route_invalidated(&self) -> bool {
+        self.route_invalidated
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnsentQueue {
+    items: Vec<UnsentItem>,
+}
+fn exact_dot(a: &Account) -> Result<()> {
+    a.validate()?;
+    if a.provider != Provider::Dot
+        || !a
+            .remote_profile
+            .as_deref()
+            .is_some_and(crate::dot::valid_id)
+        || !a.remote_room.as_deref().is_some_and(crate::dot::valid_id)
+    {
+        return Err(Error::Invalid("exact direct Dot profile and room"));
+    }
+    Ok(())
+}
+fn valid_text(text: &str) -> Result<()> {
+    if text.trim().is_empty() || text.contains('\0') {
+        return Err(Error::Invalid("queued text"));
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+impl UnsentQueue {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    pub fn items(&self) -> &[UnsentItem] {
+        &self.items
+    }
+    pub(crate) fn validate_for_snapshot(&self, state: &Snapshot) -> Result<()> {
+        if self.items.len() > MAX_ITEMS {
+            return Err(Error::Limit);
+        }
+        let mut ids = BTreeSet::new();
+        let mut counts = BTreeMap::<Id, usize>::new();
+        let mut total = 0usize;
+        for item in &self.items {
+            exact_dot(&item.target)?;
+            valid_text(&item.text)?;
+            if item.id.is_nil()
+                || item.revision.is_nil()
+                || item.created_at_ms == 0
+                || item.credential_generation.is_some_and(|g| g.is_nil())
+                || !ids.insert(item.id)
+                || state.account(item.target.id).is_err()
+                || (!item.route_invalidated
+                    && (state.account(item.target.id).ok() != Some(&item.target)
+                        || state.require_direct_owner(item.target.id).is_err()))
+            {
+                return Err(Error::Conflict);
+            }
+            total = total.checked_add(item.text.len()).ok_or(Error::Limit)?;
+            let n = counts.entry(item.target.id).or_default();
+            *n += 1;
+            if *n > MAX_PER_ACCOUNT || total > MAX_TOTAL_BYTES {
+                return Err(Error::Limit);
+            }
+        }
+        // A queue ID can never coexist with a claimed transcript row.
+        for m in state
+            .conversations
+            .values()
+            .chain(state.saved_sessions.values())
+            .flat_map(|c| &c.messages)
+            .chain(state.rooms.iter().flat_map(|r| &r.messages))
+        {
+            if ids.contains(&m.id) {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
+    }
+    fn revise_account(&mut self, account: Id) {
+        for item in &mut self.items {
+            if item.target.id == account {
+                item.revision = Id::new_v4();
+            }
+        }
+    }
+    /// Route/membership invalidation is irreversible even if the original
+    /// route later returns. The unsent text remains available for local copy
+    /// and explicit cancellation, not dispatch.
+    fn invalidate(&mut self, item_ids: &BTreeSet<Id>) {
+        for item in &mut self.items {
+            if item_ids.contains(&item.id) && !item.route_invalidated {
+                item.route_invalidated = true;
+                item.revision = Id::new_v4();
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueMove {
+    Up,
+    Down,
+}
+/// An ephemeral exact review of the first item for one local account. It is
+/// never persisted; a changed head, order, route or credential rejects it.
+pub struct QueueReview {
+    item: UnsentItem,
+    generation: Id,
+    approval_sha256: String,
+}
+impl QueueReview {
+    pub fn item(&self) -> &UnsentItem {
+        &self.item
+    }
+    pub fn approval_sha256(&self) -> &str {
+        &self.approval_sha256
+    }
+    pub fn requires_credential_reauthorization(&self) -> bool {
+        self.item.credential_generation != Some(self.generation)
+    }
+}
+/// Single durable handoff to caller's existing transport worker. The queue
+/// item is already gone and its same local UUID is Sending in the transcript.
+pub struct QueueClaim {
+    target: Account,
+    message: Id,
+    generation: Id,
+}
+impl QueueClaim {
+    pub fn target(&self) -> &Account {
+        &self.target
+    }
+    pub fn message_id(&self) -> Id {
+        self.message
+    }
+    pub fn matches_credential(&self, credentials: &Credentials) -> bool {
+        credentials.generation(self.target.id) == Some(self.generation)
+    }
+}
+impl Snapshot {
+    /// Call on the staged snapshot immediately after any actual account
+    /// route or ownership mutation, before Store::save. Never re-enable an
+    /// invalidated item even if the same account metadata is later restored.
+    pub fn reconcile_unsent_routes(&mut self) {
+        let invalid = self
+            .dot_unsent
+            .items
+            .iter()
+            .filter(|item| {
+                self.account(item.target.id).ok() != Some(&item.target)
+                    || self.require_direct_owner(item.target.id).is_err()
+            })
+            .map(|item| item.id)
+            .collect::<BTreeSet<_>>();
+        self.dot_unsent.invalidate(&invalid);
+    }
+    /// Capture a fresh review only for the first item of this account. A
+    /// stale head is never silently skipped in favor of another item.
+    pub fn preview_dot_unsent(
+        &self,
+        account: Id,
+        credentials: &Credentials,
+    ) -> Result<QueueReview> {
+        self.require_direct_owner(account)?;
+        let current = self.account(account)?;
+        exact_dot(current)?;
+        let generation = credentials
+            .generation(account)
+            .ok_or(Error::MissingCredential)?;
+        let item = self
+            .dot_unsent
+            .items
+            .iter()
+            .find(|i| i.target.id == account)
+            .ok_or(Error::NotFound)?;
+        if item.route_invalidated || item.target != *current {
+            return Err(Error::Conflict);
+        }
+        let bytes = serde_json::to_vec(&("conclave.dot-unsent-review.v1", item, generation))
+            .map_err(|_| Error::Local)?;
+        let approval_sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(QueueReview {
+            item: item.clone(),
+            generation,
+            approval_sha256,
+        })
+    }
+}
+impl Store {
+    pub fn enqueue_dot_unsent(
+        &self,
+        state: &mut Snapshot,
+        account: Id,
+        credentials: &Credentials,
+        text: String,
+    ) -> Result<Id> {
+        state.require_direct_owner(account)?;
+        let target = state.account(account)?.clone();
+        exact_dot(&target)?;
+        valid_text(&text)?;
+        let mut next = state.clone();
+        // Validate prior bounds before allocating another item.
+        next.dot_unsent.validate_for_snapshot(&next)?;
+        let id = Id::new_v4();
+        next.dot_unsent.items.push(UnsentItem {
+            id,
+            target,
+            text,
+            created_at_ms: crate::now_ms().max(1),
+            credential_generation: credentials.generation(account),
+            revision: Id::new_v4(),
+            route_invalidated: false,
+        });
+        next.dot_unsent.revise_account(account);
+        self.save(&next)?;
+        *state = next;
+        Ok(id)
+    }
+    pub fn move_dot_unsent(
+        &self,
+        state: &mut Snapshot,
+        account: Id,
+        id: Id,
+        direction: QueueMove,
+    ) -> Result<()> {
+        let mut next = state.clone();
+        let indices = next
+            .dot_unsent
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.target.id == account)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let pos = indices
+            .iter()
+            .position(|ix| next.dot_unsent.items[*ix].id == id)
+            .ok_or(Error::NotFound)?;
+        let other = match direction {
+            QueueMove::Up => pos.checked_sub(1),
+            QueueMove::Down => pos.checked_add(1).filter(|n| *n < indices.len()),
+        }
+        .ok_or(Error::Conflict)?;
+        next.dot_unsent.items.swap(indices[pos], indices[other]);
+        next.dot_unsent.revise_account(account);
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
+    /// Explicit local cancellation, including invalidated entries. Not a
+    /// remote cancellation or a modification to any delivery evidence.
+    pub fn cancel_dot_unsent(
+        &self,
+        state: &mut Snapshot,
+        account: Id,
+        id: Id,
+        confirmed: bool,
+    ) -> Result<()> {
+        if !confirmed {
+            return Err(Error::Conflict);
+        }
+        let mut next = state.clone();
+        let ix = next
+            .dot_unsent
+            .items
+            .iter()
+            .position(|i| i.id == id && i.target.id == account)
+            .ok_or(Error::NotFound)?;
+        next.dot_unsent.items.remove(ix);
+        next.dot_unsent.revise_account(account);
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
+    /// Explicit user approval of the fresh review is required, including
+    /// after restart/rekey. No provider access here. Persist removal and the
+    /// Sending journal row atomically before returning a dispatch handoff.
+    pub fn claim_dot_unsent(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        review: &QueueReview,
+        approved_sha256: &str,
+        busy: bool,
+    ) -> Result<QueueClaim> {
+        let account = review.item.target.id;
+        let target = state.account(account)?;
+        // The supplied busy flag includes live caller leases (including
+        // aliases). Also reject durable claims on exact account or any remote
+        // profile/room alias, including saved conversations/native/schedules.
+        if busy
+            || state
+                .accounts
+                .iter()
+                .filter(|other| {
+                    other.id == account || crate::room_dispatch_fence::dot_alias(target, other)
+                })
+                .any(|other| crate::room_dispatch_fence::pending_account(state, other.id))
+        {
+            return Err(Error::Conflict);
+        }
+        if approved_sha256 != review.approval_sha256 {
+            return Err(Error::Conflict);
+        }
+        let current = state.preview_dot_unsent(account, credentials)?;
+        if current.approval_sha256 != review.approval_sha256
+            || current.item != review.item
+            || current.generation != review.generation
+        {
+            return Err(Error::Conflict);
+        }
+        let mut next = state.clone();
+        let ix = next
+            .dot_unsent
+            .items
+            .iter()
+            .position(|i| i.id == current.item.id && i.target.id == account)
+            .ok_or(Error::Conflict)?;
+        let item = next.dot_unsent.items.remove(ix);
+        next.dot_unsent.revise_account(account);
+        let mut message = Message::new(Role::User, item.text, None, Delivery::Sending)?;
+        message.id = item.id;
+        let message = next.append(account, message)?;
+        self.save(&next)?;
+        *state = next;
+        Ok(QueueClaim {
+            target: item.target,
+            message,
+            generation: current.generation,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (Snapshot, Credentials, Id, Id) {
+        let mut state = Snapshot::default();
+        let mut credentials = Credentials::default();
+        let mut ids = vec![];
+        for suffix in ["one", "two"] {
+            let mut a =
+                Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("profile-{suffix}"));
+            a.remote_room = Some(format!("room-{suffix}"));
+            credentials
+                .set(a.id, format!("SYNTHETIC_SECRET_{suffix}"))
+                .unwrap();
+            ids.push(a.id);
+            state.add_account(a).unwrap();
+        }
+        (state, credentials, ids[0], ids[1])
+    }
+    fn items(s: &Snapshot, account: Id) -> Vec<Id> {
+        s.dot_unsent
+            .items()
+            .iter()
+            .filter(|i| i.target().id == account)
+            .map(UnsentItem::id)
+            .collect()
+    }
+    #[test]
+    fn durable_order_review_rekey_and_claim_once_after_restart() {
+        let (mut state, mut credentials, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&state).unwrap();
+        let first = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "first private text".into())
+            .unwrap();
+        let other = store
+            .enqueue_dot_unsent(&mut state, b, &credentials, "other text".into())
+            .unwrap();
+        let second = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "second private text".into())
+            .unwrap();
+        assert_eq!(items(&state, a), vec![first, second]);
+        assert!(state.messages(a).is_empty());
+        let review = state.preview_dot_unsent(a, &credentials).unwrap();
+        assert!(!review.requires_credential_reauthorization());
+        assert_eq!(review.item().id(), first);
+        assert!(
+            store
+                .claim_dot_unsent(&mut state, &credentials, &review, "wrong", false)
+                .is_err()
+        );
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut state,
+                    &credentials,
+                    &review,
+                    review.approval_sha256(),
+                    true
+                )
+                .is_err()
+        );
+        store
+            .move_dot_unsent(&mut state, a, second, QueueMove::Up)
+            .unwrap();
+        assert_eq!(items(&state, a), vec![second, first]);
+        store
+            .move_dot_unsent(&mut state, a, first, QueueMove::Up)
+            .unwrap();
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut state,
+                    &credentials,
+                    &review,
+                    review.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        assert_eq!(items(&state, b), vec![other]);
+        let fresh = state.preview_dot_unsent(a, &credentials).unwrap();
+        let old_generation = credentials.generation(a).unwrap();
+        credentials.set(a, "SYNTHETIC_SECRET_one".into()).unwrap();
+        assert_eq!(credentials.generation(a), Some(old_generation));
+        credentials.set(a, "changed".into()).unwrap();
+        credentials.set(a, "SYNTHETIC_SECRET_one".into()).unwrap();
+        assert_ne!(credentials.generation(a), Some(old_generation));
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut state,
+                    &credentials,
+                    &fresh,
+                    fresh.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        let rekeyed = state.preview_dot_unsent(a, &credentials).unwrap();
+        assert!(rekeyed.requires_credential_reauthorization());
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(!persisted.contains("SYNTHETIC_SECRET"));
+        let secret_hash = ring::digest::digest(&ring::digest::SHA256, b"SYNTHETIC_SECRET_one")
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert!(!persisted.contains(&secret_hash));
+        drop(store);
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut state = store.load().unwrap();
+        // No persisted credential proof, even same bytes after restart.
+        let mut credentials = Credentials::default();
+        credentials.set(a, "SYNTHETIC_SECRET_one".into()).unwrap();
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut state,
+                    &credentials,
+                    &rekeyed,
+                    rekeyed.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        let review = state.preview_dot_unsent(a, &credentials).unwrap();
+        assert!(review.requires_credential_reauthorization());
+        let claim = store
+            .claim_dot_unsent(
+                &mut state,
+                &credentials,
+                &review,
+                review.approval_sha256(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(claim.message_id(), first);
+        assert!(claim.matches_credential(&credentials));
+        assert_eq!(claim.target().id, a);
+        assert_eq!(items(&state, a), vec![second]);
+        assert_eq!(state.messages(a)[0].delivery, Delivery::Sending);
+        assert_eq!(state.messages(a)[0].id, first);
+        assert_eq!(state.messages(a)[0].text, "first private text");
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut state,
+                    &credentials,
+                    &review,
+                    review.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        drop(store);
+        let store = Store::new(path).lock().unwrap();
+        let mut recovered = store.load().unwrap();
+        assert_eq!(recovered.messages(a)[0].delivery, Delivery::Unknown);
+        assert_eq!(items(&recovered, a), vec![second]);
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut recovered,
+                    &credentials,
+                    &review,
+                    review.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .cancel_dot_unsent(&mut recovered, a, second, false)
+                .is_err()
+        );
+        store
+            .cancel_dot_unsent(&mut recovered, a, second, true)
+            .unwrap();
+        assert_eq!(items(&recovered, b), vec![other]);
+        assert!(items(&recovered, a).is_empty());
+        assert_eq!(recovered.messages(a)[0].delivery, Delivery::Unknown);
+    }
+    #[test]
+    fn owner_route_invalidation_persists_and_wrong_scope_cannot_claim() {
+        let (mut state, credentials, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state.json")).lock().unwrap();
+        let old = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "old DM".into())
+            .unwrap();
+        let review = state.preview_dot_unsent(a, &credentials).unwrap();
+        let room = state
+            .create_owned_room("group", vec![a, b], crate::RoomMode::Manual)
+            .unwrap();
+        store.save(&state).unwrap();
+        assert!(state.dot_unsent.items()[0].route_invalidated());
+        assert!(state.preview_dot_unsent(a, &credentials).is_err());
+        assert!(
+            store
+                .enqueue_dot_unsent(&mut state, a, &credentials, "never queue grouped".into())
+                .is_err()
+        );
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut state,
+                    &credentials,
+                    &review,
+                    review.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        state.remove_owned_member(room, a).unwrap();
+        store.save(&state).unwrap();
+        assert!(state.preview_dot_unsent(a, &credentials).is_err());
+        store.cancel_dot_unsent(&mut state, a, old, true).unwrap();
+        let old_route = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "old route text".into())
+            .unwrap();
+        state.account_mut(a).unwrap().remote_room = Some("new-room".into());
+        assert!(
+            store.save(&state).is_err(),
+            "unreconciled route change must fail closed"
+        );
+        state.reconcile_unsent_routes();
+        store.save(&state).unwrap();
+        let newer = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "new route text".into())
+            .unwrap();
+        // Invalidated old entry must not poison newer exact route items.
+        state.reconcile_unsent_routes();
+        assert!(
+            !state
+                .dot_unsent
+                .items()
+                .iter()
+                .find(|i| i.id() == newer)
+                .unwrap()
+                .route_invalidated()
+        );
+        store
+            .cancel_dot_unsent(&mut state, a, old_route, true)
+            .unwrap();
+        let review = state.preview_dot_unsent(a, &credentials).unwrap();
+        assert_eq!(review.item().id(), newer);
+        assert!(store.cancel_dot_unsent(&mut state, b, newer, true).is_err());
+        assert!(state.messages(a).is_empty());
+    }
+    #[test]
+    fn local_limits_atomic_failures_and_native_claim_guard() {
+        let (mut state, credentials, a, b) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&state).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .enqueue_dot_unsent(&mut state, a, &credentials, "x".repeat(MAX_TEXT_BYTES + 1))
+                .is_err()
+        );
+        assert!(
+            store
+                .enqueue_dot_unsent(&mut state, a, &credentials, "".into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            Store::new(path.clone())
+                .enqueue_dot_unsent(&mut state, a, &credentials, "unlocked".into())
+                .is_err()
+        );
+        assert!(state.dot_unsent.is_empty());
+        let id = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "once".into())
+            .unwrap();
+        let review = state.preview_dot_unsent(a, &credentials).unwrap();
+        let file = std::fs::read(&path).unwrap();
+        assert!(
+            Store::new(path.clone())
+                .claim_dot_unsent(
+                    &mut state,
+                    &credentials,
+                    &review,
+                    review.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), file);
+        assert_eq!(items(&state, a), vec![id]);
+        assert!(state.messages(a).is_empty());
+        let arow = state.account(a).unwrap().clone();
+        state
+            .native_journal
+            .claim(
+                &arow,
+                "native-thread",
+                crate::dot_native_journal::NativeMode::ExistingThread,
+                "model",
+                "medium",
+                "fixture",
+                10,
+            )
+            .unwrap();
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut state,
+                    &credentials,
+                    &review,
+                    review.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        // Test count and byte bounds without disk writes or evictions.
+        let mut test = state.clone();
+        let template = test.dot_unsent.items[0].clone();
+        for _ in 1..MAX_PER_ACCOUNT {
+            let mut item = template.clone();
+            item.id = Id::new_v4();
+            test.dot_unsent.items.push(item);
+        }
+        test.dot_unsent.validate_for_snapshot(&test).unwrap();
+        let mut over = template.clone();
+        over.id = Id::new_v4();
+        test.dot_unsent.items.push(over);
+        assert!(test.dot_unsent.validate_for_snapshot(&test).is_err());
+        test.dot_unsent.items.pop();
+        let brow = test.account(b).unwrap().clone();
+        for _ in 0..MAX_PER_ACCOUNT {
+            let mut item = template.clone();
+            item.id = Id::new_v4();
+            item.target = brow.clone();
+            test.dot_unsent.items.push(item);
+        }
+        test.dot_unsent.validate_for_snapshot(&test).unwrap();
+        for item in &mut test.dot_unsent.items {
+            item.text = "x".repeat(MAX_TEXT_BYTES);
+        }
+        assert!(test.dot_unsent.validate_for_snapshot(&test).is_err());
+    }
+    #[test]
+    fn credential_fence_rebases_old_cloned_generation() {
+        let (mut state, mut credentials, a, _) = fixture();
+        let stale = credentials.clone();
+        let previous = credentials.generation(a).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state.json")).lock().unwrap();
+        let expected = state.accounts.clone();
+        let mut changed = credentials.clone();
+        changed.set(a, "rotated".into()).unwrap();
+        store
+            .replace_credentials_fenced(
+                &mut state,
+                &mut credentials,
+                changed,
+                &expected,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        store
+            .replace_credentials_fenced(
+                &mut state,
+                &mut credentials,
+                stale,
+                &expected,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        assert_ne!(credentials.generation(a), Some(previous));
+        let current = credentials.generation(a);
+        let same = credentials.clone();
+        store
+            .replace_credentials_fenced(
+                &mut state,
+                &mut credentials,
+                same,
+                &expected,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        assert_eq!(credentials.generation(a), current);
+    }
+}

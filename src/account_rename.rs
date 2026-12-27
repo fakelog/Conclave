@@ -122,6 +122,7 @@ impl AccountRenameReview {
         for id in &self.paused {
             next.pause_schedule(*id)?;
         }
+        next.reconcile_unsent_routes();
         next.validate()?;
         *state = next;
         Ok(())
