@@ -495,3 +495,231 @@ fn exercise_artifact_lens(width: f32, height: f32) {
         cx.capture_screenshot(handle).unwrap().save(path).unwrap();
     }
 }
+
+#[test]
+fn workspace_final_only_export_native_viewports() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("final-export-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_final_export(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_final_export(width: f32, height: f32) {
+    use conclave::artifact_gallery::{Kind, Source};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = Store::new(root.join("workspace.json")).lock().unwrap();
+    let mut data = Snapshot::default();
+    let make =
+        |name: &str| Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    let a = make("Direct");
+    let direct = a.id;
+    data.add_account(a).unwrap();
+    let a = make("Member");
+    let member = a.id;
+    data.add_account(a).unwrap();
+    data.append(
+        member,
+        Message::new(
+            Role::Assistant,
+            "[FINAL] PRIVATE RETAINED".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let direct_id = data
+        .append(
+            direct,
+            Message::new(
+                Role::Assistant,
+                "[FINAL] DIRECT ONLY".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let group = data
+        .create_owned_room("Local group", vec![member], RoomMode::Manual)
+        .unwrap();
+    let group_message = Message::new(
+        Role::Assistant,
+        "[FINAL]  Exact selected final\nSecond line".into(),
+        Some(member),
+        Delivery::Accepted,
+    )
+    .unwrap();
+    let final_id = group_message.id;
+    let nonfinal = Message::new(
+        Role::Assistant,
+        "ADJACENT PRIVATE NOT FINAL\n```rust\nfn sample() {}\n```".into(),
+        Some(member),
+        Delivery::Accepted,
+    )
+    .unwrap();
+    let nonfinal_id = nonfinal.id;
+    data.rooms[0].messages.extend([group_message, nonfinal]);
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let card = |source: Source, id, kind: Kind| {
+        SharedString::from(format!("artifact-source-{source:?}-{id}-{kind:?}"))
+    };
+    let direct_card = card(Source::Direct(direct), direct_id, Kind::Final);
+    let nonfinal_card = card(Source::Group(group), nonfinal_id, Kind::Code);
+    let final_card = card(Source::Group(group), final_id, Kind::Final);
+    let first = root.join("first.md");
+    let second = root.join("second.md");
+    let stale = root.join("stale.md");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.within("workspace-lens-tabs").click(1usize, cx);
+        w.click(direct_card.clone(), cx);
+        assert!(w.try_find("artifact-final-export").is_none());
+        w.click("artifact-back", cx);
+        w.click(nonfinal_card.clone(), cx);
+        assert!(w.try_find("artifact-final-export").is_none());
+        w.click("artifact-back", cx);
+        w.click(final_card.clone(), cx);
+        w.click("artifact-final-export", cx);
+        assert!(w.find("artifact-final-export-review").visible());
+        assert_eq!(w.find("artifact-final-confirm").disabled(), Some(true));
+        w.click("artifact-final-export-path", cx);
+        w.input(first.to_str().unwrap(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.click("artifact-final-review", cx);
+        assert!(w.find("artifact-final-markdown-preview").visible());
+        assert_eq!(w.find("artifact-final-confirm").disabled(), Some(false));
+        let review = view.read(cx).artifact_final_review.as_ref().unwrap();
+        assert_eq!(review.summary().message, final_id);
+        assert_eq!(
+            review.markdown(),
+            "# Local group\n\nExact selected final\nSecond line\n"
+        );
+        assert!(!first.exists());
+        w.click("artifact-final-export-path", cx);
+        w.press("ctrl-a", cx);
+        w.input(second.to_str().unwrap(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).artifact_final_review.is_none());
+        assert_eq!(w.find("artifact-final-confirm").disabled(), Some(true));
+        assert!(!first.exists() && !second.exists());
+        w.click("artifact-final-review", cx);
+        assert!(w.find("artifact-final-markdown-preview").visible());
+        assert!(!second.exists());
+        w.click("artifact-final-confirm", cx);
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "# Local group\n\nExact selected final\nSecond line\n"
+        );
+        assert!(view.read(cx).artifact_final_review.is_none());
+        assert!(w.try_find("artifact-final-export-review").is_none());
+        w.click("artifact-final-export", cx);
+        w.click("artifact-final-export-path", cx);
+        w.input(second.to_str().unwrap(), cx);
+        w.click("artifact-final-review", cx);
+        assert!(view.read(cx).artifact_final_review.is_none());
+        assert_eq!(w.find("artifact-final-confirm").disabled(), Some(true));
+        w.click("artifact-final-export-path", cx);
+        w.press("ctrl-a", cx);
+        w.input(stale.to_str().unwrap(), cx);
+        w.click("artifact-final-review", cx);
+        assert!(w.find("artifact-final-markdown-preview").visible());
+        assert!(!stale.exists());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    if let Some(path) = std::env::var_os(if width > 1300. {
+        "CONCLAVE_FINAL_STANDARD_SCREENSHOT"
+    } else {
+        "CONCLAVE_FINAL_COMPACT_SCREENSHOT"
+    }) {
+        cx.capture_screenshot(handle).unwrap().save(path).unwrap();
+    }
+    cx.update_window(handle, |_, w, cx| {
+        // Membership change while reviewing must clear the target even if
+        // the same final still exists in group history.
+        view.update(cx, |v, cx| {
+            v.data.add_owned_member(group, direct).unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).artifact_final_review.is_none());
+        assert!(view.read(cx).artifact_final_target.is_none());
+        assert!(w.try_find("artifact-final-markdown-preview").is_none());
+        assert!(!stale.exists());
+        assert!(w.try_find(direct_card.clone()).is_none());
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        // A new review can only be opened explicitly against current source.
+        w.click(final_card.clone(), cx);
+        w.click("artifact-final-export", cx);
+        w.click("artifact-final-export-path", cx);
+        w.input(stale.to_str().unwrap(), cx);
+        w.click("artifact-final-review", cx);
+        assert!(view.read(cx).artifact_final_review.is_some());
+        view.update(cx, |v, cx| {
+            v.data.rooms[0]
+                .messages
+                .iter_mut()
+                .find(|m| m.id == final_id)
+                .unwrap()
+                .text
+                .push_str(" changed");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).artifact_final_review.is_none());
+        assert!(w.try_find("artifact-final-markdown-preview").is_none());
+        assert!(!stale.exists());
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            "# Local group\n\nExact selected final\nSecond line\n"
+        );
+        assert!(view.read(cx).credentials.is_empty());
+        assert!(view.read(cx).busy.is_empty());
+    })
+    .unwrap();
+}

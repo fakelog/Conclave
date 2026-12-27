@@ -751,6 +751,9 @@ struct View {
     artifact_query: Entity<InputState>,
     artifact_kind: Option<conclave::artifact_gallery::Kind>,
     artifact_open: Option<conclave::artifact_gallery::Key>,
+    artifact_final_path: Entity<InputState>,
+    artifact_final_target: Option<conclave::artifact_gallery::Key>,
+    artifact_final_review: Option<conclave::artifact_gallery::FinalExportReview>,
     direct_search_query: Entity<InputState>,
     direct_search: Option<DirectTranscriptSearch>,
     direct_search_scroll: ScrollHandle,
@@ -1066,6 +1069,18 @@ impl View {
         let artifact_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search artifact summaries"));
         cx.observe(&artifact_query, |_, _, cx| cx.notify()).detach();
+        let artifact_final_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/absolute/new-final.md"));
+        cx.observe(&artifact_final_path, |this, _, cx| {
+            if this.artifact_final_review.as_ref().is_some_and(|review| {
+                review.summary().destination.to_str()
+                    != Some(this.artifact_final_path.read(cx).value().as_ref())
+            }) {
+                this.artifact_final_review = None;
+            }
+            cx.notify();
+        })
+        .detach();
         let app_settings_query = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search bots, names or account IDs"));
         cx.observe(&app_settings_query, |_, _, cx| cx.notify())
@@ -1207,6 +1222,9 @@ impl View {
             artifact_query,
             artifact_kind: None,
             artifact_open: None,
+            artifact_final_path,
+            artifact_final_target: None,
+            artifact_final_review: None,
             direct_search_query,
             direct_search: None,
             direct_search_scroll: ScrollHandle::new(),
@@ -8225,6 +8243,114 @@ impl View {
                     }),
             )
     }
+    fn artifact_final_target_ok(&self, key: &conclave::artifact_gallery::Key) -> bool {
+        self.artifact_route_ok()
+            && self.workspace_artifacts
+            && self.artifact_open.as_ref() == Some(key)
+            && conclave::artifact_gallery::can_export_group_final(&self.data, key)
+    }
+    fn begin_artifact_final_export(
+        &mut self,
+        key: conclave::artifact_gallery::Key,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.artifact_final_target_ok(&key) {
+            return;
+        }
+        self.artifact_final_review = None;
+        self.artifact_final_target = Some(key);
+        self.artifact_final_path
+            .update(cx, |input, cx| input.set_value("", w, cx));
+        self.artifact_final_path
+            .read(cx)
+            .focus_handle(cx)
+            .focus(w, cx);
+        cx.notify();
+    }
+    fn prepare_artifact_final_export(&mut self, cx: &mut Context<Self>) {
+        self.artifact_final_review = None;
+        let Some(key) = self
+            .artifact_final_target
+            .as_ref()
+            .filter(|key| self.artifact_final_target_ok(key))
+        else {
+            return;
+        };
+        let path = std::path::PathBuf::from(self.artifact_final_path.read(cx).value().as_ref());
+        match conclave::artifact_gallery::FinalExportReview::prepare(&self.data, key, &path) {
+            Ok(review) => {
+                self.artifact_final_review = Some(review);
+                self.status = "Review the exact final-only Markdown before saving.".into();
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+        cx.notify();
+    }
+    fn confirm_artifact_final_export(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = self.artifact_final_review.take() else {
+            return;
+        };
+        let Some(key) = self
+            .artifact_final_target
+            .as_ref()
+            .filter(|key| self.artifact_final_target_ok(key))
+        else {
+            self.artifact_final_target = None;
+            cx.notify();
+            return;
+        };
+        if review.summary().destination.to_str()
+            != Some(self.artifact_final_path.read(cx).value().as_ref())
+        {
+            self.status = "Output path changed. Review the final again.".into();
+            cx.notify();
+            return;
+        }
+        let approved = review.summary().approval_sha256.clone();
+        match review.confirm(&self.data, key, &approved) {
+            Ok(()) => {
+                self.artifact_final_target = None;
+                self.status = "Saved selected group final to a new local Markdown file.".into();
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+        cx.notify();
+    }
+    fn artifact_final_controls(
+        &self,
+        key: &conclave::artifact_gallery::Key,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let key = key.clone();
+        let active = self.artifact_final_target.as_ref() == Some(&key);
+        v_flex().gap_2()
+            .when(!active,|panel|panel.child(h_flex().justify_end().child(Button::new("artifact-final-export").small().label("Export this final (.md)")
+                .on_click(cx.listener(move|this,_,w,cx|this.begin_artifact_final_export(key.clone(),w,cx))))))
+            .when(active,|panel|panel.child(v_flex().id("artifact-final-export-review").test_support().gap_2().p_2().border_1().border_color(rgb(LINE)).rounded_md()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Export only this group final"))
+                .child(div().text_xs().text_color(rgb(MUTED)).child("New local absolute .md path. No adjacent messages, private retained history, attachment content, or remote share."))
+                .child(div().id("artifact-final-export-path").test_support().child(Input::new(&self.artifact_final_path)))
+                .when_some(self.artifact_final_review.as_ref(),|panel,review|{
+                    let summary=review.summary();
+                    panel.child(v_flex().gap_1().text_xs().text_color(rgb(MUTED))
+                        .child(format!("Group {} · Message {} · {} bytes",summary.group,summary.message,summary.bytes))
+                        .child(format!("Group scope SHA-256: {}",summary.group_scope_sha256))
+                        .child(format!("Message SHA-256: {}",summary.message_sha256))
+                        .child(format!("Markdown SHA-256: {}",summary.markdown_sha256))
+                        .child("The exact Markdown preview is shown below."))
+                })
+                .child(h_flex().items_center().flex_wrap().gap_2()
+                    .child(Button::new("artifact-final-review").small().label("Review Markdown")
+                        .on_click(cx.listener(|this,_,_,cx|this.prepare_artifact_final_export(cx))))
+                    .child(Button::new("artifact-final-confirm").small().primary().label("Save reviewed final")
+                        .disabled(self.artifact_final_review.is_none())
+                        .on_click(cx.listener(|this,_,_,cx|this.confirm_artifact_final_export(cx))))
+                    .child(Button::new("artifact-final-cancel").small().label("Cancel")
+                        .on_click(cx.listener(|this,_,_,cx|{
+                            this.artifact_final_review=None;this.artifact_final_target=None;cx.notify();
+                        }))))))
+    }
     fn artifact_gallery(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use conclave::artifact_gallery::{self as gallery, Kind, Source};
         use gpui_kit::component::tab::{Tab, TabBar};
@@ -8247,6 +8373,11 @@ impl View {
         if let Some(key) = self.artifact_open.as_ref() {
             let key = key.clone();
             let message = gallery::resolve(&self.data, &key);
+            let route_key = key.clone();
+            let reviewed = self
+                .artifact_final_review
+                .as_ref()
+                .filter(|_| self.artifact_final_target.as_ref() == Some(&key));
             return panel
                 .child(h_flex().items_center().gap_2()
                     .child(Button::new("artifact-back").small().label("Back to artifacts")
@@ -8254,15 +8385,16 @@ impl View {
                     .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child("Exact source message · read-only"))
                     .when(message.is_some(),|bar|bar.child(Button::new("artifact-open-conversation").small().label("Open conversation")
                         .on_click(cx.listener(move|this,_,w,cx|{
-                            if !this.artifact_route_ok() || this.artifact_open.as_ref()!=Some(&key) || gallery::resolve(&this.data,&key).is_none(){
+                            if !this.artifact_route_ok() || this.artifact_open.as_ref()!=Some(&route_key) || gallery::resolve(&this.data,&route_key).is_none(){
                                 this.artifact_open=None;
                                 this.status="Artifact source changed; return to the gallery.".into();cx.notify();return;
                             }
-                            let selection=match key.source{Source::Direct(id)=>Selection::Account(id),Source::Group(id)=>Selection::Room(id)};
+                            let selection=match route_key.source{Source::Direct(id)=>Selection::Account(id),Source::Group(id)=>Selection::Room(id)};
                             this.navigate(selection,w,cx);
                         })))))
-                .child(v_flex().id("artifact-exact-source").test_support().flex_1().min_h_0().overflow_y_scroll().gap_2()
-                    .child(message.map(|m|m.text.clone()).unwrap_or_else(||"Artifact source changed or is no longer visible. Return to the gallery.".into())))
+                .when(gallery::can_export_group_final(&self.data,&key),|panel|panel.child(self.artifact_final_controls(&key,cx)))
+                .child(v_flex().id(if reviewed.is_some(){"artifact-final-markdown-preview"}else{"artifact-exact-source"}).test_support().flex_1().min_h_0().overflow_y_scroll().gap_2()
+                    .child(reviewed.map(|r|r.markdown().to_owned()).or_else(||message.map(|m|m.text.clone())).unwrap_or_else(||"Artifact source changed or is no longer visible. Return to the gallery.".into())))
                 .into_any_element();
         }
         panel = panel
@@ -12739,6 +12871,14 @@ impl Render for View {
         {
             self.artifact_open = None;
             self.status = "Artifact source changed; review the gallery again.".into();
+        }
+        if self
+            .artifact_final_target
+            .as_ref()
+            .is_some_and(|key| !self.artifact_final_target_ok(key))
+        {
+            self.artifact_final_target = None;
+            self.artifact_final_review = None;
         }
         let workbench_narrow = window.viewport_size().width < px(1200.);
         // The memory editor is intentionally ephemeral. Clear it whenever

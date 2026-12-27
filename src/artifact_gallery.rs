@@ -333,3 +333,145 @@ impl Artifact {
             .all(|q| hay.contains(&q.to_lowercase()))
     }
 }
+
+// Exact group final-only Markdown export, adapted from MIT BotArk
+// rooms/roomExport.ts finalId and rooms/model.ts roomMarkdown. Unlike the
+// upstream fallback on an absent final, this route fails closed.
+use crate::{Error, Result, export::PinnedOutput};
+use std::path::{Path, PathBuf};
+
+const MAX_FINAL_MARKDOWN_BYTES: usize = crate::model::MAX_TEXT + 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FinalExportSummary {
+    pub group: Id,
+    pub message: Id,
+    pub destination: PathBuf,
+    pub bytes: usize,
+    /// Binds the current group name, member list and exact membership epochs.
+    pub group_scope_sha256: String,
+    /// Binds the full immutable reviewed record, including its author.
+    pub message_sha256: String,
+    pub markdown_sha256: String,
+    pub approval_sha256: String,
+}
+/// Non-clone review: exact local final text and exclusive, pinned new file.
+/// It is never interpreted as HTML/Markdown, executed, or sent to a provider.
+pub struct FinalExportReview {
+    summary: FinalExportSummary,
+    key: Key,
+    markdown: String,
+    output: PinnedOutput,
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn final_content(text: &str) -> &str {
+    // Source stripFinalPrefix: /^\s*\[FINAL\]\s*/i
+    let trimmed = text.trim_start();
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("[FINAL]"))
+    {
+        trimmed[7..].trim_start()
+    } else {
+        text
+    }
+}
+fn eligible_final(data: &Snapshot, key: &Key) -> Option<Id> {
+    let Source::Group(group) = key.source else {
+        return None;
+    };
+    if key.kind != Kind::Final {
+        return None;
+    }
+    let message = resolve(data, key)?;
+    (message.role == Role::Assistant
+        && message.final_deliverable
+        && message.delivery == crate::Delivery::Accepted)
+        .then_some(group)
+}
+pub fn can_export_group_final(data: &Snapshot, key: &Key) -> bool {
+    eligible_final(data, key).is_some()
+}
+fn render_final(data: &Snapshot, key: &Key) -> Result<String> {
+    let group = eligible_final(data, key).ok_or(Error::Conflict)?;
+    let room = data
+        .rooms
+        .iter()
+        .find(|r| r.id == group)
+        .ok_or(Error::NotFound)?;
+    let final_message = resolve(data, key).ok_or(Error::Conflict)?;
+    // Only the selected final body. No participants, metadata, files, other
+    // room messages or account histories are traversed into output. Title
+    // is strictly one line, just as the existing Markdown export helper.
+    let title = room.name.replace(['\r', '\n'], " ");
+    let markdown = format!("# {title}\n\n{}\n", final_content(&final_message.text));
+    if markdown.len() > MAX_FINAL_MARKDOWN_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(markdown)
+}
+impl FinalExportReview {
+    pub fn prepare(data: &Snapshot, key: &Key, destination: &Path) -> Result<Self> {
+        let group = eligible_final(data, key).ok_or(Error::Conflict)?;
+        let markdown = render_final(data, key)?;
+        let output = PinnedOutput::markdown(destination)?;
+        let markdown_sha256 =
+            hex_digest(ring::digest::digest(&ring::digest::SHA256, markdown.as_bytes()).as_ref());
+        let group_scope_sha256 = hex_digest(&key.route_sha);
+        let message_sha256 = hex_digest(&key.message_sha);
+        let path = destination
+            .to_str()
+            .ok_or(Error::Invalid("UTF-8 export path"))?;
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        for part in [
+            b"conclave.group-final-markdown.v1".as_slice(),
+            group.as_bytes(),
+            key.message.as_bytes(),
+            key.route_sha.as_slice(),
+            key.message_sha.as_slice(),
+            path.as_bytes(),
+            markdown.as_bytes(),
+        ] {
+            digest.update(&(part.len() as u64).to_be_bytes());
+            digest.update(part);
+        }
+        let approval_sha256 = hex_digest(digest.finish().as_ref());
+        Ok(Self {
+            summary: FinalExportSummary {
+                group,
+                message: key.message,
+                destination: destination.to_owned(),
+                bytes: markdown.len(),
+                group_scope_sha256,
+                message_sha256,
+                markdown_sha256,
+                approval_sha256,
+            },
+            key: key.clone(),
+            markdown,
+            output,
+        })
+    }
+    pub fn summary(&self) -> &FinalExportSummary {
+        &self.summary
+    }
+    pub fn markdown(&self) -> &str {
+        &self.markdown
+    }
+    /// Requires the still-selected exact gallery key and reviewed SHA, then
+    /// recomputes the exact content from the current owner-visible source.
+    /// A stale final/source or replaced destination cannot export anything.
+    pub fn confirm(self, data: &Snapshot, selected: &Key, approved_sha256: &str) -> Result<()> {
+        if selected != &self.key || approved_sha256 != self.summary.approval_sha256 {
+            return Err(Error::Conflict);
+        }
+        if render_final(data, &self.key)? != self.markdown {
+            return Err(Error::Conflict);
+        }
+        self.output
+            .write(self.markdown.as_bytes(), MAX_FINAL_MARKDOWN_BYTES)
+    }
+}
