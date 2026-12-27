@@ -28,6 +28,10 @@ pub struct DotObservationMetadata {
     /// Verified message relationship; unobserved target IDs stay hashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<crate::dot_reply::ReplyObservation>,
+    /// Provider's explicit message edit time, not a local receive clock or
+    /// creation time. Nanosecond precision preserves sub-millisecond ordering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ns: Option<u64>,
 }
 fn safe_token(s: &str, max: usize) -> bool {
     !s.is_empty()
@@ -43,7 +47,9 @@ impl DotObservationMetadata {
             || (!self.turn_metadata_observed
                 && self.unsupported_widget_entries.is_none()
                 && self.elicitation.is_none()
-                && self.reply.is_none())
+                && self.reply.is_none()
+                && self.updated_at_ns.is_none())
+            || self.updated_at_ns == Some(0)
             || self.reply.as_ref().is_some_and(|r| !r.valid())
             || self
                 .elicitation
@@ -104,8 +110,43 @@ impl DotObservationMetadata {
         if observed.reply.is_some() {
             next.reply = observed.reply.clone();
         }
+        // Missing edit times do not erase a previously observed revision.
+        // The caller rejects strictly older rows before merging any fields.
+        if let Some(revision) = observed.updated_at_ns {
+            next.updated_at_ns = Some(
+                next.updated_at_ns
+                    .map_or(revision, |known| known.max(revision)),
+            );
+        }
         next
     }
+}
+/// Compare only explicit provider edit times, never creation/arrival time.
+/// Unknown/equal revisions keep the existing compatibility path.
+pub(crate) fn older_revision(incoming: Option<u64>, current: Option<u64>) -> bool {
+    matches!((incoming,current),(Some(incoming),Some(current)) if incoming<current)
+}
+pub(crate) fn message_revision(message: &crate::Message) -> Option<u64> {
+    message
+        .dot_observation
+        .as_ref()
+        .and_then(|m| m.updated_at_ns)
+}
+fn updated_at_revision(v: &Value) -> Result<Option<u64>> {
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    let Some(raw) = v.get("updated_at").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let raw = raw
+        .as_str()
+        .filter(|s| s.len() <= 64)
+        .ok_or(Error::Protocol)?;
+    let time = OffsetDateTime::parse(raw, &Rfc3339).map_err(|_| Error::Protocol)?;
+    let ns = u64::try_from(time.unix_timestamp_nanos())
+        .ok()
+        .filter(|ns| *ns > 0)
+        .ok_or(Error::Protocol)?;
+    Ok(Some(ns))
 }
 pub(crate) fn parse(
     v: &Value,
@@ -120,7 +161,13 @@ pub(crate) fn parse(
         .get("message_metadata")
         .and_then(Value::as_object)
         .or_else(|| v.get("metadata").and_then(Value::as_object));
-    if fields.is_none() && widgets.is_none() && elicitation.is_none() && reply.is_none() {
+    let updated_at_ns = updated_at_revision(v)?;
+    if fields.is_none()
+        && widgets.is_none()
+        && elicitation.is_none()
+        && reply.is_none()
+        && updated_at_ns.is_none()
+    {
         return Ok(None);
     }
     let hint = DotObservationMetadata {
@@ -138,6 +185,7 @@ pub(crate) fn parse(
         unsupported_widget_entries: widgets,
         elicitation,
         reply,
+        updated_at_ns,
     };
     hint.validate()?;
     Ok(Some(hint))

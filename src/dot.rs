@@ -2059,6 +2059,10 @@ impl<'a> DotHttp<'a> {
             || fresh.text != target.text
             || fresh.dot_attachments != target.dot_attachments
             || !crate::dot_reply_send::text_target(&fresh)
+            || crate::dot_observation::older_revision(
+                crate::dot_observation::message_revision(&fresh),
+                crate::dot_observation::message_revision(target),
+            )
         {
             return Err(Error::Conflict);
         }
@@ -3139,6 +3143,16 @@ impl Snapshot {
                     .messages[i];
                 if prev.role != row.role {
                     return Err(Error::Conflict);
+                }
+                // Explicit native edit revision is independent of arrival
+                // order. Ignore the entire strictly older row, including
+                // attachment, reply, card and caption changes. Tombstones
+                // were processed independently above and remain monotonic.
+                if crate::dot_observation::older_revision(
+                    crate::dot_observation::message_revision(&row),
+                    crate::dot_observation::message_revision(prev),
+                ) {
+                    continue;
                 }
                 let mut changed = false;
                 if !row.dot_attachments.is_empty() {
@@ -6184,6 +6198,234 @@ mod verified_history_tests {
     }
 
     #[test]
+    fn native_message_revision_rejects_late_history_and_preserves_proven_media_reply() {
+        let (a, p, r) = fixture();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let row = |revision: &str, text: &str, file: &str, reply: &str| {
+            json!({
+                "id":"revised","room_id":"fixture-room","account_user_id":"opaque-dot-member",
+                "created_at":"2026-01-01T00:00:00Z","updated_at":revision,
+                "content":{"text":text,"attachments":[{"type":"file","file_id":file}]},
+                "reply_to":{"message_id":reply}
+            })
+        };
+        // Two explicit revisions differ within a single millisecond.
+        let old = row(
+            "2026-01-01T00:00:01.000000001Z",
+            "Old caption",
+            "CalpicoFile_old",
+            "target-old",
+        );
+        let (root, h) = server(vec![
+            (PROFILE, p.clone()),
+            (ROOM, r.clone()),
+            (HISTORY, json!({"items":[old]})),
+        ]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        state
+            .merge_dot_page(a.id, http.history_page(None, 32).unwrap())
+            .unwrap();
+        h.join().unwrap();
+        let updated = row(
+            "2026-01-01T00:00:01.000000003Z",
+            "New caption",
+            "CalpicoFile_new",
+            "target-new",
+        );
+        let update=live_event(&a,&proof,&json!({"type":"calpico-message-update","payload":{"room_id":"fixture-room","message":updated}})).unwrap().unwrap();
+        let LiveObservation::Message(page) = update else {
+            panic!("message")
+        };
+        assert_eq!(state.merge_dot_page(a.id, *page).unwrap().updated, 1);
+        let latest = state.messages(a.id)[0].clone();
+        let revision = crate::dot_observation::message_revision(&latest).unwrap();
+        assert_eq!(latest.text, "New caption");
+        assert_eq!(
+            latest.dot_attachments[0].file_id.as_deref(),
+            Some("CalpicoFile_new")
+        );
+        // Real delayed history fetch must not revert caption, file or relation.
+        let stale = row(
+            "2026-01-01T00:00:01.000000002Z",
+            "Stale caption",
+            "CalpicoFile_stale",
+            "target-stale",
+        );
+        let (root, h) = server(vec![
+            (PROFILE, p),
+            (ROOM, r),
+            (HISTORY, json!({"items":[stale.clone()]})),
+        ]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        assert_eq!(
+            state
+                .merge_dot_page(a.id, http.history_page(None, 32).unwrap())
+                .unwrap(),
+            Merge::default()
+        );
+        h.join().unwrap();
+        assert_eq!(state.messages(a.id), std::slice::from_ref(&latest));
+        assert!(
+            state
+                .dot_download_target(a.id, "revised", "CalpicoFile_new")
+                .is_ok()
+        );
+        assert!(
+            state
+                .dot_download_target(a.id, "revised", "CalpicoFile_stale")
+                .is_err()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let mut loaded = store.load().unwrap();
+        let page = |r: Value| {
+            parse_page_with_proof(&a, None, 32, &json!({"items":[r]}), Some(&proof)).unwrap()
+        };
+        assert_eq!(
+            loaded.merge_dot_page(a.id, page(stale)).unwrap(),
+            Merge::default()
+        );
+        assert_eq!(loaded.messages(a.id), std::slice::from_ref(&latest));
+        // Unknown revision continues the pre-existing merge semantics but
+        // cannot downgrade/erase the stored explicit revision.
+        let unknown = json!({"id":"revised","room_id":"fixture-room","account_user_id":"opaque-dot-member","text":"Unversioned update","updated_at":null});
+        assert_eq!(
+            loaded.merge_dot_page(a.id, page(unknown)).unwrap().updated,
+            1
+        );
+        assert_eq!(loaded.messages(a.id)[0].text, "Unversioned update");
+        assert_eq!(
+            crate::dot_observation::message_revision(&loaded.messages(a.id)[0]),
+            Some(revision)
+        );
+        let equal = row(
+            "2026-01-01T01:00:01.000000003+01:00",
+            "Equal revision update",
+            "CalpicoFile_new",
+            "target-new",
+        );
+        assert_eq!(loaded.merge_dot_page(a.id, page(equal)).unwrap().updated, 1);
+        assert_eq!(loaded.messages(a.id)[0].text, "Equal revision update");
+        assert_eq!(
+            crate::dot_observation::message_revision(&loaded.messages(a.id)[0]),
+            Some(revision)
+        );
+        // Present malformed values are not interpreted as absent (except null).
+        for malformed in [
+            json!(42),
+            json!("not-time"),
+            json!("1960-01-01T00:00:00Z"),
+            json!("z".repeat(65)),
+        ] {
+            let mut r = row(
+                "2026-01-01T00:00:01Z",
+                "malformed",
+                "CalpicoFile_bad",
+                "bad",
+            );
+            r["updated_at"] = malformed;
+            assert!(verified_live_message(&proof, &r).is_err());
+            assert!(page(r).messages().is_empty());
+        }
+        let before = loaded.messages(a.id).to_vec();
+        // Explicit tombstones are independent of old or malformed revision
+        // data, and no later ordinary version can revive their content.
+        let dead = json!({"id":"revised","room_id":"fixture-room","updated_at":"malformed","deleted_at":"2026-01-01T00:00:00Z"});
+        assert_eq!(loaded.merge_dot_page(a.id, page(dead)).unwrap().updated, 1);
+        assert!(loaded.dot_message_deleted_at(a.id, "revised").is_some());
+        let later = row(
+            "2026-01-01T00:00:02Z",
+            "Never revive",
+            "CalpicoFile_bad",
+            "bad",
+        );
+        assert_eq!(
+            loaded.merge_dot_page(a.id, page(later)).unwrap(),
+            Merge::default()
+        );
+        assert_eq!(loaded.messages(a.id), before);
+        assert!(
+            loaded
+                .dot_download_target(a.id, "revised", "CalpicoFile_new")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn native_message_stale_revision_cannot_revert_projected_group_row() {
+        let (a, p, r) = fixture();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            "synthetic-proof-token",
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let owner = state
+            .create_owned_room("fixture group", vec![a.id], crate::RoomMode::Manual)
+            .unwrap();
+        let joined = state.rooms[0].member_epoch(a.id).unwrap().joined_at_ms;
+        let pin =
+            crate::room_async_projection::RoomProjection::capture(&state, a.id, owner, joined)
+                .unwrap();
+        let make = |revision: &str, text: &str, file: &str| {
+            let mut message=verified_live_message(&proof,&json!({"id":"projected-revision","room_id":"fixture-room","account_user_id":"opaque-dot-member","updated_at":revision,"content":{"text":text,"attachments":[{"file_id":file}]}})).unwrap();
+            message.created_at_ms = joined + 1;
+            crate::dot_celsius::CelsiusObservation {
+                account: a.id,
+                profile: "fixture-aeon".into(),
+                room: "fixture-room".into(),
+                event: crate::dot_celsius::CelsiusEvent::Message {
+                    message: Box::new(message),
+                    update: true,
+                },
+            }
+        };
+        let first = make(
+            "2026-01-01T00:00:02Z",
+            "new group caption",
+            "CalpicoFile_new",
+        );
+        assert_eq!(pin.merge_celsius(&mut state, first).unwrap().group.added, 1);
+        let before = state.rooms[0].messages.clone();
+        let stale = make(
+            "2026-01-01T00:00:01Z",
+            "stale group caption",
+            "CalpicoFile_stale",
+        );
+        let result = pin.merge_celsius(&mut state, stale).unwrap();
+        assert_eq!(result.history, Merge::default());
+        assert_eq!(result.group, Merge::default());
+        assert_eq!(state.rooms[0].messages, before);
+        assert_eq!(state.messages(a.id)[0].text, "new group caption");
+        state.validate().unwrap();
+    }
+
+    #[test]
     fn verified_reply_local_relation_history_update_tombstones_and_no_raw_unknown() {
         use crate::dot_reply::{ReplyDisplay, ReplyKind, direct_labels};
         let (a, p, r) = fixture();
@@ -6966,6 +7208,13 @@ mod reply_send_tests {
         )
         .unwrap();
         target.remote_id = Some("reply-target".into());
+        target.dot_observation = crate::dot_observation::parse(
+            &json!({"updated_at":"2026-01-01T00:00:02.000000003Z"}),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let id = target.id;
         state.append(a.id, target).unwrap();
         store.save(&state).unwrap();
@@ -7138,12 +7387,20 @@ mod reply_send_tests {
         changed["text"] = json!("Different text");
         let mut foreign = target();
         foreign["room_id"] = json!("other-room");
+        // Same text/role/attachment list is insufficient when the explicit
+        // around-read revision is older than the approved local target.
+        let mut older = target();
+        older["updated_at"] = json!("2026-01-01T00:00:02.000000002Z");
+        let mut malformed = target();
+        malformed["updated_at"] = json!("not-a-revision");
         for page in [
             json!({"items":[]}),
             json!({"items":[deleted]}),
             json!({"items":[alien]}),
             json!({"items":[changed]}),
             json!({"items":[foreign]}),
+            json!({"items":[older]}),
+            json!({"items":[malformed]}),
             json!({"items":[target(),target()]}),
         ] {
             let (_dir, store, mut state, credentials, a, target_id) = fixture();

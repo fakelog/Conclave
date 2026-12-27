@@ -109,6 +109,7 @@ pub struct PendingMerge {
 struct Evidence {
     remote_id: String,
     stamp_ms: u64,
+    revision_ns: Option<u64>,
 }
 impl Evidence {
     fn from_message(m: &Message) -> Result<Option<Self>> {
@@ -123,6 +124,7 @@ impl Evidence {
         Ok(Some(Self {
             remote_id: id.into(),
             stamp_ms: m.created_at_ms,
+            revision_ns: crate::dot_observation::message_revision(m),
         }))
     }
 }
@@ -285,6 +287,14 @@ impl PendingObservationLedger {
                 continue;
             }
             let before = source_for(state, scope.member, &row.remote_id)?;
+            // A stale row skipped by the history merge cannot supply new
+            // ordering evidence to promote a pending member observation.
+            if crate::dot_observation::older_revision(
+                row.revision_ns,
+                before.and_then(crate::dot_observation::message_revision),
+            ) {
+                continue;
+            }
             let current = source_for(&next, scope.member, &row.remote_id)?
                 .ok_or(Error::Conflict)?
                 .clone();
@@ -578,6 +588,7 @@ mod tests {
                 vec![Evidence {
                     remote_id: "pending".into(),
                     stamp_ms: 0,
+                    revision_ns: None,
                 }],
                 true,
                 |next| pin.merge_celsius(next, event(a, msg("pending", 0))),
@@ -595,6 +606,7 @@ mod tests {
                 vec![Evidence {
                     remote_id: "old".into(),
                     stamp_ms: 99,
+                    revision_ns: None,
                 }],
                 true,
                 |next| pin.merge_celsius(next, event(a, msg("old", 99))),
@@ -603,6 +615,70 @@ mod tests {
         assert_eq!(r.promoted, 0);
         assert_eq!(r.pending_in_epoch, 1);
         assert_eq!(state.rooms[0].messages.len(), 1);
+    }
+
+    #[test]
+    fn stale_revision_cannot_promote_pending_from_owned_anchor() {
+        let (mut state, a, g) = fixture();
+        let mut ledger = PendingObservationLedger::default();
+        let revision = |ns| {
+            let mut m = msg("pending-revision", 0);
+            m.dot_observation = Some(crate::dot_observation::DotObservationMetadata {
+                updated_at_ns: Some(ns),
+                ..Default::default()
+            });
+            m
+        };
+        ledger
+            .merge_celsius(&mut state, a, g, event(a, revision(2)), 101)
+            .unwrap();
+        assert!(state.rooms[0].messages.is_empty());
+        let mut ack =
+            Message::new(Role::User, "group".into(), Some(a), Delivery::Accepted).unwrap();
+        ack.remote_id = Some("anchor".into());
+        let turn = ack.id;
+        state.append(a, ack).unwrap();
+        let epoch = state.rooms[0].member_epoch(a).unwrap().id;
+        state.rooms[0].member_deliveries.insert(
+            a,
+            crate::MemberDelivery {
+                epoch,
+                turn,
+                remote_id: "anchor".into(),
+            },
+        );
+        let (scope, pin) = Scope::capture(&state, a, g).unwrap();
+        assert!(owned_anchor(&state, &scope, Some("anchor")));
+        let stale = revision(1);
+        let result = ledger
+            .transaction(
+                &mut state,
+                scope.clone(),
+                102,
+                vec![Evidence::from_message(&stale).unwrap().unwrap()],
+                true,
+                |next| pin.merge_celsius(next, event(a, stale)),
+            )
+            .unwrap();
+        assert_eq!(result.promoted, 0);
+        assert_eq!(result.pending_in_epoch, 1);
+        assert_eq!(result.merged.history, crate::dot::Merge::default());
+        assert!(state.rooms[0].messages.is_empty());
+        // Equal-version evidence retains the established ordering semantics.
+        let equal = revision(2);
+        let result = ledger
+            .transaction(
+                &mut state,
+                scope,
+                103,
+                vec![Evidence::from_message(&equal).unwrap().unwrap()],
+                true,
+                |next| pin.merge_celsius(next, event(a, equal)),
+            )
+            .unwrap();
+        assert_eq!(result.promoted, 1);
+        assert_eq!(state.rooms[0].messages.len(), 1);
+        assert!(ledger.is_empty());
     }
 
     #[test]
