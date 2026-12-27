@@ -116,7 +116,78 @@ impl SettingsAccountInfo {
     }
 }
 
+// Shared by both native SettingItems and their action scope; the query
+// must expose the complete passphrase/action workflow, never one hidden half.
+const VAULT_SEARCH_WORDS: [&str; 7] = [
+    "Password Vault",
+    "Passphrase",
+    "credentials",
+    "session credentials",
+    "unlock",
+    "save",
+    "clear credentials",
+];
+
 impl View {
+    pub(super) fn vault_settings_visible(&self, cx: &App) -> bool {
+        let query = self.app_settings_state.read(cx).query(cx).to_lowercase();
+        self.app_settings_open
+            && self.app_settings_page(cx) == AppSettingsPage::Vault
+            && VAULT_SEARCH_WORDS
+                .iter()
+                .any(|word| word.to_lowercase().contains(&query))
+    }
+    pub(super) fn discard_vault_passphrase(&self, w: &mut Window, cx: &mut Context<Self>) {
+        // InputState::set_value clears editing history as well as the text.
+        // Do not leave an undoable secret in an abandoned masked field.
+        self.vault_pass
+            .update(cx, |input, cx| input.set_value("", w, cx));
+    }
+    pub(super) fn leave_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.app_settings_open {
+            self.discard_vault_passphrase(w, cx);
+            self.app_settings_scope_generation = Id::new_v4();
+        }
+        self.clear_quarantine_settings();
+        self.app_settings_open = false;
+    }
+    fn vault_settings_scope_current(&self, pin: &SettingsScopePin, cx: &App) -> bool {
+        self.vault_settings_visible(cx)
+            && &self.app_settings_scope_pin(cx) == pin
+            && !self.adding
+            && !self.room_creating
+            && self.command_palette.is_none()
+            && self.workbench_tool.is_none()
+            && self.rename_dialog.is_none()
+            && self.clear_account_dialog.is_none()
+            && self.install_account_dialog.is_none()
+            && self.metadata_dialog.is_none()
+            && self.saved_document.is_none()
+            && self.group_final_dialog.is_none()
+            && self.room_caps_dialog.is_none()
+            && self.room_rename_dialog.is_none()
+            && self.memory_migration_dialog.is_none()
+    }
+    pub(super) fn vault_action_from_settings(
+        &mut self,
+        pin: &SettingsScopePin,
+        save: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_settings_scope_current(pin, cx) {
+            self.vault_action(save, w, cx);
+        }
+    }
+    pub(super) fn clear_session_credentials_from_settings(
+        &mut self,
+        pin: &SettingsScopePin,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_settings_scope_current(pin, cx) {
+            self.clear_session_credentials(cx);
+        }
+    }
     fn settings_account_info(&self, a: &Account) -> SettingsAccountInfo {
         let id = a.id;
         let owner = self.data.room_owner(id);
@@ -213,6 +284,7 @@ impl View {
         self.stop_dot_watch();
         self.artifact_open = None;
         if !self.app_settings_open {
+            self.discard_vault_passphrase(w, cx);
             self.clear_quarantine_settings();
             self.app_settings_scope_generation = Id::new_v4();
             self.app_settings_state.update(cx, |state, cx| {
@@ -383,7 +455,7 @@ impl View {
                                 }
                                 this.close_add_dialog(w, cx);
                                 this.stop_dot_watch();
-                                this.app_settings_open = false;
+                                this.leave_app_settings(w, cx);
                                 this.room_creating = true;
                                 this.room_members.clear();
                                 this.adding = false;
@@ -676,70 +748,53 @@ impl View {
                         )
                         .layout(Axis::Vertical)
                         .id("settings-vault-passphrase")
-                        .keywords([
-                            "Password Vault",
-                            "Passphrase",
-                            "credentials",
-                            "session credentials",
-                            "unlock",
-                            "save",
-                            "clear credentials",
-                        ]),
+                        .keywords(VAULT_SEARCH_WORDS),
                     )
                     .item(
                         SettingItem::new(
                             "Session credentials",
                             SettingField::render(move |_, _, app| {
-                                let state = actions_weak
-                                    .upgrade()
-                                    .map(|e| {
-                                        let v = e.read(app);
-                                        (v.vault_busy, v.clear_credentials_blocked())
-                                    })
-                                    .unwrap_or((true, true));
+                                let (busy, blocked, pin) = actions_weak.upgrade().map(|e| {
+                                    let v = e.read(app);
+                                    (v.vault_busy, v.clear_credentials_blocked(), Some(v.app_settings_scope_pin(app)))
+                                }).unwrap_or((true, true, None));
+                                let unlock_pin = pin.clone();
+                                let save_pin = pin.clone();
                                 h_flex()
                                     .gap_2()
                                     .flex_wrap()
                                     .child(
                                         Button::new("vault-open")
                                             .label("Unlock")
-                                            .disabled(state.0)
+                                            .disabled(busy)
                                             .on_click(settings_click(
                                                 &actions_weak,
-                                                |this, w, cx| this.vault_action(false, w, cx),
+                                                move |this, w, cx| { if let Some(pin) = &unlock_pin { this.vault_action_from_settings(pin, false, w, cx); } },
                                             )),
                                     )
                                     .child(
                                         Button::new("vault-save")
                                             .label("Save")
-                                            .disabled(state.0)
+                                            .disabled(busy)
                                             .on_click(settings_click(
                                                 &actions_weak,
-                                                |this, w, cx| this.vault_action(true, w, cx),
+                                                move |this, w, cx| { if let Some(pin) = &save_pin { this.vault_action_from_settings(pin, true, w, cx); } },
                                             )),
                                     )
                                     .child(
                                         Button::new("vault-lock")
                                             .label("Clear session credentials")
-                                            .disabled(state.1)
+                                            .disabled(blocked)
                                             .on_click(settings_click(
                                                 &actions_weak,
-                                                |this, _, cx| this.clear_session_credentials(cx),
+                                                move |this, _, cx| { if let Some(pin) = &pin { this.clear_session_credentials_from_settings(pin, cx); } },
                                             )),
                                     )
                             }),
                         )
                         .layout(Axis::Vertical)
                         .id("settings-vault-actions")
-                        .keywords([
-                            "Password Vault",
-                            "Passphrase",
-                            "credentials",
-                            "session credentials",
-                            "unlock",
-                            "save",
-                            "clear credentials",
-                        ]),
+                        .keywords(VAULT_SEARCH_WORDS),
                     ),
             )
     }
@@ -867,7 +922,7 @@ impl View {
             );
         v_flex().id("app-settings-page").size_full().min_h_0().min_w_0().gap_0()
             .child(h_flex().flex_shrink_0().px_4().py_3().gap_3().items_center().border_b_1().border_color(cx.theme().border)
-                .child(Button::new("app-settings-back").small().label("Back").on_click(settings_click(&weak,|this,w,cx|{this.close_metadata_dialog(w,cx);this.close_workbench_tool(w,cx);this.clear_quarantine_settings();this.app_settings_open=false;cx.notify();})))
+                .child(Button::new("app-settings-back").small().label("Back").on_click(settings_click(&weak,|this,w,cx|{this.close_metadata_dialog(w,cx);this.close_workbench_tool(w,cx);this.leave_app_settings(w,cx);cx.notify();})))
                 .child(div().flex_1().min_w_0().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings & accounts"))
                 .child(Button::new("app-settings-accounts").small().label("Workspace overview").disabled(self.vault_busy)
                     .on_click(settings_click(&weak,|this,w,cx|{

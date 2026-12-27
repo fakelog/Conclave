@@ -1649,13 +1649,17 @@ impl View {
         .detach();
         let app_settings_state =
             cx.new(|cx| gpui_kit::component::setting::SettingsState::new(window, cx));
-        cx.observe(&app_settings_state, |this, state, cx| {
+        cx.observe_in(&app_settings_state, window, |this, state, window, cx| {
             let current = state.read(cx);
             let scope = (
                 AppSettingsPage::from_index(current.selected_index().page_ix),
                 current.query(cx),
             );
             if this.app_settings_scope_observed != scope {
+                let was_vault = this.app_settings_scope_observed.0 == AppSettingsPage::Vault;
+                if was_vault && !this.vault_settings_visible(cx) {
+                    this.discard_vault_passphrase(window, cx);
+                }
                 this.app_settings_scope_observed = scope;
                 this.app_settings_scope_generation = Id::new_v4();
                 this.clear_quarantine_settings();
@@ -8757,8 +8761,7 @@ impl View {
         self.close_room_caps(w, cx);
         self.close_room_rename(w, cx);
         let changed = self.selection != selection || self.group_management != management;
-        self.clear_quarantine_settings();
-        self.app_settings_open = false;
+        self.leave_app_settings(w, cx);
         self.selection = selection;
         self.group_management = management;
         if changed {
@@ -9521,7 +9524,7 @@ impl View {
                                     this.status="Finish or copy the current draft, cancel any reply, or explicitly discard selected attachments before creating a group.".into();cx.notify();return;
                                 }
                                 this.close_add_dialog(w,cx);
-                                this.stop_dot_watch();this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
+                                this.stop_dot_watch();this.leave_app_settings(w,cx);this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
                             }))))
                     .when(group_count==0,|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No group chats")))
                     .when(group_count>0,|s|s.child(v_flex().id("sidebar-group-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
