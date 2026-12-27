@@ -4,6 +4,34 @@ use super::*;
 use conclave::artifact_gallery::{self as gallery, FinalExportReview, GroupReplyPin, Key, Source};
 use gpui_kit::component::{ActiveTheme, WindowExt as _, dialog::DialogId};
 
+/// One exact, session-only presentation of a reviewed group forward.
+/// A second preparation always receives a new identity, even if its text
+/// and recipient are identical. No review identity is sent or persisted.
+pub(super) struct GroupForwardReview {
+    id: Id,
+    draft: conclave::room_forward::ForwardDraft,
+}
+impl GroupForwardReview {
+    pub(super) fn new(draft: conclave::room_forward::ForwardDraft) -> Self {
+        Self {
+            id: Id::new_v4(),
+            draft,
+        }
+    }
+    pub(super) fn id(&self) -> Id {
+        self.id
+    }
+    pub(super) fn draft(&self) -> &conclave::room_forward::ForwardDraft {
+        &self.draft
+    }
+    pub(super) fn matches(&self, room: Id, review: Id) -> bool {
+        self.id == review && self.draft.room() == room
+    }
+    pub(super) fn into_draft(self) -> conclave::room_forward::ForwardDraft {
+        self.draft
+    }
+}
+
 pub(super) struct GroupFinalDialog {
     handle: DialogId,
     key: Key,

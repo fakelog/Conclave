@@ -530,7 +530,7 @@ fn exercise_group_membership() {
         assert!(window.try_find("group-forward-review").is_some());
         {
             let app = view.read(cx);
-            let draft = app.group_forward.as_ref().expect("forward review");
+            let draft = app.group_forward.as_ref().expect("forward review").draft();
             assert_eq!(draft.source().id, projected);
             assert_eq!(draft.target().id, anchor);
             assert!(draft.prompt().contains("New group observation (synthetic)"));
@@ -3536,5 +3536,198 @@ fn exercise_recipient_action() {
     assert!(frame.pixels().any(|p| p.0 != frame.get_pixel(0, 0).0));
     println!(
         "Group recipient roster witness: pointer+keyboard selected accessibility; stale All/Toggle/Clear reject roster, earlier selected set, and rejoin epoch; no send or draft loss."
+    );
+}
+
+#[test]
+fn native_group_forward_exact_displayed_review() {
+    std::thread::Builder::new()
+        .name("group-forward-review-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_group_forward_review)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_group_forward_review() {
+    use conclave::{
+        Delivery, Id, Message, Role, RoomMode,
+        dot_celsius::{CelsiusEvent, CelsiusObservation},
+        room_async_projection::RoomProjection,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for name in ["Source", "First recipient", "Second recipient"] {
+        let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("fixture-profile-{}", a.id));
+        a.remote_room = Some(format!("fixture-room-{}", a.id));
+        ids.push(a.id);
+        data.add_account(a).unwrap();
+    }
+    let [author, first, second]: [Id; 3] = ids.try_into().unwrap();
+    let group = data
+        .create_owned_room(
+            "Forward fixture",
+            vec![author, first, second],
+            RoomMode::Manual,
+        )
+        .unwrap();
+    let joined = data.rooms[0].member_epoch(author).unwrap().joined_at_ms;
+    let a = data.account(author).unwrap().clone();
+    let pin = RoomProjection::capture(&data, author, group, joined).unwrap();
+    let mut message = Message::new(
+        Role::Assistant,
+        "Exact synthetic contribution".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    message.remote_id = Some("fixture-forward-source".into());
+    message.created_at_ms = joined + 1;
+    let observation = CelsiusObservation {
+        account: author,
+        profile: a.remote_profile.unwrap(),
+        room: a.remote_room.unwrap(),
+        event: CelsiusEvent::Message {
+            message: Box::new(message),
+            update: false,
+        },
+    };
+    assert_eq!(
+        pin.merge_celsius(&mut data, observation)
+            .unwrap()
+            .group
+            .added,
+        1
+    );
+    let source = data.rooms[0].messages[0].id;
+    store.save(&data).unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+    let view_cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = view_cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(1000.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = view_cell.borrow_mut().take().unwrap();
+    let forward = |target| SharedString::from(format!("forward-{source}-{target}"));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("room-{group}")), cx);
+        w.click(forward(first), cx);
+        let one = view.read(cx).group_forward.as_ref().unwrap().id();
+        assert_eq!(
+            view.read(cx)
+                .group_forward
+                .as_ref()
+                .unwrap()
+                .draft()
+                .target()
+                .id,
+            first
+        );
+        assert!(w.find("group-forward-confirm").visible());
+        w.click(forward(second), cx);
+        let two = view.read(cx).group_forward.as_ref().unwrap().id();
+        assert_ne!(one, two);
+        assert_eq!(
+            w.find("group-forward-confirm").label(),
+            Some("Confirm forward to Second recipient")
+        );
+        assert_eq!(
+            view.read(cx)
+                .group_forward
+                .as_ref()
+                .unwrap()
+                .draft()
+                .target()
+                .id,
+            second
+        );
+        view.update(cx, |v, cx| {
+            let watch = v.group_watch;
+            let reviewed = v
+                .group_forward
+                .as_ref()
+                .unwrap()
+                .draft()
+                .prompt()
+                .to_owned();
+            // Simulate a queued callback from the first painted review; its
+            // old confirmation must not queue the replacement recipient.
+            v.confirm_group_forward(group, one, w, cx);
+            assert!(v.status.contains("review changed"));
+            assert_eq!(v.group_forward.as_ref().unwrap().id(), two);
+            assert_eq!(
+                v.group_forward.as_ref().unwrap().draft().target().id,
+                second
+            );
+            assert_eq!(v.group_forward.as_ref().unwrap().draft().prompt(), reviewed);
+            v.discard_group_forward(group, one, w, cx);
+            assert_eq!(v.group_forward.as_ref().unwrap().id(), two);
+            assert_eq!(v.group_watch, watch);
+            assert!(v.data.rooms[0].queue.is_empty() && v.data.rooms[0].active.is_none());
+            assert_eq!(v.data.rooms[0].messages.len(), 1);
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            assert!(v.busy.is_empty() && v.credentials.is_empty());
+        });
+        w.render_frame(cx);
+        assert!(w.find("group-forward-review").visible());
+        // Even a second presentation of the identical source/target has a
+        // distinct review identity: no old callback may consume it.
+        w.click(forward(second), cx);
+        let three = view.read(cx).group_forward.as_ref().unwrap().id();
+        assert_ne!(two, three);
+        view.update(cx, |v, cx| {
+            v.confirm_group_forward(group, two, w, cx);
+            assert_eq!(v.group_forward.as_ref().unwrap().id(), three);
+            assert!(v.data.rooms[0].queue.is_empty() && v.busy.is_empty());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+        });
+        w.render_frame(cx);
+        // Actual current Discard clears only the review, no send or queue.
+        w.click("group-forward-discard", cx);
+        let v = view.read(cx);
+        assert!(v.group_forward.is_none());
+        assert!(v.data.rooms[0].queue.is_empty() && v.data.rooms[0].active.is_none());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+        assert!(v.busy.is_empty() && v.credentials.is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let frame = cx
+        .capture_screenshot(handle)
+        .expect("actual native forward review frame");
+    assert!(frame.pixels().any(|p| p.0 != frame.get_pixel(0, 0).0));
+    println!(
+        "Forward scope witness: actual replacement review and discard clicks, stale confirmation/discard rejected by exact review identity, no queue/worker/provider."
     );
 }

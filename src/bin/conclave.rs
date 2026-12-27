@@ -1399,7 +1399,7 @@ struct View {
     group_observation_leases: BTreeMap<Id, GroupObservationLease>,
     group_overlap: BTreeSet<Id>,
     group_history_gaps: BTreeMap<Id, String>,
-    group_forward: Option<conclave::room_forward::ForwardDraft>,
+    group_forward: Option<group_reply::GroupForwardReview>,
     group_recipients: Option<GroupRecipients>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
@@ -2353,8 +2353,8 @@ impl View {
             self.invalidate_picker_grant(Some(*id));
         }
         if self.group_forward.as_ref().is_some_and(|d| {
-            report.changed_accounts.contains(&d.author().id)
-                || report.changed_accounts.contains(&d.target().id)
+            report.changed_accounts.contains(&d.draft().author().id)
+                || report.changed_accounts.contains(&d.draft().target().id)
         }) {
             self.group_forward = None;
         }
@@ -6633,8 +6633,15 @@ impl View {
         };
         cx.notify();
     }
-    fn prepare_group_forward(&mut self, room: Id, source: Id, target: Id, cx: &mut Context<Self>) {
-        if self.selection != Selection::Room(room)
+    fn prepare_group_forward(
+        &mut self,
+        room: Id,
+        source: Id,
+        target: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.group_forward_action_visible(room, w, cx)
             || self.vault_busy
             || self.ownership_busy_ids().contains(&room)
         {
@@ -6642,7 +6649,7 @@ impl View {
         }
         match conclave::room_forward::ForwardDraft::prepare(&self.data, room, source, target) {
             Ok(draft) => {
-                self.group_forward = Some(draft);
+                self.group_forward = Some(group_reply::GroupForwardReview::new(draft));
                 self.status =
                     "Review exact group contribution and recipient before forwarding.".into();
             }
@@ -6653,25 +6660,49 @@ impl View {
         }
         cx.notify();
     }
-    fn confirm_group_forward(&mut self, room: Id, cx: &mut Context<Self>) {
-        if self.selection != Selection::Room(room)
-            || self.vault_busy
-            || !self.composer.read(cx).value().trim().is_empty()
+    fn group_forward_action_visible(&self, room: Id, w: &mut Window, cx: &mut App) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        self.selection == Selection::Room(room)
+            && !self.group_management
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+    }
+    fn confirm_group_forward(
+        &mut self,
+        room: Id,
+        review_id: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.group_forward_action_visible(room, w, cx) {
+            return;
+        }
+        // A confirmation is authorization for the exact painted review, not
+        // for a replacement review that happens to be in the same group.
+        if !self
+            .group_forward
+            .as_ref()
+            .is_some_and(|review| review.matches(room, review_id))
         {
+            self.status = "Forward review changed. Review again; nothing queued.".into();
+            cx.notify();
+            return;
+        }
+        if self.vault_busy || !self.composer.read(cx).value().trim().is_empty() {
             self.status = "Finish or copy the current composer draft first.".into();
             cx.notify();
             return;
         }
-        let Some(draft) = self.group_forward.take() else {
+        let Some(review) = self.group_forward.take() else {
             return;
         };
-        if draft.room() != room {
-            return;
-        }
         let busy = self.ownership_busy_ids();
         match self
             .store
-            .queue_group_forward(&mut self.data, draft, true, &busy)
+            .queue_group_forward(&mut self.data, review.into_draft(), true, &busy)
         {
             Ok(_) => {
                 self.status = "Reviewed group contribution queued exactly once.".into();
@@ -6679,6 +6710,28 @@ impl View {
                 self.drive_room(room, cx);
             }
             Err(e) => self.status = format!("Forward not queued: {e}. Review again."),
+        }
+        cx.notify();
+    }
+    fn discard_group_forward(
+        &mut self,
+        room: Id,
+        review_id: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.group_forward_action_visible(room, w, cx) {
+            return;
+        }
+        if self
+            .group_forward
+            .as_ref()
+            .is_some_and(|review| review.matches(room, review_id))
+        {
+            self.group_forward = None;
+            self.status = "Forward review discarded. Nothing queued.".into();
+        } else {
+            self.status = "Forward review changed; current review preserved.".into();
         }
         cx.notify();
     }
@@ -11040,21 +11093,23 @@ impl View {
                                         if Some(*target)==author{return None;}
                                         let account=self.data.account(*target).ok()?;
                                         let target=*target;
-                                        Some(Button::new(SharedString::from(format!("forward-{source}-{target}"))).small().ghost().label(format!("Forward to {}",account.name)).disabled(busy||self.data.require_group_owner(id,target).is_err()).on_click(cx.listener(move|this,_,_,cx|this.prepare_group_forward(id,source,target,cx))))
+                                        Some(Button::new(SharedString::from(format!("forward-{source}-{target}"))).small().ghost().label(format!("Forward to {}",account.name)).disabled(busy||self.data.require_group_owner(id,target).is_err()).on_click(cx.listener(move|this,_,w,cx|this.prepare_group_forward(id,source,target,w,cx))))
                                     })))
                                 })
                                 .child(div().px(px(6.)).mt_1().min_h(px(20.)).text_size(px(11.)).line_height(px(16.)).text_color(cx.theme().muted_foreground).child(format!("{:?}",m.delivery)))).into_any_element()
                         },
                     )).into_any_element()})
-            .when_some(self.group_forward.as_ref().filter(|d|room&&d.room()==id),|p,draft|{
+            .when_some(self.group_forward.as_ref().filter(|review|room&&review.draft().room()==id),|p,review|{
+                let review_id=review.id();
+                let draft=review.draft();
                 p.child(v_flex().flex_shrink_0().gap_2().p_3().border_t_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review forwarding {} → {}",draft.author().name,draft.target().name)))
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Text only. No private history, attachments or local identifiers sent."))
                     .when_some(draft.target().remote_room.clone(),|p,remote_room|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Pinned target room: {remote_room}"))))
                     .child(div().id("group-forward-review").max_h(px(96.)).overflow_y_scroll().child(div().text_sm().child(draft.prompt().to_string())).test_support())
                     .child(h_flex().gap_2()
-                        .child(Button::new("group-forward-confirm").primary().label("Confirm exact forward").disabled(busy).on_click(cx.listener(move|this,_,_,cx|this.confirm_group_forward(id,cx))))
-                        .child(Button::new("group-forward-discard").label("Discard").on_click(cx.listener(|this,_,_,cx|{this.group_forward=None;cx.notify();}))))
+                        .child(Button::new("group-forward-confirm").primary().label("Confirm exact forward").accessibility_label(format!("Confirm forward to {}",draft.target().name)).disabled(busy).on_click(cx.listener(move|this,_,w,cx|this.confirm_group_forward(id,review_id,w,cx))))
+                        .child(Button::new("group-forward-discard").label("Discard").accessibility_label("Discard forward review").on_click(cx.listener(move|this,_,w,cx|this.discard_group_forward(id,review_id,w,cx)))))
                 )
             })
             .when_some(self.streaming.get(&id).cloned(), |p, text| {
@@ -14388,9 +14443,9 @@ impl Render for View {
 
         self.invalidate_memory_migration(window, cx);
         self.invalidate_saved_document(window, cx);
-        if self.group_forward.as_ref().is_some_and(|draft| {
+        if self.group_forward.as_ref().is_some_and(|review| {
             self.data
-                .dot_group_message_deleted_at(draft.room(), draft.source().id)
+                .dot_group_message_deleted_at(review.draft().room(), review.draft().source().id)
                 .is_some()
         }) {
             self.group_forward = None;
