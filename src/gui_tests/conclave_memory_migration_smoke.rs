@@ -353,3 +353,270 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         frame.dimensions()
     );
 }
+
+#[test]
+fn memory_goal_restore_requires_separate_explicit_apply_fixture() {
+    std::thread::Builder::new()
+        .name("memory-goal-restore-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_goal_restore)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_goal_restore() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.md");
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for (name, key) in [("Source Dot", "source"), ("Destination Dot", "destination")] {
+        let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("{key}-profile"));
+        a.remote_room = Some(format!("{key}-room"));
+        ids.push(a.id);
+        data.add_account(a).unwrap();
+    }
+    let source = ids[0];
+    let destination_id = ids[1];
+    let destination = data.account(destination_id).unwrap().clone();
+    let before = GoalObservation {
+        profile: "destination-profile".into(),
+        room: "destination-room".into(),
+        thread: "exact-root".into(),
+        goal: Some("Prior fixture goal".into()),
+    };
+    let original = source_document(source);
+    std::fs::write(&path, &original).unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1024.), px(768.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let v = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fixture_calls = calls.clone();
+    let fail = Arc::new(AtomicBool::new(false));
+    let fixture_fail = fail.clone();
+    let expected_account = destination.clone();
+    cx.update_window(handle, |_, w, cx| {
+        // Explicit synthetic fixture transport; production Adapter cannot be
+        // reached by this test executable's restore action.
+        view.update(cx, |v, cx| {
+            v.dot_goal_observed = Some((destination.clone(), before.clone()));
+            v.memory_goal_restore_fixture = Some(Arc::new(move |a, change, cancel| {
+                assert!(!cancel.load(Ordering::Acquire));
+                assert_eq!(a, &expected_account);
+                assert_eq!(change.before().thread, "exact-root");
+                fixture_calls.fetch_add(1, Ordering::SeqCst);
+                if fixture_fail.load(Ordering::Acquire) {
+                    return Err(conclave::Error::Protocol);
+                }
+                assert_eq!(change.before().goal.as_deref(), Some("Prior fixture goal"));
+                assert_eq!(change.desired(), Some("Restored explicit fixture goal"));
+                let mut result = change.before().clone();
+                result.goal = change.desired().map(str::to_owned);
+                Ok(result)
+            }));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{source}")), cx);
+        w.click("workbench-category-Memory", cx);
+        crate::open_inspector_section(w, "dot-pane-Goals", cx);
+        reveal(w, "workbench-scroll", "dot-memory-source-path", cx);
+        w.click("dot-memory-source-path", cx);
+        w.input(path.to_str().unwrap(), cx);
+        reveal(w, "workbench-scroll", "dot-memory-review-source", cx);
+        w.click("dot-memory-review-source", cx);
+        reveal(w, "workbench-scroll", "dot-memory-open-draft", cx);
+        w.click("dot-memory-open-draft", cx);
+        assert!(view.read(cx).dot_memory_draft_origin.is_some());
+    })
+    .unwrap();
+    let offline = |w: &mut gpui_kit::Window, cx: &mut gpui_kit::App, desired: &str| {
+        w.render_frame(cx);
+        reveal(w, "workbench-scroll", "dot-memory-plan-migration", cx);
+        w.click("dot-memory-plan-migration", cx);
+        let target = SharedString::from(format!("memory-migration-target-{destination_id}"));
+        reveal(w, "memory-migration-dialog", target.clone(), cx);
+        w.click(target, cx);
+        reveal(
+            w,
+            "memory-migration-dialog",
+            "memory-migration-goal-input",
+            cx,
+        );
+        w.click("memory-migration-goal-input", cx);
+        w.input(desired, cx);
+        reveal(
+            w,
+            "memory-migration-dialog",
+            "memory-migration-review-goal",
+            cx,
+        );
+        w.click("memory-migration-review-goal", cx);
+        reveal(
+            w,
+            "memory-migration-dialog",
+            "memory-migration-confirm-goal",
+            cx,
+        );
+        w.click("memory-migration-confirm-goal", cx);
+        assert!(
+            view.read(cx)
+                .memory_migration_dialog
+                .as_ref()
+                .unwrap()
+                .goal_plan
+                .is_some()
+        );
+    };
+    cx.update_window(handle, |_, w, cx| {
+        offline(w, cx, "Restored explicit fixture goal");
+        assert_eq!(
+            w.find("memory-migration-review-remote-goal").disabled(),
+            Some(true)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // Synthetic credential for testing generation pin only, not real login.
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(destination_id, "fixture-a".into())
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        reveal(
+            w,
+            "memory-migration-dialog",
+            "memory-migration-review-remote-goal",
+            cx,
+        );
+        w.click("memory-migration-review-remote-goal", cx);
+        let d = view.read(cx).memory_migration_dialog.as_ref().unwrap();
+        let review = d.goal_restore_review.as_ref().unwrap();
+        assert_ne!(review.approval_sha256(), review.summary().approval_sha256);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // A-B-A changes generation; stale review must close before Apply.
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(destination_id, "fixture-b".into())
+                .unwrap();
+            v.credentials
+                .set(destination_id, "fixture-a".into())
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).memory_migration_dialog.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        offline(w, cx, "Restored explicit fixture goal");
+        reveal(
+            w,
+            "memory-migration-dialog",
+            "memory-migration-review-remote-goal",
+            cx,
+        );
+        w.click("memory-migration-review-remote-goal", cx);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        reveal(
+            w,
+            "memory-migration-dialog",
+            "memory-migration-apply-remote-goal",
+            cx,
+        );
+        w.click("memory-migration-apply-remote-goal", cx);
+        assert!(view.read(cx).memory_migration_dialog.is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!v.busy.contains_key(&destination_id));
+        assert_eq!(
+            v.dot_goal_observed.as_ref().unwrap().1.goal.as_deref(),
+            Some("Restored explicit fixture goal")
+        );
+        assert!(v.status.contains("confirmed by exact read-back"));
+        assert!(v.data.messages(destination_id).is_empty());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+    // A separate explicit attempt whose transport is ambiguous must not
+    // retry, keep the prior observation or send memory text.
+    fail.store(true, Ordering::Release);
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        offline(w, cx, "Second explicit goal");
+        reveal(
+            w,
+            "memory-migration-dialog",
+            "memory-migration-review-remote-goal",
+            cx,
+        );
+        w.click("memory-migration-review-remote-goal", cx);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        reveal(
+            w,
+            "memory-migration-dialog",
+            "memory-migration-apply-remote-goal",
+            cx,
+        );
+        w.click("memory-migration-apply-remote-goal", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(v.dot_goal_observed.is_none() && v.busy.is_empty());
+        assert!(v.status.contains("not confirmed") && v.status.contains("no automatic retry"));
+        assert!(v.data.messages(destination_id).is_empty() && v.data.messages(source).is_empty());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    })
+    .unwrap();
+    println!(
+        "Separate goal restore local fixture: exact generation, two explicit apply attempts only, exact success readback, ambiguous failure clears observation, no message send or store mutation"
+    );
+}

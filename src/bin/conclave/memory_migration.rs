@@ -1,11 +1,13 @@
-//! Native offline memory migration review. No provider/credential or transport calls.
+//! Offline memory plans plus one separately reviewed root-goal restore. Memory text never sends.
 use super::*;
+#[cfg(test)]
+use conclave::dot_goal::GoalChange;
 use conclave::{
     dot_goal::GoalObservation,
     dot_memory_snapshot::{
-        MemoryGoalMigrationReview, MemoryMigrationDestination, MemoryMigrationSource,
-        MemoryMigrationSummary, MemoryTextMigrationReview, OfflineMemoryGoalPlan,
-        OfflineMemoryTextPlan,
+        MemoryGoalMigrationReview, MemoryGoalRestoreReview, MemoryMigrationDestination,
+        MemoryMigrationSource, MemoryMigrationSummary, MemoryTextMigrationReview,
+        OfflineMemoryGoalPlan, OfflineMemoryTextPlan,
     },
 };
 use gpui_kit::component::{
@@ -29,10 +31,15 @@ pub(super) struct MemoryMigrationDialog {
     pub(super) goal_review: Option<MemoryGoalMigrationReview>,
     pub(super) text_review: Option<MemoryTextMigrationReview>,
     pub(super) goal_plan: Option<OfflineMemoryGoalPlan>,
+    pub(super) goal_restore_review: Option<MemoryGoalRestoreReview>,
     pub(super) text_plan: Option<OfflineMemoryTextPlan>,
     goal_feedback: Option<(String, bool)>,
     text_feedback: Option<(String, bool)>,
 }
+#[cfg(test)]
+pub(super) type GoalRestoreFixture = Arc<
+    dyn Fn(&Account, &GoalChange, &AtomicBool) -> conclave::Result<GoalObservation> + Send + Sync,
+>;
 fn sha_text(text: &str) -> String {
     ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
         .as_ref()
@@ -103,6 +110,9 @@ impl View {
             })
             && self.dot_memory_source_path.read(cx).value().as_ref() == d.source_path
             && sha_text(&self.dot_memory_edit_text.read(cx).value()) == d.edited_sha256
+            && d.goal_restore_review
+                .as_ref()
+                .is_none_or(|r| r.credential_matches(&self.credentials))
             && d.destination.as_ref().is_none_or(|(a, goal)| {
                 self.data.account(a.id).ok() == Some(a)
                     && self.migration_destination_reason(d.source, a).is_none()
@@ -182,9 +192,13 @@ impl View {
                     || d.goal_plan
                         .as_ref()
                         .is_some_and(|p| p.desired() != current.as_ref())
+                    || d.goal_restore_review
+                        .as_ref()
+                        .is_some_and(|r| r.desired() != current.as_ref())
                 {
                     d.goal_review = None;
                     d.goal_plan = None;
+                    d.goal_restore_review = None;
                     d.goal_feedback = Some(("Desired goal changed. Review again.".into(), true));
                 }
             }
@@ -225,7 +239,7 @@ impl View {
             let on_close = weak.clone();
             let close_id = close_id.clone();
             dialog
-                .title("Offline memory migration review")
+                .title("Memory migration review")
                 .width(px(680.))
                 .overlay_closable(false)
                 .child(body.unwrap_or_else(|| div().into_any_element()))
@@ -256,6 +270,7 @@ impl View {
             goal_review: None,
             text_review: None,
             goal_plan: None,
+            goal_restore_review: None,
             text_plan: None,
             goal_feedback: None,
             text_feedback: None,
@@ -301,6 +316,7 @@ impl View {
             d.goal_review = None;
             d.text_review = None;
             d.goal_plan = None;
+            d.goal_restore_review = None;
             d.text_plan = None;
             d.goal_feedback = None;
             d.text_feedback = None;
@@ -344,6 +360,7 @@ impl View {
         {
             d.goal_review = None;
             d.goal_plan = None;
+            d.goal_restore_review = None;
             d.goal_feedback = Some(match result {
                 Ok(review) => {
                     d.goal_review = Some(review);
@@ -406,6 +423,209 @@ impl View {
             });
             cx.notify();
         }
+    }
+    fn review_remote_memory_goal(&mut self, dialog_id: DialogId, cx: &mut Context<Self>) {
+        let Some(plan) = self
+            .memory_migration_dialog
+            .as_mut()
+            .filter(|d| d.handle == dialog_id)
+            .and_then(|d| d.goal_plan.take())
+        else {
+            return;
+        };
+        let result = (|| -> conclave::Result<MemoryGoalRestoreReview> {
+            let d = self
+                .memory_migration_dialog
+                .as_ref()
+                .filter(|d| self.migration_dialog_scope_current(d, cx))
+                .ok_or(Error::Conflict)?;
+            let (a, g) = d
+                .destination
+                .as_ref()
+                .ok_or(Error::Invalid("Select destination"))?;
+            let origin = self
+                .dot_memory_draft_origin
+                .as_ref()
+                .ok_or(Error::Conflict)?;
+            let path = std::path::PathBuf::from(&d.source_path);
+            let edited = self.dot_memory_edit_text.read(cx).value();
+            let desired = d.goal_input.read(cx).value();
+            plan.prepare_restore(
+                &self.data,
+                MemoryMigrationSource::new(origin, d.source, &path, &edited),
+                MemoryMigrationDestination::new(a.id, a, g),
+                &self.credentials,
+                &desired,
+            )
+        })();
+        if let Some(d) = self
+            .memory_migration_dialog
+            .as_mut()
+            .filter(|d| d.handle == dialog_id)
+        {
+            d.goal_restore_review = None;
+            d.goal_feedback = Some(match result {
+                Ok(review) => {
+                    d.goal_restore_review = Some(review);
+                    (
+                        "Separate remote goal restore reviewed. No network request yet.".into(),
+                        false,
+                    )
+                }
+                Err(e) => (
+                    format!("Remote goal review unavailable: {e}. Review offline goal again."),
+                    true,
+                ),
+            });
+            cx.notify();
+        }
+    }
+    fn apply_reviewed_memory_goal(
+        &mut self,
+        dialog_id: DialogId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(review) = self
+            .memory_migration_dialog
+            .as_mut()
+            .filter(|d| d.handle == dialog_id)
+            .and_then(|d| d.goal_restore_review.take())
+        else {
+            return;
+        };
+        let result =
+            (|| -> conclave::Result<conclave::dot_memory_snapshot::AuthorizedMemoryGoalRestore> {
+                let d = self
+                    .memory_migration_dialog
+                    .as_ref()
+                    .filter(|d| self.migration_dialog_scope_current(d, cx))
+                    .ok_or(Error::Conflict)?;
+                let (a, g) = d
+                    .destination
+                    .as_ref()
+                    .ok_or(Error::Invalid("Select destination"))?;
+                let origin = self
+                    .dot_memory_draft_origin
+                    .as_ref()
+                    .ok_or(Error::Conflict)?;
+                let path = std::path::PathBuf::from(&d.source_path);
+                let edited = self.dot_memory_edit_text.read(cx).value();
+                let desired = d.goal_input.read(cx).value();
+                let approved = review.approval_sha256().to_owned();
+                review.authorize(
+                    &self.data,
+                    MemoryMigrationSource::new(origin, d.source, &path, &edited),
+                    MemoryMigrationDestination::new(a.id, a, g),
+                    &self.credentials,
+                    &desired,
+                    &approved,
+                )
+            })();
+        let (account, change, generation) = match result {
+            Ok(authorized) => authorized.into_goal_change(),
+            Err(e) => {
+                if let Some(d) = self
+                    .memory_migration_dialog
+                    .as_mut()
+                    .filter(|d| d.handle == dialog_id)
+                {
+                    d.goal_feedback = Some((
+                        format!("Remote goal restore not started: {e}. Review again."),
+                        true,
+                    ));
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let id = account.id;
+        // Last exact lane/identity/credential-generation gate before reading
+        // the session secret. No user draft, source credential or text send.
+        if self.proxy_locked(id)
+            || self.data.require_direct_owner(id).is_err()
+            || self.data.account(id).ok() != Some(&account)
+            || self.credentials.generation(id) != Some(generation)
+        {
+            self.status = "Remote goal restore not started; destination or session changed.".into();
+            self.close_memory_migration(w, cx);
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status =
+                "Remote goal restore not started; destination session credential unavailable."
+                    .into();
+            self.close_memory_migration(w, cx);
+            cx.notify();
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        // Prior is no longer reusable even if the transport response is
+        // ambiguous. Drop offline text review and close the dialog. A new
+        // user-invoked goal read/review is required on any failed attempt.
+        self.dot_goal_observed = None;
+        self.dot_goal_change = None;
+        self.close_memory_migration(w, cx);
+        self.status="Rechecking destination root and exact prior goal, then at most one approved goal set. Memory text will not be sent.".into();
+        cx.notify();
+        let expected = account.clone();
+        let expected_before = change.before().clone();
+        let desired = change.desired().map(str::to_owned);
+        let worker_flag = flag.clone();
+        #[cfg(test)]
+        let fixture = self.memory_goal_restore_fixture.clone();
+        let task = cx.background_executor().spawn(async move {
+            #[cfg(test)]
+            {
+                // Native GUI tests must never fall through to a protected
+                // provider. Production uses the exact existing Adapter;
+                // separate real loopback RPC tests exercise its wire path.
+                drop(secret);
+                if worker_flag.load(Ordering::Acquire) {
+                    return Err(Error::Cancelled);
+                }
+                let Some(fixture) = fixture else {
+                    return Err(Error::Unsupported);
+                };
+                fixture(&account, &change, &worker_flag)
+            }
+            #[cfg(not(test))]
+            {
+                Adapter::for_account(&account)?.dot_change_goal(
+                    &account,
+                    Some(secret.as_str()),
+                    &change,
+                    &worker_flag,
+                )
+            }
+        });
+        cx.spawn(async move|weak,cx|{
+            let result=task.await;
+            let _=weak.update(cx,|this,cx|{
+                let ours=this.busy.get(&id).is_some_and(|active|Arc::ptr_eq(active,&flag));
+                if ours {this.busy.remove(&id);}
+                if !ours || flag.load(Ordering::Acquire) || this.data.account(id).ok()!=Some(&expected)
+                    || this.data.require_direct_owner(id).is_err()
+                    || this.credentials.generation(id)!=Some(generation) {
+                    this.status="Remote goal operation ended with changed scope or cancellation; result not adopted. Read destination goal before another explicit change. No automatic retry or memory text send.".into();
+                    cx.notify();return;
+                }
+                this.status=match result{
+                    Ok(observed) if observed.profile==expected_before.profile && observed.room==expected_before.room
+                        && observed.thread==expected_before.thread && observed.goal==desired => {
+                        // Do not overwrite a different freshly retained
+                        // observation if the user inspected another account.
+                        if this.dot_goal_observed.is_none(){this.dot_goal_observed=Some((expected,observed));}
+                        "Destination goal change confirmed by exact read-back. No memory text sent.".into()
+                    }
+                    Ok(_)=>"Destination goal change not confirmed by exact read-back. Read destination goal before another explicit change; no automatic retry or memory text send.".into(),
+                    Err(e)=>format!("Destination goal change not confirmed: {e}. Read destination goal before another explicit change; no automatic retry or memory text send."),
+                };
+                cx.notify();
+            });
+        }).detach();
     }
     fn prepare_memory_text_plan(
         &mut self,
@@ -601,7 +821,7 @@ impl View {
             }));
         let muted = cx.theme().muted_foreground;
         let mut body=v_flex().id("memory-migration-dialog").gap_3().min_h_0().min_w_0().max_h(max_height).overflow_y_scroll()
-            .child(div().text_sm().child("Offline planning only. No account will be contacted; neither plan changes a goal, sends a message, or verifies memory retention. Closing discards these reviews."))
+            .child(div().text_sm().child("Goal and text plans are offline by default. Only a separate reviewed Apply goal restore can contact the selected destination. Memory text is never sent here. Closing discards these reviews."))
             .child(GroupBox::new().outline().title("Selected reviewed local source")
                 .child(v_flex().gap_1().min_w_0()
                     .child(div().text_xs().child(format!("Local account: {} · {}",source_account.name,s.account_id)))
@@ -622,7 +842,8 @@ impl View {
                 .goal_review
                 .as_ref()
                 .map(|r| r.summary())
-                .or_else(|| d.goal_plan.as_ref().map(|p| p.summary()));
+                .or_else(|| d.goal_plan.as_ref().map(|p| p.summary()))
+                .or_else(|| d.goal_restore_review.as_ref().map(|r| r.summary()));
             let text_summary = d
                 .text_review
                 .as_ref()
@@ -644,6 +865,23 @@ impl View {
                         .when(d.goal_review.is_some(),|p|p.child(Button::new("memory-migration-confirm-goal").primary().label("Confirm offline goal plan")
                             .disabled(!d.goal_review.as_ref().is_some_and(|r|r.desired()==current_goal.as_ref()))
                             .on_click(cx.listener(move|this,_,_,cx|this.confirm_memory_goal_plan(dialog_id,cx)))))
+                        .when(d.goal_plan.is_some(),|p|p.child(v_flex().gap_1()
+                            .child(div().text_xs().text_color(muted).child(if self.credentials.generation(a.id).is_some() {
+                                "A remote goal restore requires another independent review and Apply. No memory text will be sent."
+                            } else {"Destination session credential unavailable. Unlock it explicitly on that account; no automatic credential loading."}))
+                            .child(Button::new("memory-migration-review-remote-goal").label("Review remote goal restore")
+                                .disabled(self.credentials.generation(a.id).is_none())
+                                .on_click(cx.listener(move|this,_,_,cx|this.review_remote_memory_goal(dialog_id,cx))))))
+                        .when_some(d.goal_restore_review.as_ref(),|p,review|p
+                            .child(v_flex().id("memory-migration-remote-goal-summary").gap_1()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Remote goal restore — separate approval"))
+                                .child(div().text_xs().child(format!("Destination: {} · root {}",a.id,before.thread)))
+                                .child(div().text_xs().child(format!("Remote approval SHA-256: {}",review.approval_sha256())))
+                                .child(div().text_xs().text_color(muted).child("Exact session generation pinned. Re-read prior goal, then at most one set and exact read-back. Not an atomic compare-and-swap; external writers can race. No retry on uncertainty. No memory text sent."))
+                                .test_support())
+                            .child(Button::new("memory-migration-apply-remote-goal").primary().label("Apply reviewed goal restore")
+                                .disabled(!review.credential_matches(&self.credentials)||review.desired()!=current_goal.as_ref())
+                                .on_click(cx.listener(move|this,_,w,cx|this.apply_reviewed_memory_goal(dialog_id,w,cx)))))
                         .when_some(d.goal_feedback.as_ref(),|p,(msg,error)|p.child(div().id("memory-migration-goal-feedback").text_sm().text_color(if *error{cx.theme().danger}else{muted}).child(msg.clone()).test_support()))))
                 .child(GroupBox::new().outline().title("2. Memory text plan")
                     .child(v_flex().gap_2().min_w_0()

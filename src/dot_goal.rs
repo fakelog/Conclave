@@ -1072,6 +1072,107 @@ mod tests {
             Err(Error::Unsupported)
         ));
     }
+    #[test]
+    fn authorized_memory_goal_restore_exact_loopback_and_no_retry() {
+        use std::{net::TcpListener, thread};
+        use tungstenite::handshake::server::{Request, Response};
+        // Actual local RPC framing with the exact change produced by the
+        // separate offline-plan then restore-review authorization. No
+        // production endpoint, profile or credentials are used.
+        for scenario in ["success", "stale", "lost-after-set", "wrong-readback"] {
+            let authorized = crate::dot_memory_snapshot::authorized_restore_fixture();
+            let (account, change, _generation) = authorized.into_goal_change();
+            let before = change.before().clone();
+            let desired = change.desired().unwrap().to_owned();
+            assert_eq!(
+                account.remote_profile.as_deref(),
+                Some(before.profile.as_str())
+            );
+            assert_eq!(account.remote_room.as_deref(), Some(before.room.as_str()));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let worker = thread::spawn(move || {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut ws = tungstenite::accept_hdr_with_config(
+                    tcp,
+                    |_: &Request, mut resp: Response| {
+                        resp.headers_mut().insert(
+                            "sec-websocket-protocol",
+                            "codex-app-server".parse().unwrap(),
+                        );
+                        Ok(resp)
+                    },
+                    Some(crate::websocket::config()),
+                )
+                .unwrap();
+                let mut writes = 0;
+                for step in 0..5 {
+                    let data: Value =
+                        serde_json::from_str(&ws.read().unwrap().into_text().unwrap()).unwrap();
+                    let response = match step {
+                        0 => {
+                            assert_eq!(data["method"], "initialize");
+                            json!({"jsonrpc":"2.0","id":1,"result":{}})
+                        }
+                        1 => {
+                            assert_eq!(data["method"], "initialized");
+                            continue;
+                        }
+                        2 => {
+                            assert_eq!(
+                                data,
+                                json!({"jsonrpc":"2.0","id":2,"method":"thread/goal/get","params":{"threadId":before.thread}})
+                            );
+                            json!({"jsonrpc":"2.0","id":2,"result":{"threadId":before.thread,"goal":if scenario=="stale"{Some("stale prior")}else{before.goal.as_deref()}}})
+                        }
+                        3 => {
+                            assert_eq!(
+                                data,
+                                json!({"jsonrpc":"2.0","id":3,"method":"thread/goal/set","params":{"threadId":before.thread,"goal":desired}})
+                            );
+                            writes += 1;
+                            if scenario == "lost-after-set" {
+                                ws.close(None).ok();
+                                break;
+                            }
+                            json!({"jsonrpc":"2.0","id":3,"result":{}})
+                        }
+                        4 => {
+                            assert_eq!(
+                                data,
+                                json!({"jsonrpc":"2.0","id":4,"method":"thread/goal/get","params":{"threadId":before.thread}})
+                            );
+                            json!({"jsonrpc":"2.0","id":4,"result":{"threadId":before.thread,"goal":if scenario=="wrong-readback"{"other external goal"}else{desired.as_str()}}})
+                        }
+                        _ => unreachable!(),
+                    };
+                    ws.send(tungstenite::Message::Text(response.to_string().into()))
+                        .unwrap();
+                    if step == 2 && scenario == "stale" {
+                        assert!(matches!(
+                            ws.read(),
+                            Ok(tungstenite::Message::Close(_)) | Err(_)
+                        ));
+                        break;
+                    }
+                }
+                writes
+            });
+            let socket =
+                Socket::connect(Endpoint::dot_fixture(addr, "synthetic-token"), None).unwrap();
+            let result = Rpc::new(socket).change_goal(&change, &AtomicBool::new(false));
+            if scenario == "success" {
+                assert_eq!(result.unwrap().goal.as_deref(), change.desired());
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(
+                worker.join().unwrap(),
+                if scenario == "stale" { 0 } else { 1 }
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -828,6 +828,8 @@ struct View {
     dot_memory_save_review: Option<conclave::dot_memory_snapshot::LocalMemorySaveReview>,
     dot_memory_edit_feedback: Option<(String, bool)>,
     memory_migration_dialog: Option<memory_migration::MemoryMigrationDialog>,
+    #[cfg(test)]
+    memory_goal_restore_fixture: Option<memory_migration::GoalRestoreFixture>,
     export_path: Entity<InputState>,
     html_export_review: Option<conclave::export_html::HtmlExportReview>,
     json_export_review: Option<conclave::export_json::JsonExportReview>,
@@ -1302,6 +1304,8 @@ impl View {
             dot_memory_save_review: None,
             dot_memory_edit_feedback: None,
             memory_migration_dialog: None,
+            #[cfg(test)]
+            memory_goal_restore_fixture: None,
             export_path,
             html_export_review: None,
             json_export_review: None,

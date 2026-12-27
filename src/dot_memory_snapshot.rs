@@ -871,6 +871,98 @@ mod migration {
         pub fn desired(&self) -> &str {
             self.0.desired()
         }
+        /// A distinct user action prepares remote restore review, consumes
+        /// the offline-only plan, and pins the *random* exact session
+        /// credential generation without reading or logging its contents.
+        pub fn prepare_restore(
+            self,
+            state: &Snapshot,
+            source: MemoryMigrationSource<'_>,
+            destination: MemoryMigrationDestination<'_>,
+            credentials: &crate::Credentials,
+            current_explicit_goal: &str,
+        ) -> Result<MemoryGoalRestoreReview> {
+            if self.desired() != current_explicit_goal {
+                return Err(Error::Conflict);
+            }
+            self.0.binding.recheck(state, source, destination)?;
+            let generation = credentials
+                .generation(self.summary().destination_account)
+                .ok_or(Error::Invalid("destination session credential required"))?;
+            let approval_sha256 = approval_hash(&[
+                b"conclave.remote-memory-goal-restore-review.v1",
+                self.summary().approval_sha256.as_bytes(),
+                generation.as_bytes(),
+            ]);
+            Ok(MemoryGoalRestoreReview {
+                offline: self,
+                credential_generation: generation,
+                approval_sha256,
+            })
+        }
+    }
+    /// This review concerns one goal operation only, never memory text.
+    /// A separate explicit confirmation is still required at the UI.
+    pub struct MemoryGoalRestoreReview {
+        offline: OfflineMemoryGoalPlan,
+        credential_generation: Id,
+        approval_sha256: String,
+    }
+    impl MemoryGoalRestoreReview {
+        pub fn summary(&self) -> &MemoryMigrationSummary {
+            self.offline.summary()
+        }
+        pub fn before(&self) -> &GoalObservation {
+            self.offline.before()
+        }
+        pub fn desired(&self) -> &str {
+            self.offline.desired()
+        }
+        pub fn approval_sha256(&self) -> &str {
+            &self.approval_sha256
+        }
+        pub fn credential_matches(&self, credentials: &crate::Credentials) -> bool {
+            credentials.generation(self.summary().destination_account)
+                == Some(self.credential_generation)
+        }
+        /// Consume one reviewed authorization after exact current local
+        /// checks. The existing Adapter must independently re-read remote
+        /// profile/root/prior goal and verify the new value. No remote
+        /// mutation, memory text, or credentials are used in this method.
+        pub fn authorize(
+            self,
+            state: &Snapshot,
+            source: MemoryMigrationSource<'_>,
+            destination: MemoryMigrationDestination<'_>,
+            credentials: &crate::Credentials,
+            current_explicit_goal: &str,
+            approved: &str,
+        ) -> Result<AuthorizedMemoryGoalRestore> {
+            if approved != self.approval_sha256
+                || self.desired() != current_explicit_goal
+                || !self.credential_matches(credentials)
+            {
+                return Err(Error::Conflict);
+            }
+            self.offline.0.binding.recheck(state, source, destination)?;
+            Ok(AuthorizedMemoryGoalRestore {
+                account: self.offline.0.binding.destination_account,
+                change: self.offline.0.change,
+                credential_generation: self.credential_generation,
+            })
+        }
+    }
+    /// One-shot caller authorization for the existing goal adapter only;
+    /// not delivery/read-back evidence, never a memory send authorization.
+    pub struct AuthorizedMemoryGoalRestore {
+        account: Account,
+        change: GoalChange,
+        credential_generation: Id,
+    }
+    impl AuthorizedMemoryGoalRestore {
+        pub fn into_goal_change(self) -> (Account, GoalChange, Id) {
+            (self.account, self.change, self.credential_generation)
+        }
     }
     /// Memory text only. Does not restore/clear a goal. Confirmation yields
     /// an offline proposal, not a Message row, send receipt or retention claim.
@@ -934,9 +1026,10 @@ mod migration {
     }
 }
 pub use migration::{
-    MemoryGoalMigrationReview, MemoryMigrationDestination, MemoryMigrationExecution,
-    MemoryMigrationOperation, MemoryMigrationSource, MemoryMigrationSummary,
-    MemoryTextMigrationReview, OfflineMemoryGoalPlan, OfflineMemoryTextPlan,
+    AuthorizedMemoryGoalRestore, MemoryGoalMigrationReview, MemoryGoalRestoreReview,
+    MemoryMigrationDestination, MemoryMigrationExecution, MemoryMigrationOperation,
+    MemoryMigrationSource, MemoryMigrationSummary, MemoryTextMigrationReview,
+    OfflineMemoryGoalPlan, OfflineMemoryTextPlan,
 };
 
 /// Reject invalid/existing destinations before any private remote read.
@@ -1740,4 +1833,149 @@ mod tests {
             .unwrap();
         assert!(MemoryTextMigrationReview::prepare(&f.state, f.source(edited), f.dest()).is_err());
     }
+    fn prepare_goal_restore_fixture(
+        f: &MigrationFixture,
+        credentials: &crate::Credentials,
+    ) -> MemoryGoalRestoreReview {
+        let edited = "explicit local memory draft";
+        let desired = "explicit restored goal";
+        let offline =
+            MemoryGoalMigrationReview::prepare(&f.state, f.source(edited), f.dest(), desired)
+                .unwrap();
+        let approval = offline.summary().approval_sha256.clone();
+        let offline = offline
+            .confirm(&f.state, f.source(edited), f.dest(), desired, &approval)
+            .unwrap();
+        offline
+            .prepare_restore(&f.state, f.source(edited), f.dest(), credentials, desired)
+            .unwrap()
+    }
+    pub(crate) fn authorized_restore_fixture() -> AuthorizedMemoryGoalRestore {
+        let f = MigrationFixture::new();
+        let mut creds = crate::Credentials::default();
+        creds
+            .set(f.destination_id, "synthetic-fixture-only".into())
+            .unwrap();
+        let review = prepare_goal_restore_fixture(&f, &creds);
+        let approved = review.approval_sha256().to_owned();
+        review
+            .authorize(
+                &f.state,
+                f.source("explicit local memory draft"),
+                f.dest(),
+                &creds,
+                "explicit restored goal",
+                &approved,
+            )
+            .unwrap()
+    }
+    #[test]
+    fn remote_goal_restore_review_is_separate_and_credential_generation_pinned() {
+        let f = MigrationFixture::new();
+        let mut creds = crate::Credentials::default();
+        let edited = "explicit local memory draft";
+        let desired = "explicit restored goal";
+        let offline =
+            MemoryGoalMigrationReview::prepare(&f.state, f.source(edited), f.dest(), desired)
+                .unwrap();
+        let offline_sha = offline.summary().approval_sha256.clone();
+        let offline = offline
+            .confirm(&f.state, f.source(edited), f.dest(), desired, &offline_sha)
+            .unwrap();
+        assert!(
+            offline
+                .prepare_restore(&f.state, f.source(edited), f.dest(), &creds, desired)
+                .is_err()
+        );
+        creds.set(f.destination_id, "synthetic-a".into()).unwrap();
+        let snapshot = serde_json::to_vec(&f.state).unwrap();
+        let review = prepare_goal_restore_fixture(&f, &creds);
+        assert_eq!(review.summary().approval_sha256, offline_sha);
+        assert_ne!(review.approval_sha256(), offline_sha);
+        assert!(
+            review
+                .authorize(
+                    &f.state,
+                    f.source(edited),
+                    f.dest(),
+                    &creds,
+                    desired,
+                    &offline_sha
+                )
+                .is_err()
+        );
+        let review = prepare_goal_restore_fixture(&f, &creds);
+        let approval = review.approval_sha256().to_owned();
+        // A-B-A changes generation even when the old bytes reappear.
+        creds.set(f.destination_id, "synthetic-b".into()).unwrap();
+        creds.set(f.destination_id, "synthetic-a".into()).unwrap();
+        assert!(!review.credential_matches(&creds));
+        assert!(
+            review
+                .authorize(
+                    &f.state,
+                    f.source(edited),
+                    f.dest(),
+                    &creds,
+                    desired,
+                    &approval
+                )
+                .is_err()
+        );
+        let review = prepare_goal_restore_fixture(&f, &creds);
+        let approval = review.approval_sha256().to_owned();
+        let mut changed = f.before.clone();
+        changed.goal = Some("new prior".into());
+        assert!(
+            review
+                .authorize(
+                    &f.state,
+                    f.source(edited),
+                    MemoryMigrationDestination::new(f.destination_id, &f.destination, &changed),
+                    &creds,
+                    desired,
+                    &approval
+                )
+                .is_err()
+        );
+        let review = prepare_goal_restore_fixture(&f, &creds);
+        let approval = review.approval_sha256().to_owned();
+        std::fs::write(&f.source_path, b"changed source").unwrap();
+        assert!(
+            review
+                .authorize(
+                    &f.state,
+                    f.source(edited),
+                    f.dest(),
+                    &creds,
+                    desired,
+                    &approval
+                )
+                .is_err()
+        );
+        std::fs::write(&f.source_path, &f.source_bytes).unwrap();
+        let review = prepare_goal_restore_fixture(&f, &creds);
+        let approval = review.approval_sha256().to_owned();
+        let authorized = review
+            .authorize(
+                &f.state,
+                f.source(edited),
+                f.dest(),
+                &creds,
+                desired,
+                &approval,
+            )
+            .unwrap();
+        let (account, change, generation) = authorized.into_goal_change();
+        assert_eq!(account, f.destination);
+        assert_eq!(change.before(), &f.before);
+        assert_eq!(change.desired(), Some(desired));
+        assert_eq!(Some(generation), creds.generation(f.destination_id));
+        assert_eq!(serde_json::to_vec(&f.state).unwrap(), snapshot);
+        assert_eq!(std::fs::read(&f.source_path).unwrap(), f.source_bytes);
+        assert!(f.state.messages(f.destination_id).is_empty());
+    }
 }
+
+#[cfg(test)]
+pub(crate) use tests::authorized_restore_fixture;

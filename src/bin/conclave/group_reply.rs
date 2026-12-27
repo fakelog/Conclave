@@ -232,7 +232,10 @@ impl View {
         cx.notify();
     }
     fn group_final_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut p = v_flex().id("group-final-dialog-body").gap_2();
+        let mut p = v_flex()
+            .id("group-final-dialog-body")
+            .gap_2()
+            .test_support();
         let Some(d) = self.group_final_dialog.as_ref() else {
             return p;
         };
