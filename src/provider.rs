@@ -45,6 +45,9 @@ pub fn validate_endpoint(p: Provider, raw: &str) -> Result<Url> {
         Provider::Doubao if u.as_str().trim_end_matches('/') != crate::regional::DOUBAO => {
             return Err(Error::Invalid("Doubao origin fixed to official Ark"));
         }
+        Provider::Cue if u.as_str().trim_end_matches('/') != p.default_url() => {
+            return Err(Error::Invalid("Cue origin fixed to Manus REST v2"));
+        }
         Provider::Dot if u.as_str().trim_end_matches('/') != p.default_url() => {
             return Err(Error::Invalid("Dot origin fixed to chatgpt.com"));
         }
@@ -312,7 +315,7 @@ impl Adapter {
         a.validate()?;
         if matches!(
             a.provider,
-            Provider::Dot | Provider::Hark | Provider::GrokBot | Provider::DsBot
+            Provider::Dot | Provider::Hark | Provider::GrokBot | Provider::DsBot | Provider::Cue
         ) {
             return self.send(a, secret, history, request_id, cancel);
         }
@@ -418,6 +421,9 @@ impl Adapter {
             .ok_or(Error::Invalid("empty prompt"))?;
         if latest.text.len() > MAX_TEXT {
             return Err(Error::Limit);
+        }
+        if a.provider == Provider::Cue {
+            return self.cue_send(a, secret, &latest.text);
         }
         if a.provider == Provider::DsBot {
             return self.ds_send(a, secret, &latest.text);

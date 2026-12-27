@@ -18,7 +18,8 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | DS Bot | Native Channel HTTP explicit Cookie, typed bot/room discovery and selection, asynchronous text acceptance, bounded scoped history, GUI and CLI. Real loopback discovery/send/history fixture verified; Relay encryption, MCP, feed, native approvals, memory and media planned |
 | Qwen | Official DashScope China/international fixed endpoints; explicit bearer key, text and SSE, offline model presets; regional body/route tests, live account and model activation pending |
 | Doubao | Official Ark fixed endpoint, bearer key, text and SSE, offline model presets; nonstream thinking disabled; body/route tests, live account pending |
-| Cue, Orca | Planned |
+| Cue | Manus REST v2 explicit API-key profile, actual advertised agent/task pairing, async send acceptance, bounded paginated history and explicit task stop; protocol/endpoint fixtures; live API, native web ConnectRPC/socket, approval and media pending |
+| Orca | Planned |
 | OpenAI-compatible API | Real local HTTP chat integration test passed; model discovery and selection for OpenAI-compatible, Hermes and Grok API implemented, generic list does not establish chat capability |
 | Manual rooms and capped auto @relay | Initial implementation; tests cover hop and final conditions; no unbounded relay |
 | Workspace file scope | Read-only explicit folder + file selection in workbench, Linux no-follow pinned directory walk, editable composer, separate send; portable non-Linux profile does not claim hostile race resistance |

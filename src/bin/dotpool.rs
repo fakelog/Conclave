@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 use dotpool::{
     Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role, Room,
     RoomMode, SendOutcome, Snapshot, Store,
+    cue::Agent as CueAgent,
     dsbot::Target as DsTarget,
     grok::Agent as GrokAgent,
     hark::Project as HarkProject,
@@ -97,6 +98,7 @@ struct View {
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
     ds_targets: BTreeMap<Id, Vec<DsTarget>>,
+    cue_agents: BTreeMap<Id, Vec<CueAgent>>,
     model_catalogs: BTreeMap<Id, dotpool::models::Catalog>,
     hermes_runs: BTreeMap<Id, String>,
     approvals: BTreeMap<Id, BTreeMap<String, Approval>>,
@@ -219,6 +221,7 @@ impl View {
             hark_projects: BTreeMap::new(),
             grok_agents: BTreeMap::new(),
             ds_targets: BTreeMap::new(),
+            cue_agents: BTreeMap::new(),
             model_catalogs: BTreeMap::new(),
             hermes_runs: BTreeMap::new(),
             approvals: BTreeMap::new(),
@@ -498,6 +501,8 @@ impl View {
                     c.hermes_history(&a, secret.as_ref().map(|s| s.as_str()))
                 } else if a.provider == Provider::Hark {
                     c.hark_history(&a, secret.as_ref().map(|s| s.as_str()))
+                } else if a.provider == Provider::Cue {
+                    c.cue_history(&a, secret.as_ref().map(|s| s.as_str()))
                 } else if a.provider == Provider::DsBot {
                     c.ds_history(&a, secret.as_ref().map(|s| s.as_str()))
                 } else if a.provider == Provider::GrokBot {
@@ -838,6 +843,94 @@ impl View {
         };
         cx.notify();
     }
+    fn discover_cue(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.proxy_locked(id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.cue_agents.remove(&id);
+        self.status = "Loading Cue agents…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.cue_agents(&a, secret.as_ref().map(|s| s.as_str()))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if !flag.load(Ordering::Acquire) {
+                    match result {
+                        Ok(agents) => {
+                            this.status = format!("{} advertised Cue agents", agents.len());
+                            this.cue_agents.insert(id, agents);
+                        }
+                        Err(e) => this.status = e.to_string(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn select_cue(&mut self, id: Id, agent: CueAgent, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || !self
+                .cue_agents
+                .get(&id)
+                .is_some_and(|ts| ts.contains(&agent))
+        {
+            return;
+        }
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            let old = next.account(id)?.cue_task.clone();
+            next.switch_remote(id, old.as_deref(), &agent.task)?;
+            let a = next.account_mut(id)?;
+            a.cue_agent = Some(agent.id.clone());
+            a.cue_task = Some(agent.task.clone());
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => format!("Selected Cue {}", agent.name),
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn stop_cue(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.proxy_locked(id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        self.busy.insert(id, Arc::new(AtomicBool::new(false)));
+        self.status = "Requesting stop for selected Cue task…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.cue_stop(&a, secret.as_ref().map(|s| s.as_str()))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                this.status = match result {
+                    Ok(()) => "Cue accepted stop request".into(),
+                    Err(e) => e.to_string(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.contains_key(&id) {
             return;
@@ -858,6 +951,11 @@ impl View {
         }
         if a.provider == Provider::Hark && a.hark_project.is_none() {
             self.status = "Select a Hark project before sending.".into();
+            cx.notify();
+            return;
+        }
+        if a.provider == Provider::Cue && a.cue_task.is_none() {
+            self.status = "Select a Cue agent/task first.".into();
             cx.notify();
             return;
         }
@@ -1083,7 +1181,7 @@ impl View {
         // reply or autonomously relay an uncorrelated message.
         if matches!(
             account.provider,
-            Provider::Dot | Provider::Hark | Provider::GrokBot | Provider::DsBot
+            Provider::Dot | Provider::Hark | Provider::GrokBot | Provider::DsBot | Provider::Cue
         ) || !account.provider.supported()
         {
             if let Some(r) = self.data.rooms.iter_mut().find(|r| r.id == id) {
@@ -2786,6 +2884,62 @@ impl View {
                                             }),
                                     ),
                                 );
+                    }
+                    if a.provider == Provider::Cue {
+                        panel = panel
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Cue REST v2 • explicit Manus API key"),
+                            )
+                            .child(
+                                Button::new("list-cue")
+                                    .label("Discover Cue agents")
+                                    .disabled(self.proxy_locked(id))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.discover_cue(id, cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                Button::new("refresh-cue")
+                                    .label("Refresh Cue transcript")
+                                    .disabled(self.proxy_locked(id) || a.cue_task.is_none())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.refresh_history(id, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("stop-cue-remote")
+                                    .label("Stop selected remote Cue task")
+                                    .disabled(self.proxy_locked(id) || a.cue_task.is_none())
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.stop_cue(id, cx)),
+                                    ),
+                            )
+                            .child(
+                                v_flex().gap_1().children(
+                                    self.cue_agents
+                                        .get(&id)
+                                        .into_iter()
+                                        .flatten()
+                                        .cloned()
+                                        .enumerate()
+                                        .map(|(index, agent)| {
+                                            let label = agent.name.clone();
+                                            Button::new(SharedString::from(format!(
+                                                "cue-agent-{index}"
+                                            )))
+                                            .label(label)
+                                            .disabled(self.proxy_locked(id))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_cue(id, agent.clone(), cx)
+                                            }))
+                                        }),
+                                ),
+                            );
                     }
                     if a.provider == Provider::DsBot {
                         panel =
