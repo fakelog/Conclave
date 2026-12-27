@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(f(&body, 1), "conv");
         assert_eq!(f(&body, 2), "hello");
         assert_eq!(f(&body, 5), 1);
-        assert_eq!(f(&body, 13), request.to_string());
+        assert_eq!(f(&body, 13).as_str(), Some(request.to_string().as_str()));
         assert!(list(&json!([7, "denied"])).is_err());
         assert_eq!(
             list(&json!([[["Title", 1, null, "conv", 2]]])).unwrap()[0].id,

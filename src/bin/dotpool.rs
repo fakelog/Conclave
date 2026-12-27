@@ -101,6 +101,7 @@ struct View {
     cue_agents: BTreeMap<Id, Vec<CueAgent>>,
     orca_bots: BTreeMap<Id, Vec<String>>,
     agy_conversations: BTreeMap<Id, Vec<dotpool::antigravity::Conversation>>,
+    gemweb_conversations: BTreeMap<Id, Vec<dotpool::gemini_web::Conversation>>,
     orca_chats: BTreeMap<Id, Vec<dotpool::orca::Chat>>,
     orca_transcripts: BTreeMap<Id, Vec<dotpool::orca::Entry>>,
     model_catalogs: BTreeMap<Id, dotpool::models::Catalog>,
@@ -228,6 +229,7 @@ impl View {
             cue_agents: BTreeMap::new(),
             orca_bots: BTreeMap::new(),
             agy_conversations: BTreeMap::new(),
+            gemweb_conversations: BTreeMap::new(),
             orca_chats: BTreeMap::new(),
             orca_transcripts: BTreeMap::new(),
             model_catalogs: BTreeMap::new(),
@@ -509,6 +511,8 @@ impl View {
                     c.hermes_history(&a, secret.as_ref().map(|s| s.as_str()))
                 } else if a.provider == Provider::Hark {
                     c.hark_history(&a, secret.as_ref().map(|s| s.as_str()))
+                } else if a.provider == Provider::GeminiWeb {
+                    c.gemweb_history(&a, secret.as_ref().map(|s| s.as_str()))
                 } else if a.provider == Provider::Antigravity {
                     c.agy_history(&a, secret.as_ref().map(|s| s.as_str()))
                 } else if a.provider == Provider::Cue {
@@ -1105,6 +1109,70 @@ impl View {
         };
         cx.notify();
     }
+    fn discover_gemweb(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.proxy_locked(id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.gemweb_conversations.remove(&id);
+        self.status = "Loading Gemini Web conversations…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.gemweb_conversations(&a, secret.as_ref().map(|s| s.as_str()))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if !flag.load(Ordering::Acquire) {
+                    match result {
+                        Ok(rows) => {
+                            this.status = format!("{} Gemini Web conversations", rows.len());
+                            this.gemweb_conversations.insert(id, rows);
+                        }
+                        Err(e) => this.status = e.to_string(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn select_gemweb(
+        &mut self,
+        id: Id,
+        row: dotpool::gemini_web::Conversation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || !self
+                .gemweb_conversations
+                .get(&id)
+                .is_some_and(|rows| rows.contains(&row))
+        {
+            return;
+        }
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            let old = next.account(id)?.gemini_web_conversation.clone();
+            next.switch_remote(id, old.as_deref(), &row.id)?;
+            next.account_mut(id)?.gemini_web_conversation = Some(row.id.clone());
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => format!("Selected Gemini Web {}", row.title),
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.contains_key(&id) {
             return;
@@ -1125,6 +1193,11 @@ impl View {
         }
         if a.provider == Provider::Hark && a.hark_project.is_none() {
             self.status = "Select a Hark project before sending.".into();
+            cx.notify();
+            return;
+        }
+        if a.provider == Provider::GeminiWeb && a.gemini_web_conversation.is_none() {
+            self.status = "Select Gemini Web conversation first".into();
             cx.notify();
             return;
         }
@@ -3064,6 +3137,14 @@ impl View {
                                             }),
                                     ),
                                 );
+                    }
+                    if a.provider == Provider::GeminiWeb {
+                        panel=panel.child(div().text_xs().text_color(rgb(MUTED)).child("Experimental Gemini Web • own credential JSON {cookie, at, build_label, session_id, auth_user}; explicit values only"))
+                            .child(Button::new("gemweb-list").label("Discover Gemini Web conversations").disabled(self.proxy_locked(id)).on_click(cx.listener(move |this,_,_,cx|this.discover_gemweb(id,cx))))
+                            .child(Button::new("gemweb-history").label("Refresh selected conversation").disabled(self.proxy_locked(id)||a.gemini_web_conversation.is_none()).on_click(cx.listener(move |this,_,_,cx|this.refresh_history(id,cx))))
+                            .child(v_flex().gap_1().children(self.gemweb_conversations.get(&id).into_iter().flatten().cloned().enumerate().map(|(i,row)|{
+                                Button::new(SharedString::from(format!("gemweb-{i}"))).label(row.title.clone()).disabled(self.proxy_locked(id)).on_click(cx.listener(move |this,_,_,cx|this.select_gemweb(id,row.clone(),cx)))
+                            })));
                     }
                     if a.provider == Provider::Antigravity {
                         panel=panel.child(div().text_xs().text_color(rgb(MUTED)).child("Experimental Antigravity • credential JSON {cookie, api_key, auth_user}; provide your own authorized key"))

@@ -89,6 +89,7 @@ impl Provider {
                 | Self::Cue
                 | Self::Orca
                 | Self::Antigravity
+                | Self::GeminiWeb
         )
     }
     pub fn asynchronous(self) -> bool {
@@ -101,6 +102,7 @@ impl Provider {
                 | Self::Cue
                 | Self::Orca
                 | Self::Antigravity
+                | Self::GeminiWeb
         )
     }
     pub fn default_url(self) -> &'static str {
@@ -117,6 +119,7 @@ impl Provider {
             Self::Doubao => crate::regional::DOUBAO,
             Self::Cue => "https://api.manus.ai/v2",
             Self::Antigravity => crate::antigravity::API_ORIGIN,
+            Self::GeminiWeb => crate::gemini_web::ORIGIN,
             _ => "",
         }
     }
@@ -163,6 +166,8 @@ pub struct Account {
     pub orca_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_conversation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_web_conversation: Option<String>,
     /// Explicit, credential-free network route; None means direct, never environment proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
@@ -186,6 +191,7 @@ impl Account {
             orca_bot: None,
             orca_session: None,
             antigravity_conversation: None,
+            gemini_web_conversation: None,
             proxy: None,
         };
         account.validate()?;
@@ -224,6 +230,7 @@ impl Account {
                     | Provider::Cue
                     | Provider::Orca
                     | Provider::Antigravity
+                    | Provider::GeminiWeb
             )
             && (self.model.is_empty()
                 || self.model.len() > 160
@@ -239,6 +246,7 @@ impl Account {
         crate::cue::validate_selection(self)?;
         crate::orca::validate(self)?;
         crate::antigravity::verify_selected(self)?;
+        crate::gemini_web::validate(self)?;
         if let Some(target) = &self.ds_target {
             if self.provider != Provider::DsBot {
                 return Err(Error::Invalid("DS Bot target assigned to another provider"));
