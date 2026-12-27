@@ -540,6 +540,22 @@ fn run() -> dotpool::Result<()> {
                     store.save(&data)?;
                     println!("{text}");
                 }
+                Ok(SendOutcome::Accepted {
+                    remote_id: Some(remote_id),
+                }) if a.provider == Provider::Dot => {
+                    data.transition(id, mid, Delivery::Accepted)?;
+                    let m = data
+                        .conversations
+                        .get_mut(&id)
+                        .and_then(|c| c.messages.iter_mut().find(|m| m.id == mid))
+                        .ok_or(dotpool::Error::Conflict)?;
+                    m.remote_id = Some(remote_id.clone());
+                    store.save(&data)?;
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"accepted","remote_id":remote_id})
+                    );
+                }
                 Ok(SendOutcome::Accepted { .. }) => {
                     data.transition(id, mid, Delivery::Unknown)?;
                     store.save(&data)?;

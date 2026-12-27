@@ -49,6 +49,9 @@ impl ApprovedImage<'_> {
     pub fn receipt(&self) -> &ImageReceipt {
         self.image.receipt()
     }
+    pub(crate) fn png(&self) -> &[u8] {
+        self.image.png()
+    }
     pub(crate) fn body(&self, a: &Account, history: &[&Message]) -> Result<Value> {
         self.image.body(a, history, &self.image.receipt.sha256)
     }
@@ -61,7 +64,10 @@ fn valid_dimensions(w: u32, h: u32) -> bool {
         && u64::from(w) * u64::from(h) <= MAX_PIXELS
 }
 pub fn supported(p: Provider) -> bool {
-    matches!(p, Provider::OpenAiCompatible | Provider::GeminiApi)
+    matches!(
+        p,
+        Provider::OpenAiCompatible | Provider::GeminiApi | Provider::Dot
+    )
 }
 impl PreparedImage {
     pub fn open(scope: &Scope, path: &Path, approved: bool) -> Result<Self> {

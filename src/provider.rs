@@ -3,7 +3,9 @@
 //! protocol shape and Hermes/Gemini integration patterns adapted under MIT.
 use crate::{Account, Delivery, Error, Id, MAX_TEXT, Message, Provider, Result, Role};
 use reqwest::blocking::{Client, Response};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     io::Read,
     sync::atomic::{AtomicBool, Ordering},
@@ -364,6 +366,9 @@ impl Adapter {
             .ok_or(Error::Conflict)?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
+        }
+        if a.provider == Provider::Dot {
+            return self.dot_send_image(a, secret, latest, image, cancel);
         }
         let base = validate_endpoint(a.provider, &a.base_url)?;
         let bounded = bounded_history(history)?;

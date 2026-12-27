@@ -273,7 +273,80 @@ fn send_body(text: &str, id: Id, attachments: Vec<Value>) -> Result<Value> {
         json!({"content":{"text":text,"attachments":attachments},"request_id":rid,"idempotency_token":rid}),
     )
 }
+fn room_attachment(v: &Value, room: &str) -> Result<Value> {
+    if v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
+        return Err(Error::Protocol);
+    }
+    let id = v
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_id(id))
+        .ok_or(Error::Protocol)?;
+    Ok(json!({"type":"file","file_id":id}))
+}
+fn image_form(
+    image: &crate::attachment::ApprovedImage<'_>,
+) -> Result<reqwest::blocking::multipart::Form> {
+    // Fixed safe filename; source basename and metadata never leave the client.
+    let file = reqwest::blocking::multipart::Part::bytes(image.png().to_vec())
+        .file_name("image.png")
+        .mime_str("image/png")
+        .map_err(|_| Error::Invalid("image MIME"))?;
+    Ok(reqwest::blocking::multipart::Form::new().part("file", file))
+}
 impl Adapter {
+    /// Dot's native room-scoped image registration: POST multipart to the
+    /// selected room, then one message POST using the returned file ID.
+    /// No external upload URL, retry, or silent text-only fallback.
+    pub(crate) fn dot_send_image(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        latest: &Message,
+        image: crate::attachment::ApprovedImage<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<crate::SendOutcome> {
+        if latest.role != Role::User
+            || latest.delivery != Delivery::Sending
+            || latest.image.as_ref() != Some(image.receipt())
+        {
+            return Err(Error::Conflict);
+        }
+        let (_, room) = target(a)?;
+        let root = base(a)?;
+        let upload = path(&root, &["messaging", "rooms", room, "files"])?;
+        let send = path(&root, &["messaging", "rooms", room, "messages"])?;
+        self.check_route(a)?;
+        let key = Self::cred(a, secret)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let form = image_form(&image)?;
+        let request = self
+            .client
+            .post(upload)
+            .bearer_auth(key)
+            .header("Accept", "application/json")
+            .header("Origin", "https://chatgpt.com")
+            .header("Referer", "https://chatgpt.com/dots")
+            .multipart(form);
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let v = Self::json(Self::checked(request.send())?)?;
+        let att = room_attachment(&v, room)?;
+        // Cancellation after upload does not send a message and cannot undo a
+        // possibly registered orphan; never auto-delete or retry.
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let body = send_body(&latest.text, latest.id, vec![att])?;
+        let v = Self::json(self.request(a, secret, send, reqwest::Method::POST, Some(body))?)?;
+        let remote_id = accepted_message(&v, room, latest.id).map_err(|_| Error::Protocol)?;
+        Ok(crate::SendOutcome::Accepted {
+            remote_id: Some(remote_id),
+        })
+    }
     pub(crate) fn dot_send_text(
         &self,
         a: &Account,
@@ -477,6 +550,43 @@ mod tests {
         s.add_account(a).unwrap();
         s.choose_dot(id, &profile("dot-a", "room-a")).unwrap();
         (s, id)
+    }
+    #[test]
+    fn dot_image_upload_requires_scoped_id_and_exact_message_link() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let img = crate::attachment::PreparedImage::decode(&png.into_inner()).unwrap();
+        let approved = img.approve(&img.receipt().sha256).unwrap();
+        let form = image_form(&approved).unwrap();
+        // Build a local-only request object; actual external origin cannot be overridden.
+        let req = reqwest::blocking::Client::new()
+            .post("http://127.0.0.1:1/files")
+            .multipart(form)
+            .build()
+            .unwrap();
+        assert!(
+            req.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("multipart/form-data; boundary=")
+        );
+        assert!(room_attachment(&json!({"id":"file-1","room_id":"another"}), "room").is_err());
+        assert!(
+            room_attachment(&json!({"upload_url":"https://untrusted.invalid"}), "room").is_err()
+        );
+        let att = room_attachment(
+            &json!({"id":"file-1","room_id":"room","upload_url":"https://ignored.invalid"}),
+            "room",
+        )
+        .unwrap();
+        let body = send_body("inspect", Id::new_v4(), vec![att]).unwrap();
+        assert_eq!(
+            body["content"]["attachments"],
+            json!([{"type":"file","file_id":"file-1"}])
+        );
+        assert!(!body.to_string().contains("ignored.invalid"));
     }
     #[test]
     fn exact_send_receipt_no_fabricated_acceptance() {
