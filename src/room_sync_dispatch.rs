@@ -130,7 +130,12 @@ impl Store {
                 // Only synchronous targets with unambiguous group ownership
                 // can be autonomously relayed. Dot observation/ACK does not
                 // establish relay capability.
-                let relay = crate::group_address::group_relay_targets(state, d.room, &text);
+                let manual_forward = r.forward_provenance.iter().any(|p| p.turn == d.turn.id);
+                let relay = if manual_forward {
+                    Ok(Vec::new())
+                } else {
+                    crate::group_address::group_relay_targets(state, d.room, &text)
+                };
                 let relay_blocked = relay.is_err();
                 let targets = relay.unwrap_or_default();
                 if let Err(error) = room_mut(&mut next, d.room)?.finish(d.turn.id, text, &targets) {
@@ -142,7 +147,12 @@ impl Store {
                 }
                 self.save(&next)?;
                 *state = next;
-                Ok(if relay_blocked {
+                Ok(if manual_forward {
+                    format!(
+                        "{} (explicit one-target forward; no automatic relay)",
+                        d.account.name
+                    )
+                } else if relay_blocked {
                     format!(
                         "{} (invalid, ambiguous or unsupported @relay; skipped)",
                         d.account.name
@@ -321,6 +331,52 @@ mod tests {
             )
             .unwrap();
         assert!(room(&s, rid).unwrap().queue.is_empty());
+    }
+    #[test]
+    fn explicitly_forwarded_turn_never_autonomously_relays_its_reply() {
+        let (_d, store, mut s, rid, author) = fixture();
+        room_mut(&mut s, rid).unwrap().stop();
+        let mut ids = vec![];
+        for name in ["receiver", "third"] {
+            let a = Account::new(
+                name,
+                Provider::OpenAiCompatible,
+                "http://127.0.0.1:1/v1",
+                "fixture",
+            )
+            .unwrap();
+            ids.push(a.id);
+            s.add_account(a).unwrap();
+            s.add_owned_member(rid, *ids.last().unwrap()).unwrap();
+        }
+        let source = Message::new(
+            Role::Assistant,
+            "explicit contribution".into(),
+            Some(author),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        let source_id = source.id;
+        room_mut(&mut s, rid).unwrap().messages.push(source);
+        let draft = crate::room_forward::ForwardDraft::prepare(&s, rid, source_id, ids[0]).unwrap();
+        let forward = store
+            .queue_group_forward(&mut s, draft, true, &std::collections::BTreeSet::new())
+            .unwrap();
+        let dispatch = store.claim_sync_room_turn(&mut s, rid).unwrap().unwrap();
+        assert_eq!(dispatch.turn.id, forward.turn);
+        store
+            .finish_sync_room_dispatch(
+                &mut s,
+                SyncRoomCompletion {
+                    dispatch,
+                    result: Ok(SendOutcome::Reply("@third send more".into())),
+                },
+            )
+            .unwrap();
+        let r = room(&s, rid).unwrap();
+        assert!(r.queue.is_empty());
+        assert_eq!(r.messages.last().unwrap().text, "@third send more");
+        assert_eq!(r.forward_provenance.len(), 1);
     }
     #[test]
     fn unknown_delivery_pauses_without_fabricating_reply() {

@@ -3,7 +3,7 @@
 use super::*;
 use dotpool::{
     dot_native::{NativeThreadObservation, NativeThreadTarget, NativeTurnDraft, NativeTurnEvent},
-    dot_native_journal::{NativeMode, NativeState},
+    dot_native_journal::NativeMode,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,9 @@ pub(super) struct NativeViewState {
     selected: Option<(Account, NativeThreadTarget)>,
     observed: Option<(Account, NativeThreadObservation)>,
     review: Option<Review>,
+    // Changes to local view identity fence read/start/resume observations;
+    // durable turn journals intentionally continue across navigation.
+    view_generation: Id,
     // Only exact native worker leases may project journal results.
     jobs: BTreeMap<Id, Arc<AtomicBool>>,
 }
@@ -52,6 +55,7 @@ impl NativeViewState {
             selected: None,
             observed: None,
             review: None,
+            view_generation: Id::new_v4(),
             jobs: BTreeMap::new(),
         }
     }
@@ -66,9 +70,33 @@ impl NativeViewState {
         self.model.update(cx, |i, cx| i.set_value("", w, cx));
         self.effort.update(cx, |i, cx| i.set_value("", w, cx));
         self.prompt.update(cx, |i, cx| i.set_value("", w, cx));
+        self.invalidate_all();
+    }
+    /// Invalidate cached remote route observations and approvals without
+    /// deleting a user's unsent local native prompt or durable journal.
+    pub(super) fn invalidate_all(&mut self) {
         self.selected = None;
         self.observed = None;
         self.review = None;
+        self.view_generation = Id::new_v4();
+    }
+    pub(super) fn invalidate_accounts(&mut self, changed: &BTreeSet<Id>) {
+        let touches_view = self
+            .selected
+            .as_ref()
+            .is_some_and(|(a, _)| changed.contains(&a.id))
+            || self
+                .observed
+                .as_ref()
+                .is_some_and(|(a, _)| changed.contains(&a.id))
+            || self
+                .review
+                .as_ref()
+                .is_some_and(|r| changed.contains(&r.account.id))
+            || self.jobs.keys().any(|id| changed.contains(id));
+        if touches_view {
+            self.invalidate_all();
+        }
     }
 }
 fn valid_option(s: &str, max: usize) -> bool {
@@ -206,6 +234,10 @@ impl View {
             || self.dot_pane != DotPane::Native
             || self.group_management
             || self.proxy_locked(id)
+            || self
+                .dot_live
+                .as_ref()
+                .is_some_and(|(target, _)| target.id == id)
         {
             return Err(Error::Conflict);
         }
@@ -378,6 +410,7 @@ impl View {
             return;
         };
         let expected = a.clone();
+        let view_generation = self.native.view_generation;
         let flag = self.native_begin_lease(id);
         let cancel = flag.clone();
         self.status = "One explicit native thread operation…".into();
@@ -406,6 +439,7 @@ impl View {
                 this.native_end_lease(id, &flag);
                 if this.selection == Selection::Account(id)
                     && this.dot_pane == DotPane::Native
+                    && this.native.view_generation == view_generation
                     && this.data.require_direct_owner(id).is_ok()
                     && this.data.account(id).ok() == Some(&expected)
                 {
@@ -443,19 +477,18 @@ impl View {
                 return Err(Error::Conflict);
             }
             let target = review.target.as_ref().ok_or(Error::Conflict)?;
-            let mut next = self.data.clone();
-            let claim = next.native_journal.claim(
-                &review.account,
-                target.thread(),
-                mode,
-                &review.model,
-                &review.effort,
-                &review.prompt,
+            self.store.claim_native_turn(
+                &mut self.data,
+                dotpool::dot_native_commit::NativeClaimSpec {
+                    account: &review.account,
+                    thread: target.thread(),
+                    mode,
+                    model: &review.model,
+                    effort: &review.effort,
+                    prompt: &review.prompt,
+                },
                 dotpool::now_ms(),
-            )?;
-            self.store.save(&next)?;
-            self.data = next;
-            Ok(claim)
+            )
         })();
         let claim = match result {
             Ok(c) => c,
@@ -513,11 +546,8 @@ impl View {
             let mut failed=false;
             while let Ok((event,ack))=rx.recv().await{
                 let applied=weak.update(cx,|this,cx|->dotpool::Result<()>{
-                    if !this.native_lease_matches(id,&flag)||this.data.require_direct_owner(id).is_err()||this.data.account(id)?!=&expected{return Err(Error::Conflict);}
-                    let mut next=this.data.clone();
-                    next.native_journal.event(local_id,&target,event,dotpool::now_ms())?;
-                    this.store.save(&next)?;
-                    this.data=next;
+                    if !this.native_lease_matches(id,&flag){return Err(Error::Conflict);}
+                    this.store.commit_native_event(&mut this.data,&expected,local_id,&target,event,dotpool::now_ms())?;
                     cx.notify();
                     Ok(())
                 });
@@ -529,19 +559,14 @@ impl View {
             let result=job.await;
             let _=weak.update(cx,|this,cx|{
                 if !this.native_lease_matches(id,&flag){return;}
-                let scoped=this.data.require_direct_owner(id).is_ok()&&this.data.account(id).ok()==Some(&expected);
-                let mut next=this.data.clone();
-                let result=if failed||!scoped{Err(Error::Local)}else{result};
-                let outcome=(||->dotpool::Result<NativeState>{
-                    if let Err(e)=next.native_journal.finish(local_id,&target,result,dotpool::now_ms()){
-                        let mut unknown=this.data.clone();
-                        if unknown.native_journal.finish(local_id,&target,Err(Error::Protocol),dotpool::now_ms()).is_ok()&&this.store.save(&unknown).is_ok(){this.data=unknown;}
-                        return Err(e);
+                let outcome=if failed {
+                    this.store.mark_native_unknown(&mut this.data,local_id,&target,dotpool::now_ms())
+                }else {
+                    match this.store.commit_native_finish(&mut this.data,&expected,local_id,&target,result,dotpool::now_ms()){
+                        Ok(state)=>Ok(state),
+                        Err(e)=>{let _=this.store.mark_native_unknown(&mut this.data,local_id,&target,dotpool::now_ms());Err(e)},
                     }
-                    this.store.save(&next)?;
-                    this.data=next;
-                    Ok(this.data.native_journal.get(local_id)?.state())
-                })();
+                };
                 this.native_end_lease(id,&flag);
                 this.status=match outcome{
                     Ok(state)=>format!("Native turn {local_id}: {state:?}. No automatic retry."),
@@ -570,8 +595,14 @@ impl View {
             && self.data.require_direct_owner(id).is_ok()
             && a.proxy.is_none()
             && a.dot_account_id.is_none();
-        let blocked =
-            !supported || self.proxy_locked(id) || self.data.native_journal.active_account(id);
+        let live_lease = self
+            .dot_live
+            .as_ref()
+            .is_some_and(|(target, _)| target.id == id);
+        let blocked = !supported
+            || live_lease
+            || self.proxy_locked(id)
+            || self.data.native_journal.active_account(id);
         let target = self
             .native
             .selected
@@ -597,6 +628,7 @@ impl View {
             .child(h_flex().justify_between().child(div().text_xl().font_weight(FontWeight::BOLD).child("Native App-Server")).child(Button::new("native-back-chat").label("Back to Calpico").on_click(cx.listener(move|this,_,_,cx|{if this.allow_dot_pane(id,DotPane::Chat,cx){this.dot_pane=DotPane::Chat;cx.notify();}}))))
             .child(div().text_xs().text_color(rgb(MUTED)).child("Separate native thread and journal, direct owner only. Default App-Server route; no workspace/proxy fallback. No Calpico transcript, implicit creation, or retry."))
             .when(!supported,|v|v.child(div().text_sm().child("This account route does not support Native mode.")))
+            .when(live_lease,|v|v.child(div().text_xs().child("Waiting for Calpico live observer to finish before Native operations.")))
             .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.native.thread)))
                 .child(Button::new("native-select-thread").label("Select exact native ID").disabled(blocked).on_click(cx.listener(move|this,_,w,cx|this.native_select(id,w,cx,None))))
                 .child(Button::new("native-read-thread").label("Read selected").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_read(id,cx)))))
@@ -792,7 +824,47 @@ mod tests {
                 "unsent fixture native draft"
             );
             assert_eq!(view.read(cx).data.native_journal.records().len(), 1);
-            // No confirmation, credential, or adapter call in this test.
+            // No confirmation or adapter call in this test. A synthetic
+            // local credential and synthetic live lease exercise UI fences.
+            view.update(cx, |v, cx| {
+                let a = v.data.account(one).unwrap().clone();
+                v.credentials.set(one, "fixture-not-real".into()).unwrap();
+                let generation = v.native.view_generation;
+                v.dot_live = Some((
+                    a.clone(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                ));
+                assert!(
+                    v.native_account(one).is_err(),
+                    "stopping Calpico socket still owns its lease"
+                );
+                assert!(v.clear_credentials_blocked());
+                v.clear_session_credentials(cx);
+                assert!(v.credentials.contains(one));
+                v.dot_live = None; // synthetic worker completion
+                assert!(v.native_account(one).is_ok());
+                v.clear_session_credentials(cx);
+                assert!(!v.credentials.contains(one));
+                assert!(v.native.selected.is_none());
+                assert!(v.native.observed.is_none());
+                assert!(v.native.review.is_none());
+                assert_ne!(v.native.view_generation, generation);
+                assert_eq!(
+                    v.native.prompt.read(cx).value().as_ref(),
+                    "unsent fixture native draft"
+                );
+                let mut restored = v.credentials.clone();
+                restored.set(one, "fixture-not-real".into()).unwrap();
+                v.install_credential_map(restored, &[a]).unwrap();
+                assert!(v.native.selected.is_none());
+                assert!(
+                    v.native.review.is_none(),
+                    "same-key restore must not revive prior approval"
+                );
+                assert_eq!(v.data.native_journal.records().len(), 1);
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("native-confirm-reviewed").is_none());
             w.click(SharedString::from(format!("account-{two}")), cx);
             assert!(view.read(cx).selection == Selection::Account(one));
             w.click("native-clear-draft", cx);

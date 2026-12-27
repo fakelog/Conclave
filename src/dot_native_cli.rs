@@ -173,35 +173,29 @@ fn execute_turn(
     if account_for_native(state, reviewed.account.id)? != reviewed.account {
         return Err(Error::Conflict);
     }
-    let mut candidate = state.clone();
-    let claim = candidate.native_journal.claim(
-        &reviewed.account,
-        reviewed.thread,
-        reviewed.mode,
-        reviewed.model,
-        reviewed.effort,
-        reviewed.prompt,
+    // No transport if this atomic claim fails.
+    let claim = store.claim_native_turn(
+        state,
+        crate::dot_native_commit::NativeClaimSpec {
+            account: &reviewed.account,
+            thread: reviewed.thread,
+            mode: reviewed.mode,
+            model: reviewed.model,
+            effort: reviewed.effort,
+            prompt: reviewed.prompt,
+        },
         now_ms(),
     )?;
     let id = claim.id();
     let target = claim.draft().target().clone();
-    // No transport if this atomic claim fails.
-    commit_candidate(state, store, candidate)?;
     on_claim(id);
     let mut persistence_error = None;
     let result = invoke(&reviewed.account, &claim, cancel, &mut |event| {
         if persistence_error.is_some() {
             return;
         }
-        let update = (|| {
-            state.require_direct_owner(reviewed.account.id)?;
-            if state.account(reviewed.account.id)? != &reviewed.account {
-                return Err(Error::Conflict);
-            }
-            let mut next = state.clone();
-            next.native_journal.event(id, &target, event, now_ms())?;
-            commit_candidate(state, store, next)
-        })();
+        let update =
+            store.commit_native_event(state, &reviewed.account, id, &target, event, now_ms());
         if let Err(e) = update {
             persistence_error = Some(e);
             // The same-socket native adapter may request one interrupt if
@@ -213,17 +207,9 @@ fn execute_turn(
         // Preserve any last durable evidence, classify remaining active
         // claim unknown if possible. A failed save still leaves restart
         // recovery to classify the previous durable active claim.
-        let mut next = state.clone();
-        if next
-            .native_journal
-            .finish(id, &target, Err(Error::Local), now_ms())
-            .is_ok()
-        {
-            let _ = commit_candidate(state, store, next);
-        }
+        let _ = store.mark_native_unknown(state, id, &target, now_ms());
         return Err(e);
     }
-    let mut next = state.clone();
     // Keep original error for CLI exit status. Journal interprets any error
     // conservatively unless an exact terminal interrupt event was saved.
     let (journal_result, error) = match result {
@@ -236,25 +222,51 @@ fn execute_turn(
     } else {
         journal_result
     };
-    if let Err(e) = next
-        .native_journal
-        .finish(id, &target, journal_result, now_ms())
-    {
-        let mut unknown = state.clone();
-        if unknown
-            .native_journal
-            .finish(id, &target, Err(Error::Protocol), now_ms())
-            .is_ok()
-        {
-            let _ = commit_candidate(state, store, unknown);
-        }
+    if let Err(e) = store.commit_native_finish(
+        state,
+        &reviewed.account,
+        id,
+        &target,
+        journal_result,
+        now_ms(),
+    ) {
+        let _ = store.mark_native_unknown(state, id, &target, now_ms());
         return Err(e);
     }
-    commit_candidate(state, store, next)?;
     Ok(TurnExecution {
         id,
         remote_error: error,
     })
+}
+
+/// Test-only bridge into the actual CLI one-shot persistence orchestration.
+/// Production never exposes a fixture endpoint or alternate transport.
+#[cfg(test)]
+pub(crate) fn execute_native_fixture(
+    state: &mut Snapshot,
+    store: &Store,
+    id: Id,
+    mode: NativeMode,
+    cancel: &AtomicBool,
+    on_claim: impl FnOnce(Id),
+    invoke: impl FnOnce(
+        &Account,
+        &NativeClaim,
+        &AtomicBool,
+        &mut dyn FnMut(NativeTurnEvent),
+    ) -> Result<NativeTurnObservation>,
+) -> Result<(Id, Option<Error>)> {
+    let reviewed = ReviewedTurn::new(
+        state,
+        id,
+        "th-native",
+        mode,
+        "gpt-6-astra",
+        "medium",
+        "hello",
+    )?;
+    let run = execute_turn(state, store, &reviewed, cancel, on_claim, invoke)?;
+    Ok((run.id, run.remote_error))
 }
 
 /// Handle only the explicit native command namespace. Unknown native commands

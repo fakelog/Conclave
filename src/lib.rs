@@ -12,6 +12,7 @@ pub mod dot_goal;
 pub mod dot_memory_snapshot;
 pub mod dot_native;
 pub mod dot_native_cli;
+pub mod dot_native_commit;
 pub mod dot_native_journal;
 pub mod dot_upload;
 pub mod download_preview;

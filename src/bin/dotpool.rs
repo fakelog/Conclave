@@ -1019,6 +1019,8 @@ impl View {
         self.status = match result {
             Ok(()) => {
                 self.dot_saved_text = None;
+                self.native.invalidate_accounts(&BTreeSet::from([id]));
+                self.group_forward = None;
                 self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
                 "Account network route saved".into()
             }
@@ -1031,20 +1033,78 @@ impl View {
         next: Credentials,
         expected: &[Account],
     ) -> dotpool::Result<dotpool::credential_fence::FenceReport> {
-        let blocked: BTreeSet<Id> = self
+        let mut blocked: BTreeSet<Id> = self
             .data
             .accounts
             .iter()
             .filter(|a| self.proxy_locked(a.id))
             .map(|a| a.id)
             .collect();
-        self.store.replace_credentials_fenced(
+        if let Some((target, _)) = &self.dot_live {
+            blocked.insert(target.id);
+        }
+        let report = self.store.replace_credentials_fenced(
             &mut self.data,
             &mut self.credentials,
             next,
             expected,
             &blocked,
-        )
+        )?;
+        self.native.invalidate_accounts(&report.changed_accounts);
+        if self.group_forward.as_ref().is_some_and(|d| {
+            report.changed_accounts.contains(&d.author().id)
+                || report.changed_accounts.contains(&d.target().id)
+        }) {
+            self.group_forward = None;
+        }
+        Ok(report)
+    }
+    fn clear_credentials_blocked(&self) -> bool {
+        self.vault_busy
+            || self.native.has_jobs()
+            || self.dot_live.is_some()
+            || !self.busy.is_empty()
+            || self.data.accounts.iter().any(|a| self.proxy_locked(a.id))
+    }
+    fn clear_session_credentials(&mut self, cx: &mut Context<Self>) {
+        if self.clear_credentials_blocked() {
+            self.status = "Stop active requests, observers and queued group work before clearing credentials.".into();
+            cx.notify();
+            return;
+        }
+        let expected = self.data.accounts.clone();
+        let result = self.install_credential_map(Credentials::default(), &expected);
+        self.status = match result {
+            Ok(report) => {
+                // Clear account-scoped remote observations and reviewed actions,
+                // not local transcripts, prompt input or the encrypted vault.
+                self.native.invalidate_all();
+                self.group_forward = None;
+                self.group_watch = None;
+                self.dot_watch = None;
+                self.dots.clear();
+                self.dot_threads_observed = None;
+                self.dot_goal_observed = None;
+                self.dot_usage_limits = None;
+                self.dot_usage_models = None;
+                self.dot_goal_change = None;
+                self.dot_library_observed = None;
+                self.dot_page_draft = None;
+                self.dot_create_draft = None;
+                self.dot_delete_draft = None;
+                self.dot_runtime_status = None;
+                self.dot_runtime_change = None;
+                self.dot_image = None;
+                self.dot_files = None;
+                self.dot_saved_text = None;
+                format!(
+                    "Session credentials cleared; {} schedules paused for review. Encrypted vault unchanged.",
+                    report.paused_schedules
+                )
+            }
+            Err(e) => format!("Session credentials unchanged: {e}"),
+        };
+        cx.notify();
     }
     fn unlock(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if self.proxy_locked(id) || self.vault_busy {
@@ -1382,6 +1442,7 @@ impl View {
                     next.choose_dot(id, &p)?;
                     this.store.save(&next)?;
                     this.data = next;
+                    this.native.invalidate_accounts(&BTreeSet::from([id]));
                     this.dot_image = None;
                     this.dot_files = None;
                     this.dot_saved_text = None;
@@ -3248,6 +3309,7 @@ impl View {
             next.account_mut(id)?.set_dot_account_id(&input)?;
             self.store.save(&next)?;
             self.data = next;
+            self.native.invalidate_accounts(&BTreeSet::from([id]));
             self.dots.remove(&id);
             self.dot_watch = None;
             self.dot_image = None;
@@ -7883,16 +7945,8 @@ impl View {
             .child(
                 Button::new("vault-lock")
                     .label("Clear session credentials")
-                    .disabled(self.vault_busy || self.native.has_jobs())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.native.has_jobs() {
-                            return;
-                        }
-                        this.credentials = Credentials::default();
-                        this.status =
-                            "Session credentials cleared. Encrypted vault unchanged.".into();
-                        cx.notify()
-                    })),
+                    .disabled(self.clear_credentials_blocked())
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_session_credentials(cx))),
             )
             .child(
                 Button::new("toggle-theme")

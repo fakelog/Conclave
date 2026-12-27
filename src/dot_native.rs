@@ -897,9 +897,9 @@ mod tests {
         )
         .unwrap()
     }
-    fn initialized_fixture(
+    fn spawn_initialized_fixture(
         run: impl FnOnce(&mut Ws) + Send + 'static,
-    ) -> (Session, thread::JoinHandle<()>) {
+    ) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -934,12 +934,16 @@ mod tests {
             );
             run(&mut ws);
         });
-        (
-            Session::new(
-                Socket::connect(Endpoint::dot_fixture(addr, "fixture-token"), None).unwrap(),
-            ),
-            server,
-        )
+        (addr, server)
+    }
+    fn connect_fixture(addr: std::net::SocketAddr) -> Session {
+        Session::new(Socket::connect(Endpoint::dot_fixture(addr, "fixture-token"), None).unwrap())
+    }
+    fn initialized_fixture(
+        run: impl FnOnce(&mut Ws) + Send + 'static,
+    ) -> (Session, thread::JoinHandle<()>) {
+        let (addr, server) = spawn_initialized_fixture(run);
+        (connect_fixture(addr), server)
     }
     fn fixture(
         thread_id: &'static str,
@@ -1473,4 +1477,5 @@ mod tests {
         assert!(!s.observe(json!({"method":"turn/completed","params":{"turn":{"id":"u","status":"completed"}}}), &mut |_|{}).unwrap());
         assert!(matches!(s.observe(json!({"method":"item/agentMessage/delta","params":{"threadId":"th-native","turnId":"u","itemId":"m","delta":"x".repeat(MAX_TEXT+1)}}), &mut |_|{}), Err(Error::Limit)));
     }
+    include!("dot_native_journal_e2e.rs");
 }

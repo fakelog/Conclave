@@ -201,3 +201,54 @@ fn first_install_without_existing_schedules_does_not_pause_other_accounts() {
     assert_eq!(s.schedules[0].next_at_ms, Some(60_000));
     assert!(current.contains(a.id));
 }
+
+#[test]
+fn clearing_full_session_durably_pauses_schedules_and_same_key_restore_does_not_resume() {
+    let (mut s, a, b) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &s);
+    let mut current = Credentials::default();
+    current.set(a.id, "fixture-one".into()).unwrap();
+    current.set(b.id, "fixture-two".into()).unwrap();
+    let restore = current.clone();
+    let expected = [a.clone(), b.clone()];
+    // In-flight lease means neither identity nor schedule may change.
+    assert!(
+        store
+            .replace_credentials_fenced(
+                &mut s,
+                &mut current,
+                Credentials::default(),
+                &expected,
+                &BTreeSet::from([a.id])
+            )
+            .is_err()
+    );
+    assert!(current.contains(a.id) && current.contains(b.id));
+    assert!(s.schedules.iter().all(|x| x.next_at_ms.is_some()));
+    let report = store
+        .replace_credentials_fenced(
+            &mut s,
+            &mut current,
+            Credentials::default(),
+            &expected,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(report.paused_schedules, 2);
+    assert!(!current.contains(a.id) && !current.contains(b.id));
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .schedules
+            .iter()
+            .all(|x| x.next_at_ms.is_none())
+    );
+    let report = store
+        .replace_credentials_fenced(&mut s, &mut current, restore, &expected, &BTreeSet::new())
+        .unwrap();
+    assert_eq!(report.paused_schedules, 0);
+    assert!(current.contains(a.id) && current.contains(b.id));
+    assert!(s.schedules.iter().all(|x| x.next_at_ms.is_none()));
+}
