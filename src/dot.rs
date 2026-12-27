@@ -577,6 +577,7 @@ pub struct DownloadTarget {
 }
 impl Snapshot {
     pub fn dot_download_target(&self, id: Id, message: &str, file: &str) -> Result<DownloadTarget> {
+        self.require_direct_owner(id)?;
         let a = self.account(id)?;
         target(a)?;
         if !valid_id(message)
@@ -2030,6 +2031,7 @@ impl Snapshot {
         let a = next.account_mut(id)?;
         a.remote_profile = Some(p.id.clone());
         a.remote_room = Some(p.room.clone());
+        next.require_direct_owner(id)?;
         next.validate()?;
         *self = next;
         Ok(())
@@ -2152,6 +2154,23 @@ mod tests {
         s.add_account(a).unwrap();
         s.choose_dot(id, &profile("dot-a", "room-a")).unwrap();
         (s, id)
+    }
+    #[test]
+    fn selecting_grouped_remote_alias_is_atomic_refusal() {
+        let (mut s, owned) = fixture();
+        s.create_owned_room("group", vec![owned], crate::RoomMode::Manual)
+            .unwrap();
+        let other = Account::new("second", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let id = other.id;
+        s.add_account(other).unwrap();
+        let before = serde_json::to_vec(&s).unwrap();
+        for p in [
+            profile("dot-a", "room-other"),
+            profile("dot-other", "room-a"),
+        ] {
+            assert!(matches!(s.choose_dot(id, &p), Err(Error::Conflict)));
+            assert_eq!(serde_json::to_vec(&s).unwrap(), before);
+        }
     }
     #[test]
     fn account_memory_bounds_and_schema() {

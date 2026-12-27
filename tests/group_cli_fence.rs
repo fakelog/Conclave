@@ -80,6 +80,12 @@ fn grouped_dot_cli_direct_routes_are_blocked_before_transport_or_local_mutation(
     )
     .unwrap();
     old.remote_id = Some("fixture-old-message".into());
+    old.dot_attachments.push(dotpool::dot::RemoteAttachment {
+        file_id: Some("file-old".into()),
+        attachment_id: None,
+        name: Some("old.txt".into()),
+        mime_type: Some("text/plain".into()),
+    });
     let old_id = snapshot.append(id, old).unwrap();
     let mut due = Schedule::new(a.clone(), "legacy due", "never send", now, 1, Some(10)).unwrap();
     due.next_at_ms = Some(now);
@@ -114,6 +120,13 @@ fn grouped_dot_cli_direct_routes_are_blocked_before_transport_or_local_mutation(
         vec!["dot-history", &aid, "fixture-old-message"],
         vec!["dot-live", &aid],
         vec!["dot-celsius", &aid],
+        vec![
+            "dot-download",
+            &aid,
+            "fixture-old-message",
+            "file-old",
+            missing,
+        ],
         vec!["dot-select", &aid, "foreign-profile"],
         vec![
             "dot-files-preview",

@@ -13,7 +13,7 @@ use dotpool::{
     mcp::{Server as McpServer, Session as McpSession, Tool as McpTool},
 };
 use gpui_kit::{
-    base::Disableable as _,
+    base::{Disableable as _, TestSupportExt as _},
     component::{
         Sizable, Theme, ThemeMode,
         button::{Button, ButtonVariants},
@@ -149,6 +149,160 @@ struct DotImageDraft {
     image: Arc<dotpool::attachment::PreparedImage>,
     preview: Arc<Image>,
 }
+/// Session-only reviewed bytes. Only the journal is persisted, never paths or bytes.
+struct DotFilesDraft {
+    root: String,
+    selection: String,
+    prompt: String,
+    prepared: dotpool::dot_upload::PreparedFiles,
+    journal: dotpool::DotFileJournal,
+}
+impl DotFilesDraft {
+    fn open(
+        account: &Account,
+        root: String,
+        selection: String,
+        prompt: String,
+    ) -> dotpool::Result<Self> {
+        if prompt.trim().is_empty() || prompt.len() > dotpool::MAX_TEXT {
+            return Err(Error::Invalid("nonempty file prompt"));
+        }
+        if !std::path::Path::new(&root).is_absolute()
+            || root.chars().any(char::is_control)
+            || selection.len() > 16 * 1024
+        {
+            return Err(Error::Invalid(
+                "absolute approved folder and bounded file list",
+            ));
+        }
+        let mut selected = Vec::new();
+        for line in selection.lines().filter(|line| !line.trim().is_empty()) {
+            let parts: Vec<_> = line.split('|').map(str::trim).collect();
+            let [path, name, mime] = parts.as_slice() else {
+                return Err(Error::Invalid(
+                    "each file line needs path | upload name | MIME",
+                ));
+            };
+            let (path, name, mime) = (*path, *name, *mime);
+            if !std::path::Path::new(path).is_absolute() || path.chars().any(char::is_control) {
+                return Err(Error::Invalid("absolute file path"));
+            }
+            if selected.len() == dotpool::dot_upload::MAX_FILES {
+                return Err(Error::Limit);
+            }
+            selected.push(dotpool::dot_upload::FileSelection {
+                path: std::path::Path::new(path),
+                name,
+                mime_type: mime,
+            });
+        }
+        if selected.is_empty() {
+            return Err(Error::Invalid("select 1–8 generic files"));
+        }
+        let scope = dotpool::workspace::Scope::new(&[std::path::PathBuf::from(&root)])?;
+        let prepared = dotpool::dot_upload::PreparedFiles::open(&scope, account, &selected, true)?;
+        let journal = dotpool::DotFileJournal::new(account, &prompt, prepared.receipts())?;
+        Ok(Self {
+            root,
+            selection,
+            prompt,
+            prepared,
+            journal,
+        })
+    }
+    fn matches(&self, account: &Account, root: &str, selection: &str, prompt: &str) -> bool {
+        self.prepared.target() == account
+            && self.root == root
+            && self.selection == selection
+            && self.prompt == prompt
+    }
+    fn approve(
+        self,
+        account: &Account,
+    ) -> dotpool::Result<(Message, dotpool::dot_upload::ApprovedFiles)> {
+        let mut message = Message::new(Role::User, self.prompt, None, Delivery::Sending)?;
+        message.dot_file_upload = Some(self.journal.clone());
+        let approved = self
+            .prepared
+            .approve(account, &message, &self.journal.files, true)?;
+        Ok((message, approved))
+    }
+}
+#[cfg(test)]
+mod dot_file_gui_tests {
+    use super::DotFilesDraft;
+    use dotpool::{Account, Provider};
+    fn target() -> Account {
+        let mut a = Account::new("Dot", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some("profile-fixture".into());
+        a.remote_room = Some("room-fixture".into());
+        a
+    }
+    #[test]
+    fn reviewed_batch_pins_prompt_target_names_and_metadata_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("local-private-a.txt");
+        let second = temp.path().join("local-private-b.txt");
+        std::fs::write(&first, b"fixture private payload A").unwrap();
+        std::fs::write(&second, b"fixture private payload B").unwrap();
+        let root = temp.path().display().to_string();
+        let selection = format!(
+            "{} | a.txt | text/plain\n{} | b.txt | text/plain",
+            first.display(),
+            second.display()
+        );
+        let a = target();
+        let review =
+            DotFilesDraft::open(&a, root.clone(), selection.clone(), "exact prompt".into())
+                .unwrap();
+        assert_eq!(review.journal.files.len(), 2);
+        assert_eq!(review.journal.files[0].name, "a.txt");
+        assert_eq!(review.journal.files[1].bytes, 25);
+        assert!(review.matches(&a, &root, &selection, "exact prompt"));
+        assert!(!review.matches(&a, &root, &selection, "changed prompt"));
+        assert!(!review.matches(
+            &a,
+            &root,
+            &selection.replace("a.txt", "new.txt"),
+            "exact prompt"
+        ));
+        let mut other = a.clone();
+        other.remote_room = Some("other-room".into());
+        assert!(!review.matches(&other, &root, &selection, "exact prompt"));
+        // A changed disk file does not replace the already reviewed immutable bytes.
+        std::fs::write(&first, b"changed bytes").unwrap();
+        let manifest = review.journal.clone();
+        assert_eq!(review.prepared.receipts()[0], manifest.files[0]);
+        let (message, approved) = review.approve(&a).unwrap();
+        drop(approved); // No remote call.
+        let stored = serde_json::to_string(&message).unwrap();
+        assert!(!stored.contains(&root));
+        assert!(!stored.contains("local-private-a"));
+        assert!(!stored.contains("fixture private payload"));
+        assert_eq!(message.dot_file_upload.unwrap(), manifest);
+    }
+    #[test]
+    fn malformed_relative_outside_or_image_selection_never_prepares() {
+        let dir = tempfile::tempdir().unwrap();
+        let outsider = tempfile::tempdir().unwrap();
+        let a = target();
+        let root = dir.path().display().to_string();
+        let outside = outsider.path().join("file.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let png = dir.path().join("tiny.png");
+        image::RgbImage::from_pixel(1, 1, image::Rgb([1, 2, 3]))
+            .save(&png)
+            .unwrap();
+        for input in [
+            "relative.txt | f.txt | text/plain".into(),
+            "missing fields".into(),
+            format!("{} | f.txt | text/plain", outside.display()),
+            format!("{} | f.txt | application/octet-stream", png.display()),
+        ] {
+            assert!(DotFilesDraft::open(&a, root.clone(), input, "prompt".into()).is_err());
+        }
+    }
+}
 struct DotSavedText {
     target: Account,
     snapshot: dotpool::download_preview::SavedTextPreview,
@@ -209,6 +363,7 @@ struct View {
     composer: Entity<TextareaState>,
     workspace_root: Entity<InputState>,
     workspace_file: Entity<InputState>,
+    dot_files_input: Entity<TextareaState>,
     dot_workspace_id: Entity<InputState>,
     dot_download_path: Entity<InputState>,
     dot_memory_path: Entity<InputState>,
@@ -231,9 +386,12 @@ struct View {
     streaming: BTreeMap<Id, String>,
     dots: BTreeMap<Id, Vec<RemoteDot>>,
     dot_image: Option<DotImageDraft>,
+    dot_files: Option<DotFilesDraft>,
     dot_saved_text: Option<DotSavedText>,
     dot_watch: Option<dotpool::dot::Watch>,
     group_watch: Option<(Id, u64, usize, Id)>,
+    group_overlap: BTreeSet<Id>,
+    group_history_gaps: BTreeMap<Id, String>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
     dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
@@ -381,6 +539,12 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Approved absolute folder"));
         let workspace_file =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
+        let dot_files_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("/absolute/file | report.pdf | application/pdf")
+        });
+        cx.observe(&dot_files_input, |_, _, cx| cx.notify())
+            .detach();
         let dot_create_name = cx.new(|cx| InputState::new(window, cx).placeholder("New Dot name"));
         let dot_page_title = cx.new(|cx| InputState::new(window, cx).placeholder("New page title"));
         let dot_goal_draft = cx.new(|cx| {
@@ -458,6 +622,7 @@ impl View {
             composer,
             workspace_root,
             workspace_file,
+            dot_files_input,
             dot_workspace_id,
             dot_download_path,
             dot_memory_path,
@@ -480,9 +645,12 @@ impl View {
             streaming: BTreeMap::new(),
             dots: BTreeMap::new(),
             dot_image: None,
+            dot_files: None,
             dot_saved_text: None,
             dot_watch: None,
             group_watch: None,
+            group_overlap: BTreeSet::new(),
+            group_history_gaps: BTreeMap::new(),
             dot_live: None,
             dot_live_mode: DotLiveMode::Sse,
             dot_threads_observed: None,
@@ -554,6 +722,9 @@ impl View {
             Ok(id)
         }) {
             Ok(id) => {
+                self.dot_files = None;
+                self.dot_files_input
+                    .update(cx, |i, cx| i.set_value("", w, cx));
                 self.selection = Selection::Account(id);
                 self.group_management = false;
                 self.room_history_member = None;
@@ -744,6 +915,7 @@ impl View {
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
         self.dot_image = None;
+        self.dot_files = None;
         self.dot_saved_text = None;
         self.dots.remove(&id);
         let pass = self.secret.read(cx).value().to_string();
@@ -784,6 +956,7 @@ impl View {
                 flag.store(true, Ordering::Release);
             }
             self.dot_image = None;
+            self.dot_files = None;
             self.dot_saved_text = None;
             self.dots.remove(&id);
             self.dot_threads_observed = None;
@@ -830,6 +1003,7 @@ impl View {
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
         self.dot_image = None;
+        self.dot_files = None;
         self.dot_saved_text = None;
         self.dots.clear();
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
@@ -1050,6 +1224,7 @@ impl View {
                     this.store.save(&next)?;
                     this.data = next;
                     this.dot_image = None;
+                    this.dot_files = None;
                     this.dot_saved_text = None;
                     this.dot_watch = None;
                     this.search_open = None;
@@ -2899,6 +3074,7 @@ impl View {
             self.dots.remove(&id);
             self.dot_watch = None;
             self.dot_image = None;
+            self.dot_files = None;
             self.dot_saved_text = None;
             Ok(())
         })();
@@ -3089,7 +3265,183 @@ impl View {
         })
         .detach();
     }
+    fn generic_files_pending(&self, cx: &App) -> bool {
+        self.dot_files.is_some() || !self.dot_files_input.read(cx).value().trim().is_empty()
+    }
+    fn discard_dot_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.dot_files = None;
+        self.dot_files_input
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        self.status = "Generic file selection discarded. Nothing uploaded.".into();
+        cx.notify();
+    }
+    fn prepare_dot_files(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || self.data.require_direct_owner(id).is_err()
+        {
+            self.status = "Only an idle direct Dot chat can review generic files.".into();
+            cx.notify();
+            return;
+        }
+        if self.dot_image.is_some() {
+            self.status = "Discard the image review before selecting generic files.".into();
+            cx.notify();
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        if a.provider != Provider::Dot || a.remote_profile.is_none() || a.remote_room.is_none() {
+            self.status = "Select an exact Dot profile first.".into();
+            cx.notify();
+            return;
+        }
+        let root = self.workspace_root.read(cx).value().to_string();
+        let selection = self.dot_files_input.read(cx).value().to_string();
+        let prompt = self.composer.read(cx).value().to_string();
+        let expected = a.clone();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.dot_files = None;
+        self.status = "Reading only explicitly selected local files for review; no upload…".into();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { DotFilesDraft::open(&a, root, selection, prompt) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire)
+                    || this.selection != Selection::Account(id)
+                    || this.data.require_direct_owner(id).is_err()
+                    || this.data.account(id).ok() != Some(&expected)
+                    || this.dot_image.is_some()
+                {
+                    cx.notify();
+                    return;
+                }
+                this.status = match result {
+                    Ok(review)
+                        if review.matches(
+                            &expected,
+                            &this.workspace_root.read(cx).value(),
+                            &this.dot_files_input.read(cx).value(),
+                            &this.composer.read(cx).value(),
+                        ) =>
+                    {
+                        this.dot_files = Some(review);
+                        "Raw file batch ready for explicit review. No upload has occurred.".into()
+                    }
+                    Ok(_) => "File or prompt selection changed; review was discarded.".into(),
+                    Err(e) => format!("No upload: {e}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn send_dot_files(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || self.data.require_direct_owner(id).is_err()
+            || self.dot_image.is_some()
+        {
+            self.status =
+                "Generic file send blocked: only a direct idle Dot chat is supported.".into();
+            cx.notify();
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        if !self.dot_files.as_ref().is_some_and(|draft| {
+            draft.matches(
+                &a,
+                &self.workspace_root.read(cx).value(),
+                &self.dot_files_input.read(cx).value(),
+                &self.composer.read(cx).value(),
+            )
+        }) {
+            self.dot_files = None;
+            self.status =
+                "File inputs, prompt or exact Dot target changed. Review again; no upload.".into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first. Review remains local.".into();
+            cx.notify();
+            return;
+        };
+        // Consume the exact reviewed immutable bytes once. Persist the exact
+        // Sending journal before dispatch; if save fails, do not upload.
+        let Some(draft) = self.dot_files.take() else {
+            return;
+        };
+        let approved = (|| -> dotpool::Result<_> {
+            let (msg, approved) = draft.approve(&a)?;
+            self.store
+                .claim_dot_file_message(&mut self.data, id, msg.clone())?;
+            Ok((msg, approved))
+        })();
+        let (msg, approved) = match approved {
+            Ok(value) => value,
+            Err(e) => {
+                self.status = format!("No upload: {e}. Prepare and review again.");
+                cx.notify();
+                return;
+            }
+        };
+        self.dot_files_input
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        self.composer.update(cx, |i, cx| i.set_value("", w, cx));
+        // Prevent an old live subscriber from merging a racing echo into the
+        // exact Sending journal before this upload's receipt is finalized.
+        if self
+            .dot_live
+            .as_ref()
+            .is_some_and(|(target, _)| target.id == id)
+            && let Some((_, old_flag)) = self.dot_live.take()
+        {
+            old_flag.store(true, Ordering::Release);
+        }
+        let expected = msg.clone();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Uploading exactly reviewed raw files to pinned Dot room…".into();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { approved.send(&a, &msg, Some(secret.as_str()), &flag) });
+        cx.spawn(async move |weak,cx|{
+            let result=task.await;
+            let _=weak.update(cx,|this,cx|{
+                this.busy.remove(&id);
+                let outcome=this.store.finish_dot_file_message(&mut this.data,id,&expected,result);
+                this.status=match outcome {
+                    Ok(SendOutcome::Accepted { remote_id: Some(_) }) => "Dot accepted the reviewed file message. Refresh history for replies.".into(),
+                    Ok(_) => "File delivery unconfirmed. Do not retry automatically.".into(),
+                    Err(e) if this.data.messages(id).iter().any(|m|m.id==expected.id&&m.delivery==Delivery::Unknown) =>
+                        format!("File delivery unconfirmed: {e}. No retry; uploaded or registered orphans may remain."),
+                    Err(e) => format!("Final file receipt could not be saved: {e}. Do not resend."),
+                };
+                cx.notify();
+            });
+        }).detach();
+    }
     fn prepare_dot_image(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.data.require_direct_owner(id).is_err() {
+            self.status = "Only a direct Dot chat can prepare an image.".into();
+            cx.notify();
+            return;
+        }
+        if self.generic_files_pending(cx) {
+            self.status = "Discard generic file selection first; images and generic files use separate sends.".into();
+            cx.notify();
+            return;
+        }
         if self.selection != Selection::Account(id) || self.proxy_locked(id) {
             return;
         }
@@ -3142,6 +3494,11 @@ impl View {
         .detach();
     }
     fn send_dot_image(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.generic_files_pending(cx) {
+            self.status = "Discard generic file selection before sending an image.".into();
+            cx.notify();
+            return;
+        }
         if self.data.require_direct_owner(id).is_err() {
             self.status = "This bot has no direct chat route while it belongs to a group.".into();
             cx.notify();
@@ -3260,6 +3617,16 @@ impl View {
         }
 
         if self.busy.contains_key(&id) {
+            return;
+        }
+        if self
+            .data
+            .account(id)
+            .is_ok_and(|a| a.provider == Provider::Dot)
+            && self.generic_files_pending(cx)
+        {
+            self.status="Generic files are selected. Review and send the exact file batch or explicitly discard it; text-only fallback is blocked.".into();
+            cx.notify();
             return;
         }
         if self.dot_image.as_ref().is_some_and(|d| d.target.id == id) {
@@ -3679,14 +4046,6 @@ impl View {
         let Ok(epoch) = r.member_epoch(member) else {
             return;
         };
-        let Ok(pin) = dotpool::room_async_projection::RoomProjection::capture(
-            &self.data,
-            member,
-            room,
-            epoch.joined_at_ms,
-        ) else {
-            return;
-        };
         let Some(secret) = self.credentials.get(member) else {
             return;
         };
@@ -3704,6 +4063,19 @@ impl View {
                 })
             })
             .and_then(|m| m.remote_id.clone());
+        let after = if self.group_overlap.remove(&member) {
+            None
+        } else {
+            after
+        };
+        let Ok(mut scan) = dotpool::room_watch_cursor::RoomWatchCursor::capture(
+            &self.data,
+            member,
+            room,
+            after.as_deref(),
+        ) else {
+            return;
+        };
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(member, flag.clone());
         let task = cx.background_executor().spawn(async move {
@@ -3723,16 +4095,21 @@ impl View {
                 let merged=(||->dotpool::Result<_>{
                     let mut next=this.data.clone();
                     let page=result?;
-                    let incomplete=page.has_more()||page.skipped()>0;
-                    let changed=pin.merge_page(&mut next,page)?;
+                    let (changed,report)=scan.apply_page(&mut next,page)?;
                     if changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0{this.store.save(&next)?;this.data=next;}
-                    Ok((changed,incomplete))
+                    Ok((changed,report))
                 })();
                 match merged{
-                    Ok((count,true))=>this.status=format!("Group history window incomplete: {} new, {} updated; more or skipped rows remain.",count.group.added,count.group.updated),
-                    Ok((count,false)) if count.group.added>0||count.group.updated>0=>this.status=format!("Group observation: {} new, {} updated; remote messages, not inferred turn replies.",count.group.added,count.group.updated),
+                    Ok((count,report))=>{
+                        if !report.gaps.is_empty(){
+                            this.group_history_gaps.insert(member,format!("History incomplete: {:?}",report.gaps));
+                            if report.has_more && scan.after().is_some(){this.group_overlap.insert(member);}
+                            this.status=format!("Group history window incomplete: {} new, {} updated.",count.group.added,count.group.updated);
+                        }else if count.group.added>0||count.group.updated>0{
+                            this.status=format!("Group observation: {} new, {} updated; remote messages, not inferred turn replies.",count.group.added,count.group.updated);
+                        }
+                    },
                     Err(e)=>{this.status=format!("Group member observation stopped: {e}");this.group_watch=None;},
-                    _=>{}
                 }
                 cx.notify();
             });
@@ -3810,100 +4187,44 @@ impl View {
             self.drive_dot_room(id, member, cx);
             return;
         }
-        let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) else {
-            return;
-        };
-        let turn = match room.next_turn() {
-            Ok(Some(t)) => t,
-            _ => {
-                self.save();
+        let secret = self.credentials.get(member);
+        let dispatch = match self.store.claim_sync_room_turn(&mut self.data, id) {
+            Ok(Some(dispatch)) => dispatch,
+            Ok(None) => {
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.status = format!("Group dispatch not sent: {e}");
                 cx.notify();
                 return;
             }
         };
-        let account = match self.data.account(turn.member).cloned() {
-            Ok(a) => a,
-            Err(e) => {
-                self.status = e.to_string();
-                return;
-            }
-        };
-        // Native Dot delivery is asynchronous; never pretend an accepted POST is a
-        // reply or autonomously relay an uncorrelated message.
-        if account.provider.asynchronous() || !account.provider.supported() {
-            if let Some(r) = self.data.rooms.iter_mut().find(|r| r.id == id) {
-                let _ = r.fail(turn.id, false);
-            }
-            self.status = "This adapter does not yet support correlated room replies.".into();
-            self.save();
-            cx.notify();
-            return;
-        }
-        let secret = self.credentials.get(account.id);
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
-        self.status = format!("Room • {} working", account.name);
-        self.save();
+        self.busy.insert(member, flag.clone());
+        self.status = "Group • sending exact claimed turn".into();
         cx.notify();
-        let member = turn.member;
-        let tid = turn.id;
-        let model_prompt = turn.prompt;
-        let task = cx.background_executor().spawn(async move {
-            let message = Message::new(Role::User, model_prompt, None, Delivery::Pending)?;
-            Adapter::for_account(&account)?.send(
-                &account,
-                secret.as_ref().map(|s| s.as_str()),
-                &[message],
-                tid,
-                &flag,
-            )
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { dispatch.send(secret.as_ref().map(|s| s.as_str()), &flag) });
         cx.spawn(async move |weak, cx| {
-            let result = task.await;
+            let completion = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.busy.remove(&id);
-                let Some(room) = this.data.rooms.iter_mut().find(|r| r.id == id) else {
-                    return;
+                this.busy.remove(&member);
+                let result = this
+                    .store
+                    .finish_sync_room_dispatch(&mut this.data, completion);
+                let advance = result.is_ok();
+                this.status = match result {
+                    Ok(name) => format!("Room • {name} completed"),
+                    Err(e) => format!("Group completion not confirmed: {e}. No retry."),
                 };
-                if room.active.as_ref().is_none_or(|t| t.id != tid) {
-                    cx.notify();
-                    return;
-                }
-                match result {
-                    Ok(SendOutcome::Reply(text)) => {
-                        let names: BTreeMap<String, Id> = this
-                            .data
-                            .accounts
-                            .iter()
-                            .filter(|a| room.members.contains(&a.id))
-                            .map(|a| (a.name.replace(' ', "_"), a.id))
-                            .collect();
-                        let targets = dotpool::mentions(&text, &names);
-                        if room.finish(tid, text, &targets).is_err() {
-                            let _ = room.fail(tid, false);
-                        }
-                        this.status = format!(
-                            "Room • {} completed",
-                            this.data
-                                .accounts
-                                .iter()
-                                .find(|a| a.id == member)
-                                .map(|a| a.name.as_str())
-                                .unwrap_or("agent")
-                        );
-                    }
-                    Ok(SendOutcome::Accepted { .. }) => {
-                        let _ = room.fail(tid, true);
-                        this.status = "Remote accepted; correlated reply unavailable".into();
-                    }
-                    Err(e) => {
-                        let _ = room.fail(tid, matches!(e, Error::Transport | Error::Cancelled));
-                        this.status = e.to_string();
-                    }
-                }
-                this.save();
                 cx.notify();
-                this.drive_room(id, cx);
+                if advance {
+                    this.drive_room(id, cx);
+                }
             });
         })
         .detach();
@@ -4795,7 +5116,7 @@ impl View {
         v_flex().size_full().min_h_0().gap_3().p_4()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Prompt schedules"))
             .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while DotPool runs. Missed slots skip; no retries. For daily/weekly UTC rules, enter daily@09:30Z or weekly@mon@09:30Z in repeat; first delay is not used. Native Hermes sessions and rooms not yet supported."))
-            .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|dotpool::schedule::can_schedule(a)).map(|a|{
+            .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|dotpool::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                 let id=a.id;
                 Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);cx.notify();}))
             }))))
@@ -4815,10 +5136,10 @@ impl View {
                     .child(h_flex().gap_1()
                         .child(Button::new(SharedString::from(format!("edit-local-schedule-{id}"))).label("Edit name/prompt").disabled(self.schedule_edit.is_some()||s.pending()||(!s.is_recurring()&&!s.history.is_empty())).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_edit.is_some()||enabled||s.pending()).on_click(cx.listener(move |this,_,_,cx|this.remove_schedule(id,cx))))
-                        .when(!enabled&&!s.is_recurring()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
+                        .when(!enabled&&!s.is_recurring()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
                     .child(div().text_xs().children(s.history.iter().map(|r|div().child(format!("{:?} • slot {}",r.outcome,r.slot_ms)))))
-                    .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.pending()||self.proxy_locked(s.target.id)).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
-                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(!s.is_recurring()||s.pending())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
+                    .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
+                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(!s.is_recurring()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
             }))))
     }
     fn navigate(&mut self, selection: Selection, w: &mut Window, cx: &mut Context<Self>) {
@@ -4880,6 +5201,9 @@ impl View {
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.session_name.update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_image = None;
+            self.dot_files = None;
+            self.dot_files_input
+                .update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_saved_text = None;
             self.dot_goal_change = None;
             self.dot_usage_limits = None;
@@ -4912,6 +5236,8 @@ impl View {
         self.selection = selection;
         self.group_management = management;
         if changed {
+            self.group_overlap.clear();
+            self.group_history_gaps.clear();
             self.group_watch = match selection {
                 Selection::Room(id) => Some((id, 0, 0, Id::new_v4())),
                 _ => None,
@@ -5720,6 +6046,7 @@ impl View {
                                         v_flex().id(SharedString::from(format!("group-retained-row-{}",m.id))).gap_1()
                                             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{:?} · {:?}",m.role,m.delivery)))
                                             .child(div().text_sm().child(m.text.clone()))
+                                            .test_support()
                                     })))
                             }))
                         })
@@ -5788,6 +6115,9 @@ impl View {
                                             .unwrap_or("unidentified")
                                     ))
                                 }))
+                                .when_some(m.dot_file_upload.as_ref(), |element, journal| {
+                                    element.children(journal.files.iter().map(|file| div().text_xs().text_color(rgb(MUTED)).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))
+                                })
                                 .when_some(m.image.as_ref(), |element, image| {
                                     element.child(div().text_xs().text_color(rgb(MUTED)).child(
                                         format!(
@@ -5796,6 +6126,7 @@ impl View {
                                         ),
                                     ))
                                 })
+                                .test_support()
                         },
                     ))),
             )
@@ -5830,12 +6161,16 @@ impl View {
                             .child(div().text_xs().text_color(rgb(MUTED)).child(if room {
                                 "@Name_with_underscores to direct a turn"
                             } else {
-                                "Text chat • explicit send"
+                                if is_dot && self.generic_files_pending(cx) {
+                                    "Generic files selected • send or discard in Media"
+                                } else {
+                                    "Text chat • explicit send"
+                                }
                             }))
                             .when(is_dot, |bar| {
                                 bar.child(
                                     Button::new("chat-attach-image")
-                                        .label("Attach image")
+                                        .label("Attach image or files")
                                         .disabled(dot_unready || busy)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dot_pane = DotPane::Media;
@@ -5848,7 +6183,7 @@ impl View {
                                 Button::new("send")
                                     .primary()
                                     .label("Send")
-                                    .disabled(busy || dot_unready || group_unready)
+                                    .disabled(busy || dot_unready || group_unready || (is_dot && self.generic_files_pending(cx)))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)
@@ -5928,7 +6263,7 @@ impl View {
                 Selection::Room(id) if self.data.rooms.iter().any(|r| r.id == id) => {}
                 _ => return Err(Error::Conflict),
             }
-            if self.dot_image.is_some() {
+            if self.dot_image.is_some() || self.generic_files_pending(cx) {
                 return Err(Error::Conflict);
             }
             let mut next = self.data.clone();
@@ -5983,7 +6318,7 @@ impl View {
                 v_flex().gap_1().border_1().border_color(rgb(LINE)).p_1()
                     .child(div().text_sm().child(format!("{}{}",if pin {"★ "}else{""},t.draft.title)))
                     .child(div().text_xs().child(t.draft.body.chars().take(120).collect::<String>()))
-                    .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).label("Copy into draft (no send)").disabled(self.dot_image.is_some() || !self.composer.read(cx).value().is_empty()).on_click(cx.listener(move |this,_,w,cx|this.prompt_insert(id,w,cx))))
+                    .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).label("Copy into draft (no send)").disabled(self.dot_image.is_some() || self.generic_files_pending(cx) || !self.composer.read(cx).value().is_empty()).on_click(cx.listener(move |this,_,w,cx|this.prompt_insert(id,w,cx))))
                     .child(h_flex().gap_1()
                         .child(Button::new(SharedString::from(format!("prompt-edit-{id}"))).label("Edit").disabled(self.prompt_edit.is_some()).on_click(cx.listener(move |this,_,w,cx|this.prompt_begin_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("prompt-pin-{id}"))).label(if pin {"Unpin"}else{"Pin"}).on_click(cx.listener(move |this,_,_,cx|this.prompt_pin_delete(id,Some(!pin),cx))))
@@ -6371,13 +6706,33 @@ impl View {
                                     Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx)))
                                 })
                             )))
-                            .child(div().text_sm().child("Attach a local image (PNG/JPEG)"))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("Set approved absolute folder and 1–8 rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Type exact prompt in chat composer first."))
                             .child(Input::new(&self.workspace_root))
+                            .child(Textarea::new(&self.dot_files_input).max_h(px(115.)))
+                            .child(h_flex().gap_1()
+                                .child(Button::new("dot-files-review").label("Read selected files for review").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()).on_click(cx.listener(move|this,_,_,cx|this.prepare_dot_files(id,cx))))
+                                .child(Button::new("dot-files-discard").label("Discard file selection").disabled(self.proxy_locked(id)||!self.generic_files_pending(cx)).on_click(cx.listener(|this,_,w,cx|this.discard_dot_files(w,cx)))))
+                            .when_some(self.dot_files.as_ref().filter(|d|d.prepared.target()==a), |panel,d| {
+                                let current=d.matches(a,&self.workspace_root.read(cx).value(),&self.dot_files_input.read(cx).value(),&self.composer.read(cx).value());
+                                panel.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("Review {} files • target {}",d.journal.files.len(),a.name)))
+                                    .child(div().text_xs().child(format!("Profile: {} • Room: {} • Workspace: {}",d.journal.profile,d.journal.room,d.journal.workspace.as_deref().unwrap_or("default"))))
+                                    .child(div().text_xs().child(format!("Endpoint: {} • Proxy: {}",a.base_url,a.proxy.as_deref().unwrap_or("direct"))))
+                                    .child(div().id("dot-file-review-receipts").max_h(px(150.)).overflow_y_scroll().child(v_flex().gap_1().children(d.journal.files.iter().map(|f| v_flex().gap_1()
+                                        .child(div().text_xs().child(format!("{} • {} • {} bytes",f.name,f.mime_type,f.bytes)))
+                                        .child(div().text_xs().child(format!("SHA-256: {}",f.sha256)))))))
+                                    .child(div().text_xs().child(format!("Approval SHA-256: {}",d.journal.approval_sha256)))
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Exact prompt to send"))
+                                    .child(div().id("dot-file-review-prompt").max_h(px(100.)).overflow_y_scroll().border_1().border_color(rgb(LINE)).p_1().text_xs().child(d.prompt.clone()))
+                                    .when(!current,|p|p.child(div().text_xs().child("Inputs changed; review again before sending.")))
+                                    .child(Button::new("dot-files-send").label("Send exactly reviewed raw files + prompt").primary().disabled(!current||self.proxy_locked(id)||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx))))
+                            })
+                            .child(div().text_sm().child("Attach a local image (PNG/JPEG), using the approved folder above"))
                             .child(Input::new(&self.workspace_file))
                             .child(
                                 Button::new("dot-prepare-image")
                                     .label("Preview image locally")
-                                    .disabled(self.proxy_locked(id) || a.remote_room.is_none())
+                                    .disabled(self.proxy_locked(id) || a.remote_room.is_none() || self.generic_files_pending(cx) || self.data.require_direct_owner(id).is_err())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.prepare_dot_image(id, cx)
                                     })),
@@ -6986,6 +7341,7 @@ impl View {
                             let exact=self.data.require_group_owner(id,member).is_ok();
                             v_flex().gap_1().border_1().border_color(rgb(LINE)).p_1()
                                 .child(div().text_sm().child(a.name.clone()))
+                                .when_some(self.group_history_gaps.get(&member),|p,gap|p.child(div().text_xs().text_color(rgb(MUTED)).child(gap.clone())))
                                 .when_some(self.data.messages(member).iter().rev().find(|m|m.role==Role::User&&m.member==Some(member)),|p,m|p.child(div().text_xs().text_color(rgb(MUTED)).child(format!("Latest member delivery: {:?} (not a reply)",m.delivery))))
                                 .when(!exact,|p|p.child(div().text_xs().child("Ownership conflict: remove from one group to resolve.")))
                                 .child(Button::new(SharedString::from(format!("manage-member-{member}"))).label("Manage bot settings").disabled(!exact||locked).on_click(cx.listener(move|this,_,w,cx|this.manage_group_account(id,member,w,cx))))
@@ -6998,7 +7354,7 @@ impl View {
                                 let Some(member)=self.room_history_member else{return false;};
                                 if m.role==Role::User && m.member==Some(member){return false;}
                                 !m.remote_id.as_ref().is_some_and(|remote|r.messages.iter().any(|projected|projected.member==Some(member)&&projected.remote_id.as_ref()==Some(remote)))
-                            }).rev().take(50).collect::<Vec<_>>().into_iter().rev().map(|m|div().id(SharedString::from(format!("group-private-row-{}",m.id))).text_xs().child(format!("{:?}: {}",m.role,m.text)))))))
+                            }).rev().take(50).collect::<Vec<_>>().into_iter().rev().map(|m|div().id(SharedString::from(format!("group-private-row-{}",m.id))).text_xs().child(format!("{:?}: {}",m.role,m.text)).test_support()))).test_support()))
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("ADD UNOWNED BOT"))
                         .children(self.data.accounts.iter().filter(|a|self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                             let member=a.id;
