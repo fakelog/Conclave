@@ -609,6 +609,7 @@ struct View {
     dot_download_path: Entity<InputState>,
     dot_memory_path: Entity<InputState>,
     export_path: Entity<InputState>,
+    html_export_review: Option<conclave::export_html::HtmlExportReview>,
     room_name: Entity<InputState>,
     mcp_name: Entity<InputState>,
     mcp_endpoint: Entity<InputState>,
@@ -894,6 +895,7 @@ impl View {
             dot_download_path,
             dot_memory_path,
             export_path,
+            html_export_review: None,
             room_name,
             mcp_name,
             mcp_endpoint,
@@ -4966,6 +4968,50 @@ impl View {
                 .child(div().text_sm().child(self.mcp_result.clone())),
         )
     }
+    fn prepare_html_export(&mut self, cx: &mut Context<Self>) {
+        let target = match self.selection {
+            Selection::Account(id) if !self.group_management => {
+                conclave::export_html::TranscriptTarget::DirectAccount(id)
+            }
+            Selection::Room(id) => conclave::export_html::TranscriptTarget::Group(id),
+            _ => return,
+        };
+        let path = std::path::PathBuf::from(self.export_path.read(cx).value().to_string());
+        match conclave::export_html::HtmlExportReview::prepare(&self.data, target, &path) {
+            Ok(review) => {
+                self.html_export_review = Some(review);
+                self.status = "Review exact local HTML export. Nothing saved or shared yet.".into();
+            }
+            Err(e) => {
+                self.html_export_review = None;
+                self.status = format!("HTML export preview unavailable: {e}");
+            }
+        }
+        cx.notify();
+    }
+    fn confirm_html_export(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = self.html_export_review.take() else {
+            return;
+        };
+        let target = match self.selection {
+            Selection::Account(id) if !self.group_management => {
+                conclave::export_html::TranscriptTarget::DirectAccount(id)
+            }
+            Selection::Room(id) => conclave::export_html::TranscriptTarget::Group(id),
+            _ => return,
+        };
+        let path = std::path::PathBuf::from(self.export_path.read(cx).value().to_string());
+        if target != review.summary().target || path != review.summary().destination {
+            self.status = "HTML export target/path changed. Review again.".into();
+            cx.notify();
+            return;
+        }
+        self.status = match review.save(&self.data, &review.summary().approval_sha256) {
+            Ok(()) => "Private HTML transcript saved locally. Nothing uploaded.".into(),
+            Err(e) => format!("HTML export not saved: {e}. Review again."),
+        };
+        cx.notify();
+    }
     fn copy_export(&mut self, save: bool, cx: &mut Context<Self>) {
         let names = self
             .data
@@ -5727,6 +5773,7 @@ impl View {
             self.group_overlap.clear();
             self.group_history_gaps.clear();
             self.dot_auth_hints_open = false;
+            self.html_export_review = None;
             self.dot_outbox_open = false;
             self.dot_outbox_offset = 0;
             self.dot_outbox_review = None;
@@ -8401,7 +8448,16 @@ impl View {
                     Button::new("save-transcript")
                         .label("Save as new .md")
                         .on_click(cx.listener(|this, _, _, cx| this.copy_export(true, cx))),
-                );
+                )
+                .child(Button::new("review-transcript-html").label("Review private HTML export").on_click(cx.listener(|this,_,_,cx|this.prepare_html_export(cx))))
+                .when_some(self.html_export_review.as_ref(),|p,review|p
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {} messages · {} bytes",review.summary().title,review.summary().message_count,review.summary().bytes)))
+                    .child(div().text_xs().child(format!("Path: {}",review.summary().destination.display())))
+                    .child(div().text_xs().child(format!("Review SHA-256: {}",review.summary().approval_sha256)))
+                    .child(div().text_xs().child("Local private HTML, no live resources. Group export excludes retained private DM history."))
+                    .child(Button::new("confirm-transcript-html").primary().label("Save reviewed HTML once").on_click(cx.listener(|this,_,_,cx|this.confirm_html_export(cx))))
+                    .child(Button::new("discard-transcript-html").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.html_export_review=None;cx.notify();}))))
+                ;
         }
         panel
             .child(div().flex_1())

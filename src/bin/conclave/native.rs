@@ -247,6 +247,8 @@ pub(super) struct NativeViewState {
     journal_filter: JournalFilter,
     journal_page: usize,
     removal_review: Option<RemovalReview>,
+    export_path: Entity<InputState>,
+    export_review: Option<conclave::dot_native_export::NativeExportPlan>,
     // Changes to local view identity fence read/start/resume observations;
     // durable turn journals intentionally continue across navigation.
     view_generation: Id,
@@ -259,6 +261,14 @@ impl NativeViewState {
             cx.new(|cx| InputState::new(w, cx).placeholder("Exact existing native thread ID"));
         cx.observe(&thread, |this, _, cx| {
             this.native.removal_review = None;
+            this.native.export_review = None;
+            cx.notify();
+        })
+        .detach();
+        let export_path =
+            cx.new(|cx| InputState::new(w, cx).placeholder("New absolute private .md path"));
+        cx.observe(&export_path, |this, _, cx| {
+            this.native.export_review = None;
             cx.notify();
         })
         .detach();
@@ -279,6 +289,8 @@ impl NativeViewState {
             journal_filter: JournalFilter::All,
             journal_page: 0,
             removal_review: None,
+            export_path,
+            export_review: None,
             view_generation: Id::new_v4(),
             jobs: BTreeMap::new(),
         }
@@ -294,6 +306,7 @@ impl NativeViewState {
         self.model.update(cx, |i, cx| i.set_value("", w, cx));
         self.effort.update(cx, |i, cx| i.set_value("", w, cx));
         self.prompt.update(cx, |i, cx| i.set_value("", w, cx));
+        self.export_path.update(cx, |i, cx| i.set_value("", w, cx));
         self.invalidate_all();
     }
     /// Invalidate cached remote route observations and approvals without
@@ -305,6 +318,7 @@ impl NativeViewState {
         self.journal_filter = JournalFilter::All;
         self.journal_page = 0;
         self.removal_review = None;
+        self.export_review = None;
         self.view_generation = Id::new_v4();
     }
     pub(super) fn invalidate_accounts(&mut self, changed: &BTreeSet<Id>) {
@@ -458,6 +472,7 @@ impl View {
         if self.dot_pane != pane {
             self.native.review = None;
             self.native.removal_review = None;
+            self.native.export_review = None;
         }
         true
     }
@@ -503,6 +518,7 @@ impl View {
             self.native.selected = Some((a, target));
             self.native.review = None;
             self.native.removal_review = None;
+            self.native.export_review = None;
             self.native.journal_filter = JournalFilter::All;
             self.native.journal_page = 0;
             Ok(())
@@ -567,6 +583,7 @@ impl View {
     }
     fn native_review(&mut self, id: Id, intent: Intent, cx: &mut Context<Self>) {
         self.native.removal_review = None;
+        self.native.export_review = None;
         self.native.review = None;
         self.status = match self.native_build_review(id, intent, cx) {
             Ok(r) => {
@@ -823,6 +840,7 @@ impl View {
     }
     fn native_prepare_removal(&mut self, id: Id, record: Id, cx: &mut Context<Self>) {
         self.native.removal_review = None;
+        self.native.export_review = None;
         self.native.review = None;
         let result = (|| {
             let account = self.native_account(id)?;
@@ -933,6 +951,7 @@ impl View {
             self.native.observed = None;
             self.native.review = None;
             self.native.removal_review = None;
+            self.native.export_review = None;
             self.native.journal_filter = JournalFilter::All;
             self.native.journal_page = 0;
             Ok(())
@@ -1221,6 +1240,71 @@ impl View {
                 .test_support()
         }))
     }
+    fn native_prepare_export(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.native.export_review = None;
+        self.native.removal_review = None;
+        self.native.review = None;
+        let result = (|| {
+            if self.selection != Selection::Account(id)
+                || self.dot_pane != DotPane::Native
+                || self.group_management
+            {
+                return Err(Error::Conflict);
+            }
+            let account = self.data.account(id)?;
+            let target = reviewed_target(
+                account,
+                &self.native.thread.read(cx).value(),
+                self.native.selected.as_ref(),
+            )?;
+            let path =
+                std::path::PathBuf::from(self.native.export_path.read(cx).value().to_string());
+            conclave::dot_native_export::NativeExportPlan::prepare(
+                &self.data,
+                id,
+                target.thread(),
+                &path,
+            )
+        })();
+        self.status = match result {
+            Ok(plan) => {
+                self.native.export_review = Some(plan);
+                "Review private local Native Markdown export. No provider request.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn native_confirm_export(&mut self, id: Id, cx: &mut Context<Self>) {
+        let Some(plan) = self.native.export_review.take() else {
+            return;
+        };
+        let result = (|| -> conclave::Result<()> {
+            if self.selection != Selection::Account(id)
+                || self.dot_pane != DotPane::Native
+                || self.group_management
+                || plan.account_id() != id
+            {
+                return Err(Error::Conflict);
+            }
+            let target = reviewed_target(
+                self.data.account(id)?,
+                &self.native.thread.read(cx).value(),
+                self.native.selected.as_ref(),
+            )?;
+            let path =
+                std::path::PathBuf::from(self.native.export_path.read(cx).value().to_string());
+            if plan.thread() != target.thread() || plan.destination() != path {
+                return Err(Error::Conflict);
+            }
+            plan.save_reviewed(&self.data, plan.approval_sha256())
+        })();
+        self.status = match result {
+            Ok(()) => "Private native Markdown saved to new file; no remote action.".into(),
+            Err(e) => format!("Native export not saved: {e}"),
+        };
+        cx.notify();
+    }
     pub(super) fn native_view(
         &self,
         id: Id,
@@ -1268,6 +1352,19 @@ impl View {
                 .child(Button::new("native-review-resume").label("Review resume selected").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Resume,cx))))
                 .when(is_native_job,|bar|bar.child(Button::new("native-stop").label("Request stop").on_click(cx.listener(move|this,_,_,cx|this.native_stop(id,cx))))))
             .child(div().id("native-journal").flex_1().min_h_0().overflow_y_scroll().child(self.native_journal_panel(id,supported,blocked,target,cx)))
+            .when(supported&&target.is_some(),|v|v.child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.native.export_path)))
+                .child(Button::new("native-export-review").small().label("Review private export").on_click(cx.listener(move|this,_,_,cx|this.native_prepare_export(id,cx))))))
+            .when_some(self.native.export_review.as_ref().filter(|r|r.account_id()==id&&target==Some(r.thread())),|v,r|{
+                let summary=r.summary();
+                v.child(v_flex().gap_1().p_2().border_1().border_color(rgb(LINE))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Review local native thread export"))
+                    .child(div().text_xs().child(format!("{} records · {} accepted · {} terminal · {} unknown · {} redacted tokens · {} bytes",summary.records,summary.accepted,summary.remote_terminal,summary.unknown,summary.redacted_tokens,summary.bytes)))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Exact selected thread only; local private file. URLs/known credential-like tokens redacted; other private text may remain. No remote fetch/import. Preview below may be clipped; CLI preview can show complete redacted Markdown."))
+                    .child(div().id("native-export-preview").max_h(px(120.)).overflow_y_scroll().child(div().text_xs().child(r.markdown().chars().take(8192).collect::<String>())))
+                    .child(h_flex().gap_2().child(Button::new("native-export-confirm").primary().label("Confirm new private Markdown file").on_click(cx.listener(move|this,_,_,cx|this.native_confirm_export(id,cx))))
+                        .child(Button::new("native-export-cancel").label("Cancel export").on_click(cx.listener(|this,_,_,cx|{this.native.export_review=None;cx.notify();}))))
+                )
+            })
             .when_some(self.native.removal_review.as_ref().filter(|r|&r.account==a&&target==Some(r.target.thread())),|v,r|{
                 v.child(v_flex().id("native-journal-removal-review").gap_1().p_2().border_1().border_color(rgb(0xa05b41))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Remove this local journal record?"))

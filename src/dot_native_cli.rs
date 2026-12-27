@@ -19,6 +19,8 @@ pub const NATIVE_CLI_USAGE: &str = concat!(
     "conclavectl dot-native-thread-resume <account-id> <native-thread-id> <model> (interactive review)\n",
     "conclavectl dot-native-turn <account-id> <native-thread-id> <existing-or-resume> <model> <effort> <prompt> (interactive review; private local journal)\n",
     "conclavectl dot-native-journal <account-id> [native-thread-id] (private local journal, no network)\n",
+    "conclavectl dot-native-export-preview <account-id> <native-thread-id> <new-absolute-md-path> (private redacted Markdown + review hash; local only)\n",
+    "conclavectl dot-native-export <account-id> <native-thread-id> <new-absolute-md-path> <approval-sha256> confirm-private-export (local only)\n",
     "conclavectl dot-native-forget <account-id> <record-id> confirm-delete (terminal local journal only)\n",
 );
 
@@ -391,6 +393,34 @@ pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> 
                 .filter(|r| r.account() == id && thread.is_none_or(|t| r.thread() == t))
                 .collect();
             print_json(&records)?;
+        }
+        ["dot-native-export-preview", raw, thread, path] => {
+            let plan = crate::dot_native_export::NativeExportPlan::prepare(
+                state,
+                parse_id(raw)?,
+                thread,
+                std::path::Path::new(path),
+            )?;
+            print_json(
+                &serde_json::json!({"summary":plan.summary(),"approval_sha256":plan.approval_sha256(),"redacted_markdown":plan.markdown()}),
+            )?;
+        }
+        [
+            "dot-native-export",
+            raw,
+            thread,
+            path,
+            approval,
+            "confirm-private-export",
+        ] => {
+            let plan = crate::dot_native_export::NativeExportPlan::prepare(
+                state,
+                parse_id(raw)?,
+                thread,
+                std::path::Path::new(path),
+            )?;
+            plan.save_reviewed(state, approval)?;
+            print_json(&plan.summary())?;
         }
         ["dot-native-forget", raw, record, "confirm-delete"] => {
             let id = parse_id(raw)?;
