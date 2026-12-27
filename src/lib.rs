@@ -23,6 +23,7 @@ pub mod download_preview;
 pub mod dsbot;
 pub mod export;
 pub mod export_html;
+pub mod export_json;
 pub mod gemini_web;
 pub mod generation;
 pub mod grok;

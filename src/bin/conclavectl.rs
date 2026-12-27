@@ -9,6 +9,9 @@ fn usage() {
     println!(
         "conclavectl transcript-html-preview <account|group> <id> <new-absolute-html-path>\nconclavectl transcript-html-export <account|group> <id> <new-absolute-html-path> <approval-sha256>"
     );
+    println!(
+        "conclavectl transcript-json-preview <account|group> <id> <new-absolute-json-path>\nconclavectl transcript-json-export <account|group> <id> <new-absolute-json-path> <exported-at-ms> <approval-sha256>"
+    );
     eprint!("{}", conclave::dot_native_cli::NATIVE_CLI_USAGE);
 }
 fn main() -> ExitCode {
@@ -71,6 +74,46 @@ fn run() -> conclave::Result<()> {
             if let Some(expected) = expected {
                 review.save(&data, expected)?;
             }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(review.summary())
+                    .map_err(|_| conclave::Error::Local)?
+            );
+        }
+        [
+            "transcript-json-preview" | "transcript-json-export",
+            kind,
+            id,
+            output,
+            ..,
+        ] => {
+            let id = Uuid::parse_str(id)
+                .map_err(|_| conclave::Error::Invalid("transcript target ID"))?;
+            let target = match *kind {
+                "account" => conclave::export_html::TranscriptTarget::DirectAccount(id),
+                "group" => conclave::export_html::TranscriptTarget::Group(id),
+                _ => return Err(conclave::Error::Invalid("transcript target kind")),
+            };
+            let path = std::path::Path::new(output);
+            let review = if args[0] == "transcript-json-preview" && args.len() == 4 {
+                conclave::export_json::JsonExportReview::prepare(&data, target, path)?
+            } else if args[0] == "transcript-json-export" && args.len() == 6 {
+                let exported_at_ms = args[4]
+                    .parse::<u64>()
+                    .map_err(|_| conclave::Error::Invalid("export timestamp"))?;
+                let review = conclave::export_json::JsonExportReview::prepare_at(
+                    &data,
+                    target,
+                    path,
+                    exported_at_ms,
+                )?;
+                review.save(&data, &args[5])?;
+                review
+            } else {
+                return Err(conclave::Error::Invalid(
+                    "JSON export preview or timestamp and review SHA required",
+                ));
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(review.summary())

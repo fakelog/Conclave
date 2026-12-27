@@ -312,10 +312,12 @@ fn exercise(width: f32, height: f32) {
             labels,
             vec![
                 "Export as Markdown (.md)",
+                "Export as JSON (.json)",
                 "Copy as Markdown",
                 "Review private HTML export"
             ]
         );
+        w.press("down", cx);
         w.press("down", cx);
         w.press("down", cx);
         w.press("enter", cx);
@@ -365,6 +367,88 @@ fn exercise(width: f32, height: f32) {
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
         assert!(w.try_find("save-transcript").is_none());
+        w.click("workbench-export", cx);
+        w.render_frame(cx);
+        let json = w.find_by_label("Export as JSON (.json)");
+        w.within("popup-menu")
+            .click(json.path().last().unwrap().clone(), cx);
+        w.render_frame(cx);
+        let json_path = dir.path().join("selected.json");
+        let changed_path = dir.path().join("changed.json");
+        view.update(cx, |v, cx| {
+            v.export_path.update(cx, |input, cx| {
+                input.set_value(json_path.display().to_string(), w, cx)
+            })
+        });
+        w.render_frame(cx);
+        assert!(w.find("review-transcript-json").visible());
+        assert!(w.try_find("review-transcript-html").is_none());
+        w.click("review-transcript-json", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).json_export_review.is_some());
+        assert!(!json_path.exists());
+        view.update(cx, |v, cx| {
+            v.export_path.update(cx, |input, cx| {
+                input.set_value(changed_path.display().to_string(), w, cx)
+            })
+        });
+        w.render_frame(cx);
+        // If preview makes the dialog scroll at this size, scroll its exact
+        // owner, not the conversation behind the modal.
+        if !w.find("confirm-transcript-json").visible() {
+            w.scroll(
+                "workbench-tool-dialog",
+                ScrollDelta::Pixels(point(px(0.), px(-240.))),
+                cx,
+            );
+        }
+        w.click("confirm-transcript-json", cx);
+        assert!(!json_path.exists() && !changed_path.exists());
+        assert!(view.read(cx).json_export_review.is_none());
+        view.update(cx, |v, cx| {
+            v.export_path.update(cx, |input, cx| {
+                input.set_value(json_path.display().to_string(), w, cx)
+            })
+        });
+        w.render_frame(cx);
+        if !w.find("review-transcript-json").visible() {
+            w.scroll(
+                "workbench-tool-dialog",
+                ScrollDelta::Pixels(point(px(0.), px(300.))),
+                cx,
+            );
+        }
+        w.click("review-transcript-json", cx);
+        w.render_frame(cx);
+        let expected = view
+            .read(cx)
+            .json_export_review
+            .as_ref()
+            .unwrap()
+            .json()
+            .to_owned();
+        if !w.find("confirm-transcript-json").visible() {
+            w.scroll(
+                "workbench-tool-dialog",
+                ScrollDelta::Pixels(point(px(0.), px(-240.))),
+                cx,
+            );
+        }
+        w.click("confirm-transcript-json", cx);
+        assert_eq!(std::fs::read_to_string(&json_path).unwrap(), expected);
+        let doc: serde_json::Value = serde_json::from_str(&expected).unwrap();
+        assert_eq!(doc["schemaVersion"], 2);
+        assert_eq!(doc["kind"], "bot");
+        assert!(expected.contains("local review checklist"));
+        w.click("workbench-tool-close", cx);
+        assert!(view.read(cx).workbench_tool.is_none());
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("confirm-transcript-json").is_none());
         w.click("app-settings-open", cx);
         w.click("app-settings-vault", cx);
         assert!(w.find("vault-open").visible());

@@ -200,6 +200,7 @@ enum WorkbenchPage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TranscriptExportMode {
     Markdown,
+    Json,
     Html,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -777,6 +778,7 @@ struct View {
     dot_memory_path: Entity<InputState>,
     export_path: Entity<InputState>,
     html_export_review: Option<conclave::export_html::HtmlExportReview>,
+    json_export_review: Option<conclave::export_json::JsonExportReview>,
     transcript_export: Option<(TranscriptExportScope, TranscriptExportMode)>,
     room_name: Entity<InputState>,
     mcp_name: Entity<InputState>,
@@ -1156,6 +1158,7 @@ impl View {
             dot_memory_path,
             export_path,
             html_export_review: None,
+            json_export_review: None,
             transcript_export: None,
             room_name,
             mcp_name,
@@ -5418,6 +5421,8 @@ impl View {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let markdown_scope = scope.clone();
                 let markdown_owner = owner.clone();
+                let json_scope = scope.clone();
+                let json_owner = owner.clone();
                 let copy_scope = scope.clone();
                 let copy_owner = owner.clone();
                 let html_scope = scope.clone();
@@ -5433,6 +5438,24 @@ impl View {
                                     view.open_transcript_export(
                                         scope,
                                         TranscriptExportMode::Markdown,
+                                        w,
+                                        cx,
+                                    )
+                                });
+                            }
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Export as JSON (.json)")
+                        .icon(IconName::FileText)
+                        .on_click(move |_, w, app| {
+                            if let (Some(entity), Some(scope)) =
+                                (json_owner.upgrade(), json_scope.clone())
+                            {
+                                entity.update(app, |view, cx| {
+                                    view.open_transcript_export(
+                                        scope,
+                                        TranscriptExportMode::Json,
                                         w,
                                         cx,
                                     )
@@ -5490,8 +5513,52 @@ impl View {
         self.export_path
             .update(cx, |input, cx| input.set_value("", w, cx));
         self.html_export_review = None;
+        self.json_export_review = None;
         self.transcript_export = Some((scope, mode));
         self.open_workbench_tool(WorkbenchPage::Export, w, cx);
+    }
+    fn prepare_json_export(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = self.transcript_export_dialog_scope(TranscriptExportMode::Json) else {
+            self.json_export_review = None;
+            self.status = "Export target changed. Open its menu again.".into();
+            cx.notify();
+            return;
+        };
+        let target = scope.html_target();
+        let path = std::path::PathBuf::from(self.export_path.read(cx).value().to_string());
+        match conclave::export_json::JsonExportReview::prepare(&self.data, target, &path) {
+            Ok(review) => {
+                self.json_export_review = Some(review);
+                self.status = "Review exact local JSON export. Nothing saved or shared yet.".into();
+            }
+            Err(e) => {
+                self.json_export_review = None;
+                self.status = format!("JSON export preview unavailable: {e}");
+            }
+        }
+        cx.notify();
+    }
+    fn confirm_json_export(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = self.json_export_review.take() else {
+            return;
+        };
+        let Some(scope) = self.transcript_export_dialog_scope(TranscriptExportMode::Json) else {
+            self.status = "JSON export target/path changed. Review again.".into();
+            cx.notify();
+            return;
+        };
+        let target = scope.html_target();
+        let path = std::path::PathBuf::from(self.export_path.read(cx).value().to_string());
+        if target != review.summary().target || path != review.summary().destination {
+            self.status = "JSON export target/path changed. Review again.".into();
+            cx.notify();
+            return;
+        }
+        self.status = match review.save(&self.data, &review.summary().approval_sha256) {
+            Ok(()) => "Private JSON transcript saved locally. Nothing uploaded.".into(),
+            Err(e) => format!("JSON export not saved: {e}. Review again."),
+        };
+        cx.notify();
     }
     fn prepare_html_export(&mut self, cx: &mut Context<Self>) {
         let Some(scope) = self.transcript_export_dialog_scope(TranscriptExportMode::Html) else {
@@ -6319,6 +6386,7 @@ impl View {
             self.group_history_gaps.clear();
             self.dot_auth_hints_open = false;
             self.html_export_review = None;
+            self.json_export_review = None;
             self.dot_outbox_open = false;
             self.dot_outbox_offset = 0;
             self.dot_outbox_review = None;
@@ -9130,6 +9198,23 @@ impl View {
                         .on_click(cx.listener(|this,_,_,cx|this.save_markdown_export(cx))));
             }
             if self
+                .transcript_export_dialog_scope(TranscriptExportMode::Json)
+                .is_some()
+            {
+                return panel
+                    .child(div().text_xs().child("Local structured JSON. Visible message text is preserved, including any private text. No raw account or credential fields, provider routes, attachment bytes or receipt IDs. Group export excludes retained private DM history."))
+                    .child(Input::new(&self.export_path))
+                    .child(Button::new("review-transcript-json").label("Review private JSON export").on_click(cx.listener(|this,_,_,cx|this.prepare_json_export(cx))))
+                    .when_some(self.json_export_review.as_ref(),|p,review|p
+                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {} messages · {} bytes",review.summary().title,review.summary().message_count,review.summary().bytes)))
+                        .child(div().text_xs().child(format!("Path: {}", review.summary().destination.display())))
+                        .child(div().text_xs().child(format!("Review SHA-256: {}",review.summary().approval_sha256)))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child("JSON preview (first 4096 characters; full content includes all selected messages)"))
+                        .child(div().id("transcript-json-preview").max_h(px(180.)).overflow_y_scroll().text_xs().child(review.json().chars().take(4096).collect::<String>()).test_support())
+                        .child(Button::new("confirm-transcript-json").primary().label("Save reviewed JSON once").on_click(cx.listener(|this,_,_,cx|this.confirm_json_export(cx))))
+                        .child(Button::new("discard-transcript-json").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.json_export_review=None;cx.notify();}))));
+            }
+            if self
                 .transcript_export_dialog_scope(TranscriptExportMode::Html)
                 .is_none()
             {
@@ -9185,6 +9270,7 @@ impl View {
                 self.prompt_reset(w, cx);
             } else if page == WorkbenchPage::Export {
                 self.html_export_review = None;
+                self.json_export_review = None;
                 self.transcript_export = None;
             }
             w.close_dialog_by_id(id, cx);
@@ -9211,6 +9297,7 @@ impl View {
             WorkbenchPage::Context => "Local workspace context",
             WorkbenchPage::Export => match self.transcript_export.as_ref().map(|(_, mode)| *mode) {
                 Some(TranscriptExportMode::Markdown) => "Export as Markdown",
+                Some(TranscriptExportMode::Json) => "Export as JSON",
                 Some(TranscriptExportMode::Html) => "Review private HTML export",
                 None => return,
             },
@@ -9275,6 +9362,7 @@ impl View {
                                 }
                                 if page == WorkbenchPage::Export {
                                     view.html_export_review = None;
+                                    view.json_export_review = None;
                                     view.transcript_export = None;
                                 }
                                 cx.notify();

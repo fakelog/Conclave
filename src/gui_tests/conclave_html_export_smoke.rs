@@ -445,6 +445,45 @@ fn exercise_html_export() {
         assert!(v.busy.is_empty()&&v.dot_live.is_none()&&v.dot_watch.is_none());
         assert_eq!(std::fs::read(v.store.path()).unwrap(),baseline,"export must not mutate persisted workspace");
     }).unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.click("workbench-tool-close", cx);
+        assert!(view.read(cx).workbench_tool.is_none());
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("workbench-export", cx);
+        w.render_frame(cx);
+        let json = w.find_by_label("Export as JSON (.json)");
+        w.within("popup-menu")
+            .click(json.path().last().unwrap().clone(), cx);
+        w.render_frame(cx);
+        let json_path = dir.path().join("group.json");
+        set_path(&json_path, w, cx);
+        w.render_frame(cx);
+        w.click("review-transcript-json", cx);
+        w.render_frame(cx);
+        let review = view.read(cx).json_export_review.as_ref().unwrap();
+        assert_eq!(review.summary().target, TranscriptTarget::Group(owner));
+        let expected = review.json().to_owned();
+        assert!(!json_path.exists());
+        w.click("confirm-transcript-json", cx);
+        w.render_frame(cx);
+        let actual = std::fs::read_to_string(&json_path).unwrap();
+        assert_eq!(actual, expected);
+        let doc: serde_json::Value = serde_json::from_str(&actual).unwrap();
+        assert_eq!(doc["messages"][0]["text"], group_text);
+        assert_eq!(doc["kind"], "room");
+        assert!(!actual.contains(retained_text) && !actual.contains(direct_text));
+        assert_eq!(
+            std::fs::metadata(&json_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+    })
+    .unwrap();
     println!(
         "Private HTML export: actual direct/group Review + Confirm pointer controls, exact review title/count/path/SHA, stale path/source/target refused, exclusive mode0600 files equal reviewed bytes, escaped inert markup, retained member DM excluded; physical {dimensions:?}; no credentials/network/upload."
     );
