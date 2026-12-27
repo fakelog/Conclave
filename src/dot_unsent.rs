@@ -166,7 +166,7 @@ impl QueueReview {
 /// item is already gone and its same local UUID is Sending in the transcript.
 pub struct QueueClaim {
     target: Account,
-    message: Id,
+    message: Message,
     generation: Id,
 }
 impl QueueClaim {
@@ -174,7 +174,7 @@ impl QueueClaim {
         &self.target
     }
     pub fn message_id(&self) -> Id {
-        self.message
+        self.message.id
     }
     pub fn matches_credential(&self, credentials: &Credentials) -> bool {
         credentials.generation(self.target.id) == Some(self.generation)
@@ -367,7 +367,7 @@ impl Store {
         next.dot_unsent.revise_account(account);
         let mut message = Message::new(Role::User, item.text, None, Delivery::Sending)?;
         message.id = item.id;
-        let message = next.append(account, message)?;
+        next.append(account, message.clone())?;
         self.save(&next)?;
         *state = next;
         Ok(QueueClaim {
@@ -375,6 +375,61 @@ impl Store {
             message,
             generation: current.generation,
         })
+    }
+
+    /// Consume the exact claim associated with the already-issued request.
+    /// A successful acknowledgement requires a valid unique remote message
+    /// ID, the same route and credential generation, and the exact original
+    /// Sending row. Anything ambiguous becomes Unknown. Never enqueue again.
+    pub fn finish_dot_unsent_claim(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        claim: QueueClaim,
+        result: Result<crate::SendOutcome>,
+    ) -> Result<Delivery> {
+        let account = claim.target.id;
+        state.require_direct_owner(account)?;
+        if state.account(account)? != &claim.target
+            || claim.message.delivery != Delivery::Sending
+            || !state
+                .messages(account)
+                .iter()
+                .any(|row| row == &claim.message)
+        {
+            return Err(Error::Conflict);
+        }
+        let remote = match result {
+            Ok(crate::SendOutcome::Accepted {
+                remote_id: Some(remote),
+            }) if claim.matches_credential(credentials)
+                && crate::dot::valid_id(&remote)
+                && !state
+                    .messages(account)
+                    .iter()
+                    .any(|m| m.remote_id.as_deref() == Some(remote.as_str())) =>
+            {
+                Some(remote)
+            }
+            _ => None,
+        };
+        let delivery = if remote.is_some() {
+            Delivery::Accepted
+        } else {
+            Delivery::Unknown
+        };
+        let mut next = state.clone();
+        next.transition(account, claim.message.id, delivery)?;
+        if let Some(remote) = remote {
+            next.conversations
+                .get_mut(&account)
+                .and_then(|c| c.messages.iter_mut().find(|m| m.id == claim.message.id))
+                .ok_or(Error::Conflict)?
+                .remote_id = Some(remote);
+        }
+        self.save(&next)?;
+        *state = next;
+        Ok(delivery)
     }
 }
 
@@ -725,6 +780,177 @@ mod tests {
             item.text = "x".repeat(MAX_TEXT_BYTES);
         }
         assert!(test.dot_unsent.validate_for_snapshot(&test).is_err());
+    }
+    #[test]
+    fn exact_claim_finish_accepted_unknown_and_duplicate_ack_reject() {
+        use crate::SendOutcome;
+        let (mut state, mut credentials, a, _) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        fn claim(
+            store: &Store,
+            state: &mut Snapshot,
+            credentials: &Credentials,
+            id: Id,
+            text: &str,
+        ) -> QueueClaim {
+            store
+                .enqueue_dot_unsent(state, id, credentials, text.into())
+                .unwrap();
+            let r = state.preview_dot_unsent(id, credentials).unwrap();
+            store
+                .claim_dot_unsent(state, credentials, &r, r.approval_sha256(), false)
+                .unwrap()
+        }
+        fn duplicate(claim: &QueueClaim) -> QueueClaim {
+            // Only this test can construct a duplicate callback capability.
+            QueueClaim {
+                target: claim.target.clone(),
+                message: claim.message.clone(),
+                generation: claim.generation,
+            }
+        }
+        let first = claim(&store, &mut state, &credentials, a, "accepted once");
+        let first_id = first.message_id();
+        let ack = || {
+            Ok(SendOutcome::Accepted {
+                remote_id: Some("remote-fixture".into()),
+            })
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            Store::new(path.clone())
+                .finish_dot_unsent_claim(&mut state, &credentials, duplicate(&first), ack())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(state.messages(a)[0].delivery, Delivery::Sending);
+        let repeated = duplicate(&first);
+        assert_eq!(
+            store
+                .finish_dot_unsent_claim(&mut state, &credentials, first, ack())
+                .unwrap(),
+            Delivery::Accepted
+        );
+        assert_eq!(state.messages(a)[0].id, first_id);
+        assert_eq!(
+            state.messages(a)[0].remote_id.as_deref(),
+            Some("remote-fixture")
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .finish_dot_unsent_claim(&mut state, &credentials, repeated, ack())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let second = claim(&store, &mut state, &credentials, a, "duplicate remote id");
+        assert_eq!(
+            store
+                .finish_dot_unsent_claim(&mut state, &credentials, second, ack())
+                .unwrap(),
+            Delivery::Unknown
+        );
+        assert!(state.messages(a)[1].remote_id.is_none());
+        let third = claim(&store, &mut state, &credentials, a, "missing id");
+        assert_eq!(
+            store
+                .finish_dot_unsent_claim(
+                    &mut state,
+                    &credentials,
+                    third,
+                    Ok(SendOutcome::Accepted { remote_id: None })
+                )
+                .unwrap(),
+            Delivery::Unknown
+        );
+        let fourth = claim(&store, &mut state, &credentials, a, "changed credential");
+        credentials.set(a, "rotated".into()).unwrap();
+        assert_eq!(
+            store
+                .finish_dot_unsent_claim(
+                    &mut state,
+                    &credentials,
+                    fourth,
+                    Ok(SendOutcome::Accepted {
+                        remote_id: Some("other".into())
+                    })
+                )
+                .unwrap(),
+            Delivery::Unknown
+        );
+        let fifth = claim(&store, &mut state, &credentials, a, "row check");
+        let id = fifth.message_id();
+        let mut changed = state.clone();
+        changed
+            .conversations
+            .get_mut(&a)
+            .unwrap()
+            .messages
+            .last_mut()
+            .unwrap()
+            .text = "tampered".into();
+        assert!(
+            store
+                .finish_dot_unsent_claim(&mut changed, &credentials, duplicate(&fifth), ack())
+                .is_err()
+        );
+        assert_eq!(
+            changed.messages(a).last().unwrap().delivery,
+            Delivery::Sending
+        );
+        assert_eq!(
+            store
+                .finish_dot_unsent_claim(&mut state, &credentials, fifth, Err(Error::Transport))
+                .unwrap(),
+            Delivery::Unknown
+        );
+        assert!(state.dot_unsent.is_empty());
+        assert_eq!(state.messages(a).last().unwrap().id, id);
+        assert_eq!(
+            store.load().unwrap().messages(a).last().unwrap().delivery,
+            Delivery::Unknown
+        );
+    }
+    #[test]
+    fn local_proxy_edit_staged_reconcile_does_not_repin_text() {
+        let (mut state, credentials, a, _) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let id = store
+            .enqueue_dot_unsent(&mut state, a, &credentials, "private unsent".into())
+            .unwrap();
+        let review = state.preview_dot_unsent(a, &credentials).unwrap();
+        let mut next = state.clone();
+        next.account_mut(a)
+            .unwrap()
+            .set_proxy("http://127.0.0.1:9010")
+            .unwrap();
+        next.reconcile_unsent_routes();
+        store.save(&next).unwrap();
+        state = next;
+        assert!(state.dot_unsent.items()[0].route_invalidated());
+        assert!(state.dot_unsent.items()[0].target().proxy.is_none());
+        state.account_mut(a).unwrap().set_proxy("").unwrap();
+        state.reconcile_unsent_routes();
+        store.save(&state).unwrap();
+        assert!(state.preview_dot_unsent(a, &credentials).is_err());
+        assert!(
+            store
+                .claim_dot_unsent(
+                    &mut state,
+                    &credentials,
+                    &review,
+                    review.approval_sha256(),
+                    false
+                )
+                .is_err()
+        );
+        assert_eq!(state.dot_unsent.items()[0].id(), id);
+        assert_eq!(state.dot_unsent.items()[0].text(), "private unsent");
     }
     #[test]
     fn credential_fence_rebases_old_cloned_generation() {

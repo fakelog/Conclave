@@ -1584,6 +1584,7 @@ impl View {
         let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             next.account_mut(id)?.set_proxy(&raw)?;
+            next.reconcile_unsent_routes();
             self.store.save(&next)?;
             self.data = next;
             self.reconcile_local_drafts();
@@ -1915,6 +1916,7 @@ impl View {
             let a = next.account_mut(id)?;
             a.model = model;
             a.validate()?;
+            next.reconcile_unsent_routes();
             self.store.save(&next)?;
             self.data = next;
             self.reconcile_local_drafts();
@@ -3886,6 +3888,7 @@ impl View {
         let r = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             next.account_mut(id)?.set_dot_account_id(&input)?;
+            next.reconcile_unsent_routes();
             self.store.save(&next)?;
             self.data = next;
             self.reconcile_local_drafts();
