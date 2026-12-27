@@ -98,6 +98,13 @@ impl ForwardDraft {
                 .as_deref()
                 .filter(|r| crate::dot::valid_id(r))
                 .ok_or(Error::Conflict)?;
+            if state.dot_message_deleted_at(author_id, remote).is_some()
+                || state
+                    .dot_group_message_deleted_at(room_id, source.id)
+                    .is_some()
+            {
+                return Err(Error::Conflict);
+            }
             let mut canonical = state
                 .messages(author_id)
                 .iter()

@@ -21,6 +21,7 @@ pub mod dot_native_export;
 pub mod dot_native_journal;
 pub mod dot_observation;
 pub mod dot_outbox;
+pub mod dot_tombstone;
 pub mod dot_unsent;
 pub mod dot_upload;
 pub mod download_preview;

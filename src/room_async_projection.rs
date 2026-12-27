@@ -96,22 +96,23 @@ impl RoomProjection {
         // user dispatch establishes ordering even when an incoming timestamp
         // is unavailable. It is not causal reply correlation.
         let after_owned_boundary = page.after().is_some_and(|after| {
-            state
-                .rooms
-                .iter()
-                .find(|room| room.id == self.owner)
-                .and_then(|room| room.member_deliveries.get(&self.member()))
-                .is_some_and(|delivery| {
-                    delivery.epoch == self.epoch.id
-                        && delivery.remote_id == after
-                        && state.messages(self.member()).iter().any(|m| {
-                            m.id == delivery.turn
-                                && m.remote_id.as_deref() == Some(after)
-                                && m.role == Role::User
-                                && m.member == Some(self.member())
-                                && m.delivery == Delivery::Accepted
-                        })
-                })
+            state.dot_message_deleted_at(self.member(), after).is_none()
+                && state
+                    .rooms
+                    .iter()
+                    .find(|room| room.id == self.owner)
+                    .and_then(|room| room.member_deliveries.get(&self.member()))
+                    .is_some_and(|delivery| {
+                        delivery.epoch == self.epoch.id
+                            && delivery.remote_id == after
+                            && state.messages(self.member()).iter().any(|m| {
+                                m.id == delivery.turn
+                                    && m.remote_id.as_deref() == Some(after)
+                                    && m.role == Role::User
+                                    && m.member == Some(self.member())
+                                    && m.delivery == Delivery::Accepted
+                            })
+                    })
         });
         self.transaction(state, after_owned_boundary, |next| {
             next.merge_dot_page(self.member(), page)
@@ -156,6 +157,12 @@ impl RoomProjection {
         let observed = remote_map(after.messages(self.member()))?;
         let mut candidates = Vec::new();
         for (remote, current) in observed {
+            if after
+                .dot_message_deleted_at(self.member(), remote)
+                .is_some()
+            {
+                continue;
+            }
             let old = prior.get(remote).copied();
             if old != Some(current) {
                 candidates.push((old, current.clone()));

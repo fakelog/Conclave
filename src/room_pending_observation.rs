@@ -173,13 +173,22 @@ impl PendingObservationLedger {
     pub fn reconcile_membership(&mut self, state: &Snapshot) -> Result<usize> {
         self.validate()?;
         let before = self.entries.len();
-        self.entries.retain(|e| e.scope.current(state));
+        self.entries.retain(|e| {
+            e.scope.current(state)
+                && state
+                    .dot_message_deleted_at(e.scope.member, &e.remote_id)
+                    .is_none()
+        });
         Ok(before - self.entries.len())
     }
     pub fn validate_for_snapshot(&self, state: &Snapshot) -> Result<()> {
         self.validate()?;
         for e in &self.entries {
-            if !e.scope.current(state) {
+            if !e.scope.current(state)
+                || state
+                    .dot_message_deleted_at(e.scope.member, &e.remote_id)
+                    .is_some()
+            {
                 return Err(Error::Conflict);
             }
             let source = source_for(state, e.scope.member, &e.remote_id)?.ok_or(Error::Conflict)?;
@@ -230,7 +239,7 @@ impl PendingObservationLedger {
             CelsiusEvent::Message { message, .. } => {
                 Evidence::from_message(message)?.into_iter().collect()
             }
-            CelsiusEvent::Activity { .. } => Vec::new(),
+            CelsiusEvent::Tombstone { .. } | CelsiusEvent::Activity { .. } => Vec::new(),
         };
         self.transaction(state, scope, observed_ms, evidence, false, |next| {
             pin.merge_celsius(next, observation)
@@ -261,10 +270,19 @@ impl PendingObservationLedger {
         if !scope.current(&next) {
             return Err(Error::Conflict);
         }
+        // Tombstones retire candidates without deleting their local source
+        // history, and a stale later message must not recreate one.
+        result.retired += ledger.reconcile_membership(&next)?;
         let mut observed_ids = BTreeSet::new();
         for row in evidence {
             if !observed_ids.insert(row.remote_id.clone()) {
                 return Err(Error::Conflict);
+            }
+            if next
+                .dot_message_deleted_at(scope.member, &row.remote_id)
+                .is_some()
+            {
+                continue;
             }
             let before = source_for(state, scope.member, &row.remote_id)?;
             let current = source_for(&next, scope.member, &row.remote_id)?
@@ -340,6 +358,9 @@ fn owned_anchor(state: &Snapshot, scope: &Scope, after: Option<&str>) -> bool {
     let Some(after) = after else {
         return false;
     };
+    if state.dot_message_deleted_at(scope.member, after).is_some() {
+        return false;
+    }
     let Some(d) = state
         .rooms
         .iter()

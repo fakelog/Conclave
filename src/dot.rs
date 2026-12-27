@@ -2,6 +2,7 @@
 //! MIT BotArk dotClient.ts and dotNormalizers.ts. No implicit profile creation,
 //! credentials, retries, or default selection. The upstream "after" cursor is
 //! a provider message ID, not a locally fabricated offset.
+use crate::dot_tombstone::{RemoteTombstone, has_deletion_marker};
 use crate::provider::{path, validate_endpoint};
 use crate::{
     Account, Adapter, Delivery, Error, Id, MAX_TEXT, Message, Provider, Result, Role, Snapshot,
@@ -30,7 +31,7 @@ fn string<'a>(v: &'a Value, paths: &[&str]) -> Option<&'a str> {
 fn clean(s: &str, max: usize) -> bool {
     s.len() <= max && !s.chars().any(char::is_control)
 }
-fn message_id(v: &Value) -> Option<String> {
+pub(crate) fn message_id(v: &Value) -> Option<String> {
     let raw = v.get("id").or_else(|| v.get("message_id"))?;
     let id = raw
         .as_str()
@@ -415,7 +416,7 @@ fn attachments(v: &Value) -> Result<(Vec<RemoteAttachment>, Option<u8>)> {
     Ok((out, widget_entries))
 }
 pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
-    if v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
+    if has_deletion_marker(v) || v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
         return None;
     }
     let id = message_id(v)?;
@@ -498,12 +499,29 @@ pub struct HistoryPage {
     room: String,
     after: Option<String>,
     messages: Vec<Message>,
+    tombstones: Vec<RemoteTombstone>,
     has_more: bool,
     skipped: usize,
 }
 impl HistoryPage {
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+    pub fn tombstones(&self) -> &[RemoteTombstone] {
+        &self.tombstones
+    }
+    /// Return live rows only when the workspace has not already observed
+    /// their exact remote deletion. For read-only frontends; merge also
+    /// independently enforces this durable fence.
+    pub fn visible_messages<'a>(
+        &'a self,
+        state: &'a Snapshot,
+    ) -> impl Iterator<Item = &'a Message> + 'a {
+        self.messages.iter().filter(move |m| {
+            m.remote_id
+                .as_deref()
+                .is_some_and(|id| state.dot_message_deleted_at(self.account, id).is_none())
+        })
     }
     pub fn has_more(&self) -> bool {
         self.has_more
@@ -541,8 +559,15 @@ fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Resu
     let mut seen = BTreeSet::new();
     let mut messages = Vec::new();
     let mut skipped = 0;
+    let mut tombstones = Vec::new();
     for row in list {
-        if let Some(m) = normalize_message(row, room) {
+        if let Some(tombstone) = RemoteTombstone::from_wire(a, row)? {
+            let remote = tombstone.remote_id();
+            if Some(remote) == after || !seen.insert(remote.to_owned()) {
+                return Err(Error::Conflict);
+            }
+            tombstones.push(tombstone);
+        } else if let Some(m) = normalize_message(row, room) {
             let remote = m.remote_id.as_ref().ok_or(Error::Protocol)?;
             if Some(remote.as_str()) == after || !seen.insert(remote.clone()) {
                 return Err(Error::Conflict);
@@ -559,6 +584,7 @@ fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Resu
         room: room.into(),
         after: after.map(str::to_owned),
         messages,
+        tombstones,
         has_more,
         skipped,
     })
@@ -569,7 +595,8 @@ fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Resu
 /// that association. Shared by text, image and reviewed generic-file sends.
 pub(crate) fn accepted_message(v: &Value, room: &str, request: Id) -> Result<String> {
     let rid = request.to_string();
-    if v.get("request_id").and_then(Value::as_str) != Some(rid.as_str())
+    if has_deletion_marker(v)
+        || v.get("request_id").and_then(Value::as_str) != Some(rid.as_str())
         || v.get("idempotency_token")
             .is_some_and(|r| r.as_str() != Some(rid.as_str()))
         || v.get("room_id").is_some_and(|r| r.as_str() != Some(room))
@@ -642,6 +669,9 @@ impl Snapshot {
             || !(file.starts_with("file_") || file.starts_with("file-"))
         {
             return Err(Error::Invalid("observed Dot file ID"));
+        }
+        if self.dot_message_deleted_at(id, message).is_some() {
+            return Err(Error::Conflict);
         }
         let mut rows = self
             .messages(id)
@@ -894,18 +924,28 @@ fn live_event(a: &Account, v: &Value) -> Result<Option<LiveObservation>> {
             let Some(raw) = data.get("message") else {
                 return Ok(None);
             };
-            let Some(msg) = normalize_message(raw, room) else {
-                return Ok(None);
-            };
-            if msg.role != Role::Assistant {
+            if raw.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
                 return Ok(None);
             }
+            let (messages, tombstones) =
+                if let Some(tombstone) = RemoteTombstone::from_wire(a, raw)? {
+                    (Vec::new(), vec![tombstone])
+                } else {
+                    let Some(msg) = normalize_message(raw, room) else {
+                        return Ok(None);
+                    };
+                    if msg.role != Role::Assistant {
+                        return Ok(None);
+                    }
+                    (vec![msg], Vec::new())
+                };
             Ok(Some(LiveObservation::Message(Box::new(HistoryPage {
                 account: a.id,
                 profile: profile.into(),
                 room: room.into(),
                 after: None,
-                messages: vec![msg],
+                messages,
+                tombstones,
                 has_more: false,
                 skipped: 0,
             }))))
@@ -2371,6 +2411,20 @@ impl Snapshot {
                     room: room.into(),
                     after: None,
                     messages: vec![*message],
+                    tombstones: vec![],
+                    has_more: false,
+                    skipped: 0,
+                };
+                self.merge_dot_page(id, page)
+            }
+            crate::dot_celsius::CelsiusEvent::Tombstone { tombstone } => {
+                let page = HistoryPage {
+                    account: id,
+                    profile: profile.into(),
+                    room: room.into(),
+                    after: None,
+                    messages: vec![],
+                    tombstones: vec![*tombstone],
                     has_more: false,
                     skipped: 0,
                 };
@@ -2402,8 +2456,18 @@ impl Snapshot {
             return Err(Error::Conflict);
         }
         let mut count = Merge::default();
+        for tombstone in page.tombstones {
+            // A durable marker is a local observation update even when the
+            // remote row was never cached. No text or attachments are imported.
+            if next.dot_tombstones.insert(a, tombstone)? {
+                count.updated += 1;
+            }
+        }
         for row in page.messages {
             let remote = row.remote_id.as_ref().ok_or(Error::Protocol)?;
+            if next.dot_message_deleted_at(id, remote).is_some() {
+                continue;
+            }
             if let Some(&i) = known.get(remote) {
                 let prev = &mut next
                     .conversations
@@ -2458,6 +2522,9 @@ impl Snapshot {
                 }
             });
         }
+        // Retire pending group-observation metadata for deleted remote IDs,
+        // even when a caller performs an isolated history merge.
+        next.reconcile_group_observations()?;
         next.validate()?;
         *self = next;
         Ok(count)
@@ -4407,5 +4474,224 @@ mod other_profile_runtime_tests {
             .unwrap();
         let unpinned = parse_profile(&raw("dot-c", "room-c", false)).unwrap();
         assert!(OtherProfileRuntimeDraft::new(&state, id, &unpinned, TOKEN).is_err());
+    }
+}
+
+#[cfg(test)]
+mod remote_deletion_tests {
+    use super::*;
+    use crate::{
+        RoomMode, Store,
+        dot_celsius::{CelsiusEvent, CelsiusObservation},
+    };
+    fn fixture() -> (Snapshot, Account) {
+        let mut state = Snapshot::default();
+        let mut a =
+            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some("profile-a".into());
+        a.remote_room = Some("room-a".into());
+        state.add_account(a.clone()).unwrap();
+        (state, a)
+    }
+    fn live_row(id: &str, text: &str) -> Value {
+        json!({"id":id,"room_id":"room-a","role":"assistant","created_at":"2026-01-01T00:00:02Z","content":{"text":text}})
+    }
+    fn dead_row(id: &str) -> Value {
+        json!({"id":id,"room_id":"room-a","deleted_at":"2026-01-01T00:00:05Z","content":{"text":"never ingest stale deleted content"}})
+    }
+    fn page(a: &Account, rows: Vec<Value>) -> Result<HistoryPage> {
+        parse_page(a, None, 32, &json!({"items":rows}))
+    }
+    #[test]
+    fn tombstone_retains_local_history_but_blocks_reload_resurrection() {
+        let (mut state, a) = fixture();
+        let original = page(&a, vec![live_row("known", "local retained")]).unwrap();
+        state.merge_dot_page(a.id, original).unwrap();
+        let retained = state.messages(a.id).to_vec();
+        let deleted = page(&a, vec![dead_row("known"), dead_row("first-seen")]).unwrap();
+        assert!(deleted.messages().is_empty());
+        assert_eq!(deleted.tombstones().len(), 2);
+        assert_eq!(state.merge_dot_page(a.id, deleted).unwrap().updated, 2);
+        assert_eq!(state.messages(a.id), retained);
+        assert!(state.dot_message_deleted_at(a.id, "known").is_some());
+        assert!(state.dot_message_deleted_at(a.id, "first-seen").is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let mut loaded = store.load().unwrap();
+        let stale = page(
+            &a,
+            vec![
+                live_row("known", "stale modified"),
+                live_row("first-seen", "stale unknown"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(stale.visible_messages(&loaded).count(), 0);
+        assert_eq!(
+            loaded.merge_dot_page(a.id, stale).unwrap(),
+            Merge::default()
+        );
+        assert_eq!(loaded.messages(a.id), retained);
+        assert_eq!(
+            loaded
+                .merge_dot_page(a.id, page(&a, vec![dead_row("known")]).unwrap())
+                .unwrap(),
+            Merge::default()
+        );
+        assert!(
+            !serde_json::to_string(&loaded)
+                .unwrap()
+                .contains("never ingest stale deleted content")
+        );
+        // Exact route isolation survives profile switch and return.
+        let p = Profile {
+            id: "profile-b".into(),
+            name: "Other".into(),
+            color: None,
+            room: "room-b".into(),
+            primary: false,
+            thread: None,
+            status: None,
+            paused: None,
+        };
+        loaded.choose_dot(a.id, &p).unwrap();
+        assert!(loaded.dot_message_deleted_at(a.id, "known").is_none());
+        let original = Profile {
+            id: "profile-a".into(),
+            name: "Original".into(),
+            color: None,
+            room: "room-a".into(),
+            primary: false,
+            thread: None,
+            status: None,
+            paused: None,
+        };
+        loaded.choose_dot(a.id, &original).unwrap();
+        assert!(loaded.dot_message_deleted_at(a.id, "known").is_some());
+        assert_eq!(loaded.messages(a.id), retained);
+    }
+    #[test]
+    fn malformed_wrong_room_duplicate_and_cross_scope_rejected() {
+        let (state, a) = fixture();
+        let before = serde_json::to_vec(&state).unwrap();
+        for row in [
+            json!({"id":"m","room_id":"OTHER","deleted_at":"2026-01-01T00:00:05Z"}),
+            json!({"room_id":"room-a","deleted_at":"2026-01-01T00:00:05Z"}),
+            json!({"id":"m","message_id":"other","deleted_at":"2026-01-01T00:00:05Z"}),
+            json!({"id":"m","deleted_at":false,"role":"assistant","text":"stale"}),
+            json!({"id":"m","deleted_at":"not-a-date","role":"assistant","text":"stale"}),
+        ] {
+            assert!(normalize_message(&row, "room-a").is_none());
+            assert!(page(&a, vec![row]).is_err());
+        }
+        assert!(page(&a, vec![dead_row("same"), live_row("same", "stale")]).is_err());
+        assert!(page(&a, vec![dead_row("same"), dead_row("same")]).is_err());
+        let mut foreign = a.clone();
+        foreign.dot_account_id = Some("different-workspace".into());
+        let foreign = page(&foreign, vec![dead_row("known")]).unwrap();
+        let mut copy = state.clone();
+        assert!(copy.merge_dot_page(a.id, foreign).is_err());
+        assert_eq!(serde_json::to_vec(&copy).unwrap(), before);
+        assert!(accepted_message(&dead_row("known"), "room-a", Id::new_v4()).is_err());
+    }
+    #[test]
+    fn scoped_live_deletion_and_group_pending_never_project_or_forward() {
+        let (mut state, a) = fixture();
+        let mut b = Account::new("other", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        b.remote_profile = Some("profile-b".into());
+        b.remote_room = Some("room-b".into());
+        let b_id = b.id;
+        state.add_account(b).unwrap();
+        let group = state
+            .create_owned_room("fixture", vec![a.id, b_id], RoomMode::Manual)
+            .unwrap();
+        let epoch = state.rooms[0].member_epoch(a.id).unwrap();
+        let now = epoch.joined_at_ms + 1000;
+        // A timestamp-less first observation becomes a pending candidate.
+        let pending = page(
+            &a,
+            vec![json!({"id":"pending","role":"assistant","text":"pending local"})],
+        )
+        .unwrap();
+        let first = state
+            .merge_group_observation_page(a.id, group, pending, now)
+            .unwrap();
+        assert_eq!(first.newly_pending, 1);
+        let dead = dead_row("pending");
+        let sse = live_event(
+            &a,
+            &json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message":dead}}),
+        )
+        .unwrap()
+        .unwrap();
+        let LiveObservation::Message(sse_page) = sse else {
+            panic!("expected deletion page")
+        };
+        assert_eq!(sse_page.tombstones().len(), 1);
+        assert!(sse_page.messages().is_empty());
+        let result = state
+            .merge_group_observation_page(a.id, group, *sse_page, now + 1)
+            .unwrap();
+        assert_eq!(result.retired, 1);
+        assert!(state.group_pending.is_empty());
+        assert!(state.rooms[0].messages.is_empty());
+        assert_eq!(state.messages(a.id)[0].text, "pending local");
+        let stale = page(&a, vec![live_row("pending", "late stale")]).unwrap();
+        state
+            .merge_group_observation_page(a.id, group, stale, now + 2)
+            .unwrap();
+        assert!(state.group_pending.is_empty());
+        assert!(state.rooms[0].messages.is_empty());
+        // An existing projected historical row remains immutable but carries a
+        // resolvable remote deletion marker; forwarding now refuses it.
+        let date =
+            OffsetDateTime::from_unix_timestamp_nanos(i128::from(now + 3) * 1_000_000).unwrap();
+        let stamp = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            date.year(),
+            date.month() as u8,
+            date.day(),
+            date.hour(),
+            date.minute(),
+            date.second(),
+            date.millisecond()
+        );
+        let projected=page(&a,vec![json!({"id":"projected","role":"assistant","created_at":stamp,"text":"historically projected"})]).unwrap();
+        state
+            .merge_group_observation_page(a.id, group, projected, now + 4)
+            .unwrap();
+        let before = state.rooms[0].messages.clone();
+        assert_eq!(before.len(), 1);
+        let remote = RemoteTombstone::from_wire(&a, &dead_row("projected"))
+            .unwrap()
+            .unwrap();
+        let event = CelsiusObservation {
+            account: a.id,
+            profile: "profile-a".into(),
+            room: "room-a".into(),
+            event: CelsiusEvent::Tombstone {
+                tombstone: Box::new(remote),
+            },
+        };
+        let mut ledger = std::mem::take(&mut state.group_pending);
+        let result = ledger
+            .merge_celsius(&mut state, a.id, group, event, now + 5)
+            .unwrap();
+        state.group_pending = ledger;
+        assert_eq!(result.merged.group, Merge::default());
+        assert_eq!(state.rooms[0].messages, before);
+        assert!(
+            state
+                .dot_group_message_deleted_at(group, before[0].id)
+                .is_some()
+        );
+        assert!(
+            crate::room_forward::ForwardDraft::prepare(&state, group, before[0].id, b_id).is_err()
+        );
+        state.validate().unwrap();
+        crate::room_projected_provenance::validate_persisted_contents(&state).unwrap();
     }
 }

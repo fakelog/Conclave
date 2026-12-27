@@ -4,6 +4,7 @@
 use crate::{
     Account, Adapter, Error, Id, Message, Provider, Result, Role,
     dot::{normalize_message, valid_id},
+    dot_tombstone::RemoteTombstone,
     provider::{path, validate_endpoint},
     websocket::{Endpoint, Incoming, Socket},
 };
@@ -27,6 +28,7 @@ pub struct CelsiusObservation {
 #[derive(Debug, Clone)]
 pub enum CelsiusEvent {
     Message { message: Box<Message>, update: bool },
+    Tombstone { tombstone: Box<RemoteTombstone> },
     Activity { busy: bool, label: Option<String> },
 }
 fn scope(a: &Account) -> Result<(&str, &str)> {
@@ -103,15 +105,21 @@ fn event(a: &Account, v: &Value) -> Result<Option<CelsiusObservation>> {
             if !scoped {
                 return Ok(None);
             }
-            let Some(message) = normalize_message(raw, room) else {
-                return Ok(None);
-            };
-            if message.role != Role::Assistant {
-                return Ok(None);
-            }
-            CelsiusEvent::Message {
-                message: Box::new(message),
-                update: kind == "calpico-message-update",
+            if let Some(tombstone) = RemoteTombstone::from_wire(a, raw)? {
+                CelsiusEvent::Tombstone {
+                    tombstone: Box::new(tombstone),
+                }
+            } else {
+                let Some(message) = normalize_message(raw, room) else {
+                    return Ok(None);
+                };
+                if message.role != Role::Assistant {
+                    return Ok(None);
+                }
+                CelsiusEvent::Message {
+                    message: Box::new(message),
+                    update: kind == "calpico-message-update",
+                }
             }
         }
         "calpico-is-responding-heartbeat" if scoped => {
@@ -256,6 +264,23 @@ mod tests {
         a.remote_profile = Some("d1".into());
         a.remote_room = Some("r1".into());
         a
+    }
+    #[test]
+    fn remote_deletion_celsius_requires_exact_room_and_never_normalizes_text() {
+        let a = account();
+        let wrap = |room: &str, raw: Value| json!({"type":"message","payload":{"type":"calpico-message-update","payload":{"room_id":room,"message":raw}}});
+        let raw = json!({"id":"m","room_id":"r1","deleted_at":"2026-01-01T00:00:05Z","role":"assistant","content":{"text":"not an observation"}});
+        let observation = event(&a, &wrap("r1", raw.clone())).unwrap().unwrap();
+        assert!(
+            matches!(observation.event,CelsiusEvent::Tombstone{tombstone} if tombstone.remote_id()=="m")
+        );
+        assert!(event(&a, &wrap("another", raw.clone())).unwrap().is_none());
+        let mut wrong = raw.clone();
+        wrong["room_id"] = json!("another");
+        assert!(event(&a, &wrap("r1", wrong)).unwrap().is_none());
+        let mut malformed = raw;
+        malformed["deleted_at"] = json!("invalid");
+        assert!(event(&a, &wrap("r1", malformed)).is_err());
     }
     #[test]
     fn exact_discovery_origin_and_route() {

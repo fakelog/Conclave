@@ -65,7 +65,13 @@ impl Summary {
     fn from_page(page: &HistoryPage) -> Result<Self> {
         let mut ids = BTreeSet::new();
         let mut unknown_timestamps = 0;
-        if page.messages().len().saturating_add(page.skipped()) > MAX_PAGE {
+        if page
+            .messages()
+            .len()
+            .saturating_add(page.tombstones().len())
+            .saturating_add(page.skipped())
+            > MAX_PAGE
+        {
             return Err(Error::Limit);
         }
         for m in page.messages() {
@@ -75,6 +81,12 @@ impl Summary {
             }
             if m.created_at_ms == 0 {
                 unknown_timestamps += 1;
+            }
+        }
+        for t in page.tombstones() {
+            let remote = t.remote_id();
+            if !valid_id(remote) || Some(remote) == page.after() || !ids.insert(remote.into()) {
+                return Err(Error::Conflict);
             }
         }
         Ok(Self {

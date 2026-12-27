@@ -588,6 +588,11 @@ pub struct Snapshot {
         skip_serializing_if = "crate::dot_unsent::UnsentQueue::is_empty"
     )]
     pub dot_unsent: crate::dot_unsent::UnsentQueue,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::dot_tombstone::RemoteTombstones::is_empty"
+    )]
+    pub(crate) dot_tombstones: crate::dot_tombstone::RemoteTombstones,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -607,6 +612,7 @@ impl Default for Snapshot {
             group_pending: Default::default(),
             local_settings: Default::default(),
             dot_unsent: Default::default(),
+            dot_tombstones: Default::default(),
         }
     }
 }
@@ -743,6 +749,7 @@ impl Snapshot {
         self.slack.validate(&room_ids)?;
         self.prompts.validate()?;
         self.native_journal.validate()?;
+        self.dot_tombstones.validate_for_snapshot(self)?;
         self.group_pending.validate_for_snapshot(self)?;
         self.dot_unsent.validate_for_snapshot(self)?;
         if self
