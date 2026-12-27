@@ -226,6 +226,9 @@ impl Adapter {
             req = req
                 .header("Origin", "https://chatgpt.com")
                 .header("Referer", "https://chatgpt.com/dots");
+            if let Some(id) = &a.dot_account_id {
+                req = req.header("chatgpt-account-id", id);
+            }
         }
         if let Some(body) = body {
             req = req.json(&body)

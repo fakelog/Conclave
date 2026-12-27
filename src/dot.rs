@@ -413,6 +413,176 @@ fn image_form(
         .map_err(|_| Error::Invalid("image MIME"))?;
     Ok(reqwest::blocking::multipart::Form::new().part("file", file))
 }
+/// Exact observed room attachment capability; no arbitrary URL or filename
+/// lookup. Created only from the selected transcript in the locked workspace.
+#[derive(Debug, Clone)]
+pub struct DownloadTarget {
+    account: Account,
+    message_id: String,
+    file_id: String,
+}
+impl Snapshot {
+    pub fn dot_download_target(&self, id: Id, message: &str, file: &str) -> Result<DownloadTarget> {
+        let a = self.account(id)?;
+        target(a)?;
+        if !valid_id(message)
+            || !valid_id(file)
+            || !(file.starts_with("file_") || file.starts_with("file-"))
+        {
+            return Err(Error::Invalid("observed Dot file ID"));
+        }
+        let mut rows = self
+            .messages(id)
+            .iter()
+            .filter(|m| m.remote_id.as_deref() == Some(message));
+        let m = rows.next().ok_or(Error::NotFound)?;
+        if rows.next().is_some()
+            || !m
+                .dot_attachments
+                .iter()
+                .any(|a| a.file_id.as_deref() == Some(file))
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(DownloadTarget {
+            account: a.clone(),
+            message_id: message.into(),
+            file_id: file.into(),
+        })
+    }
+}
+const MAX_DOWNLOAD: u64 = 16 * 1024 * 1024;
+struct DownloadUrl {
+    url: url::Url,
+    send_bearer: bool,
+}
+fn download_url(raw: &str) -> Result<DownloadUrl> {
+    if raw.len() > 8192 {
+        return Err(Error::Limit);
+    }
+    let u = url::Url::parse(raw).map_err(|_| Error::Protocol)?;
+    if u.scheme() != "https"
+        || u.port_or_known_default() != Some(443)
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(Error::Protocol);
+    }
+    let host = u.host_str().ok_or(Error::Protocol)?;
+    // Narrow supported origin subset. Do not follow redirects or arbitrary
+    // blob hosts. Same-origin bearer only on the explicit file route.
+    let same = host == "chatgpt.com" && u.path().starts_with("/backend-api/files/");
+    let storage = host == "files.oaiusercontent.com"
+        || host
+            .strip_suffix(".oaiusercontent.com")
+            .is_some_and(|label| {
+                label.starts_with("sdmnt")
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            });
+    if !same && !storage {
+        return Err(Error::Protocol);
+    }
+    Ok(DownloadUrl {
+        url: u,
+        send_bearer: same,
+    })
+}
+#[derive(Debug, Serialize)]
+pub struct DownloadReceipt {
+    pub message_id: String,
+    pub file_id: String,
+    pub bytes: usize,
+    pub sha256: String,
+    pub mime_type: Option<String>,
+}
+pub struct Downloaded {
+    receipt: DownloadReceipt,
+    bytes: Vec<u8>,
+}
+impl Downloaded {
+    pub fn receipt(&self) -> &DownloadReceipt {
+        &self.receipt
+    }
+    /// Explicit caller-chosen new local file. Never use a provider filename
+    /// as a path, auto-open, overwrite, or run downloaded content.
+    pub fn save_new(&self, path: &std::path::Path) -> Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path).map_err(|_| Error::Local)?;
+        file.write_all(&self.bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| Error::Local)
+    }
+}
+fn fetch_file(
+    http: &DotHttp<'_>,
+    target: &DownloadTarget,
+    url: DownloadUrl,
+    cancel: &AtomicBool,
+) -> Result<Downloaded> {
+    use std::io::Read;
+    http.adapter.check_route(http.account)?;
+    if http.account != &target.account || cancel.load(Ordering::Acquire) {
+        return Err(Error::Conflict);
+    }
+    let mut req = http.adapter.client.get(url.url);
+    if url.send_bearer {
+        req = req
+            .bearer_auth(Adapter::cred(http.account, http.secret)?)
+            .header("Origin", "https://chatgpt.com")
+            .header("Referer", "https://chatgpt.com/dots");
+        if let Some(id) = &http.account.dot_account_id {
+            req = req.header("chatgpt-account-id", id);
+        }
+    }
+    let response = req.send().map_err(|_| Error::Transport)?;
+    if !response.status().is_success() {
+        return Err(Error::Http(response.status().as_u16()));
+    }
+    if response.content_length().is_some_and(|n| n > MAX_DOWNLOAD) {
+        return Err(Error::Limit);
+    }
+    let mime_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .filter(|s| mime_name(s))
+        .map(str::to_owned);
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_DOWNLOAD + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Transport)?;
+    if bytes.len() as u64 > MAX_DOWNLOAD {
+        return Err(Error::Limit);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let receipt = DownloadReceipt {
+        message_id: target.message_id.clone(),
+        file_id: target.file_id.clone(),
+        bytes: bytes.len(),
+        sha256,
+        mime_type,
+    };
+    Ok(Downloaded { receipt, bytes })
+}
 /// Private transport capability. Production construction is fixed to the
 /// validated Dot origin; unit tests can exercise the same methods with a local
 /// fixture. No environment variable or public endpoint override exists.
@@ -456,7 +626,7 @@ impl<'a> DotHttp<'a> {
             return Err(Error::Cancelled);
         }
         let form = image_form(&image)?;
-        let request = self
+        let mut request = self
             .adapter
             .client
             .post(upload)
@@ -465,6 +635,9 @@ impl<'a> DotHttp<'a> {
             .header("Origin", "https://chatgpt.com")
             .header("Referer", "https://chatgpt.com/dots")
             .multipart(form);
+        if let Some(id) = &self.account.dot_account_id {
+            request = request.header("chatgpt-account-id", id);
+        }
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
@@ -520,6 +693,33 @@ impl<'a> DotHttp<'a> {
         Ok(crate::SendOutcome::Accepted {
             remote_id: Some(remote_id),
         })
+    }
+    fn download(&self, target: &DownloadTarget, cancel: &AtomicBool) -> Result<Downloaded> {
+        if self.account != &target.account {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let url = path(&self.root, &["files", "download", &target.file_id])?;
+        let v = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::GET,
+            None,
+        )?)?;
+        if v.get("file_id")
+            .is_some_and(|id| id.as_str() != Some(target.file_id.as_str()))
+        {
+            return Err(Error::Protocol);
+        }
+        let resolved = download_url(
+            v.get("download_url")
+                .and_then(Value::as_str)
+                .ok_or(Error::Protocol)?,
+        )?;
+        fetch_file(self, target, resolved, cancel)
     }
     fn profiles(&self) -> Result<Vec<Profile>> {
         let mut u = path(&self.root, &["tbo"])?;
@@ -593,6 +793,15 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<crate::SendOutcome> {
         DotHttp::new(self, a, secret)?.send_text(latest, request, cancel)
+    }
+    pub fn dot_download(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        target: &DownloadTarget,
+        cancel: &AtomicBool,
+    ) -> Result<Downloaded> {
+        DotHttp::new(self, a, secret)?.download(target, cancel)
     }
     pub fn dot_profiles(&self, a: &Account, secret: Option<&str>) -> Result<Vec<Profile>> {
         DotHttp::new(self, a, secret)?.profiles()
@@ -1001,6 +1210,44 @@ mod tests {
                 .contains("fixture-token")
         );
         worker.join().unwrap();
+    }
+    #[test]
+    fn download_exact_observed_scope_and_no_arbitrary_hosts() {
+        let (mut s, id) = fixture();
+        let a = s.account(id).unwrap().clone();
+        let p=parse_page(&a,None,32,&json!({"items":[{"id":"msg","role":"assistant","content":{"attachments":[{"file_id":"file-a","name":"x.png"}]}}]})).unwrap();
+        s.merge_dot_page(id, p).unwrap();
+        assert!(s.dot_download_target(id, "msg", "file-b").is_err());
+        let t = s.dot_download_target(id, "msg", "file-a").unwrap();
+        assert_eq!(t.file_id, "file-a");
+        assert!(
+            download_url("https://chatgpt.com/backend-api/files/file-a")
+                .unwrap()
+                .send_bearer
+        );
+        assert!(
+            !download_url("https://files.oaiusercontent.com/file-a?sig=private")
+                .unwrap()
+                .send_bearer
+        );
+        assert!(
+            !download_url("https://sdmnt-a.oaiusercontent.com/path")
+                .unwrap()
+                .send_bearer
+        );
+        for raw in [
+            "http://files.oaiusercontent.com/file-a",
+            "https://files.oaiusercontent.com.attacker.invalid",
+            "https://chatgpt.com/backend-api/tbo",
+            "https://127.0.0.1/file",
+            "https://files.oaiusercontent.com:444/x",
+            "https://user@files.oaiusercontent.com/x",
+            "https://other.oaiusercontent.com/x",
+        ] {
+            assert!(download_url(raw).is_err(), "{raw}");
+        }
+        s.choose_dot(id, &profile("dot-b", "room-b")).unwrap();
+        assert!(s.dot_download_target(id, "msg", "file-a").is_err());
     }
     #[test]
     fn incoming_attachment_identity_only_no_signed_urls_or_paths() {

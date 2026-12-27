@@ -152,6 +152,9 @@ pub struct Account {
     pub remote_room: Option<String>,
     #[serde(default)]
     pub remote_profile: Option<String>,
+    /// Optional explicit ChatGPT workspace/account route; non-secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot_account_id: Option<String>,
     #[serde(default)]
     pub hermes_session: Option<String>,
     #[serde(default)]
@@ -191,6 +194,7 @@ impl Account {
             system_instruction: None,
             remote_room: None,
             remote_profile: None,
+            dot_account_id: None,
             hermes_session: None,
             hark_project: None,
             grok_agent: None,
@@ -206,6 +210,27 @@ impl Account {
         };
         account.validate()?;
         Ok(account)
+    }
+    pub fn set_dot_account_id(&mut self, raw: &str) -> Result<()> {
+        if self.provider != Provider::Dot {
+            return Err(Error::Unsupported);
+        }
+        let id = (!raw.trim().is_empty()).then(|| raw.trim().to_owned());
+        if id
+            .as_ref()
+            .is_some_and(|s| !crate::dot::valid_id(s) || !s.is_ascii())
+        {
+            return Err(Error::Invalid("ChatGPT workspace ID"));
+        }
+        // Existing profile/room histories and scheduled actions cannot be
+        // reinterpreted under another remote workspace.
+        if self.remote_room.is_some() || self.remote_profile.is_some() {
+            if id != self.dot_account_id {
+                return Err(Error::Conflict);
+            }
+        }
+        self.dot_account_id = id;
+        Ok(())
     }
     pub fn set_proxy(&mut self, raw: &str) -> Result<()> {
         if self.provider == Provider::Orca && !raw.trim().is_empty() {
@@ -223,6 +248,11 @@ impl Account {
         if self.name.is_empty() || self.name.len() > 100 || self.name.chars().any(char::is_control)
         {
             return Err(Error::Invalid("account name"));
+        }
+        if self.dot_account_id.as_ref().is_some_and(|id| {
+            self.provider != Provider::Dot || !crate::dot::valid_id(id) || !id.is_ascii()
+        }) {
+            return Err(Error::Invalid("ChatGPT workspace ID"));
         }
         if let Some(proxy) = &self.proxy {
             crate::provider::validate_proxy(proxy)?;
