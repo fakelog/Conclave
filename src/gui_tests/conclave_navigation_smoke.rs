@@ -3291,6 +3291,46 @@ fn exercise_schedule_creation_review(width: f32, height: f32) {
         assert!(v.data.messages(id).is_empty());
         assert!(v.credentials.is_empty());
         assert!(v.busy.is_empty());
+        // Source-backed weekdays preset uses the same explicit review. Set
+        // its UTC minute at least two hours ahead modulo the day so it
+        // cannot become due during this synthetic native fixture.
+        let minute = (conclave::now_ms() / 60_000 + 120) % (24 * 60);
+        let rule_text = format!("weekdays@{:02}:{:02}Z", minute / 60, minute % 60);
+        let rule = conclave::schedule::CalendarRule::parse_utc(&rule_text).unwrap();
+        view.update(cx, |v, cx| {
+            v.schedule_name
+                .update(cx, |i, cx| i.set_value("Weekday fixture", w, cx));
+            v.schedule_prompt
+                .update(cx, |i, cx| i.set_value("Another local prompt", w, cx));
+            v.schedule_repeat
+                .update(cx, |i, cx| i.set_value(rule_text, w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("review-schedule-create", cx);
+        w.render_frame(cx);
+        let review = view.read(cx).schedule_create_review.as_ref().unwrap();
+        let candidate = review.candidate();
+        assert_eq!(candidate.calendar, Some(rule));
+        let slot = candidate.next_at_ms.unwrap();
+        assert!(slot > conclave::now_ms());
+        assert_eq!(rule.next_after(slot - 1).unwrap(), slot);
+        assert!(candidate.recurrence_label().starts_with("Weekdays Mon–Fri"));
+        assert!(
+            gpui_kit::base::test_support::texts(w)
+                .iter()
+                .any(|t| t.text().contains("Weekdays Mon–Fri"))
+        );
+        assert_ne!(w.find("enable-schedule").disabled(), Some(true));
+        w.click("enable-schedule", cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.data.schedules.len(), 2);
+        assert_eq!(v.data.schedules[1].calendar, Some(rule));
+        assert_eq!(v.data.schedules[1].next_at_ms, Some(slot));
+        assert!(v.data.messages(id).is_empty());
+        assert!(v.credentials.is_empty());
+        assert!(v.busy.is_empty());
     })
     .unwrap();
 }

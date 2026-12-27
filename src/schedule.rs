@@ -89,6 +89,11 @@ pub enum CalendarRule {
         hour: u8,
         minute: u8,
     },
+    /// BotArk's weekdays preset, explicitly restricted to UTC in Conclave.
+    WeekdaysUtc {
+        hour: u8,
+        minute: u8,
+    },
     WeeklyUtc {
         weekday: Weekday,
         hour: u8,
@@ -96,28 +101,12 @@ pub enum CalendarRule {
     },
 }
 impl CalendarRule {
-    /// Explicit format for CLI/GUI: daily@HH:MMZ or weekly@mon@HH:MMZ.
-    /// UTC is mandatory to prevent ambiguous wall-clock scheduling.
+    /// Explicit formats for CLI/GUI: daily@HH:MMZ, weekdays@HH:MMZ,
+    /// or weekly@mon@HH:MMZ. UTC is mandatory to avoid ambient timezone/DST.
     pub fn parse_utc(raw: &str) -> Result<Self> {
-        let invalid = || Error::Invalid("calendar rule (daily@HH:MMZ or weekly@mon@HH:MMZ)");
-        let (weekday, clock) = if let Some(clock) = raw.strip_prefix("daily@") {
-            (None, clock)
-        } else if let Some(value) = raw.strip_prefix("weekly@") {
-            let (day, clock) = value.split_once('@').ok_or_else(invalid)?;
-            let day = match day {
-                "mon" => Weekday::Mon,
-                "tue" => Weekday::Tue,
-                "wed" => Weekday::Wed,
-                "thu" => Weekday::Thu,
-                "fri" => Weekday::Fri,
-                "sat" => Weekday::Sat,
-                "sun" => Weekday::Sun,
-                _ => return Err(invalid()),
-            };
-            (Some(day), clock)
-        } else {
-            return Err(invalid());
-        };
+        let invalid =
+            || Error::Invalid("calendar rule (daily@HH:MMZ, weekdays@HH:MMZ or weekly@mon@HH:MMZ)");
+        let (kind, clock) = raw.rsplit_once('@').ok_or_else(invalid)?;
         let clock = clock.as_bytes();
         if clock.len() != 6
             || clock[2] != b':'
@@ -130,64 +119,107 @@ impl CalendarRule {
         }
         let hour = (clock[0] - b'0') * 10 + clock[1] - b'0';
         let minute = (clock[3] - b'0') * 10 + clock[4] - b'0';
-        let rule = match weekday {
-            Some(weekday) => Self::WeeklyUtc {
-                weekday,
-                hour,
-                minute,
-            },
-            None => Self::DailyUtc { hour, minute },
+        let rule = match kind {
+            "daily" => Self::DailyUtc { hour, minute },
+            "weekdays" => Self::WeekdaysUtc { hour, minute },
+            _ => {
+                let weekday = match kind.strip_prefix("weekly@").ok_or_else(invalid)? {
+                    "mon" => Weekday::Mon,
+                    "tue" => Weekday::Tue,
+                    "wed" => Weekday::Wed,
+                    "thu" => Weekday::Thu,
+                    "fri" => Weekday::Fri,
+                    "sat" => Weekday::Sat,
+                    "sun" => Weekday::Sun,
+                    _ => return Err(invalid()),
+                };
+                Self::WeeklyUtc {
+                    weekday,
+                    hour,
+                    minute,
+                }
+            }
         };
         rule.validate()?;
         Ok(rule)
     }
+    fn clock(self) -> (u8, u8) {
+        match self {
+            Self::DailyUtc { hour, minute }
+            | Self::WeekdaysUtc { hour, minute }
+            | Self::WeeklyUtc { hour, minute, .. } => (hour, minute),
+        }
+    }
     fn validate(self) -> Result<()> {
-        let (hour, minute) = match self {
-            Self::DailyUtc { hour, minute } | Self::WeeklyUtc { hour, minute, .. } => {
-                (hour, minute)
-            }
-        };
+        let (hour, minute) = self.clock();
         if hour >= 24 || minute >= 60 {
             return Err(Error::Invalid("UTC schedule time"));
         }
         Ok(())
     }
-    /// Period and offset since the Unix epoch (a Thursday), in milliseconds.
-    fn alignment(self) -> (u64, u64) {
+    fn clock_offset(self) -> u64 {
+        let (hour, minute) = self.clock();
+        (u64::from(hour) * 60 + u64::from(minute)) * MINUTE
+    }
+    /// Fixed period and offset since the Unix epoch (a Thursday).
+    /// Weekdays deliberately do not have a uniform period.
+    fn alignment(self) -> Option<(u64, u64)> {
         match self {
-            Self::DailyUtc { hour, minute } => {
-                (DAY, (u64::from(hour) * 60 + u64::from(minute)) * MINUTE)
-            }
-            Self::WeeklyUtc {
-                weekday,
-                hour,
-                minute,
-            } => (
+            Self::DailyUtc { .. } => Some((DAY, self.clock_offset())),
+            Self::WeeklyUtc { weekday, .. } => Some((
                 WEEK,
-                (weekday.index() + 7 - 3) % 7 * DAY
-                    + (u64::from(hour) * 60 + u64::from(minute)) * MINUTE,
-            ),
+                (weekday.index() + 7 - 3) % 7 * DAY + self.clock_offset(),
+            )),
+            Self::WeekdaysUtc { .. } => None,
         }
     }
+    fn weekday_index(day: u64) -> u64 {
+        // Mon=0, Sun=6. The Unix epoch was Thu=3.
+        (day % 7 + 3) % 7
+    }
     fn aligned(self, slot: u64) -> bool {
-        let (period, offset) = self.alignment();
-        slot % period == offset
+        if let Some((period, offset)) = self.alignment() {
+            slot % period == offset
+        } else {
+            slot % DAY == self.clock_offset() && Self::weekday_index(slot / DAY) < 5
+        }
     }
     /// Never returns the current instant, even at an exact boundary.
+    /// Weekdays seek the next Mon–Fri slot in constant time (no backlog or
+    /// unbounded iteration across elapsed calendar days).
     pub fn next_after(self, now: u64) -> Result<u64> {
         self.validate()?;
-        let (period, offset) = self.alignment();
-        let rem = now % period;
-        let delta = if offset > rem {
-            offset - rem
+        let delta = if let Some((period, offset)) = self.alignment() {
+            let rem = now % period;
+            if offset > rem {
+                offset - rem
+            } else {
+                period - (rem - offset)
+            }
         } else {
-            period - (rem - offset)
+            let offset = self.clock_offset();
+            let day = now / DAY;
+            let rem = now % DAY;
+            if Self::weekday_index(day) < 5 && offset > rem {
+                offset - rem
+            } else {
+                let tomorrow = Self::weekday_index(day + 1);
+                let skip = match tomorrow {
+                    5 => 2, // Saturday -> Monday
+                    6 => 1, // Sunday -> Monday
+                    _ => 0,
+                };
+                DAY - rem + skip * DAY + offset
+            }
         };
         now.checked_add(delta).ok_or(Error::Limit)
     }
     pub fn label(self) -> String {
         match self {
             Self::DailyUtc { hour, minute } => format!("Daily {hour:02}:{minute:02} UTC"),
+            Self::WeekdaysUtc { hour, minute } => {
+                format!("Weekdays Mon–Fri {hour:02}:{minute:02} UTC")
+            }
             Self::WeeklyUtc {
                 weekday,
                 hour,
@@ -284,10 +316,24 @@ impl Schedule {
             "Once".into()
         }
     }
-    fn period_ms(&self) -> Option<u64> {
-        self.calendar
-            .map(|rule| rule.alignment().0)
-            .or_else(|| self.repeat_minutes.map(|n| u64::from(n) * MINUTE))
+    /// Advance a recurring schedule past a floor, preserving a distant
+    /// already-authorized slot. Calendar rules are not all fixed intervals
+    /// (weekends are skipped). Overflow/exhaustion leaves no future slot.
+    fn advance_past(&self, old_slot: u64, floor: u64) -> Option<u64> {
+        if !self.is_recurring() {
+            return None;
+        }
+        if old_slot > floor {
+            return Some(old_slot);
+        }
+        if let Some(rule) = self.calendar {
+            return rule.next_after(floor).ok();
+        }
+        let period = u64::from(self.repeat_minutes?) * MINUTE;
+        let steps = (floor - old_slot).checked_div(period)?.checked_add(1)?;
+        steps
+            .checked_mul(period)
+            .and_then(|delta| old_slot.checked_add(delta))
     }
     pub fn validate(&self) -> Result<()> {
         self.target.validate()?;
@@ -384,12 +430,7 @@ impl Schedule {
         } else {
             decision
         };
-        self.next_at_ms = if let Some(period) = self.period_ms() {
-            let steps = (now - slot) / period + 1;
-            steps.checked_mul(period).and_then(|n| slot.checked_add(n))
-        } else {
-            None
-        };
+        self.next_at_ms = self.advance_past(slot, now);
         let run = Run {
             id: Uuid::new_v4(),
             slot_ms: slot,
@@ -884,15 +925,7 @@ impl Snapshot {
         if !credential {
             return Err(Error::MissingCredential);
         }
-        let next_after = original.period_ms().and_then(|period| {
-            let horizon = now.saturating_add(GRACE);
-            if next > horizon {
-                Some(next)
-            } else {
-                let count = (horizon - next) / period + 1;
-                count.checked_mul(period).and_then(|v| next.checked_add(v))
-            }
-        });
+        let next_after = original.advance_past(next, now.saturating_add(GRACE));
         // Work on a scratch state so a failure cannot mutate the caller.
         let mut prepared = self.clone();
         prepared.schedules[index].next_at_ms = Some(now);
@@ -1299,6 +1332,199 @@ mod tests {
         assert_eq!(recovered.schedules[0].history[0].outcome, Outcome::Unknown);
         assert_eq!(recovered.messages(aid)[0].delivery, Delivery::Unknown);
         assert_eq!(recovered.messages(aid).len(), 1);
+    }
+
+    #[test]
+    fn weekdays_utc_strict_format_weekend_and_epoch_boundaries() {
+        let rule = CalendarRule::parse_utc("weekdays@09:30Z").unwrap();
+        let time = (9 * 60 + 30) * MINUTE;
+        assert_eq!(rule.label(), "Weekdays Mon–Fri 09:30 UTC");
+        // Unix epoch Thu, day1 Fri, day2 Sat, day3 Sun, day4 Mon.
+        assert_eq!(rule.next_after(0).unwrap(), time);
+        assert_eq!(rule.next_after(time).unwrap(), DAY + time);
+        assert_eq!(rule.next_after(DAY + time - 1).unwrap(), DAY + time);
+        for now in [
+            DAY + time,
+            DAY + time + 1,
+            2 * DAY,
+            2 * DAY + time,
+            3 * DAY,
+            3 * DAY + time,
+            4 * DAY + time - 1,
+        ] {
+            assert_eq!(rule.next_after(now).unwrap(), 4 * DAY + time);
+        }
+        assert_eq!(rule.next_after(4 * DAY + time).unwrap(), 5 * DAY + time);
+        assert!(rule.aligned(DAY + time));
+        assert!(!rule.aligned(2 * DAY + time));
+        assert!(!rule.aligned(3 * DAY + time));
+        assert!(rule.aligned(4 * DAY + time));
+        assert!(!rule.aligned(4 * DAY + time + 1));
+        assert!(rule.next_after(u64::MAX).is_err());
+        for invalid in [
+            "weekdays@9:30Z",
+            "weekdays@09:30",
+            "weekdays@09:30+00:00",
+            "weekdays@24:00Z",
+            "weekdays@09:60Z",
+            "weekdays@09:30z",
+            "weekdays@mon@09:30Z",
+            "weekdays@٠٩:٣٠Z",
+            "weekdays@09:30Z ",
+            "Weekdays@09:30Z",
+            "weekday@09:30Z",
+            "cron@0 9 * * 1-5",
+        ] {
+            assert!(CalendarRule::parse_utc(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn weekdays_next_slot_matches_independent_utc_date_oracle_across_leap_and_year() {
+        use time::{Date, Month, Time, Weekday as DayOfWeek};
+        let rule = CalendarRule::parse_utc("weekdays@23:59Z").unwrap();
+        let first = Date::from_calendar_date(2023, Month::December, 28).unwrap();
+        let mut day = first;
+        for _ in 0..400 {
+            for delta in [0_i64, 86_339, 86_340, 86_399] {
+                let now = (day.midnight().assume_utc().unix_timestamp() + delta) as u64 * 1000;
+                let mut candidate = day;
+                let expected = loop {
+                    let slot = candidate
+                        .with_time(Time::from_hms(23, 59, 0).unwrap())
+                        .assume_utc()
+                        .unix_timestamp() as u64
+                        * 1000;
+                    if !matches!(candidate.weekday(), DayOfWeek::Saturday | DayOfWeek::Sunday)
+                        && slot > now
+                    {
+                        break slot;
+                    }
+                    candidate = candidate.next_day().unwrap();
+                };
+                assert_eq!(rule.next_after(now).unwrap(), expected, "{day} + {delta}");
+                assert!(rule.aligned(expected));
+            }
+            day = day.next_day().unwrap();
+        }
+    }
+
+    #[test]
+    fn weekdays_missed_and_manual_near_slot_skip_weekend_without_backlog() {
+        let (_dir, store, mut s, credentials, old_sid, aid) = worker_fixture();
+        s.pause_schedule(old_sid).unwrap();
+        s.delete_schedule(old_sid).unwrap();
+        let rule = CalendarRule::parse_utc("weekdays@09:30Z").unwrap();
+        let account = s.account(aid).unwrap().clone();
+        let friday = DAY + (9 * 60 + 30) * MINUTE;
+        let monday = 4 * DAY + (9 * 60 + 30) * MINUTE;
+        let sid = s
+            .add_schedule(
+                Schedule::new_calendar(account, "weekday", "fixture", friday - 2 * MINUTE, rule)
+                    .unwrap(),
+            )
+            .unwrap();
+        store.save(&s).unwrap();
+        // Friday missed while sleeping until Saturday: exactly one missed
+        // history row, no Saturday/Sunday pseudo-slots, next Monday.
+        assert!(
+            store
+                .claim_due(&mut s, sid, 2 * DAY, false, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(s.schedules[0].history.len(), 1);
+        assert_eq!(s.schedules[0].history[0].slot_ms, friday);
+        assert_eq!(s.schedules[0].history[0].outcome, Outcome::Missed);
+        assert_eq!(s.schedules[0].next_at_ms, Some(monday));
+        assert!(!s.schedules[0].due(3 * DAY + DAY - 1));
+        assert!(s.messages(aid).is_empty());
+        // Explicit weekend manual operation preserves distant Monday slot.
+        let dispatch = store
+            .claim_manual(&mut s, sid, 3 * DAY, false, true)
+            .unwrap();
+        assert_eq!(s.schedules[0].next_at_ms, Some(monday));
+        assert!(s.schedules[0].history[1].manual);
+        let mut leases = BTreeMap::new();
+        let worker = store
+            .admit_schedule_worker(&mut s, &credentials, &mut leases, dispatch, 3 * DAY)
+            .unwrap()
+            .unwrap();
+        let completion =
+            synthetic_completion(worker, Ok(SendOutcome::Reply("weekend manual".into())));
+        assert_eq!(
+            store
+                .complete_schedule_worker(
+                    &mut s,
+                    &credentials,
+                    &mut leases,
+                    completion,
+                    3 * DAY + 1
+                )
+                .unwrap(),
+            Outcome::Accepted
+        );
+        assert_eq!(store.load().unwrap().schedules[0].next_at_ms, Some(monday));
+        // A manual operation within the grace window consumes the intended
+        // slot once. The next future weekday is Tuesday, not another Monday.
+        let dispatch = store
+            .claim_manual(&mut s, sid, monday - 30_000, false, true)
+            .unwrap();
+        assert_eq!(s.schedules[0].next_at_ms, Some(monday + DAY));
+        assert!(s.schedules[0].history.last().unwrap().manual);
+        let worker = store
+            .admit_schedule_worker(&mut s, &credentials, &mut leases, dispatch, monday - 30_000)
+            .unwrap()
+            .unwrap();
+        let completion = synthetic_completion(worker, Ok(SendOutcome::Reply("near slot".into())));
+        store
+            .complete_schedule_worker(
+                &mut s,
+                &credentials,
+                &mut leases,
+                completion,
+                monday - 29_999,
+            )
+            .unwrap();
+        let persisted = store.load().unwrap();
+        assert_eq!(persisted.schedules[0].history.len(), 3);
+        assert_eq!(persisted.schedules[0].next_at_ms, Some(monday + DAY));
+        assert!(!persisted.schedules[0].due(monday));
+    }
+
+    #[test]
+    fn weekdays_friday_near_manual_and_resume_reject_weekend_timed_rows() {
+        let (mut s, _, aid) = state(None);
+        s.schedules.clear();
+        let rule = CalendarRule::parse_utc("weekdays@09:30Z").unwrap();
+        let account = s.account(aid).unwrap().clone();
+        let friday = DAY + (9 * 60 + 30) * MINUTE;
+        let monday = 4 * DAY + (9 * 60 + 30) * MINUTE;
+        let job = Schedule::new_calendar(account, "weekdays", "fixture", friday - 2 * MINUTE, rule)
+            .unwrap();
+        let mut forged = job.clone();
+        forged.next_at_ms = Some(friday + DAY);
+        assert!(forged.validate().is_err());
+        forged = job.clone();
+        forged.history.push(Run {
+            id: Id::new_v4(),
+            slot_ms: friday + DAY,
+            finished_ms: Some(friday + DAY),
+            outcome: Outcome::Missed,
+            manual: false,
+        });
+        forged.next_at_ms = Some(monday);
+        assert!(forged.validate().is_err());
+        let sid = s.add_schedule(job).unwrap();
+        let d = s
+            .claim_manual_schedule(sid, friday - 30_000, false, true)
+            .unwrap();
+        assert_eq!(s.schedules[0].next_at_ms, Some(monday));
+        s.finish_schedule(sid, d.run, Err(Error::Cancelled), friday - 29_999)
+            .unwrap();
+        s.pause_schedule(sid).unwrap();
+        s.resume_schedule(sid, 3 * DAY).unwrap();
+        assert_eq!(s.schedules[0].next_at_ms, Some(monday));
     }
 
     #[test]

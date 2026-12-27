@@ -1584,7 +1584,8 @@ impl View {
                 .default_value("5")
         });
         let schedule_repeat = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Minutes, daily@HH:MMZ or weekly@mon@HH:MMZ")
+            InputState::new(window, cx)
+                .placeholder("Minutes, daily@HH:MMZ, weekdays@HH:MMZ or weekly@mon@HH:MMZ")
         });
         let schedule_prompt = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Exact prompt to send automatically")
@@ -8176,7 +8177,7 @@ impl View {
         let now = conclave::now_ms();
         v_flex().size_full().min_h_0().gap_3().p_4()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Prompt schedules"))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. For daily/weekly UTC rules, enter daily@09:30Z or weekly@mon@09:30Z in repeat; first delay is not used. Native Hermes sessions and rooms not yet supported."))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. UTC calendar rules: daily@09:30Z, weekdays@09:30Z (Mon–Fri), or weekly@mon@09:30Z in repeat; first delay is not used. Weekends are skipped for weekdays. Native Hermes sessions and rooms not yet supported."))
             .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|conclave::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                 let id=a.id;
                 Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);this.schedule_create_review=None;cx.notify();}))
