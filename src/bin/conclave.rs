@@ -3,6 +3,9 @@ extern crate gpui_kit as gpui;
 #[path = "conclave/account_rename.rs"]
 mod account_rename;
 
+#[path = "conclave/memory_migration.rs"]
+mod memory_migration;
+
 #[path = "conclave/markdown.rs"]
 mod conclave_markdown;
 #[path = "conclave/native.rs"]
@@ -821,6 +824,7 @@ struct View {
     dot_memory_draft_origin: Option<conclave::dot_memory_snapshot::LocalMemoryDraftOrigin>,
     dot_memory_save_review: Option<conclave::dot_memory_snapshot::LocalMemorySaveReview>,
     dot_memory_edit_feedback: Option<(String, bool)>,
+    memory_migration_dialog: Option<memory_migration::MemoryMigrationDialog>,
     export_path: Entity<InputState>,
     html_export_review: Option<conclave::export_html::HtmlExportReview>,
     json_export_review: Option<conclave::export_json::JsonExportReview>,
@@ -1293,6 +1297,7 @@ impl View {
             dot_memory_draft_origin: None,
             dot_memory_save_review: None,
             dot_memory_edit_feedback: None,
+            memory_migration_dialog: None,
             export_path,
             html_export_review: None,
             json_export_review: None,
@@ -2350,6 +2355,7 @@ impl View {
         self.dot_memory_edit_route(id) && !self.proxy_locked(id) && !self.vault_busy
     }
     fn clear_dot_memory_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_memory_migration(w, cx);
         self.dot_memory_source_review = None;
         self.dot_memory_draft_origin = None;
         self.dot_memory_save_review = None;
@@ -2560,6 +2566,18 @@ impl View {
                             this.prepare_dot_memory_draft_save(id, cx)
                         })),
                 );
+            body = body.child(
+                Button::new("dot-memory-plan-migration")
+                    .label("Plan offline migration")
+                    .disabled(
+                        !allowed
+                            || edited.trim().is_empty()
+                            || edited.len() > conclave::dot_memory_snapshot::MAX_LOCAL_DRAFT_BYTES,
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.open_memory_migration(id, w, cx)),
+                    ),
+            );
             if let Some(review) = self.dot_memory_save_review.as_ref() {
                 let s = review.summary();
                 body = body
@@ -12919,6 +12937,7 @@ impl Render for View {
             self.clear_dot_memory_edit(window, cx);
         }
 
+        self.invalidate_memory_migration(window, cx);
         self.invalidate_saved_document(window, cx);
         self.sync_virtual_direct(cx);
         if self.prompt_fill.as_ref().is_some_and(|fill| {
@@ -13390,3 +13409,7 @@ mod desktop_saved_image_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_memory_draft_smoke.rs"]
 mod desktop_memory_draft_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_memory_migration_smoke.rs"]
+mod desktop_memory_migration_smoke;

@@ -1,0 +1,663 @@
+//! Native offline memory migration review. No provider/credential or transport calls.
+use super::*;
+use conclave::{
+    dot_goal::GoalObservation,
+    dot_memory_snapshot::{
+        MemoryGoalMigrationReview, MemoryMigrationDestination, MemoryMigrationSource,
+        MemoryMigrationSummary, MemoryTextMigrationReview, OfflineMemoryGoalPlan,
+        OfflineMemoryTextPlan,
+    },
+};
+use gpui_kit::component::{
+    ActiveTheme, WindowExt as _,
+    dialog::DialogId,
+    form::{Field, Form},
+    group_box::{GroupBox, GroupBoxVariants},
+    radio::{Radio, RadioGroup},
+};
+
+pub(super) struct MemoryMigrationDialog {
+    handle: DialogId,
+    source: Id,
+    source_path: String,
+    source_approval: String,
+    edited_sha256: String,
+    pub(super) destination: Option<(Account, GoalObservation)>,
+    goal_input: Entity<TextareaState>,
+    before_preview: Entity<TextareaState>,
+    text_preview: Entity<TextareaState>,
+    pub(super) goal_review: Option<MemoryGoalMigrationReview>,
+    pub(super) text_review: Option<MemoryTextMigrationReview>,
+    pub(super) goal_plan: Option<OfflineMemoryGoalPlan>,
+    pub(super) text_plan: Option<OfflineMemoryTextPlan>,
+    goal_feedback: Option<(String, bool)>,
+    text_feedback: Option<(String, bool)>,
+}
+fn sha_text(text: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+impl View {
+    fn migration_destination_reason(&self, source: Id, account: &Account) -> Option<&'static str> {
+        if account.id == source || account.provider != Provider::Dot {
+            return Some("Not a distinct Dot account");
+        }
+        if self.data.require_direct_owner(account.id).is_err() {
+            return Some("Owned by a group");
+        }
+        if account.proxy.is_some() || account.dot_account_id.is_some() {
+            return Some("Exact workspace/proxy goal route unsupported");
+        }
+        if !account
+            .remote_profile
+            .as_deref()
+            .is_some_and(conclave::dot::valid_id)
+            || !account
+                .remote_room
+                .as_deref()
+                .is_some_and(conclave::dot::valid_id)
+        {
+            return Some("Select exact profile and room first");
+        }
+        if self.data.account(source).is_ok_and(|a| {
+            a.remote_profile == account.remote_profile || a.remote_room == account.remote_room
+        }) {
+            return Some("Aliases source profile or room");
+        }
+        if self.proxy_locked(account.id) {
+            return Some("Local work active");
+        }
+        if !self
+            .dot_goal_observed
+            .as_ref()
+            .is_some_and(|(target, goal)| {
+                target == account
+                    && account.remote_profile.as_deref() == Some(goal.profile.as_str())
+                    && account.remote_room.as_deref() == Some(goal.room.as_str())
+                    && conclave::dot::valid_id(&goal.thread)
+                    && goal.goal.as_ref().is_none_or(|g| g.len() <= 64 * 1024)
+            })
+        {
+            return Some("Read exact destination goal manually first");
+        }
+        None
+    }
+    fn migration_dialog_matches(&self, id: DialogId) -> bool {
+        self.memory_migration_dialog
+            .as_ref()
+            .is_some_and(|d| d.handle == id)
+    }
+    fn migration_dialog_scope_current(
+        &self,
+        d: &MemoryMigrationDialog,
+        cx: &Context<Self>,
+    ) -> bool {
+        self.dot_memory_edit_allowed(d.source)
+            && self.dot_memory_draft_origin.as_ref().is_some_and(|o| {
+                o.matches(&self.data, d.source)
+                    && o.summary().approval_sha256 == d.source_approval
+                    && o.summary().source.to_str() == Some(d.source_path.as_str())
+            })
+            && self.dot_memory_source_path.read(cx).value().as_ref() == d.source_path
+            && sha_text(&self.dot_memory_edit_text.read(cx).value()) == d.edited_sha256
+            && d.destination.as_ref().is_none_or(|(a, goal)| {
+                self.data.account(a.id).ok() == Some(a)
+                    && self.migration_destination_reason(d.source, a).is_none()
+                    && self
+                        .dot_goal_observed
+                        .as_ref()
+                        .is_some_and(|(current, g)| current == a && g == goal)
+            })
+    }
+    pub(super) fn close_memory_migration(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.memory_migration_dialog.take() {
+            w.close_dialog_by_id(d.handle, cx);
+            cx.notify();
+        }
+    }
+    pub(super) fn invalidate_memory_migration(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .memory_migration_dialog
+            .as_ref()
+            .is_some_and(|d| !self.migration_dialog_scope_current(d, cx))
+        {
+            self.close_memory_migration(w, cx);
+            self.status="Offline migration review closed because the exact source or destination scope changed.".into();
+        }
+    }
+    pub(super) fn open_memory_migration(
+        &mut self,
+        source: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.memory_migration_dialog.is_some()
+            || !self.dot_memory_edit_allowed(source)
+            || self.workbench_tool.is_some()
+            || self.add_dialog.is_some()
+            || self.command_palette.is_some()
+            || self.rename_dialog.is_some()
+            || self.saved_document.is_some()
+        {
+            return;
+        }
+        let Some(origin) = self
+            .dot_memory_draft_origin
+            .as_ref()
+            .filter(|o| o.matches(&self.data, source))
+        else {
+            return;
+        };
+        let source_path = self.dot_memory_source_path.read(cx).value().to_string();
+        let edited = self.dot_memory_edit_text.read(cx).value();
+        if origin.summary().source.to_str() != Some(source_path.as_str())
+            || edited.trim().is_empty()
+            || edited.len() > conclave::dot_memory_snapshot::MAX_LOCAL_DRAFT_BYTES
+        {
+            self.status = "Open a valid reviewed local memory draft first.".into();
+            cx.notify();
+            return;
+        }
+        let source_approval = origin.summary().approval_sha256.clone();
+        let edited_sha256 = sha_text(&edited);
+        let goal_input = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .placeholder("Explicit desired root goal (optional separate plan)")
+        });
+        let before_preview = cx.new(|cx| TextareaState::new(w, cx));
+        let text_preview = cx.new(|cx| TextareaState::new(w, cx));
+        cx.observe(&goal_input, |this, observed, cx| {
+            if let Some(d) = this
+                .memory_migration_dialog
+                .as_mut()
+                .filter(|d| d.goal_input.entity_id() == observed.entity_id())
+            {
+                let current = d.goal_input.read(cx).value();
+                if d.goal_review
+                    .as_ref()
+                    .is_some_and(|r| r.desired() != current.as_ref())
+                    || d.goal_plan
+                        .as_ref()
+                        .is_some_and(|p| p.desired() != current.as_ref())
+                {
+                    d.goal_review = None;
+                    d.goal_plan = None;
+                    d.goal_feedback = Some(("Desired goal changed. Review again.".into(), true));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        let weak = cx.weak_entity();
+        let opening_id = std::rc::Rc::new(std::cell::Cell::new(None));
+        let close_id = opening_id.clone();
+        let handle = w.open_dialog(cx, move |dialog, window, app| {
+            let Some(dialog_id) = close_id.get() else {
+                return dialog;
+            };
+            let body = weak.upgrade().map(|entity| {
+                entity.update(app, |view, cx| {
+                    if !view.migration_dialog_matches(dialog_id) {
+                        return div().into_any_element();
+                    }
+                    view.memory_migration_body(window.viewport_size().height * 0.62, cx)
+                        .into_any_element()
+                })
+            });
+            let footer = weak.upgrade().map(|entity| {
+                entity.update(app, |view, cx| {
+                    if !view.migration_dialog_matches(dialog_id) {
+                        return div().into_any_element();
+                    }
+                    Button::new("memory-migration-close")
+                        .label("Close")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.migration_dialog_matches(dialog_id) {
+                                this.close_memory_migration(w, cx);
+                            }
+                        }))
+                        .into_any_element()
+                })
+            });
+            let on_close = weak.clone();
+            let close_id = close_id.clone();
+            dialog
+                .title("Offline memory migration review")
+                .width(px(680.))
+                .overlay_closable(false)
+                .child(body.unwrap_or_else(|| div().into_any_element()))
+                .footer(footer.unwrap_or_else(|| div().into_any_element()))
+                .on_close(move |_, _, app| {
+                    let _ = on_close.update(app, |view, cx| {
+                        if close_id
+                            .get()
+                            .is_some_and(|id| view.migration_dialog_matches(id))
+                        {
+                            view.memory_migration_dialog = None;
+                            cx.notify();
+                        }
+                    });
+                })
+        });
+        opening_id.set(Some(handle));
+        self.memory_migration_dialog = Some(MemoryMigrationDialog {
+            handle,
+            source,
+            source_path,
+            source_approval,
+            edited_sha256,
+            destination: None,
+            goal_input,
+            before_preview,
+            text_preview,
+            goal_review: None,
+            text_review: None,
+            goal_plan: None,
+            text_plan: None,
+            goal_feedback: None,
+            text_feedback: None,
+        });
+        cx.notify();
+    }
+    fn choose_memory_migration_destination(
+        &mut self,
+        dialog_id: DialogId,
+        id: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(d) = self
+            .memory_migration_dialog
+            .as_ref()
+            .filter(|d| d.handle == dialog_id && self.migration_dialog_scope_current(d, cx))
+        else {
+            return;
+        };
+        let Ok(a) = self.data.account(id) else {
+            return;
+        };
+        if self.migration_destination_reason(d.source, a).is_some() {
+            return;
+        }
+        let Some((target, goal)) = self
+            .dot_goal_observed
+            .as_ref()
+            .filter(|(target, _)| target == a)
+        else {
+            return;
+        };
+        let (target, goal) = (target.clone(), goal.clone());
+        if let Some(d) = self.memory_migration_dialog.as_mut() {
+            if d.destination
+                .as_ref()
+                .is_some_and(|(a, g)| a == &target && g == &goal)
+            {
+                return;
+            }
+            d.destination = Some((target, goal.clone()));
+            d.goal_review = None;
+            d.text_review = None;
+            d.goal_plan = None;
+            d.text_plan = None;
+            d.goal_feedback = None;
+            d.text_feedback = None;
+            d.goal_input.update(cx, |i, cx| i.set_value("", w, cx));
+            d.text_preview.update(cx, |i, cx| i.set_value("", w, cx));
+            d.before_preview.update(cx, |i, cx| {
+                i.set_value(goal.goal.as_deref().unwrap_or_default(), w, cx)
+            });
+            cx.notify();
+        }
+    }
+    fn prepare_memory_goal_plan(&mut self, dialog_id: DialogId, cx: &mut Context<Self>) {
+        let result = (|| -> conclave::Result<MemoryGoalMigrationReview> {
+            let d = self
+                .memory_migration_dialog
+                .as_ref()
+                .filter(|d| d.handle == dialog_id && self.migration_dialog_scope_current(d, cx))
+                .ok_or(Error::Conflict)?;
+            let (a, g) = d
+                .destination
+                .as_ref()
+                .ok_or(Error::Invalid("Select destination"))?;
+            let origin = self
+                .dot_memory_draft_origin
+                .as_ref()
+                .ok_or(Error::Conflict)?;
+            let path = std::path::PathBuf::from(&d.source_path);
+            let edited = self.dot_memory_edit_text.read(cx).value();
+            let desired = d.goal_input.read(cx).value();
+            MemoryGoalMigrationReview::prepare(
+                &self.data,
+                MemoryMigrationSource::new(origin, d.source, &path, &edited),
+                MemoryMigrationDestination::new(a.id, a, g),
+                &desired,
+            )
+        })();
+        if let Some(d) = self
+            .memory_migration_dialog
+            .as_mut()
+            .filter(|d| d.handle == dialog_id)
+        {
+            d.goal_review = None;
+            d.goal_plan = None;
+            d.goal_feedback = Some(match result {
+                Ok(review) => {
+                    d.goal_review = Some(review);
+                    ("Goal preview only. Nothing restored.".into(), false)
+                }
+                Err(e) => (format!("Goal plan unavailable: {e}"), true),
+            });
+            cx.notify();
+        }
+    }
+    fn confirm_memory_goal_plan(&mut self, dialog_id: DialogId, cx: &mut Context<Self>) {
+        let Some(review) = self
+            .memory_migration_dialog
+            .as_mut()
+            .filter(|d| d.handle == dialog_id)
+            .and_then(|d| d.goal_review.take())
+        else {
+            return;
+        };
+        let result = (|| -> conclave::Result<OfflineMemoryGoalPlan> {
+            let d = self
+                .memory_migration_dialog
+                .as_ref()
+                .filter(|d| self.migration_dialog_scope_current(d, cx))
+                .ok_or(Error::Conflict)?;
+            let (a, g) = d
+                .destination
+                .as_ref()
+                .ok_or(Error::Invalid("Select destination"))?;
+            let origin = self
+                .dot_memory_draft_origin
+                .as_ref()
+                .ok_or(Error::Conflict)?;
+            let path = std::path::PathBuf::from(&d.source_path);
+            let edited = self.dot_memory_edit_text.read(cx).value();
+            let desired = d.goal_input.read(cx).value();
+            let approved = review.summary().approval_sha256.clone();
+            review.confirm(
+                &self.data,
+                MemoryMigrationSource::new(origin, d.source, &path, &edited),
+                MemoryMigrationDestination::new(a.id, a, g),
+                &desired,
+                &approved,
+            )
+        })();
+        if let Some(d) = self
+            .memory_migration_dialog
+            .as_mut()
+            .filter(|d| d.handle == dialog_id)
+        {
+            d.goal_feedback = Some(match result {
+                Ok(plan) => {
+                    d.goal_plan = Some(plan);
+                    (
+                        "Offline goal plan reviewed. No remote goal restored or changed.".into(),
+                        false,
+                    )
+                }
+                Err(e) => (format!("Goal plan not confirmed: {e}. Review again."), true),
+            });
+            cx.notify();
+        }
+    }
+    fn prepare_memory_text_plan(
+        &mut self,
+        dialog_id: DialogId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = (|| -> conclave::Result<MemoryTextMigrationReview> {
+            let d = self
+                .memory_migration_dialog
+                .as_ref()
+                .filter(|d| d.handle == dialog_id && self.migration_dialog_scope_current(d, cx))
+                .ok_or(Error::Conflict)?;
+            let (a, g) = d
+                .destination
+                .as_ref()
+                .ok_or(Error::Invalid("Select destination"))?;
+            let origin = self
+                .dot_memory_draft_origin
+                .as_ref()
+                .ok_or(Error::Conflict)?;
+            let path = std::path::PathBuf::from(&d.source_path);
+            let edited = self.dot_memory_edit_text.read(cx).value();
+            MemoryTextMigrationReview::prepare(
+                &self.data,
+                MemoryMigrationSource::new(origin, d.source, &path, &edited),
+                MemoryMigrationDestination::new(a.id, a, g),
+            )
+        })();
+        if let Some(d) = self
+            .memory_migration_dialog
+            .as_mut()
+            .filter(|d| d.handle == dialog_id)
+        {
+            d.text_review = None;
+            d.text_plan = None;
+            d.text_preview.update(cx, |i, cx| i.set_value("", w, cx));
+            d.text_feedback = Some(match result {
+                Ok(review) => {
+                    d.text_preview
+                        .update(cx, |i, cx| i.set_value(review.text(), w, cx));
+                    d.text_review = Some(review);
+                    ("Memory text preview only. Nothing sent.".into(), false)
+                }
+                Err(e) => (format!("Memory text plan unavailable: {e}"), true),
+            });
+            cx.notify();
+        }
+    }
+    fn confirm_memory_text_plan(
+        &mut self,
+        dialog_id: DialogId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(review) = self
+            .memory_migration_dialog
+            .as_mut()
+            .filter(|d| d.handle == dialog_id)
+            .and_then(|d| d.text_review.take())
+        else {
+            return;
+        };
+        let result = (|| -> conclave::Result<OfflineMemoryTextPlan> {
+            let d = self
+                .memory_migration_dialog
+                .as_ref()
+                .filter(|d| self.migration_dialog_scope_current(d, cx))
+                .ok_or(Error::Conflict)?;
+            if d.text_preview.read(cx).value().as_ref() != review.text() {
+                return Err(Error::Conflict);
+            }
+            let (a, g) = d
+                .destination
+                .as_ref()
+                .ok_or(Error::Invalid("Select destination"))?;
+            let origin = self
+                .dot_memory_draft_origin
+                .as_ref()
+                .ok_or(Error::Conflict)?;
+            let path = std::path::PathBuf::from(&d.source_path);
+            let edited = self.dot_memory_edit_text.read(cx).value();
+            let approved = review.summary().approval_sha256.clone();
+            review.confirm(
+                &self.data,
+                MemoryMigrationSource::new(origin, d.source, &path, &edited),
+                MemoryMigrationDestination::new(a.id, a, g),
+                &approved,
+            )
+        })();
+        if let Some(d) = self
+            .memory_migration_dialog
+            .as_mut()
+            .filter(|d| d.handle == dialog_id)
+        {
+            d.text_feedback = Some(match result {
+                Ok(plan) => {
+                    d.text_plan = Some(plan);
+                    ("Offline memory text plan reviewed. Nothing sent; remote retention is unverified.".into(),false)
+                }
+                Err(e) => {
+                    d.text_preview.update(cx, |i, cx| i.set_value("", w, cx));
+                    (
+                        format!("Memory text plan not confirmed: {e}. Review again."),
+                        true,
+                    )
+                }
+            });
+            cx.notify();
+        }
+    }
+    fn migration_summary(summary: &MemoryMigrationSummary) -> impl IntoElement {
+        v_flex()
+            .gap_1()
+            .min_w_0()
+            .child(div().text_xs().child(format!(
+                "Destination account SHA-256: {}",
+                summary.destination_account_sha256
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .child(format!("Prior goal SHA-256: {}", summary.prior_goal_sha256)),
+            )
+            .child(div().text_xs().child(format!(
+                "Payload: {} bytes · SHA-256 {}",
+                summary.payload_bytes, summary.payload_sha256
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .child(format!("Approval SHA-256: {}", summary.approval_sha256)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Offline only — execution not authorized"),
+            )
+    }
+    fn memory_migration_body(
+        &self,
+        max_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(d) = self.memory_migration_dialog.as_ref() else {
+            return div().into_any_element();
+        };
+        if !self.migration_dialog_scope_current(d, cx) {
+            return div()
+                .child("Scope changed. Close and review again.")
+                .into_any_element();
+        }
+        let Some(origin) = self.dot_memory_draft_origin.as_ref() else {
+            return div().into_any_element();
+        };
+        let dialog_id = d.handle;
+        let s = origin.summary();
+        let Ok(source_account) = self.data.account(d.source) else {
+            return div().into_any_element();
+        };
+        let candidates: Vec<_> = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| a.id != d.source && a.provider == Provider::Dot)
+            .collect();
+        let ids = candidates.iter().map(|a| a.id).collect::<Vec<_>>();
+        let selected = d
+            .destination
+            .as_ref()
+            .and_then(|(a, _)| ids.iter().position(|id| *id == a.id));
+        let picker = RadioGroup::vertical("memory-migration-destination-picker")
+            .selected_index(selected)
+            .children(candidates.iter().map(|a| {
+                let reason = self.migration_destination_reason(d.source, a);
+                Radio::new(SharedString::from(format!(
+                    "memory-migration-target-{}",
+                    a.id
+                )))
+                .label(format!(
+                    "{} · {} · {}",
+                    a.name,
+                    a.id,
+                    reason.unwrap_or("Exact local goal observation retained")
+                ))
+                .disabled(reason.is_some())
+            }))
+            .on_change(cx.listener(move |this, index, w, cx| {
+                if let Some(id) = ids.get(*index) {
+                    this.choose_memory_migration_destination(dialog_id, *id, w, cx);
+                }
+            }));
+        let muted = cx.theme().muted_foreground;
+        let mut body=v_flex().id("memory-migration-dialog").gap_3().min_h_0().min_w_0().max_h(max_height).overflow_y_scroll()
+            .child(div().text_sm().child("Offline planning only. No account will be contacted; neither plan changes a goal, sends a message, or verifies memory retention. Closing discards these reviews."))
+            .child(GroupBox::new().outline().title("Selected reviewed local source")
+                .child(v_flex().gap_1().min_w_0()
+                    .child(div().text_xs().child(format!("Local account: {} · {}",source_account.name,s.account_id)))
+                    .child(div().text_xs().child(format!("Profile: {} · Room: {}",source_account.remote_profile.as_deref().unwrap_or("unavailable"),source_account.remote_room.as_deref().unwrap_or("unavailable"))))
+                    .child(div().text_xs().child(format!("Workspace: {} · Proxy: {}",source_account.dot_account_id.as_deref().unwrap_or("default route"),source_account.proxy.as_deref().unwrap_or("none"))))
+                    .child(div().text_xs().child(format!("File: {}",s.source.display())))
+                    .child(div().text_xs().child(format!("Source SHA-256: {}",s.source_sha256)))
+                    .child(div().text_xs().child(format!("Edited text SHA-256: {}",d.edited_sha256)))
+                    .child(div().text_xs().text_color(muted).child("Local labels are not verified remote identity. Change source in the local editor."))))
+            .child(GroupBox::new().outline().title("Choose a distinct destination")
+                .child(v_flex().gap_1().min_w_0()
+                    .child(div().text_xs().text_color(muted).child("Only an exact retained root-goal observation is eligible. Read it manually on the destination before opening this dialog. No automatic read."))
+                    .when(candidates.is_empty(),|p|p.child(div().text_sm().child("No other local Dot accounts.")))
+                    .child(picker)));
+        if let Some((a, before)) = d.destination.as_ref() {
+            let current_goal = d.goal_input.read(cx).value();
+            let goal_summary = d
+                .goal_review
+                .as_ref()
+                .map(|r| r.summary())
+                .or_else(|| d.goal_plan.as_ref().map(|p| p.summary()));
+            let text_summary = d
+                .text_review
+                .as_ref()
+                .map(|r| r.summary())
+                .or_else(|| d.text_plan.as_ref().map(|p| p.summary()));
+            body=body
+                .child(v_flex().gap_1().child(div().text_xs().child(format!("Destination: {} · {}",a.name,a.id)))
+                    .child(div().text_xs().child(format!("Profile: {} · Room: {}",before.profile,before.room)))
+                    .child(div().text_xs().child(format!("Root thread: {} · default workspace route, no proxy",before.thread)))
+                    .child(div().text_xs().text_color(muted).child("Prior goal is a local observation, not proof of current remote state.")))
+                .child(GroupBox::new().outline().title("1. Optional root-goal plan")
+                    .child(v_flex().gap_2().min_w_0()
+                        .child(div().text_xs().child(match before.goal.as_deref(){None=>"Prior observed goal: null",Some("")=>"Prior observed goal: empty string",Some(_)=>"Prior observed goal: exact text"}))
+                        .when(before.goal.as_ref().is_some_and(|g|!g.is_empty()),|p|p.child(Textarea::new(&d.before_preview).readonly(true).h(px(92.)).aria_label("Observed prior root goal").accessibility_id("conclave.memory-migration.prior-goal")))
+                        .child(Form::new().child(Field::new().label("Explicit desired goal").description("Independent manual text. No goal is extracted from the source draft.")
+                            .child(div().id("memory-migration-goal-input").child(Textarea::new(&d.goal_input).h(px(86.)).aria_label("Explicit desired goal").accessibility_id("conclave.memory-migration.desired-goal")).test_support())))
+                        .child(Button::new("memory-migration-review-goal").label("Review goal plan").disabled(current_goal.trim().is_empty()).on_click(cx.listener(move|this,_,_,cx|this.prepare_memory_goal_plan(dialog_id,cx))))
+                        .when_some(goal_summary,|p,s|p.child(div().id("memory-migration-goal-summary").child(Self::migration_summary(s)).test_support()))
+                        .when(d.goal_review.is_some(),|p|p.child(Button::new("memory-migration-confirm-goal").primary().label("Confirm offline goal plan")
+                            .disabled(!d.goal_review.as_ref().is_some_and(|r|r.desired()==current_goal.as_ref()))
+                            .on_click(cx.listener(move|this,_,_,cx|this.confirm_memory_goal_plan(dialog_id,cx)))))
+                        .when_some(d.goal_feedback.as_ref(),|p,(msg,error)|p.child(div().id("memory-migration-goal-feedback").text_sm().text_color(if *error{cx.theme().danger}else{muted}).child(msg.clone()).test_support()))))
+                .child(GroupBox::new().outline().title("2. Memory text plan")
+                    .child(v_flex().gap_2().min_w_0()
+                        .child(div().text_xs().text_color(muted).child("Independent proposal of the exact text a future reviewed send might use. No goal change requested."))
+                        .child(Button::new("memory-migration-review-text").label("Review memory text").on_click(cx.listener(move|this,_,w,cx|this.prepare_memory_text_plan(dialog_id,w,cx))))
+                        .when_some(text_summary,|p,s|p
+                            .child(div().id("memory-migration-text-summary").child(Self::migration_summary(s)).test_support())
+                            .child(Form::new().child(Field::new().label("Exact proposed text (not sent)")
+                                .child(div().id("memory-migration-text-preview").child(Textarea::new(&d.text_preview).readonly(true).h(px(156.)).aria_label("Exact proposed memory text, not sent").accessibility_id("conclave.memory-migration.text-preview")).test_support()))))
+                        .when(d.text_review.is_some(),|p|p.child(Button::new("memory-migration-confirm-text").primary().label("Confirm offline text plan")
+                            .disabled(!d.text_review.as_ref().is_some_and(|r|r.text()==d.text_preview.read(cx).value().as_ref()))
+                            .on_click(cx.listener(move|this,_,w,cx|this.confirm_memory_text_plan(dialog_id,w,cx)))))
+                        .when_some(d.text_feedback.as_ref(),|p,(msg,error)|p.child(div().id("memory-migration-text-feedback").text_sm().text_color(if *error{cx.theme().danger}else{muted}).child(msg.clone()).test_support()))));
+        }
+        body.test_support().into_any_element()
+    }
+}
