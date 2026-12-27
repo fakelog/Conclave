@@ -347,6 +347,8 @@ pub struct Message {
     pub final_deliverable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<crate::attachment::ImageReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dot_attachments: Vec<crate::dot::RemoteAttachment>,
 }
 impl Message {
     pub fn new(role: Role, text: String, member: Option<Id>, delivery: Delivery) -> Result<Self> {
@@ -363,6 +365,7 @@ impl Message {
             member,
             remote_id: None,
             image: None,
+            dot_attachments: Vec::new(),
         })
     }
 }
@@ -562,6 +565,11 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
             || m.text.len() > MAX_TEXT
             || !msg_ids.insert(m.id)
             || m.member.is_some_and(|id| !ids.contains(&id))
+            || m.dot_attachments.len() > crate::dot::MAX_ATTACHMENTS
+            || (!m.dot_attachments.is_empty()
+                && (m.remote_id.is_none()
+                    || m.role == Role::System
+                    || m.dot_attachments.iter().any(|a| a.validate().is_err())))
             || m.image
                 .as_ref()
                 .is_some_and(|i| m.role != Role::User || i.validate().is_err())

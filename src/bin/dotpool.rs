@@ -3634,6 +3634,17 @@ impl View {
                                     ),
                             )
                             .child(div().text_sm().child(m.text.clone()))
+                            .children(m.dot_attachments.iter().map(|att| {
+                                div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                    "Remote attachment: {} • {} • {}",
+                                    att.name.as_deref().unwrap_or("unnamed"),
+                                    att.mime_type.as_deref().unwrap_or("unknown type"),
+                                    att.file_id
+                                        .as_deref()
+                                        .or(att.attachment_id.as_deref())
+                                        .unwrap_or("unidentified")
+                                ))
+                            }))
                             .when_some(m.image.as_ref(), |element, image| {
                                 element.child(div().text_xs().text_color(rgb(MUTED)).child(
                                     format!(

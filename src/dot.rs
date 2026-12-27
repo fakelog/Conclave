@@ -142,15 +142,104 @@ fn base(a: &Account) -> Result<url::Url> {
     }
     validate_endpoint(a.provider, &a.base_url)
 }
+/// Persist only stable attachment identity and display metadata. Signed URLs,
+/// local paths, bytes and arbitrary provider extras are never stored.
+pub const MAX_ATTACHMENTS: usize = 16;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteAttachment {
+    pub attachment_id: Option<String>,
+    pub file_id: Option<String>,
+    pub name: Option<String>,
+    pub mime_type: Option<String>,
+}
+fn attachment_name(s: &str) -> bool {
+    !s.trim().is_empty()
+        && clean(s, 256)
+        && !matches!(s, "." | "..")
+        && !s.contains(['/', '\\', ':'])
+}
+fn mime_name(s: &str) -> bool {
+    s.len() <= 128
+        && s.split_once('/')
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'-' | b'.' | b'_'))
+}
+impl RemoteAttachment {
+    pub fn validate(&self) -> Result<()> {
+        if self.attachment_id.is_none() && self.file_id.is_none()
+            || self.attachment_id.as_ref().is_some_and(|s| !valid_id(s))
+            || self.file_id.as_ref().is_some_and(|s| !valid_id(s))
+            || self.name.as_ref().is_some_and(|s| !attachment_name(s))
+            || self.mime_type.as_ref().is_some_and(|s| !mime_name(s))
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+}
+fn attachments(v: &Value) -> Result<Vec<RemoteAttachment>> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for key in ["attachments", "images", "videos", "media", "files"] {
+        let loc = format!("/content/{key}");
+        let Some(rows) = v.pointer(&loc) else {
+            continue;
+        };
+        let rows = rows.as_array().ok_or(Error::Protocol)?;
+        if rows.len() > MAX_ATTACHMENTS {
+            return Err(Error::Limit);
+        }
+        for row in rows {
+            let file_id = string(row, &["/file_id", "/file/id"])
+                .filter(|s| valid_id(s))
+                .map(str::to_owned);
+            let attachment_id = string(row, &["/attachment_id", "/file/id"])
+                .filter(|s| valid_id(s))
+                .map(str::to_owned);
+            let name = string(row, &["/file/name", "/name", "/file_name"])
+                .filter(|s| attachment_name(s))
+                .map(str::to_owned);
+            let mime_type = string(row, &["/file/mime_type", "/mime_type", "/content_type"])
+                .filter(|s| mime_name(s))
+                .map(str::to_owned);
+            let Some(key) = file_id.as_ref().or(attachment_id.as_ref()).cloned() else {
+                continue;
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            let item = RemoteAttachment {
+                attachment_id,
+                file_id,
+                name,
+                mime_type,
+            };
+            item.validate()?;
+            out.push(item);
+            if out.len() > MAX_ATTACHMENTS {
+                return Err(Error::Limit);
+            }
+        }
+    }
+    Ok(out)
+}
 pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
     if v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
         return None;
     }
     let id = message_id(v)?;
-    let text = string(v, &["/content/text", "/text"])?;
-    if text.trim().is_empty() || text.len() > MAX_TEXT {
+    let attachments = attachments(v).ok()?;
+    let text = string(v, &["/content/text", "/text"]).unwrap_or_default();
+    if text.len() > MAX_TEXT || (text.trim().is_empty() && attachments.is_empty()) {
         return None;
     }
+    let text = if text.trim().is_empty() {
+        "[Attachment only]"
+    } else {
+        text
+    };
     let actor = string(v, &["/author"]).unwrap_or_default();
     let account_user = string(v, &["/account_user_id"]).unwrap_or_default();
     let role = string(v, &["/role"]).unwrap_or_default();
@@ -166,6 +255,7 @@ pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
     };
     let mut msg = Message::new(role, text.into(), None, Delivery::Accepted).ok()?;
     msg.remote_id = Some(id);
+    msg.dot_attachments = attachments;
     msg.created_at_ms = string(v, &["/created_at"])
         .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
         .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok())
@@ -593,6 +683,11 @@ impl Snapshot {
                     return Err(Error::Conflict);
                 }
                 let mut changed = false;
+                if !row.dot_attachments.is_empty() && prev.dot_attachments != row.dot_attachments {
+                    prev.dot_attachments = row.dot_attachments.clone();
+                    changed = true;
+                }
+
                 if prev.text != row.text && prev.member.is_none() && prev.role == Role::Assistant {
                     prev.text = row.text;
                     changed = true;
@@ -715,20 +810,14 @@ mod tests {
                 loop {
                     line.clear();
                     reader.read_line(&mut line).unwrap();
-                    if line
-                        == "
-"
-                    {
+                    if line == "\r\n" {
                         break;
                     }
                     assert!(!line.is_empty());
                     if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                         length = raw.trim().parse().unwrap();
                     }
-                    if line.eq_ignore_ascii_case(
-                        "Authorization: Bearer fixture-token
-",
-                    ) {
+                    if line.eq_ignore_ascii_case("Authorization: Bearer fixture-token\r\n") {
                         authorization = true;
                     }
                     if line
@@ -813,12 +902,7 @@ mod tests {
                 let out = res.to_string();
                 write!(
                     socket,
-                    "HTTP/1.1 200 OK
-Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     out.len(),
                     out
                 )
@@ -917,6 +1001,25 @@ Connection: close
                 .contains("fixture-token")
         );
         worker.join().unwrap();
+    }
+    #[test]
+    fn incoming_attachment_identity_only_no_signed_urls_or_paths() {
+        let (mut s, id) = fixture();
+        let a = s.account(id).unwrap().clone();
+        let v = json!({"items":[{"id":"image-reply","room_id":"room-a","role":"assistant","content":{
+            "attachments":[{"attachment_id":"att-a","file":{"id":"file-a","name":"picture.png","mime_type":"image/png","download_url":"https://secret.invalid/?token=abc"}},{"file_id":"file-a","name":"duplicate"},{"attachment_id":"att-b","name":"/private/path.txt","content_type":"text/plain","url":"https://secret.invalid/2"}],
+            "images":[{"file_id":"file-c","name":"third.png","mime_type":"image/png"}]}}]});
+        let page = parse_page(&a, None, 32, &v).unwrap();
+        assert_eq!(page.messages()[0].text, "[Attachment only]");
+        assert_eq!(page.messages()[0].dot_attachments.len(), 3);
+        assert_eq!(page.messages()[0].dot_attachments[1].name, None);
+        assert_eq!(s.merge_dot_page(id, page).unwrap().added, 1);
+        let encoded = serde_json::to_string(&s).unwrap();
+        assert!(!encoded.contains("secret.invalid") && !encoded.contains("/private/path"));
+        let next=parse_page(&a,None,32,&json!({"items":[{"id":"image-reply","room_id":"room-a","role":"assistant","text":"caption"}]})).unwrap();
+        assert_eq!(s.merge_dot_page(id, next).unwrap().updated, 1);
+        assert_eq!(s.messages(id)[0].dot_attachments.len(), 3);
+        assert!(normalize_message(&json!({"id":"bad","role":"assistant","content":{"attachments":[{"url":"https://only.invalid"}]}}),"room-a").is_none());
     }
     #[test]
     fn watcher_fences_target_and_rate() {
