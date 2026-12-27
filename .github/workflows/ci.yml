@@ -11,34 +11,111 @@ on:
         default: false
 permissions:
   contents: read
+# New pushes replace obsolete builds on the same ref; manual cross-platform
+# runs remain independent of pushes and pull requests.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
 jobs:
   core:
+    timeout-minutes: 25
     strategy:
+      fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.include_deferred_platforms && '["ubuntu-24.04","macos-latest","windows-latest"]' || '["ubuntu-24.04"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.include_deferred_platforms && '["ubuntu-26.04","macos-latest","windows-latest"]' || '["ubuntu-26.04"]') }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: 1.100.1
-          components: rustfmt, clippy
+          persist-credentials: false
+      # All hosted runners have rustup. The checked-in rust-toolchain.toml
+      # selects the exact compiler and components, not a moving stable tag.
+      - name: Verify pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
       - run: cargo fmt --all --check
       - run: cargo test --locked --no-default-features
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
   desktop:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.include_deferred_platforms && '["ubuntu-24.04","macos-latest","windows-latest"]' || '["ubuntu-24.04"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.include_deferred_platforms && '["ubuntu-26.04","macos-latest","windows-latest"]' || '["ubuntu-26.04"]') }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: 1.100.1
-          components: clippy
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libudev-dev libgl1-mesa-dev
-      - run: cargo check --locked --bin conclave
-      - run: cargo build --locked --bin conclave
+          persist-credentials: false
+      - name: Verify pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+      - name: Install Linux desktop build and software-rendering dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils pkg-config python3 \
+            libfontconfig-dev libfreetype-dev fonts-dejavu-core fontconfig \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-xkb-dev libudev-dev libgl-dev libegl-dev \
+            libvulkan1 mesa-vulkan-drivers
+      - name: Lint Linux desktop including native smoke fixtures
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --features desktop-smoke --all-targets -- -D warnings
+      - name: Lint deferred native desktop
+        if: runner.os != 'Linux'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build native GUI and CLI
+        run: cargo build --locked --bins
+      - name: Render actual Linux desktop fixtures with Mesa lavapipe
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # Select the installed ICD even if Mesa changes its architecture
+          # suffix. Do not accept a silent hardware/alternate-driver fallback.
+          icd_list="$(dpkg-query -L mesa-vulkan-drivers | grep -E '/vulkan/icd\.d/lvp_icd(\.[^/]+)?\.json$')"
+          mapfile -t icds <<< "$icd_list"
+          test "${#icds[@]}" -eq 1
+          test -r "${icds[0]}"
+          export VK_DRIVER_FILES="${icds[0]}"
+          export VK_ICD_FILENAMES="${icds[0]}"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export WGPU_BACKEND=vulkan
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/conclave-runtime.XXXXXXXX")"
+          export XDG_CACHE_HOME="$(mktemp -d "$RUNNER_TEMP/conclave-render-cache.XXXXXXXX")"
+          chmod 700 "$XDG_RUNTIME_DIR" "$XDG_CACHE_HOME"
+          unset DISPLAY WAYLAND_DISPLAY CONCLAVE_API_KEY DOTPOOL_API_KEY CONCLAVE_DATA_PATH DOTPOOL_DATA_PATH
+          cargo test --locked --features desktop-smoke --bin conclave -- --test-threads=1
+      - name: Validate Linux AppImage layout and isolated CLI
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # CI checks the real native binaries in an AppDir, not a release
+          # artifact. An Ubuntu 26.04 binary may need a newer glibc baseline.
+          python3 packaging/linux/test_build_appimage.py -v
+          smoke="$(mktemp -d "$RUNNER_TEMP/conclave-appdir.XXXXXXXX")"
+          python3 packaging/linux/build_appimage.py \
+            --gui target/debug/conclave --cli target/debug/conclavectl \
+            --arch x86_64 --appdir "$smoke/Conclave.AppDir"
+          mkdir -m 700 "$smoke/home" "$smoke/config" "$smoke/data" "$smoke/cache" "$smoke/state" "$smoke/runtime"
+          env -i PATH=/usr/bin:/bin HOME="$smoke/home" \
+            XDG_CONFIG_HOME="$smoke/config" XDG_DATA_HOME="$smoke/data" \
+            XDG_CACHE_HOME="$smoke/cache" XDG_STATE_HOME="$smoke/state" \
+            XDG_RUNTIME_DIR="$smoke/runtime" \
+            "$smoke/Conclave.AppDir/AppRun" --cli status > "$smoke/status.json"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == {"accounts":0,"rooms":0,"messages":0}' "$smoke/status.json"
