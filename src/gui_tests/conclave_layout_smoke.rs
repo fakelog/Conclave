@@ -212,7 +212,12 @@ fn exercise(width: f32, height: f32) {
         w.click("workbench-prompts", cx);
         w.render_frame(cx);
         assert!(w.find("workbench-tool-dialog").visible());
-        assert!(w.try_find("prompt-save-local").is_some());
+        assert!(w.find("prompt-library-list").visible());
+        assert!(w.try_find("prompt-save-local").is_none());
+        w.click("prompt-new-local", cx);
+        assert!(w.find("prompt-library-editor").visible());
+        assert!(w.try_find("prompt-library-list").is_none());
+        w.click("prompt-reset-local", cx);
         w.click("workbench-tool-close", cx);
         w.render_frame(cx);
         w.click("workbench-context", cx);

@@ -639,10 +639,15 @@ struct View {
     palette_query: Entity<InputState>,
     prompt_query: Entity<InputState>,
     prompt_title: Entity<InputState>,
+    prompt_description: Entity<InputState>,
     prompt_alias: Entity<InputState>,
     prompt_category: Entity<InputState>,
     prompt_body: Entity<TextareaState>,
     prompt_edit: Option<Id>,
+    prompt_editor_open: bool,
+    prompt_editor_error: Option<String>,
+    prompt_category_filter: Option<String>,
+    prompt_delete_review: Option<Id>,
     prompt_fill: Option<PromptFill>,
     schedule_name: Entity<InputState>,
     schedule_delay: Entity<InputState>,
@@ -828,11 +833,14 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search prompt library"));
         cx.observe(&prompt_query, |_, _, cx| cx.notify()).detach();
         let prompt_title = cx.new(|cx| InputState::new(window, cx).placeholder("Template title"));
+        let prompt_description =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional description"));
         let prompt_alias = cx.new(|cx| InputState::new(window, cx).placeholder("Optional /alias"));
         let prompt_category =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional category"));
         let prompt_body = cx
             .new(|cx| TextareaState::new(window, cx).placeholder("Plain-text prompt (no secrets)"));
+        cx.observe(&prompt_body, |_, _, cx| cx.notify()).detach();
         let schedule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Schedule name"));
         let schedule_delay = cx.new(|cx| {
             InputState::new(window, cx)
@@ -977,10 +985,15 @@ impl View {
             palette_query,
             prompt_query,
             prompt_title,
+            prompt_description,
             prompt_alias,
             prompt_category,
             prompt_body,
             prompt_edit: None,
+            prompt_editor_open: false,
+            prompt_editor_error: None,
+            prompt_category_filter: None,
+            prompt_delete_review: None,
             prompt_fill: None,
             schedule_name,
             schedule_delay,
@@ -7939,19 +7952,70 @@ impl View {
     }
     fn prompt_reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.prompt_edit = None;
+        self.prompt_editor_open = false;
+        self.prompt_editor_error = None;
+        self.prompt_delete_review = None;
         self.prompt_title.update(cx, |i, cx| i.set_value("", w, cx));
+        self.prompt_description
+            .update(cx, |i, cx| i.set_value("", w, cx));
         self.prompt_alias.update(cx, |i, cx| i.set_value("", w, cx));
         self.prompt_category
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.prompt_body.update(cx, |i, cx| i.set_value("", w, cx));
         cx.notify();
     }
+    fn prompt_begin_new(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_fill = None;
+        self.prompt_reset(w, cx);
+        self.prompt_editor_open = true;
+        self.prompt_title.update(cx, |i, cx| i.focus(w, cx));
+        cx.notify();
+    }
+    fn prompt_insert_editor_token(&mut self, token: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.prompt_editor_open {
+            return;
+        }
+        let field = self.prompt_body.read(cx);
+        let mut body = field.value().to_string();
+        let selection = field
+            .selections()
+            .first()
+            .map(|(range, _)| range.clone())
+            .unwrap_or(body.len()..body.len());
+        if selection.start > selection.end
+            || selection.end > body.len()
+            || !body.is_char_boundary(selection.start)
+            || !body.is_char_boundary(selection.end)
+        {
+            return;
+        }
+        if body.len() - (selection.end - selection.start) + token.len()
+            > conclave::prompts::MAX_BODY_BYTES
+        {
+            return;
+        }
+        body.replace_range(selection.clone(), token);
+        let end = selection.start + token.len();
+        self.prompt_body.update(cx, |i, cx| {
+            i.set_value(body, w, cx);
+            i.set_selections(vec![(end..end, false)], cx);
+            i.focus(w, cx);
+        });
+        cx.notify();
+    }
     fn prompt_begin_edit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if let Ok(t) = self.data.prompts.get(id) {
             let d = t.draft.clone();
             self.prompt_edit = Some(id);
+            self.prompt_editor_open = true;
+            self.prompt_editor_error = None;
+            self.prompt_delete_review = None;
+            self.prompt_fill = None;
             self.prompt_title
                 .update(cx, |i, cx| i.set_value(d.title, w, cx));
+            self.prompt_description.update(cx, |i, cx| {
+                i.set_value(d.description.unwrap_or_default(), w, cx)
+            });
             self.prompt_alias.update(cx, |i, cx| {
                 i.set_value(d.trigger.unwrap_or_default(), w, cx)
             });
@@ -7960,21 +8024,20 @@ impl View {
             });
             self.prompt_body
                 .update(cx, |i, cx| i.set_value(d.body, w, cx));
+            self.prompt_title.update(cx, |i, cx| i.focus(w, cx));
             cx.notify();
         }
     }
     fn prompt_save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.prompt_editor_open {
+            return;
+        }
         let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
-            let desc = self
-                .prompt_edit
-                .map(|id| next.prompts.get(id).map(|t| t.draft.description.clone()))
-                .transpose()?
-                .flatten();
             let draft = conclave::prompts::PromptDraft::new(
                 &self.prompt_title.read(cx).value(),
                 &self.prompt_body.read(cx).value(),
-                desc,
+                Some(self.prompt_description.read(cx).value().to_string()),
                 Some(self.prompt_category.read(cx).value().to_string()),
                 Some(self.prompt_alias.read(cx).value().to_string()),
             )?;
@@ -7992,7 +8055,11 @@ impl View {
                 self.prompt_reset(w, cx);
                 "Local prompt saved; no message sent.".into()
             }
-            Err(e) => e.to_string(),
+            Err(e) => {
+                let message = e.to_string();
+                self.prompt_editor_error = Some(message.clone());
+                message
+            }
         };
         cx.notify();
     }
@@ -8162,30 +8229,19 @@ impl View {
         cx.notify();
     }
     fn prompt_library_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self
-            .data
-            .prompts
-            .search(&self.prompt_query.read(cx).value())
-            .unwrap_or_default();
-        v_flex().gap_2()
-            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("LOCAL PROMPT LIBRARY"))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Local plain text. Direct chats can fill explicit {{name}} values; groups retain literal templates. No automatic clipboard or context access. Insert only into an empty draft."))
-            .child(Input::new(&self.prompt_query))
-            .child(div().id("prompt-library-results").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.into_iter().map(|t| {
-                let id=t.id;
-                let pin=t.pinned;
-                v_flex().gap_1().border_1().border_color(rgb(LINE)).p_1()
-                    .child(div().text_sm().child(format!("{}{}",if pin {"★ "}else{""},t.draft.title)))
-                    .child(div().text_xs().child(t.draft.body.chars().take(120).collect::<String>()))
-                    .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).label(if matches!(self.selection,Selection::Account(_)) && prompt_variables::Template::parse(&t.draft.body).is_ok_and(|p|p.needs_review) {"Fill / review variables"}else{"Copy into draft (no send)"}).disabled(self.app_settings_open || self.adding || self.room_creating || !matches!(self.selection,Selection::Account(_) | Selection::Room(_)) || self.group_management || self.dot_image.is_some() || self.generic_files_pending(cx) || self.native.has_draft(cx) || !self.composer.read(cx).value().is_empty() || self.prompt_fill.is_some()).on_click(cx.listener(move |this,_,w,cx|this.prompt_insert(id,w,cx))))
-                    .child(h_flex().gap_1()
-                        .child(Button::new(SharedString::from(format!("prompt-edit-{id}"))).label("Edit").disabled(self.prompt_edit.is_some()).on_click(cx.listener(move |this,_,w,cx|this.prompt_begin_edit(id,w,cx))))
-                        .child(Button::new(SharedString::from(format!("prompt-pin-{id}"))).label(if pin {"Unpin"}else{"Pin"}).on_click(cx.listener(move |this,_,_,cx|this.prompt_pin_delete(id,Some(!pin),cx))))
-                        .child(Button::new(SharedString::from(format!("prompt-delete-{id}"))).label("Delete").disabled(self.prompt_edit==Some(id)).on_click(cx.listener(move |this,_,_,cx|this.prompt_pin_delete(id,None,cx)))))
-            }))))
-            .when_some(self.prompt_fill.as_ref().filter(|fill|self.prompt_fill_target(cx).is_ok_and(|a|a==&fill.account)),|panel,fill|{
-                let still_reviewed=fill.reviewed.as_ref().is_some_and(|reviewed|fill.parsed.expand(&Self::current_fill_values(fill,cx)).is_ok_and(|expanded|expanded==*reviewed));
-                panel.child(v_flex().id("prompt-variable-form").gap_1().p_2().border_1().border_color(rgb(LINE))
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        // BotArk LibraryBody: an editor replaces the list; variable review is
+        // another transient, pinned view, never stacked underneath other forms.
+        if let Some(fill) = self.prompt_fill.as_ref().filter(|fill| {
+            self.prompt_fill_target(cx)
+                .is_ok_and(|a| a == &fill.account)
+        }) {
+            let still_reviewed = fill.reviewed.as_ref().is_some_and(|reviewed| {
+                fill.parsed
+                    .expand(&Self::current_fill_values(fill, cx))
+                    .is_ok_and(|expanded| expanded == *reviewed)
+            });
+            return v_flex().id("prompt-variable-form").gap_1().p_2().border_1().border_color(rgb(LINE))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Fill template: {}",fill.template.draft.title)))
                     .child(div().text_xs().text_color(rgb(MUTED)).child("All values are manually typed. date, bot and clipboard are plain explicit fields; no implicit context access."))
                     .child(div().id("prompt-variable-inputs").max_h(px(240.)).overflow_y_scroll().child(v_flex().gap_1().children(fill.fields.iter().enumerate().map(|(index,(name,field))|v_flex().gap_1()
@@ -8196,14 +8252,254 @@ impl View {
                         .child(div().id("prompt-variable-preview").max_h(px(200.)).overflow_y_scroll().child(div().text_sm().child(reviewed.text.clone())).test_support())
                         .child(Button::new("prompt-variable-confirm").primary().label("Insert reviewed local draft").disabled(!still_reviewed).on_click(cx.listener(|this,_,w,cx|this.confirm_prompt_fill(w,cx)))))
                     .child(Button::new("prompt-variable-cancel").label("Discard values").on_click(cx.listener(|this,_,_,cx|{this.prompt_fill=None;cx.notify();})))
-                    .test_support())
-            })
-            .child(Input::new(&self.prompt_title))
-            .child(Input::new(&self.prompt_alias))
-            .child(Input::new(&self.prompt_category))
-            .child(Textarea::new(&self.prompt_body).max_h(px(100.)))
-            .child(h_flex().gap_1().child(Button::new("prompt-save-local").label(if self.prompt_edit.is_some() {"Save edit"}else{"Save template"}).on_click(cx.listener(|this,_,w,cx|this.prompt_save(w,cx))))
-                .child(Button::new("prompt-reset-local").label("Clear").on_click(cx.listener(|this,_,w,cx|this.prompt_reset(w,cx)))))
+                    .test_support().into_any_element();
+        }
+        if self.prompt_editor_open {
+            let body = self.prompt_body.read(cx).value();
+            let variables = match prompt_variables::Template::parse(&body) {
+                Ok(parsed) if !parsed.names.is_empty() => {
+                    format!("Explicit values to fill: {}", parsed.names.join(", "))
+                }
+                Ok(_) => "Add placeholders such as {{name}} for manually entered values.".into(),
+                Err(e) => format!("Template variable preview unavailable: {e}"),
+            };
+            return v_flex()
+                .id("prompt-library-editor")
+                .gap_2()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                    if self.prompt_edit.is_some() {
+                        "Edit template"
+                    } else {
+                        "New template"
+                    },
+                ))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("Template title"),
+                        )
+                        .child(
+                            div()
+                                .id("prompt-editor-title")
+                                .child(Input::new(&self.prompt_title))
+                                .test_support(),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("Description (optional)"),
+                        )
+                        .child(
+                            div()
+                                .id("prompt-editor-description")
+                                .child(Input::new(&self.prompt_description))
+                                .test_support(),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("Slash trigger (optional)"),
+                                )
+                                .child(
+                                    div()
+                                        .id("prompt-editor-alias")
+                                        .child(Input::new(&self.prompt_alias))
+                                        .test_support(),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(div().text_xs().text_color(rgb(MUTED)).child("Category"))
+                                .child(
+                                    div()
+                                        .id("prompt-editor-category")
+                                        .child(Input::new(&self.prompt_category))
+                                        .test_support(),
+                                ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(rgb(MUTED)).child("Prompt text"))
+                        .child(
+                            div()
+                                .id("prompt-editor-body")
+                                .child(Textarea::new(&self.prompt_body).h(px(96.)))
+                                .test_support(),
+                        ),
+                )
+                .child(
+                    h_flex().gap_1().flex_wrap().children(
+                        ["date", "bot", "clipboard", "cursor"]
+                            .into_iter()
+                            .map(|name| {
+                                let token = format!("{{{{{name}}}}}");
+                                Button::new(SharedString::from(format!(
+                                    "prompt-editor-token-{name}"
+                                )))
+                                .small()
+                                .ghost()
+                                .label(token.clone())
+                                .on_click(cx.listener(
+                                    move |this, _, w, cx| {
+                                        this.prompt_insert_editor_token(&token, w, cx)
+                                    },
+                                ))
+                            }),
+                    ),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(variables))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .rounded_lg()
+                        .p_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Template preview (literal; values entered at insertion)"),
+                        )
+                        .child(
+                            div()
+                                .id("prompt-editor-preview")
+                                .max_h(px(110.))
+                                .overflow_y_scroll()
+                                .child(div().text_sm().child(body.to_string()))
+                                .test_support(),
+                        ),
+                )
+                .when_some(self.prompt_editor_error.clone(), |panel, error| {
+                    panel.child(
+                        div()
+                            .id("prompt-editor-error")
+                            .text_xs()
+                            .child(error)
+                            .test_support(),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("prompt-reset-local")
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, w, cx| this.prompt_reset(w, cx))),
+                        )
+                        .child(
+                            Button::new("prompt-save-local")
+                                .primary()
+                                .label(if self.prompt_edit.is_some() {
+                                    "Save edit"
+                                } else {
+                                    "Save template"
+                                })
+                                .on_click(cx.listener(|this, _, w, cx| this.prompt_save(w, cx))),
+                        ),
+                )
+                .test_support()
+                .into_any_element();
+        }
+        let rows = self
+            .data
+            .prompts
+            .search(&self.prompt_query.read(cx).value())
+            .unwrap_or_default();
+        let categories = self
+            .data
+            .prompts
+            .search("")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|t| t.draft.category.clone())
+            .collect::<BTreeSet<_>>();
+        let selected = self
+            .prompt_category_filter
+            .as_ref()
+            .filter(|name| categories.contains(*name));
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|t| selected.is_none_or(|name| t.draft.category.as_ref() == Some(name)))
+            .collect();
+        let weak = cx.weak_entity();
+        let category_button = Button::new("prompt-library-category")
+            .small()
+            .label(selected.cloned().unwrap_or_else(|| "All categories".into()))
+            .dropdown_menu(move |menu, _, _| {
+                let target = weak.clone();
+                let mut menu = menu.item(PopupMenuItem::new("All categories").on_click(
+                    move |_, _, app| {
+                        if let Some(entity) = target.upgrade() {
+                            entity.update(app, |view, cx| {
+                                view.prompt_category_filter = None;
+                                cx.notify();
+                            });
+                        }
+                    },
+                ));
+                for name in &categories {
+                    let target = weak.clone();
+                    let name = name.clone();
+                    menu =
+                        menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, app| {
+                            if let Some(entity) = target.upgrade() {
+                                entity.update(app, |view, cx| {
+                                    view.prompt_category_filter = Some(name.clone());
+                                    cx.notify();
+                                });
+                            }
+                        }));
+                }
+                menu
+            });
+        v_flex().id("prompt-library-list").gap_2()
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Local plain text. Direct chats can fill explicit {{name}} values; groups retain literal templates. No automatic clipboard or context access. Insert only into an empty draft."))
+            .child(h_flex().gap_2().items_center()
+                .child(div().flex_1().min_w_0().id("prompt-library-search").child(Input::new(&self.prompt_query)).test_support())
+                .child(category_button)
+                .child(Button::new("prompt-new-local").primary().small().label("New template").on_click(cx.listener(|this,_,w,cx|this.prompt_begin_new(w,cx)))))
+            .child(div().id("prompt-library-results").rounded_lg().border_1().border_color(rgb(LINE)).max_h(px(320.)).overflow_y_scroll().test_support().child(v_flex().when(rows.is_empty(),|p|p.child(div().p_3().text_sm().text_color(rgb(MUTED)).child("No matching templates"))).children(rows.into_iter().map(|t|{
+                let id=t.id;let pin=t.pinned;
+                let detail=[t.draft.trigger.as_ref().map(|s|format!("/{s}")),t.draft.category.clone(),t.draft.description.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                h_flex().id(SharedString::from(format!("prompt-row-{id}"))).items_center().gap_1().p_2().border_b_1().border_color(rgb(LINE)).flex_wrap()
+                    .child(v_flex().flex_1().min_w(px(112.)).gap_1()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(t.draft.title.clone()))
+                        .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(if detail.is_empty(){t.draft.body.chars().take(120).collect::<String>()}else{detail})))
+                    .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).small().label(if matches!(self.selection,Selection::Account(_)) && prompt_variables::Template::parse(&t.draft.body).is_ok_and(|p|p.needs_review) {"Fill / review"}else{"Copy into draft"}).tooltip("Insert only into empty local draft; never send").disabled(self.app_settings_open || self.adding || self.room_creating || !matches!(self.selection,Selection::Account(_) | Selection::Room(_)) || self.group_management || self.dot_image.is_some() || self.generic_files_pending(cx) || self.native.has_draft(cx) || !self.composer.read(cx).value().is_empty() || self.prompt_fill.is_some()).on_click(cx.listener(move |this,_,w,cx|this.prompt_insert(id,w,cx))))
+                    .child(Button::new(SharedString::from(format!("prompt-edit-{id}"))).small().label("Edit").on_click(cx.listener(move |this,_,w,cx|this.prompt_begin_edit(id,w,cx))))
+                    .child(Button::new(SharedString::from(format!("prompt-pin-{id}"))).small().label(if pin{"Unpin"}else{"Pin"}).on_click(cx.listener(move |this,_,_,cx|this.prompt_pin_delete(id,Some(!pin),cx))))
+                    .when(self.prompt_delete_review!=Some(id),|row|row.child(Button::new(SharedString::from(format!("prompt-delete-{id}"))).small().label("Delete").on_click(cx.listener(move|this,_,_,cx|{this.prompt_delete_review=Some(id);cx.notify();}))))
+                    .when(self.prompt_delete_review==Some(id),|row|row.child(Button::new(SharedString::from(format!("prompt-delete-confirm-{id}"))).small().label("Confirm deletion").on_click(cx.listener(move|this,_,_,cx|{this.prompt_delete_review=None;this.prompt_pin_delete(id,None,cx);})))
+                        .child(Button::new(SharedString::from(format!("prompt-delete-cancel-{id}"))).small().label("Cancel").on_click(cx.listener(|this,_,_,cx|{this.prompt_delete_review=None;cx.notify();}))))
+                    .test_support()
+            }))))
+            .test_support().into_any_element()
     }
     fn workbench_aux_panel(
         &self,
@@ -8290,6 +8586,7 @@ impl View {
         if let Some((id, _, page)) = self.workbench_tool.take() {
             if page == WorkbenchPage::Prompts {
                 self.prompt_fill = None;
+                self.prompt_reset(w, cx);
             } else if page == WorkbenchPage::Export {
                 self.html_export_review = None;
             }
@@ -8364,7 +8661,7 @@ impl View {
                         .child("This workspace is no longer available.")
                         .into_any_element()
                 }))
-                .on_close(move |_, _, app| {
+                .on_close(move |_, w, app| {
                     if let Some(entity) = on_close.upgrade() {
                         entity.update(app, |view, cx| {
                             if view.workbench_tool.is_some_and(|(id, target, active)| {
@@ -8373,6 +8670,7 @@ impl View {
                                 view.workbench_tool = None;
                                 if page == WorkbenchPage::Prompts {
                                     view.prompt_fill = None;
+                                    view.prompt_reset(w, cx);
                                 }
                                 if page == WorkbenchPage::Export {
                                     view.html_export_review = None;
@@ -10777,3 +11075,7 @@ fn reveal_inspector_section(window: &mut Window, id: impl Into<ElementId>, cx: &
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_inspector_hierarchy_smoke.rs"]
 mod desktop_inspector_hierarchy_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_prompt_layout_smoke.rs"]
+mod desktop_prompt_layout_smoke;
