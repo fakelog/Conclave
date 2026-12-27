@@ -7540,6 +7540,21 @@ impl View {
         }
         self.scroll_direct_search(cx);
     }
+    fn toggle_conversation_details(&mut self, cx: &mut Context<Self>) {
+        // Same owner command for capsule and icon. A modal/settings route
+        // cannot dispatch a stale header action through a preserved chat.
+        if self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.group_management
+            || self.workbench_tool.is_some()
+            || !matches!(self.selection, Selection::Account(_) | Selection::Room(_))
+        {
+            return;
+        }
+        self.inspector = !self.inspector;
+        cx.notify();
+    }
     fn inspector_toggle_button(&self, cx: &mut Context<Self>) -> Button {
         use gpui_kit::assets::IconName;
         let title = if self.inspector {
@@ -7554,15 +7569,13 @@ impl View {
                 IconName::PanelRightOpen
             })
             .ghost()
-            .rounded(px(16.))
-            .w(px(32.))
-            .h(px(32.))
+            .rounded_full()
+            .w(rems(2.))
+            .h(rems(2.))
             .tooltip(title)
             .accessibility_label(title)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.inspector = !this.inspector;
-                cx.notify();
-            }))
+            .aria_expanded(self.inspector)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_conversation_details(cx)))
     }
     fn chat(
         &self,
@@ -7593,6 +7606,16 @@ impl View {
                         .iter()
                         .any(|member| self.data.require_group_owner(id, *member).is_err())
             });
+        // Control frames and gap share the same rem scale. The action lane
+        // keeps its intrinsic minimum so narrow layouts yield the left spacer
+        // rather than cover the identity or clip keyboard focus.
+        let action_count =
+            2 + usize::from(is_dot) + if room { 1 } else { 2 } + usize::from(busy || dot_unready);
+        let action_min_width = rems(
+            2. * action_count as f32
+                + 0.25 * action_count.saturating_sub(1) as f32
+                + if room { 0. } else { 0.75 },
+        );
         let search = self.direct_search.as_ref().filter(|pin| {
             !room
                 && self
@@ -7624,27 +7647,26 @@ impl View {
                     .items_center()
                     .child(div().flex_1().min_w_0())
                     .child(
-                        h_flex().id("conversation-identity-pill")
-                            .h(px(40.)).max_w(relative(0.5))
-                            .min_w_0().gap(px(8.)).pl(px(8.)).pr(px(14.))
-                            .rounded_full().border_1().border_color(rgb(LINE))
-                            .bg(rgb(if self.dark {0x30332e} else {WHITE}))
-                            .items_center().shadow_sm()
-                            .when(!room,|pill|pill.child(gpui_kit::component::avatar::Avatar::new().name(title.clone()).small()))
-                            .when(room,|pill|pill.child(gpui_kit::component::avatar::AvatarGroup::new().small().limit(3).ellipsis()
-                                .children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|member|self.data.account(*member).ok()).map(|account|gpui_kit::component::avatar::Avatar::new().name(account.name.clone())))))
-                            .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title.clone()))
-                            .on_click(cx.listener(|this,_,_,cx|{this.inspector=!this.inspector;cx.notify();}))
-                            .test_support()
+                        Button::new("conversation-identity-pill")
+                            .outline().rounded_full().h(rems(2.5)).max_w(relative(0.5)).min_w_0().shadow_sm()
+                            .accessibility_label(format!("{}: {} conversation details",title,if self.inspector{"Hide"}else{"Show"}))
+                            .aria_expanded(self.inspector)
+                            .tooltip(if self.inspector{"Hide conversation details"}else{"Show conversation details"})
+                            .child(h_flex().min_w_0().gap_2().items_center()
+                                .when(!room,|pill|pill.child(gpui_kit::component::avatar::Avatar::new().name(title.clone()).small()))
+                                .when(room,|pill|pill.child(gpui_kit::component::avatar::AvatarGroup::new().small().limit(3).ellipsis()
+                                    .children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|member|self.data.account(*member).ok()).map(|account|gpui_kit::component::avatar::Avatar::new().name(account.name.clone())))))
+                                .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(title.clone())))
+                            .on_click(cx.listener(|this,_,_,cx|this.toggle_conversation_details(cx)))
                     )
-                    .child(h_flex().flex_1().min_w_0().justify_end().gap_1()
-                    .when(is_dot,|bar|bar.child(Button::new("refresh-room").icon(IconName::RefreshCw).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Refresh room history").accessibility_label("Refresh room history").disabled(busy||dot_unready).on_click(cx.listener(move|this,_,_,cx|this.refresh_history(id,cx)))))
-                    .child(Button::new("workbench-export").icon(IconName::FileText).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Export transcript").accessibility_label("Export transcript").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Export,w,cx))))
-                    .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip(if search.is_some(){"Close find"}else{"Find"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
+                    .child(h_flex().flex_1().min_w(action_min_width).justify_end().gap_1()
+                    .when(is_dot,|bar|bar.child(Button::new("refresh-room").icon(IconName::RefreshCw).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Refresh room history").accessibility_label("Refresh room history").disabled(busy||dot_unready).on_click(cx.listener(move|this,_,_,cx|this.refresh_history(id,cx)))))
+                    .child(Button::new("workbench-export").icon(IconName::FileText).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Export transcript").accessibility_label("Export transcript").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Export,w,cx))))
+                    .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(if search.is_some(){"Close find"}else{"Find"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
                     .when(room, |bar| {
                         bar.child(
                             Button::new("group-members-workbench")
-                                .icon(IconName::User).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Members").accessibility_label("Members")
+                                .icon(IconName::User).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Members").accessibility_label("Members")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.inspector = true;
                                     this.workbench_page = WorkbenchPage::Chat;
@@ -7654,17 +7676,17 @@ impl View {
                     })
                     .when(busy || dot_unready,|bar|bar.child(if busy && !room && self.native.has_job_for(id) {
                         Button::new("native-open-from-chat")
-                            .icon(IconName::Settings).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Native").accessibility_label("Native")
+                            .icon(IconName::Settings).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Native").accessibility_label("Native")
                             .on_click(cx.listener(move|this,_,_,cx|{
                                 if this.allow_dot_pane(id,DotPane::Native,cx){this.dot_pane=DotPane::Native;this.workbench_page=WorkbenchPage::Chat;this.inspector=true;cx.notify();}
                             }))
                     } else if busy {
                         Button::new("stop")
-                            .icon(IconName::Square).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Stop locally").accessibility_label("Stop locally")
+                            .icon(IconName::Square).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Stop locally").accessibility_label("Stop locally")
                             .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
                     } else {
                         Button::new("dot-chat-connect")
-                            .icon(IconName::Settings).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Connect").accessibility_label("Connect")
+                            .icon(IconName::Settings).ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Connect").accessibility_label("Connect")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dot_pane = DotPane::Settings;
                                 this.workbench_page = WorkbenchPage::Chat;
@@ -7672,7 +7694,7 @@ impl View {
                                 cx.notify();
                             }))
                     }))
-                    .when(!room && !self.group_management,|bar|bar.child(Button::new("pin-account").ghost().small().compact()
+                    .when(!room && !self.group_management,|bar|bar.child(Button::new("pin-account").ghost().small().compact().w(rems(2.75)).h(rems(2.))
                         .label(if self.data.is_account_pinned(id){"Unpin"}else{"Pin"})
                         .accessibility_label(if self.data.is_account_pinned(id){"Unpin account"}else{"Pin account"})
                         .disabled(self.data.require_direct_owner(id).is_err())
@@ -10856,6 +10878,8 @@ impl Render for View {
                                         .child(
                                             div()
                                                 .id("inline-status-text")
+                                                .role(gpui_kit::Role::Status)
+                                                .aria_label(self.status.clone())
                                                 .flex_1()
                                                 .min_w_0()
                                                 .text_xs()

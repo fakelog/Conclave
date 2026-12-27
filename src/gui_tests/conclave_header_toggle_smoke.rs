@@ -92,6 +92,35 @@ fn exercise(width: f32, height: f32) {
             toggle.origin.y >= header.origin.y
                 && toggle.origin.y + toggle.size.height <= header.origin.y + header.size.height
         );
+        if id == "conversation-header" {
+            let capsule = w.find("conversation-identity-pill").bounds();
+            for control in [
+                "refresh-room",
+                "workbench-export",
+                "direct-search-toggle",
+                "dot-chat-connect",
+                "pin-account",
+                "group-members-workbench",
+                "stop",
+                "native-open-from-chat",
+                "toggle-inspector",
+            ] {
+                if let Some(action) = w.try_find(control) {
+                    let bounds = action.bounds();
+                    assert!(
+                        action.visible(),
+                        "header action must be visible at {width}: {control}"
+                    );
+                    assert!(
+                        bounds.origin.x >= capsule.origin.x + capsule.size.width,
+                        "no capsule/action overlap at {width}: {control}, capsule={capsule:?}, action={bounds:?}"
+                    );
+                    assert!(
+                        bounds.origin.x + bounds.size.width <= header.origin.x + header.size.width
+                    );
+                }
+            }
+        }
     };
     let capture_frame = |cx: &mut gpui_kit::HeadlessAppContext, name: &str| {
         cx.run_until_parked();
@@ -144,18 +173,30 @@ fn exercise(width: f32, height: f32) {
             !view.read(cx).inspector,
             "upstream identity capsule closes details"
         );
-        w.click("conversation-identity-pill", cx);
-        assert!(
-            view.read(cx).inspector,
-            "upstream identity capsule reopens details"
+        assert_eq!(
+            w.find("conversation-identity-pill").focused(),
+            Some(true),
+            "native Button focus"
+        );
+        w.press("enter", cx);
+        assert!(view.read(cx).inspector, "keyboard Enter reopens details");
+        assert_eq!(
+            w.find("conversation-identity-pill").focused(),
+            Some(true),
+            "focus retained across redraw"
         );
         w.click("toggle-inspector", cx);
         assert!(!view.read(cx).inspector);
         assert!(w.try_find("workbench-category-Overview").is_none());
         header_contains_toggle(w, "conversation-header");
         assert!(w.find("pin-account").visible());
-        w.click("toggle-inspector", cx);
-        assert!(view.read(cx).inspector);
+        assert_eq!(
+            w.find("toggle-inspector").focused(),
+            Some(true),
+            "native toolbar Button focus"
+        );
+        w.press("space", cx);
+        assert!(view.read(cx).inspector, "keyboard Space reopens details");
         view.update(cx, |v, cx| {
             v.status = "Synthetic review requires attention".into();
             cx.notify();

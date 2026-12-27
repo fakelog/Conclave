@@ -203,7 +203,7 @@ fn exercise(w: u32, h: u32) {
         let outbox=window.find("chat-outbox-panel").bounds();
         let frame=window.find("conversation-composer-frame").bounds();
         assert!(identity.origin.y >= header.origin.y && identity.origin.y+identity.size.height <= header.origin.y+header.size.height);
-        assert!((identity.origin.x+identity.size.width/2.-(header.origin.x+header.size.width/2.)).abs() < px(12.));
+        if w >= 1440 { assert!((identity.origin.x+identity.size.width/2.-(header.origin.x+header.size.width/2.)).abs() < px(12.)); }
         assert!(outbox.origin.y+outbox.size.height <= composer.origin.y);
         for tool in ["chat-attach-image","workbench-prompts","workbench-context","send"] {
             let bounds=window.find(tool).bounds();
@@ -211,7 +211,7 @@ fn exercise(w: u32, h: u32) {
             assert!(bounds.origin.y>=frame.origin.y && bounds.origin.y+bounds.size.height<=frame.origin.y+frame.size.height);
         }
         let export=window.find("workbench-export").bounds();
-        assert!(export.origin.x>identity.origin.x);
+        assert!(export.origin.x >= identity.origin.x + identity.size.width);
         println!("Direct layout {w}x{h} header={header:?} identity={identity:?} outbox={outbox:?} composer-frame={frame:?}");
         let user = window.find(button("chat-message", first_user)).bounds();
         let assistant = window
