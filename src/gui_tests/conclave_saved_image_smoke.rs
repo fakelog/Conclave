@@ -1,0 +1,345 @@
+//! Exact saved PNG/JPEG normalized snapshot in the native local-only image
+//! viewer. No provider call, arbitrary path open, external resource, or reread.
+use super::{DotPane, DotSavedPreview, Selection, View};
+use conclave::{
+    Account, Id, Provider, Snapshot, Store, attachment::PreparedImage,
+    dot::downloaded_image_for_desktop_fixture, download_preview::SavedPreview,
+    export::PinnedOutput,
+};
+use gpui_kit::{
+    AppContext as _, Bounds, Entity, ScrollDelta, SharedString, WindowBounds, WindowOptions,
+    component::{Theme, ThemeMode},
+    point, px, size,
+    test::TestWindowExt,
+};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+const WIDTH: u32 = 1200;
+const HEIGHT: u32 = 800;
+const COLORS: [[u8; 3]; 4] = [[230, 40, 40], [35, 200, 70], [40, 80, 230], [230, 200, 30]];
+fn image_fixture(format: image::ImageFormat) -> Vec<u8> {
+    let image = image::RgbImage::from_fn(WIDTH, HEIGHT, |x, y| {
+        let i = usize::from(x >= WIDTH / 2) + 2 * usize::from(y >= HEIGHT / 2);
+        image::Rgb(COLORS[i])
+    });
+    let mut output = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut output, format).unwrap();
+    output.into_inner()
+}
+fn saved(path: &std::path::Path, mime: &str, bytes: &[u8]) -> SavedPreview {
+    let output = PinnedOutput::prepare(path).unwrap();
+    downloaded_image_for_desktop_fixture(mime, bytes.to_vec())
+        .unwrap()
+        .save_pinned_with_preview(&output)
+        .unwrap()
+        .unwrap()
+}
+fn button(prefix: &str, id: Id) -> SharedString {
+    SharedString::from(format!("{prefix}-{id}"))
+}
+fn reveal(w: &mut gpui_kit::Window, id: &'static str, cx: &mut gpui_kit::App) {
+    for _ in 0..12 {
+        if w.try_find(id).is_some_and(|e| e.visible()) {
+            return;
+        }
+        w.scroll(
+            "workbench-scroll",
+            ScrollDelta::Pixels(point(px(0.), px(-140.))),
+            cx,
+        );
+    }
+    assert!(w.find(id).visible());
+}
+fn finish_motion(cx: &mut gpui_kit::HeadlessAppContext, handle: gpui_kit::AnyWindowHandle) {
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+fn screenshot(
+    cx: &mut gpui_kit::HeadlessAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    kind: &str,
+    w: u32,
+    h: u32,
+    assert_fit_pixels: bool,
+) {
+    finish_motion(cx, handle);
+    let (bounds, scale) = cx
+        .update_window(handle, |_, window, _| {
+            let id = if assert_fit_pixels {
+                "dot-saved-image-fit-frame"
+            } else {
+                "dot-saved-image-scroll"
+            };
+            (window.find(id).bounds(), window.scale_factor())
+        })
+        .unwrap();
+    let image = cx
+        .capture_screenshot(handle)
+        .expect("actual native image frame");
+    if assert_fit_pixels {
+        // Verify the captured image really contains all four large fixture
+        // color regions in the fitted viewport, rather than a blank placeholder.
+        // Exact source pixel identity is separately compared against PNG bytes.
+        let x0 = (f32::from(bounds.origin.x) * scale).max(0.) as u32;
+        let y0 = (f32::from(bounds.origin.y) * scale).max(0.) as u32;
+        let x1 = (f32::from(bounds.origin.x + bounds.size.width) * scale).min(image.width() as f32)
+            as u32;
+        let y1 = (f32::from(bounds.origin.y + bounds.size.height) * scale)
+            .min(image.height() as f32) as u32;
+        let mut counts = [0usize; 4];
+        for y in (y0..y1).step_by(4) {
+            for x in (x0..x1).step_by(4) {
+                let p = image.get_pixel(x, y).0;
+                for (i, color) in COLORS.iter().enumerate() {
+                    if p[..3].iter().zip(color).all(|(a, b)| a.abs_diff(*b) < 18) {
+                        counts[i] += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            counts.iter().all(|count| *count > 100),
+            "actual fitted image missing quadrant: {counts:?}"
+        );
+        println!("Actual fit viewport {w}x{h}, quadrant samples={counts:?}");
+    }
+    if let Some(dir) = std::env::var_os("CONCLAVE_SAVED_IMAGE_SCREENSHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        image::imageops::resize(&image, w, h, image::imageops::FilterType::Lanczos3)
+            .save(dir.join(format!("{kind}-{w}x{h}.png")))
+            .unwrap();
+    }
+}
+#[test]
+fn native_saved_image_zoom_offscreen_window() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            for (w, h) in [(1440, 900), (1024, 768)] {
+                exercise(w, h);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise(width: u32, height: u32) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let a = Account::new(
+        "Synthetic image Dot",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let b = Account::new(
+        "Other image Dot",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let (aid, bid) = (a.id, b.id);
+    data.add_account(a).unwrap();
+    data.add_account(b).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let png = image_fixture(image::ImageFormat::Png);
+    let jpeg = image_fixture(image::ImageFormat::Jpeg);
+    let expected_png = PreparedImage::decode(&png).unwrap();
+    let expected_jpeg = PreparedImage::decode(&jpeg).unwrap();
+    let png_path = dir.path().join("actual.png");
+    let jpeg_path = dir.path().join("actual.jpg");
+    let png_saved = saved(&png_path, "image/png", &png);
+    let jpeg_saved = saved(&jpeg_path, "image/jpeg", &jpeg);
+    // These are the exact normalized source bytes already captured by the
+    // real pinned-save operation. Replace both files afterwards.
+    std::fs::write(&png_path, b"DISK_REPLACED_PNG").unwrap();
+    std::fs::write(&jpeg_path, b"DISK_REPLACED_JPEG").unwrap();
+    let decoded = image::load_from_memory(expected_png.png())
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(decoded.dimensions(), (WIDTH, HEIGHT));
+    for (i, (x, y)) in [(100, 100), (1100, 100), (100, 700), (1100, 700)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(decoded.get_pixel(x, y).0, COLORS[i]);
+    }
+    let target = data.account(aid).unwrap().clone();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width as f32), px(height as f32)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(button("account", aid), cx);
+        if w.try_find("dot-pane-Media").is_none() {
+            w.click("workbench-category-Pages", cx);
+        }
+        crate::reveal_inspector_section(w, "dot-pane-Media", cx);
+        crate::open_inspector_section(w, "dot-pane-Media", cx);
+        assert!(view.read(cx).dot_pane == DotPane::Media);
+        view.update(cx, |v, cx| {
+            v.dot_saved_preview = Some(DotSavedPreview::new(target.clone(), png_saved));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        reveal(w, "dot-saved-image-open", cx);
+        w.click("dot-saved-image-open", cx);
+        assert!(w.find("dot-saved-image-fit-frame").visible());
+        assert_eq!(w.find("dot-saved-image-fit").selected(), Some(true));
+        assert!(w.try_find("dot-saved-document-source-body").is_none());
+        let bytes = view
+            .read(cx)
+            .saved_document
+            .as_ref()
+            .unwrap()
+            .normalized_image_bytes()
+            .unwrap();
+        assert_eq!(bytes, expected_png.png());
+        assert_eq!(image::guess_format(bytes).unwrap(), image::ImageFormat::Png);
+    })
+    .unwrap();
+    screenshot(&mut cx, handle, "fit", width, height, true);
+    cx.update_window(handle, |_, w, cx| {
+        w.click("dot-saved-image-actual", cx);
+        let actual = w.find("dot-saved-image-pixels").bounds();
+        assert_eq!(actual.size, size(px(1200.), px(800.)));
+        w.click("dot-saved-image-in", cx);
+        let zoomed = w.find("dot-saved-image-pixels").bounds();
+        assert_eq!(zoomed.size, size(px(1500.), px(1000.)));
+        let viewport = w.find("dot-saved-image-scroll").bounds();
+        assert!(
+            zoomed.size.width > viewport.size.width && zoomed.size.height > viewport.size.height
+        );
+        w.scroll(
+            "dot-saved-image-scroll",
+            ScrollDelta::Pixels(point(px(-200.), px(0.))),
+            cx,
+        );
+        w.scroll(
+            "dot-saved-image-scroll",
+            ScrollDelta::Pixels(point(px(0.), px(-200.))),
+            cx,
+        );
+        let p = w.find("dot-saved-image-pixels").bounds().origin;
+        assert!(
+            p.x < zoomed.origin.x && p.y < zoomed.origin.y,
+            "actual both-axis scroll"
+        );
+        for _ in 0..7 {
+            if w.find("dot-saved-image-in").disabled() == Some(true) {
+                break;
+            }
+            w.click("dot-saved-image-in", cx);
+        }
+        assert_eq!(w.find("dot-saved-image-in").disabled(), Some(true));
+        assert_eq!(
+            w.find("dot-saved-image-pixels").bounds().size,
+            size(px(3600.), px(2400.))
+        );
+        w.click("dot-saved-image-actual", cx);
+        w.click("dot-saved-image-in", cx);
+        assert_eq!(
+            w.find("dot-saved-image-pixels").bounds().size,
+            size(px(1500.), px(1000.))
+        );
+    })
+    .unwrap();
+    screenshot(&mut cx, handle, "zoom", width, height, false);
+    cx.update_window(handle, |_, w, cx| {
+        w.click("dot-saved-image-actual", cx);
+        w.click("dot-saved-image-out", cx);
+        assert_eq!(
+            w.find("dot-saved-image-pixels").bounds().size,
+            size(px(900.), px(600.))
+        );
+        w.click("dot-saved-image-out", cx);
+        assert_eq!(
+            w.find("dot-saved-image-pixels").bounds().size,
+            size(px(600.), px(400.))
+        );
+        assert_eq!(w.find("dot-saved-image-out").disabled(), Some(true));
+        w.click("dot-saved-image-fit", cx);
+        assert!(w.find("dot-saved-image-fit-frame").visible());
+        w.click("dot-saved-document-close", cx);
+        assert!(view.read(cx).saved_document.is_none());
+    })
+    .unwrap();
+    finish_motion(&mut cx, handle);
+    cx.update_window(handle, |_, w, cx| {
+        reveal(w, "dot-saved-image-open", cx);
+        w.click("dot-saved-image-open", cx);
+        assert_eq!(w.find("dot-saved-image-fit").selected(), Some(true));
+        // Same route, new exact saved generation, old modal closes.
+        view.update(cx, |v, cx| {
+            v.dot_saved_preview = Some(DotSavedPreview::new(target.clone(), jpeg_saved));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).saved_document.is_none());
+        assert!(w.try_find("dot-saved-image-fit-frame").is_none());
+    })
+    .unwrap();
+    finish_motion(&mut cx, handle);
+    cx.update_window(handle, |_, w, cx| {
+        reveal(w, "dot-saved-image-open", cx);
+        w.click("dot-saved-image-open", cx);
+        assert_eq!(
+            view.read(cx)
+                .saved_document
+                .as_ref()
+                .unwrap()
+                .normalized_image_bytes()
+                .unwrap(),
+            expected_jpeg.png()
+        );
+        assert_eq!(w.find("dot-saved-image-fit").selected(), Some(true));
+        // Account switch invalidates the view independently of file content.
+        view.update(cx, |v, cx| v.navigate(Selection::Account(bid), w, cx));
+        w.render_frame(cx);
+        assert!(view.read(cx).saved_document.is_none());
+        assert!(view.read(cx).dot_saved_preview.is_none());
+        assert!(w.try_find("dot-saved-image-fit-frame").is_none());
+        assert!(view.read(cx).selection == Selection::Account(bid));
+        assert!(view.read(cx).credentials.is_empty() && view.read(cx).busy.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+    })
+    .unwrap();
+}

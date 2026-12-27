@@ -11488,6 +11488,9 @@ impl View {
                                                     cx.notify();
                                                 }
                                             })))
+                                        .when(is_image,|panel|panel.child(Button::new("dot-saved-image-open")
+                                            .label("Open saved image viewer")
+                                            .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
                                         .when(is_markdown,|panel|panel.child(Button::new("dot-saved-document-open")
                                             .label("Open saved Markdown document")
                                             .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
@@ -12606,3 +12609,7 @@ mod desktop_saved_document_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_prompt_transfer_smoke.rs"]
 mod desktop_prompt_transfer_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_saved_image_smoke.rs"]
+mod desktop_saved_image_smoke;

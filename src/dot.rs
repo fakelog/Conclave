@@ -711,6 +711,21 @@ pub fn downloaded_text_for_desktop_fixture(mime: &str, bytes: Vec<u8>) -> Result
     {
         return Err(Error::Invalid("desktop text fixture"));
     }
+    desktop_fixture_downloaded(mime, bytes)
+}
+/// Synthetic bounded PNG/JPEG bridge for desktop-smoke only. No transport.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn downloaded_image_for_desktop_fixture(mime: &str, bytes: Vec<u8>) -> Result<Downloaded> {
+    if !matches!(mime, "image/png" | "image/jpeg")
+        || bytes.len() as u64 > crate::attachment::MAX_INPUT
+    {
+        return Err(Error::Invalid("desktop image fixture"));
+    }
+    desktop_fixture_downloaded(mime, bytes)
+}
+#[cfg(feature = "desktop-smoke")]
+fn desktop_fixture_downloaded(mime: &str, bytes: Vec<u8>) -> Result<Downloaded> {
     let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
         .as_ref()
         .iter()
