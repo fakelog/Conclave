@@ -770,6 +770,9 @@ struct View {
     vault_pass: Entity<InputState>,
     vault_busy: bool,
     composer: Entity<TextareaState>,
+    kept_drafts: conclave::local_drafts::DraftStore,
+    kept_drafts_open: bool,
+    restored_draft: Option<(conclave::local_drafts::RoutePin, bool)>,
     workspace_root: Entity<InputState>,
     workspace_file: Entity<InputState>,
     dot_files_input: Entity<TextareaState>,
@@ -1030,6 +1033,9 @@ impl View {
         });
         let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a message…"));
         cx.observe(&composer, |this, _, cx| {
+            if this.composer.read(cx).value().is_empty() {
+                this.restored_draft = None;
+            }
             if this.prompt_fill.is_some() && !this.composer.read(cx).value().is_empty() {
                 this.prompt_fill = None;
                 cx.notify();
@@ -1150,6 +1156,9 @@ impl View {
             vault_pass,
             vault_busy: false,
             composer,
+            kept_drafts: Default::default(),
+            kept_drafts_open: false,
+            restored_draft: None,
             workspace_root,
             workspace_file,
             dot_files_input,
@@ -1525,6 +1534,7 @@ impl View {
             next.account_mut(id)?.set_proxy(&raw)?;
             self.store.save(&next)?;
             self.data = next;
+            self.reconcile_local_drafts();
             Ok(())
         })();
         self.status = match result {
@@ -1561,6 +1571,7 @@ impl View {
             expected,
             &blocked,
         )?;
+        self.reconcile_local_drafts();
         self.native.invalidate_accounts(&report.changed_accounts);
         if self.group_forward.as_ref().is_some_and(|d| {
             report.changed_accounts.contains(&d.author().id)
@@ -1854,6 +1865,7 @@ impl View {
             a.validate()?;
             self.store.save(&next)?;
             self.data = next;
+            self.reconcile_local_drafts();
             Ok(())
         })();
         self.status = match result {
@@ -1954,6 +1966,7 @@ impl View {
                     next.choose_dot(id, &p)?;
                     this.store.save(&next)?;
                     this.data = next;
+                    this.reconcile_local_drafts();
                     this.native.invalidate_accounts(&BTreeSet::from([id]));
                     this.dot_image = None;
                     this.dot_files = None;
@@ -3823,6 +3836,7 @@ impl View {
             next.account_mut(id)?.set_dot_account_id(&input)?;
             self.store.save(&next)?;
             self.data = next;
+            self.reconcile_local_drafts();
             self.native.invalidate_accounts(&BTreeSet::from([id]));
             self.dots.remove(&id);
             self.dot_watch = None;
@@ -4114,6 +4128,9 @@ impl View {
         .detach();
     }
     fn send_dot_files(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.restored_draft_send_ok(cx) {
+            return;
+        }
         if self.selection != Selection::Account(id)
             || self.proxy_locked(id)
             || self.data.require_direct_owner(id).is_err()
@@ -4167,6 +4184,7 @@ impl View {
         };
         self.dot_files_input
             .update(cx, |i, cx| i.set_value("", w, cx));
+        self.restored_draft = None;
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
         // Prevent an old live subscriber from merging a racing echo into the
         // exact Sending journal before this upload's receipt is finalized.
@@ -4264,6 +4282,9 @@ impl View {
         .detach();
     }
     fn send_dot_image(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.restored_draft_send_ok(cx) {
+            return;
+        }
         if self.generic_files_pending(cx) {
             self.status = "Discard generic file selection before sending an image.".into();
             cx.notify();
@@ -4313,6 +4334,7 @@ impl View {
             }
         };
         self.dot_image = None;
+        self.restored_draft = None;
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
         let history = self.data.messages(id).to_vec();
         let flag = Arc::new(AtomicBool::new(false));
@@ -4377,6 +4399,9 @@ impl View {
         .detach();
     }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.restored_draft_send_ok(cx) {
+            return;
+        }
         if self.selection != Selection::Account(id)
             || self.group_management
             || self.data.require_direct_owner(id).is_err()
@@ -4484,6 +4509,7 @@ impl View {
         let history = self.data.messages(id).to_vec();
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
+        self.restored_draft = None;
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.status = "Sending • no automatic retries".into();
@@ -4647,6 +4673,7 @@ impl View {
             let id = next.create_owned_room(&name, ids, self.room_mode)?;
             self.store.save(&next)?;
             self.data = next;
+            self.reconcile_local_drafts();
             Ok(id)
         })();
         self.status = match result {
@@ -4669,6 +4696,11 @@ impl View {
         {
             return;
         }
+        if !self.composer.read(cx).value().trim().is_empty() {
+            self.status = "Keep or clear the group draft before changing membership.".into();
+            cx.notify();
+            return;
+        }
         let result = (|| -> conclave::Result<()> {
             if add && !self.group_member_available(member) {
                 return Err(Error::Conflict);
@@ -4689,6 +4721,7 @@ impl View {
             }
             self.store.save(&next)?;
             self.data = next;
+            self.reconcile_local_drafts();
             self.room_history_member = None;
             self.room_history_limits.clear();
             self.group_recipients = None;
@@ -4798,6 +4831,9 @@ impl View {
         cx.notify();
     }
     fn send_room(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.restored_draft_send_ok(cx) {
+            return;
+        }
         if self.vault_busy {
             return;
         }
@@ -4844,6 +4880,7 @@ impl View {
             cx.notify();
             return;
         }
+        self.restored_draft = None;
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
         self.group_recipients = None;
         self.group_watch = Some((id, 0, 0, Id::new_v4()));
@@ -6271,6 +6308,263 @@ impl View {
                     .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
                     .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(!s.is_recurring()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
             }))))
+    }
+    fn current_draft_pin(&self) -> conclave::Result<conclave::local_drafts::RoutePin> {
+        use conclave::local_drafts::{DraftTarget, RoutePin};
+        if self.group_management
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.dot_pane == DotPane::Native
+        {
+            return Err(Error::Conflict);
+        }
+        let target = match self.selection {
+            Selection::Account(id) => DraftTarget::Direct(id),
+            Selection::Room(id) => DraftTarget::Group(id),
+            _ => return Err(Error::Conflict),
+        };
+        RoutePin::capture(&self.data, &self.credentials, target)
+    }
+    // Reconcile immediately after successful route/credential/ownership
+    // changes, including transitions that may later return to the old value.
+    fn reconcile_local_drafts(&mut self) {
+        self.kept_drafts.reconcile(&self.data, &self.credentials);
+        if let Some((pin, stale)) = self.restored_draft.as_mut() {
+            *stale |= !pin.matches(&self.data, &self.credentials);
+        }
+    }
+    fn restored_draft_stale(&self) -> bool {
+        self.restored_draft.as_ref().is_some_and(|(pin, stale)| {
+            *stale
+                || !pin.matches(&self.data, &self.credentials)
+                || self.current_draft_pin().ok().as_ref() != Some(pin)
+        })
+    }
+    fn restored_draft_send_ok(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.restored_draft_stale() {
+            self.status = "Retained text target changed. Copy or discard the quarantined draft; nothing sent.".into();
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+    fn text_draft_eligible(&self, cx: &Context<Self>) -> bool {
+        !self.vault_busy
+            && !self.native.has_draft(cx)
+            && self.dot_image.is_none()
+            && !self.generic_files_pending(cx)
+            && self.prompt_fill.is_none()
+            && self
+                .group_recipients
+                .as_ref()
+                .is_none_or(|r| r.selected.is_empty())
+            && !self.restored_draft_stale()
+            && self.current_draft_pin().is_ok()
+    }
+    fn keep_text_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reconcile_local_drafts();
+        let result = (|| -> conclave::Result<()> {
+            if !self.text_draft_eligible(cx) {
+                return Err(Error::Conflict);
+            }
+            let pin = self.current_draft_pin()?;
+            self.kept_drafts
+                .keep(pin, self.composer.read(cx).value().to_string())?;
+            self.restored_draft = None;
+            self.composer.update(cx, |i, cx| i.set_value("", w, cx));
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => "Text kept for this exact chat, session only. You can switch chats.".into(),
+            Err(e) => format!("Draft not kept: {e}. Composer unchanged."),
+        };
+        cx.notify();
+    }
+    fn restore_text_draft(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        self.reconcile_local_drafts();
+        let result = (|| -> conclave::Result<()> {
+            if !self.text_draft_eligible(cx) || !self.composer.read(cx).value().is_empty() {
+                return Err(Error::Conflict);
+            }
+            let pin = self.current_draft_pin()?;
+            let (pin, text) = self
+                .kept_drafts
+                .restore(id, &pin, &self.data, &self.credentials)?;
+            self.restored_draft = Some((pin, false));
+            self.composer
+                .update(cx, |i, cx| i.set_value(text.as_str(), w, cx));
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => "Exact text draft restored. Review before sending.".into(),
+            Err(e) => format!("Draft not restored: {e}. Copy or discard quarantined text."),
+        };
+        cx.notify();
+    }
+    fn kept_drafts_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pin = self.current_draft_pin().ok();
+        let eligible = self.text_draft_eligible(cx);
+        let stale = self.restored_draft_stale();
+        let has_text = !self.composer.read(cx).value().trim().is_empty();
+        v_flex()
+            .id("kept-drafts-panel")
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .when(has_text && !stale, |row| {
+                        row.child(
+                            Button::new("keep-text-draft")
+                                .small()
+                                .ghost()
+                                .label("Keep text draft")
+                                .disabled(!eligible)
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.keep_text_draft(w, cx)),
+                                ),
+                        )
+                    })
+                    .when(!self.kept_drafts.entries().is_empty(), |row| {
+                        row.child(
+                            Button::new("kept-drafts-toggle")
+                                .small()
+                                .ghost()
+                                .label(format!(
+                                    "Kept drafts ({})",
+                                    self.kept_drafts.entries().len()
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.kept_drafts_open = !this.kept_drafts_open;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(stale, |panel| {
+                panel
+                    .child(
+                        div()
+                            .text_xs()
+                            .child("Text quarantined: its exact route changed. No send allowed."),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("copy-stale-text-draft")
+                                    .small()
+                                    .label("Copy quarantined text")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.restored_draft_stale() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                this.composer.read(cx).value().to_string(),
+                                            ));
+                                            this.status = "Copied quarantined text only.".into();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("discard-stale-text-draft")
+                                    .small()
+                                    .label("Discard quarantined text")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if this.restored_draft_stale() {
+                                            this.restored_draft = None;
+                                            this.composer
+                                                .update(cx, |i, cx| i.set_value("", w, cx));
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+            })
+            .when(self.kept_drafts_open, |panel| {
+                panel
+                    .child(
+                        div()
+                            .text_xs()
+                            .child("Session only. Text never sent automatically."),
+                    )
+                    .child(
+                        div()
+                            .id("kept-draft-list")
+                            .max_h(px(160.))
+                            .overflow_y_scroll()
+                            .child(v_flex().gap_1().children(
+                                self.kept_drafts.entries().iter().map(|draft| {
+                                    let id = draft.id();
+                                    let stale = draft.quarantined()
+                                        || !draft.pin().matches(&self.data, &self.credentials);
+                                    let can_restore = !stale
+                                        && eligible
+                                        && !has_text
+                                        && pin.as_ref() == Some(draft.pin());
+                                    v_flex()
+                                        .gap_1()
+                                        .child(div().text_xs().child(format!(
+                                            "{} · {} bytes{}",
+                                            draft.pin().label(),
+                                            draft.text().len(),
+                                            if stale { " · quarantined" } else { "" }
+                                        )))
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "restore-draft-{id}"
+                                                    )))
+                                                    .small()
+                                                    .label("Restore")
+                                                    .disabled(!can_restore)
+                                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                                        this.restore_text_draft(id, w, cx)
+                                                    })),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "copy-draft-{id}"
+                                                    )))
+                                                    .small()
+                                                    .label("Copy")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(d) = this
+                                                            .kept_drafts
+                                                            .entries()
+                                                            .iter()
+                                                            .find(|d| d.id() == id)
+                                                        {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    d.text().into(),
+                                                                ),
+                                                            );
+                                                            this.status =
+                                                                "Draft copied locally.".into();
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "discard-draft-{id}"
+                                                    )))
+                                                    .small()
+                                                    .label("Discard")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let _ = this.kept_drafts.discard(id);
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        )
+                                }),
+                            )),
+                    )
+            })
+            .test_support()
     }
     fn navigate(&mut self, selection: Selection, w: &mut Window, cx: &mut Context<Self>) {
         let selection = match route_chat_selection(&self.data, selection) {
@@ -8464,6 +8758,7 @@ impl View {
                             .child(Button::new("group-recipient-clear").small().label("Clear").disabled(busy||count==0).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,false,cx))))))
                     })
                     .when(is_dot && self.generic_files_pending(cx),|panel|panel.child(div().text_xs().text_color(rgb(MUTED)).child("Files selected • send or discard in Media")))
+                    .when(is_dot || room || !self.kept_drafts.entries().is_empty(), |panel|panel.child(self.kept_drafts_panel(cx)))
                     .child(
                         h_flex().id("conversation-composer-frame")
                             .gap(px(4.)).p(px(7.)).rounded(px(22.)).border_1().border_color(rgb(LINE)).shadow_sm()
@@ -8490,7 +8785,7 @@ impl View {
                             .child(
                                 Button::new("send")
                                     .primary().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")
-                                    .disabled(busy || dot_unready || group_unready || (is_dot && self.generic_files_pending(cx)) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
+                                    .disabled(busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && self.generic_files_pending(cx)) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)

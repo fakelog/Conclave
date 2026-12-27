@@ -2436,3 +2436,197 @@ fn exercise_appshell_scope(width: f32, height: f32) {
     }
     println!("Native AppShell scopes and semantic dialog focus restored at {width}x{height}");
 }
+
+#[test]
+fn session_text_drafts_exact_routes_offscreen() {
+    std::thread::Builder::new()
+        .name("conclave-kept-drafts".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_session_text_drafts)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_session_text_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for name in ["Alpha", "Beta", "Gamma", "Delta"] {
+        let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("profile-{name}"));
+        a.remote_room = Some(format!("room-{name}"));
+        ids.push(a.id);
+        data.add_account(a).unwrap();
+    }
+    let (a, b) = (ids[0], ids[1]);
+    let room = data
+        .create_owned_room(
+            "Offline group",
+            vec![ids[2], ids[3]],
+            conclave::RoomMode::Manual,
+        )
+        .unwrap();
+    store.save(&data).unwrap();
+    let initial = std::fs::read(store.path()).unwrap();
+    let captured = Rc::new(RefCell::new(None::<Entity<View>>));
+    let output = captured.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |app| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            app,
+            move |w, app| {
+                let view = app.new(move |cx| View::new(store, data, w, cx));
+                *output.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = captured.borrow_mut().take().unwrap();
+    let account = |id| SharedString::from(format!("account-{id}"));
+    cx.update_window(handle, |_, w, app| {
+        // Local synthetic keys only to test the exact credential pin. No
+        // provider operation or clock advancement is performed.
+        view.update(app, |v, cx| {
+            for (i, id) in ids.iter().enumerate() {
+                v.credentials.set(*id, format!("fixture-only-{i}")).unwrap();
+            }
+            cx.notify();
+        });
+        w.render_frame(app);
+        w.click(account(a), app);
+        view.update(app, |v, cx| {
+            v.composer
+                .update(cx, |i, cx| i.set_value("Private A", w, cx))
+        });
+        w.render_frame(app);
+        w.click(account(b), app);
+        assert!(view.read(app).selection == Selection::Account(a));
+        // Attachment-bearing draft not eligible for Keep.
+        view.update(app, |v, cx| {
+            v.dot_files_input.update(cx, |i, cx| {
+                i.set_value("/fixture | text.txt | text/plain", w, cx)
+            })
+        });
+        w.render_frame(app);
+        assert_eq!(w.find("keep-text-draft").disabled(), Some(true));
+        view.update(app, |v, cx| {
+            v.dot_files_input.update(cx, |i, cx| i.set_value("", w, cx))
+        });
+        w.render_frame(app);
+        w.click("keep-text-draft", app);
+        let da = view.read(app).kept_drafts.entries()[0].id();
+        assert!(view.read(app).composer.read(app).value().is_empty());
+        w.click(account(b), app);
+        assert!(view.read(app).selection == Selection::Account(b));
+        assert!(view.read(app).composer.read(app).value().is_empty());
+        w.click("kept-drafts-toggle", app);
+        let restore_a = SharedString::from(format!("restore-draft-{da}"));
+        assert_eq!(w.find(restore_a.clone()).disabled(), Some(true));
+        view.update(app, |v, cx| {
+            v.composer
+                .update(cx, |i, cx| i.set_value("Private B", w, cx))
+        });
+        w.render_frame(app);
+        w.click("keep-text-draft", app);
+        assert_eq!(view.read(app).kept_drafts.entries().len(), 2);
+        w.click(account(a), app);
+        w.render_frame(app);
+        assert_eq!(w.find(restore_a.clone()).disabled(), Some(false));
+        w.click(restore_a, app);
+        assert_eq!(
+            view.read(app).composer.read(app).value().as_ref(),
+            "Private A"
+        );
+        assert_eq!(view.read(app).kept_drafts.entries().len(), 1);
+        assert!(view.read(app).restored_draft.is_some());
+        assert_eq!(std::fs::read(view.read(app).store.path()).unwrap(), initial);
+        // Rotate and restore the same secret: active restored draft remains
+        // quarantined; every composer-dependent send is rejected before any IO.
+        view.update(app, |v, cx| {
+            let mut candidate = v.credentials.clone();
+            let accounts = v.data.accounts.clone();
+            candidate.set(a, "fixture-rotated".into()).unwrap();
+            v.install_credential_map(candidate, &accounts).unwrap();
+            let mut candidate = v.credentials.clone();
+            candidate.set(a, "fixture-only-0".into()).unwrap();
+            v.install_credential_map(candidate, &accounts).unwrap();
+            assert!(v.restored_draft_stale());
+            v.send_account(a, w, cx);
+            v.send_dot_files(a, w, cx);
+            v.send_dot_image(a, w, cx);
+            assert!(v.data.messages(a).is_empty());
+            assert!(v.busy.is_empty());
+        });
+        w.render_frame(app);
+        assert_eq!(w.find("send").disabled(), Some(true));
+        w.click("discard-stale-text-draft", app);
+        assert!(view.read(app).composer.read(app).value().is_empty());
+        // Group text may be retained only with no selected chips. Disable
+        // automatic observer immediately, before leaving this local fixture.
+        w.click(SharedString::from(format!("room-{room}")), app);
+        view.update(app, |v, cx| {
+            v.group_watch = None;
+            v.composer
+                .update(cx, |i, cx| i.set_value("@Gamma private group", w, cx));
+        });
+        w.render_frame(app);
+        w.click("keep-text-draft", app);
+        let dg = view
+            .read(app)
+            .kept_drafts
+            .entries()
+            .iter()
+            .find(|d| d.pin().target() == conclave::local_drafts::DraftTarget::Group(room))
+            .unwrap()
+            .id();
+        w.click(account(a), app);
+        w.click(SharedString::from(format!("room-{room}")), app);
+        view.update(app, |v, cx| {
+            v.group_watch = None;
+            cx.notify();
+        });
+        w.render_frame(app);
+        w.click(SharedString::from(format!("restore-draft-{dg}")), app);
+        assert_eq!(
+            view.read(app).composer.read(app).value().as_ref(),
+            "@Gamma private group"
+        );
+        // Membership cannot change under an active text draft.
+        view.update(app, |v, cx| v.change_group_member(room, a, true, cx));
+        assert!(view.read(app).data.require_direct_owner(a).is_ok());
+        w.click("keep-text-draft", app);
+        view.update(app, |v, cx| {
+            v.change_group_member(room, b, true, cx);
+            v.change_group_member(room, b, false, cx);
+            assert!(v.kept_drafts.entries().iter().all(|d| d.quarantined()));
+            assert!(v.busy.is_empty());
+            assert!(v.data.rooms[0].messages.is_empty());
+        });
+        assert!(view.read(app).composer.read(app).value().is_empty());
+    })
+    .unwrap();
+    let image = cx
+        .capture_screenshot(handle)
+        .expect("actual retained draft WGPU frame");
+    assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+}

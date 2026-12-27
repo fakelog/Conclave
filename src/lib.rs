@@ -30,6 +30,7 @@ pub mod grok;
 pub mod group_address;
 pub mod hark;
 pub mod hermes;
+pub mod local_drafts;
 pub mod local_settings;
 pub mod mcp;
 pub mod model;
