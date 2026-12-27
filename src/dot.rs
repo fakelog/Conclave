@@ -1092,6 +1092,144 @@ fn page_receipt(draft: &PageDraft, v: &Value) -> Result<PageReceipt> {
         requested_layout: draft.layout,
     })
 }
+/// Exact upstream deleteDot and deleteDotPage routes. The reviewed target is
+/// one observed inactive, non-primary profile (with another profile remaining),
+/// or one explicit page, never a file. A draft may be consumed only once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteKind {
+    Profile,
+    Page,
+}
+#[derive(PartialEq, Eq)]
+enum DeleteObservation {
+    Profile(Profile, Vec<Profile>),
+    Page(LibraryNode),
+}
+pub struct DeleteDraft {
+    account: Account,
+    target: DeleteObservation,
+    credential_digest: ring::digest::Digest,
+}
+impl DeleteDraft {
+    pub fn matches(&self, a: &Account) -> bool {
+        &self.account == a
+    }
+    pub fn kind(&self) -> DeleteKind {
+        match self.target {
+            DeleteObservation::Profile(..) => DeleteKind::Profile,
+            DeleteObservation::Page(..) => DeleteKind::Page,
+        }
+    }
+    pub fn id(&self) -> &str {
+        match &self.target {
+            DeleteObservation::Profile(p, _) => &p.id,
+            DeleteObservation::Page(p) => &p.id,
+        }
+    }
+    pub fn title(&self) -> &str {
+        match &self.target {
+            DeleteObservation::Profile(p, _) => &p.name,
+            DeleteObservation::Page(p) => &p.title,
+        }
+    }
+}
+/// HTTP acceptance is not proof that asynchronous remote deletion completed.
+#[derive(Debug, Serialize)]
+pub struct DeleteReceipt {
+    pub kind: DeleteKind,
+    pub id: String,
+    pub http_status: u16,
+    pub deletion_proven: bool,
+}
+fn deletion_profile(a: &Account, id: &str, v: &Value) -> Result<(Profile, Vec<Profile>)> {
+    let roster = creation_roster(v)?;
+    let items = v
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or(Error::Protocol)?;
+    let raw = items
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        .ok_or(Error::NotFound)?;
+    let row = roster.iter().find(|p| p.id == id).ok_or(Error::NotFound)?;
+    if roster.len() < 2
+        || raw.get("is_primary").and_then(Value::as_bool) != Some(false)
+        || row.primary
+        || a.remote_profile.as_deref() == Some(id)
+        || a.remote_room.as_deref() == Some(row.room.as_str())
+    {
+        return Err(Error::Conflict);
+    }
+    Ok((row.clone(), roster))
+}
+fn deletion_page(a: &Account, id: &str, v: &Value) -> Result<LibraryNode> {
+    let roster = parse_library(a, 25, v)?;
+    let row = roster
+        .items
+        .into_iter()
+        .find(|n| n.id == id)
+        .ok_or(Error::NotFound)?;
+    let items = v
+        .get("items")
+        .or_else(|| v.get("nodes"))
+        .and_then(Value::as_array)
+        .ok_or(Error::Protocol)?;
+    let raw = items
+        .iter()
+        .find(|r| string(r, &["/id", "/page_id", "/node_id"]) == Some(id))
+        .ok_or(Error::NotFound)?;
+    // BotArk library exposes explicit page_id or node_type/type/layout. Never
+    // accept its fallback 'page' kind for unknown rows, or use a separate node
+    // ID as a page ID if there is contradictory identity information.
+    let identified = raw.get("page_id").and_then(Value::as_str) == Some(id)
+        || row
+            .kind
+            .as_deref()
+            .is_some_and(|k| matches!(k, "page" | "document" | "spatial"));
+    let contradicts = ["page_id", "id", "node_id"]
+        .iter()
+        .any(|key| raw.get(key).is_some_and(|v| v.as_str() != Some(id)));
+    let not_page = ["node_type", "type", "layout"].iter().any(|key| {
+        raw.get(key).is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|k| matches!(k, "page" | "document" | "spatial"))
+        })
+    });
+    if !identified
+        || contradicts
+        || not_page
+        || raw.get("file_id").is_some_and(|v| !v.is_null())
+        || row.file_id.is_some()
+        || id.starts_with("file_")
+        || id.starts_with("file-")
+        || id.starts_with("libfile_")
+        || string(raw, &["/title", "/name"]).is_none_or(|s| s.trim().is_empty() || !clean(s, 512))
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(row)
+}
+impl Snapshot {
+    /// UI/CLI must not delete a profile still pinned by any local account or
+    /// local schedule, even under another alias. This cannot fence another app.
+    pub fn check_dot_delete_unpinned(&self, draft: &DeleteDraft) -> Result<()> {
+        if let DeleteObservation::Profile(p, _) = &draft.target
+            && self
+                .accounts
+                .iter()
+                .chain(self.schedules.iter().map(|s| &s.target))
+                .any(|a| {
+                    a.provider == Provider::Dot
+                        && (a.remote_profile.as_deref() == Some(p.id.as_str())
+                            || a.remote_room.as_deref() == Some(p.room.as_str()))
+                })
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
 /// Account-wide ChatGPT global memories returned by BotArk's GET /memories
 /// (dotClient.ts exportDotMemorySnapshot, dotNormalizers.ts formatDotMemorySnapshot).
 /// Not the selected profile's private memory, goals, or room transcripts. This
@@ -1356,6 +1494,116 @@ impl<'a> DotHttp<'a> {
             return Err(Error::Cancelled);
         }
         parse_account_memories(self.account, &v)
+    }
+    fn observe_deletion(&self, kind: DeleteKind, id: &str) -> Result<DeleteObservation> {
+        if !valid_id(id) {
+            return Err(Error::Invalid("deletion target id"));
+        }
+        match kind {
+            DeleteKind::Profile => {
+                let mut u = path(&self.root, &["tbo"])?;
+                u.query_pairs_mut().append_pair("limit", "25");
+                let v = Adapter::json(self.adapter.request(
+                    self.account,
+                    self.secret,
+                    u,
+                    reqwest::Method::GET,
+                    None,
+                )?)?;
+                let (p, roster) = deletion_profile(self.account, id, &v)?;
+                let u = path(&self.root, &["tbo", id])?;
+                let detail = Adapter::json(self.adapter.request(
+                    self.account,
+                    self.secret,
+                    u,
+                    reqwest::Method::GET,
+                    None,
+                )?)?;
+                if detail.get("is_primary").and_then(Value::as_bool) != Some(false)
+                    || parse_profile(&detail)? != p
+                {
+                    return Err(Error::Conflict);
+                }
+                Ok(DeleteObservation::Profile(p, roster))
+            }
+            DeleteKind::Page => {
+                let mut u = path(&self.root, &["files", "library", "nodes"])?;
+                u.query_pairs_mut()
+                    .append_pair("limit", "25")
+                    .append_pair("include_pages", "true");
+                let v = Adapter::json(self.adapter.request(
+                    self.account,
+                    self.secret,
+                    u,
+                    reqwest::Method::GET,
+                    None,
+                )?)?;
+                Ok(DeleteObservation::Page(deletion_page(
+                    self.account,
+                    id,
+                    &v,
+                )?))
+            }
+        }
+    }
+    fn preview_delete(
+        &self,
+        kind: DeleteKind,
+        id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<DeleteDraft> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let credential = Adapter::cred(self.account, self.secret)?;
+        let target = self.observe_deletion(kind, id)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Ok(DeleteDraft {
+            account: self.account.clone(),
+            target,
+            credential_digest: ring::digest::digest(&ring::digest::SHA256, credential.as_bytes()),
+        })
+    }
+    fn delete_reviewed(&self, draft: DeleteDraft, cancel: &AtomicBool) -> Result<DeleteReceipt> {
+        if !draft.matches(self.account) {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let credential = Adapter::cred(self.account, self.secret)?;
+        if draft.credential_digest.as_ref()
+            != ring::digest::digest(&ring::digest::SHA256, credential.as_bytes()).as_ref()
+        {
+            return Err(Error::Conflict);
+        }
+        let observed = self.observe_deletion(draft.kind(), draft.id())?;
+        if observed != draft.target {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let route = match draft.kind() {
+            DeleteKind::Profile => "tbo",
+            DeleteKind::Page => "pages",
+        };
+        let url = path(&self.root, &[route, draft.id()])?;
+        let response = self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::DELETE,
+            None,
+        )?;
+        Ok(DeleteReceipt {
+            kind: draft.kind(),
+            id: draft.id().into(),
+            http_status: response.status().as_u16(),
+            deletion_proven: false,
+        })
     }
     fn profiles(&self) -> Result<Vec<Profile>> {
         let mut u = path(&self.root, &["tbo"])?;
@@ -1637,6 +1885,28 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<AccountMemoryObservation> {
         DotHttp::new(self, a, secret)?.account_memories(cancel)
+    }
+    /// Explicit, read-only preview. No deletion without a separately approved draft.
+    pub fn dot_preview_delete(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        kind: DeleteKind,
+        id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<DeleteDraft> {
+        DotHttp::new(self, a, secret)?.preview_delete(kind, id, cancel)
+    }
+    /// Single DELETE after exact recheck. No automatic retry, local data removal,
+    /// or auto-selection; a failed request may nevertheless have changed remote state.
+    pub fn dot_delete_reviewed(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        draft: DeleteDraft,
+        cancel: &AtomicBool,
+    ) -> Result<DeleteReceipt> {
+        DotHttp::new(self, a, secret)?.delete_reviewed(draft, cancel)
     }
     pub fn dot_profiles(&self, a: &Account, secret: Option<&str>) -> Result<Vec<Profile>> {
         DotHttp::new(self, a, secret)?.profiles()
@@ -1970,6 +2240,174 @@ mod tests {
             vec!["synthetic preference", "another\nline"]
         );
         worker.join().unwrap();
+    }
+    #[test]
+    fn reviewed_delete_loopback_exact_paths_and_stale_fence() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+            time::{Duration, Instant},
+        };
+        for (kind, stale, credential_changed, ambiguous) in [
+            (DeleteKind::Profile, false, false, false),
+            (DeleteKind::Profile, true, false, false),
+            (DeleteKind::Page, false, false, false),
+            (DeleteKind::Page, true, false, false),
+            (DeleteKind::Page, false, true, false),
+            (DeleteKind::Page, false, false, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let root = url::Url::parse(&format!(
+                "http://{}/backend-api",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let worker = thread::spawn(move || {
+                let n = if kind == DeleteKind::Profile { 2 } else { 1 };
+                let requests = if credential_changed {
+                    n
+                } else if stale {
+                    n * 2
+                } else {
+                    n * 2 + 1
+                };
+                for step in 0..requests {
+                    let start = Instant::now();
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((s, _)) => break s,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && start.elapsed() < Duration::from_secs(3) =>
+                            {
+                                thread::sleep(Duration::from_millis(10))
+                            }
+                            Err(e) => panic!("unexpected fixture request: {e}"),
+                        }
+                    };
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let path = line.trim().to_owned();
+                    let mut auth = false;
+                    let mut scope = false;
+                    loop {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        assert!(!line.is_empty());
+                        auth |=
+                            line.eq_ignore_ascii_case("Authorization: Bearer delete-fixture\r\n");
+                        scope |= line.eq_ignore_ascii_case("chatgpt-account-id: team-fixture\r\n");
+                        assert!(
+                            !line.to_ascii_lowercase().starts_with("content-length:")
+                                || line.trim().ends_with(": 0")
+                        );
+                    }
+                    assert!(auth && scope);
+                    let changed = stale && step >= n;
+                    let name = if changed { "Changed" } else { "Target" };
+                    let profile = json!({"id":"target","display_name":name,"messaging_room_id":"target-room","is_primary":false});
+                    let (status, body) = if step == n * 2 {
+                        assert_eq!(
+                            path,
+                            if kind == DeleteKind::Profile {
+                                "DELETE /backend-api/tbo/target HTTP/1.1"
+                            } else {
+                                "DELETE /backend-api/pages/target HTTP/1.1"
+                            }
+                        );
+                        (
+                            if ambiguous {
+                                "503 Service Unavailable"
+                            } else {
+                                "202 Accepted"
+                            },
+                            String::new(),
+                        )
+                    } else if kind == DeleteKind::Profile && step % 2 == 0 {
+                        assert_eq!(path, "GET /backend-api/tbo?limit=25 HTTP/1.1");
+                        ("200 OK",json!({"items":[profile,json!({"id":"primary","display_name":"Primary","messaging_room_id":"primary-room","is_primary":true})],"has_more":false}).to_string())
+                    } else if kind == DeleteKind::Profile {
+                        assert_eq!(path, "GET /backend-api/tbo/target HTTP/1.1");
+                        ("200 OK", profile.to_string())
+                    } else {
+                        assert_eq!(
+                            path,
+                            "GET /backend-api/files/library/nodes?limit=25&include_pages=true HTTP/1.1"
+                        );
+                        ("200 OK",json!({"items":[{"page_id":"target","title":name,"layout":"document"}]}).to_string())
+                    };
+                    write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                }
+                thread::sleep(Duration::from_millis(100));
+                assert!(listener.accept().is_err());
+            });
+            let mut a =
+                Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.set_dot_account_id("team-fixture").unwrap();
+            let adapter = Adapter::for_account(&a).unwrap();
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("delete-fixture"),
+                root: root.clone(),
+            };
+            let cancel = AtomicBool::new(false);
+            let draft = http.preview_delete(kind, "target", &cancel).unwrap();
+            assert_eq!(draft.title(), "Target");
+            let changed_http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("other"),
+                root,
+            };
+            let result = if credential_changed {
+                changed_http.delete_reviewed(draft, &cancel)
+            } else {
+                http.delete_reviewed(draft, &cancel)
+            };
+            if stale || credential_changed {
+                assert!(matches!(result, Err(Error::Conflict)));
+            } else if ambiguous {
+                assert!(matches!(result, Err(Error::Http(503))));
+            } else {
+                let receipt = result.unwrap();
+                assert_eq!(receipt.http_status, 202);
+                assert!(!receipt.deletion_proven);
+                assert_eq!(receipt.id, "target");
+            }
+            worker.join().unwrap();
+        }
+    }
+    #[test]
+    fn reviewed_delete_rejects_primary_selected_last_and_file_targets() {
+        let mut a =
+            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let p = json!({"id":"target","display_name":"Target","messaging_room_id":"target-room","is_primary":false});
+        let primary = json!({"id":"primary","display_name":"Primary","messaging_room_id":"primary-room","is_primary":true});
+        assert!(deletion_profile(&a, "target", &json!({"items":[p.clone()]})).is_err());
+        let roster = json!({"items":[p,primary]});
+        assert!(deletion_profile(&a, "primary", &roster).is_err());
+        assert!(deletion_profile(&a, "target", &roster).is_ok());
+        a.remote_profile = Some("target".into());
+        assert!(deletion_profile(&a, "target", &roster).is_err());
+        for row in [
+            json!({"id":"target","title":"x"}),
+            json!({"id":"target","title":"x","type":"file"}),
+            json!({"id":"target","page_id":"different","title":"x","type":"page"}),
+            json!({"page_id":"target","title":"x","file_id":"file_fixture"}),
+            json!({"page_id":"target","title":"x","type":"file"}),
+        ] {
+            assert!(deletion_page(&a, "target", &json!({"items":[row]})).is_err());
+        }
     }
     #[test]
     fn profile_creation_fresh_review_and_exact_post() {

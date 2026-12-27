@@ -112,6 +112,12 @@ struct View {
     search_open: Option<(dotpool::search::Source, Id)>,
     search_busy: bool,
     palette_query: Entity<InputState>,
+    prompt_query: Entity<InputState>,
+    prompt_title: Entity<InputState>,
+    prompt_alias: Entity<InputState>,
+    prompt_category: Entity<InputState>,
+    prompt_body: Entity<TextareaState>,
+    prompt_edit: Option<Id>,
     schedule_name: Entity<InputState>,
     schedule_delay: Entity<InputState>,
     schedule_repeat: Entity<InputState>,
@@ -244,6 +250,15 @@ impl View {
             }
         })
         .detach();
+        let prompt_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search prompt library"));
+        cx.observe(&prompt_query, |_, _, cx| cx.notify()).detach();
+        let prompt_title = cx.new(|cx| InputState::new(window, cx).placeholder("Template title"));
+        let prompt_alias = cx.new(|cx| InputState::new(window, cx).placeholder("Optional /alias"));
+        let prompt_category =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional category"));
+        let prompt_body = cx
+            .new(|cx| TextareaState::new(window, cx).placeholder("Plain-text prompt (no secrets)"));
         let schedule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Schedule name"));
         let schedule_delay = cx.new(|cx| {
             InputState::new(window, cx)
@@ -336,6 +351,12 @@ impl View {
             search_open: None,
             search_busy: false,
             palette_query,
+            prompt_query,
+            prompt_title,
+            prompt_alias,
+            prompt_category,
+            prompt_body,
+            prompt_edit: None,
             schedule_name,
             schedule_delay,
             schedule_repeat,
@@ -5032,6 +5053,142 @@ impl View {
                     ),
             )
     }
+    fn prompt_reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_edit = None;
+        self.prompt_title.update(cx, |i, cx| i.set_value("", w, cx));
+        self.prompt_alias.update(cx, |i, cx| i.set_value("", w, cx));
+        self.prompt_category
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        self.prompt_body.update(cx, |i, cx| i.set_value("", w, cx));
+        cx.notify();
+    }
+    fn prompt_begin_edit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(t) = self.data.prompts.get(id) {
+            let d = t.draft.clone();
+            self.prompt_edit = Some(id);
+            self.prompt_title
+                .update(cx, |i, cx| i.set_value(d.title, w, cx));
+            self.prompt_alias.update(cx, |i, cx| {
+                i.set_value(d.trigger.unwrap_or_default(), w, cx)
+            });
+            self.prompt_category.update(cx, |i, cx| {
+                i.set_value(d.category.unwrap_or_default(), w, cx)
+            });
+            self.prompt_body
+                .update(cx, |i, cx| i.set_value(d.body, w, cx));
+            cx.notify();
+        }
+    }
+    fn prompt_save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            let desc = self
+                .prompt_edit
+                .map(|id| next.prompts.get(id).map(|t| t.draft.description.clone()))
+                .transpose()?
+                .flatten();
+            let draft = dotpool::prompts::PromptDraft::new(
+                &self.prompt_title.read(cx).value(),
+                &self.prompt_body.read(cx).value(),
+                desc,
+                Some(self.prompt_category.read(cx).value().to_string()),
+                Some(self.prompt_alias.read(cx).value().to_string()),
+            )?;
+            if let Some(id) = self.prompt_edit {
+                next.prompts.update(id, draft, dotpool::now_ms())?;
+            } else {
+                next.prompts.create(draft, dotpool::now_ms())?;
+            }
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => {
+                self.prompt_reset(w, cx);
+                "Local prompt saved; no message sent.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn prompt_insert(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| -> dotpool::Result<()> {
+            match self.selection {
+                Selection::Account(id) => {
+                    self.data.account(id)?;
+                }
+                Selection::Room(id) if self.data.rooms.iter().any(|r| r.id == id) => {}
+                _ => return Err(Error::Conflict),
+            }
+            if self.dot_image.is_some() {
+                return Err(Error::Conflict);
+            }
+            let mut next = self.data.clone();
+            let body = next
+                .prompts
+                .copy_into_empty_draft(id, &self.composer.read(cx).value())?;
+            self.store.save(&next)?;
+            self.data = next;
+            self.composer.update(cx, |i, cx| i.set_value(body, w, cx));
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => "Prompt inserted into current draft. Review before sending.".into(),
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn prompt_pin_delete(&mut self, id: Id, pin: Option<bool>, cx: &mut Context<Self>) {
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            if let Some(pinned) = pin {
+                next.prompts.pin(id, pinned, dotpool::now_ms())?;
+            } else {
+                if self.prompt_edit == Some(id) {
+                    return Err(Error::Conflict);
+                }
+                next.prompts.delete(id)?;
+            }
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => "Local prompt library updated.".into(),
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn prompt_library_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self
+            .data
+            .prompts
+            .search(&self.prompt_query.read(cx).value())
+            .unwrap_or_default();
+        v_flex().gap_2()
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("LOCAL PROMPT LIBRARY"))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Shared local plain text; do not store secrets. Insert only into an empty draft and send separately. Placeholder text is literal."))
+            .child(Input::new(&self.prompt_query))
+            .child(div().id("prompt-library-results").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.into_iter().map(|t| {
+                let id=t.id;
+                let pin=t.pinned;
+                v_flex().gap_1().border_1().border_color(rgb(LINE)).p_1()
+                    .child(div().text_sm().child(format!("{}{}",if pin {"★ "}else{""},t.draft.title)))
+                    .child(div().text_xs().child(t.draft.body.chars().take(120).collect::<String>()))
+                    .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).label("Copy into draft (no send)").disabled(self.dot_image.is_some() || !self.composer.read(cx).value().is_empty()).on_click(cx.listener(move |this,_,w,cx|this.prompt_insert(id,w,cx))))
+                    .child(h_flex().gap_1()
+                        .child(Button::new(SharedString::from(format!("prompt-edit-{id}"))).label("Edit").disabled(self.prompt_edit.is_some()).on_click(cx.listener(move |this,_,w,cx|this.prompt_begin_edit(id,w,cx))))
+                        .child(Button::new(SharedString::from(format!("prompt-pin-{id}"))).label(if pin {"Unpin"}else{"Pin"}).on_click(cx.listener(move |this,_,_,cx|this.prompt_pin_delete(id,Some(!pin),cx))))
+                        .child(Button::new(SharedString::from(format!("prompt-delete-{id}"))).label("Delete").disabled(self.prompt_edit==Some(id)).on_click(cx.listener(move |this,_,_,cx|this.prompt_pin_delete(id,None,cx)))))
+            }))))
+            .child(Input::new(&self.prompt_title))
+            .child(Input::new(&self.prompt_alias))
+            .child(Input::new(&self.prompt_category))
+            .child(Textarea::new(&self.prompt_body).max_h(px(100.)))
+            .child(h_flex().gap_1().child(Button::new("prompt-save-local").label(if self.prompt_edit.is_some() {"Save edit"}else{"Save template"}).on_click(cx.listener(|this,_,w,cx|this.prompt_save(w,cx))))
+                .child(Button::new("prompt-reset-local").label("Clear").on_click(cx.listener(|this,_,w,cx|this.prompt_reset(w,cx)))))
+    }
     fn inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = v_flex()
             .w(px(286.))
@@ -5927,6 +6084,7 @@ impl View {
             }
         }
         if matches!(self.selection, Selection::Account(_) | Selection::Room(_)) {
+            panel = panel.child(self.prompt_library_panel(cx));
             panel = panel
                 .child(
                     div()

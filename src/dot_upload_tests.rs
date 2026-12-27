@@ -1,0 +1,316 @@
+use super::*;
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    thread,
+};
+
+fn account() -> Account {
+    let mut a = Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    a.remote_room = Some("room-fixture".into());
+    a.remote_profile = Some("profile-fixture".into());
+    a.dot_account_id = Some("workspace-fixture".into());
+    a
+}
+fn draft(a: &Account, dir: &tempfile::TempDir) -> PreparedFiles {
+    let root = crate::workspace::Scope::new(&[dir.path().to_owned()]).unwrap();
+    let p = dir.path().join("private-original.txt");
+    let q = dir.path().join("second-private.csv");
+    std::fs::write(&p, b"fixture one").unwrap();
+    std::fs::write(&q, b"a,b\n1,2\n").unwrap();
+    PreparedFiles::open(
+        &root,
+        a,
+        &[
+            FileSelection {
+                path: &p,
+                name: "reviewed.txt",
+                mime_type: "text/plain",
+            },
+            FileSelection {
+                path: &q,
+                name: "table.csv",
+                mime_type: "text/csv",
+            },
+        ],
+        true,
+    )
+    .unwrap()
+}
+fn message() -> Message {
+    Message::new(Role::User, "review this".into(), None, Delivery::Sending).unwrap()
+}
+#[derive(Debug)]
+struct Request {
+    line: String,
+    headers: String,
+    body: Vec<u8>,
+}
+fn read(stream: &mut TcpStream) -> Request {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let mut raw = Vec::new();
+    while !raw.ends_with(b"\r\n\r\n") {
+        let mut b = [0];
+        stream.read_exact(&mut b).unwrap();
+        raw.push(b[0]);
+        assert!(raw.len() < 65536);
+    }
+    let header = String::from_utf8(raw).unwrap();
+    let line = header.lines().next().unwrap().to_owned();
+    let headers = header.to_ascii_lowercase();
+    let n = headers
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("content-length: ")
+                .map(|s| s.parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    let mut body = vec![0; n];
+    stream.read_exact(&mut body).unwrap();
+    Request {
+        line,
+        headers,
+        body,
+    }
+}
+fn response(s: &mut TcpStream, status: &str, val: Option<Value>) {
+    let bytes = val.map(|v| v.to_string()).unwrap_or_default();
+    write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",bytes.len(),bytes).unwrap();
+}
+fn fixture(fail_finalize: bool) -> (Url, thread::JoinHandle<Vec<Request>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let root = Url::parse(&format!("{origin}/backend-api")).unwrap();
+    let join = thread::spawn(move || {
+        let count = if fail_finalize { 3 } else { 7 };
+        let mut requests = Vec::new();
+        for i in 0..count {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read(&mut s);
+            if i == 0 || i == 3 {
+                let n = i / 3 + 1;
+                response(
+                    &mut s,
+                    "200 OK",
+                    Some(
+                        json!({"file_id":format!("file-{n}"),"upload_url":format!("{origin}/storage-{n}?sig=mock-signature")}),
+                    ),
+                );
+            } else if i == 1 || i == 4 {
+                response(&mut s, "201 Created", None);
+            } else if i == 2 || i == 5 {
+                if fail_finalize {
+                    response(&mut s, "500 Bad", None)
+                } else {
+                    response(&mut s, "204 No Content", None)
+                }
+            } else {
+                let j: Value = serde_json::from_slice(&req.body).unwrap();
+                response(
+                    &mut s,
+                    "200 OK",
+                    Some(
+                        json!({"id":"message-1","role":"user","room_id":"room-fixture","request_id":j["request_id"]}),
+                    ),
+                );
+            }
+            requests.push(req);
+        }
+        requests
+    });
+    (root, join)
+}
+#[test]
+fn exact_multi_file_protocol_over_localhost() {
+    let a = account();
+    let dir = tempfile::tempdir().unwrap();
+    let p = draft(&a, &dir);
+    let receipts = p.receipts().to_vec();
+    // Ensure original file cannot be reread after review, even when changed.
+    std::fs::write(
+        dir.path().join("private-original.txt"),
+        b"changed after review",
+    )
+    .unwrap();
+    let m = message();
+    let approved = p.approve(&a, &m, &receipts, true).unwrap();
+    let (root, join) = fixture(false);
+    let result = approved
+        .send_inner(
+            &a,
+            &m,
+            Some("test-bearer-fixture"),
+            &AtomicBool::new(false),
+            root.clone(),
+            StoragePolicy::Fixture(root),
+        )
+        .unwrap();
+    assert!(matches!(result,SendOutcome::Accepted{remote_id:Some(id)} if id=="message-1"));
+    let requests = join.join().unwrap();
+    for (offset, (name, mime, bytes)) in [
+        ("reviewed.txt", "text/plain", b"fixture one".as_slice()),
+        ("table.csv", "text/csv", b"a,b\n1,2\n".as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let i = offset * 3;
+        assert_eq!(requests[i].line, "POST /backend-api/files HTTP/1.1");
+        let init: Value = serde_json::from_slice(&requests[i].body).unwrap();
+        assert_eq!(
+            init,
+            json!({"file_name":name,"file_size":bytes.len(),"use_case":"my_files","timezone_offset_min":0})
+        );
+        let put = &requests[i + 1];
+        assert_eq!(
+            put.line,
+            format!("PUT /storage-{}?sig=mock-signature HTTP/1.1", offset + 1)
+        );
+        assert_eq!(put.body, bytes);
+        assert!(put.headers.contains(&format!("content-type: {mime}")));
+        assert!(put.headers.contains("x-ms-blob-type: blockblob"));
+        for header in [
+            "authorization:",
+            "chatgpt-account-id:",
+            "cookie:",
+            "referer:",
+            "origin:",
+        ] {
+            assert!(!put.headers.contains(header));
+        }
+        assert_eq!(
+            requests[i + 2].line,
+            format!(
+                "POST /backend-api/files/file-{}/uploaded HTTP/1.1",
+                offset + 1
+            )
+        );
+    }
+    for i in [0, 2, 3, 5, 6] {
+        assert!(
+            requests[i]
+                .headers
+                .contains("authorization: bearer test-bearer-fixture")
+        );
+        assert!(
+            requests[i]
+                .headers
+                .contains("chatgpt-account-id: workspace-fixture")
+        );
+    }
+    let sent = &requests[6];
+    assert_eq!(
+        sent.line,
+        "POST /backend-api/messaging/rooms/room-fixture/messages HTTP/1.1"
+    );
+    let body: Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(body["request_id"], m.id.to_string());
+    assert_eq!(body["idempotency_token"], m.id.to_string());
+    assert_eq!(body["content"]["text"], m.text);
+    let attachments = body["content"]["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 2);
+    assert_ne!(
+        attachments[0]["attachment_id"],
+        attachments[1]["attachment_id"]
+    );
+    for (i, item) in attachments.iter().enumerate() {
+        let id = format!("file-{}", i + 1);
+        assert_eq!(item["type"], "file");
+        assert_eq!(item["file_id"], id);
+        assert_eq!(item["file"]["id"], id);
+        assert_eq!(item["file"]["name"], receipts[i].name);
+        assert_eq!(item["file"]["size"], receipts[i].bytes);
+        assert_eq!(item["file"]["mime_type"], receipts[i].mime_type);
+    }
+    assert!(!body.to_string().contains("private-original"));
+}
+#[test]
+fn finalization_failure_does_not_send_partial_batch() {
+    let a = account();
+    let dir = tempfile::tempdir().unwrap();
+    let p = draft(&a, &dir);
+    let r = p.receipts().to_vec();
+    let m = message();
+    let (root, join) = fixture(true);
+    assert!(matches!(
+        p.approve(&a, &m, &r, true).unwrap().send_inner(
+            &a,
+            &m,
+            Some("fixture"),
+            &AtomicBool::new(false),
+            root.clone(),
+            StoragePolicy::Fixture(root)
+        ),
+        Err(Error::Http(500))
+    ));
+    assert_eq!(join.join().unwrap().len(), 3);
+}
+#[test]
+fn no_unreviewed_files_or_changed_target_can_send() {
+    let a = account();
+    let dir = tempfile::tempdir().unwrap();
+    let p = draft(&a, &dir);
+    let mut r = p.receipts().to_vec();
+    let m = message();
+    r[0].sha256 = "0".repeat(64);
+    assert!(p.approve(&a, &m, &r, true).is_err());
+    let p = draft(&a, &dir);
+    let r = p.receipts().to_vec();
+    let mut changed = a.clone();
+    changed.remote_room = Some("other-room".into());
+    assert!(p.approve(&changed, &m, &r, true).is_err());
+    let p = draft(&a, &dir);
+    let r = p.receipts().to_vec();
+    let approved = p.approve(&a, &m, &r, true).unwrap();
+    let mut different = m.clone();
+    different.text = "different text".into();
+    assert!(matches!(
+        approved.send(&a, &different, Some("fixture"), &AtomicBool::new(false)),
+        Err(Error::Conflict)
+    ));
+    let root = crate::workspace::Scope::new(&[dir.path().to_owned()]).unwrap();
+    let path = dir.path().join("private-original.txt");
+    let file = FileSelection {
+        path: &path,
+        name: "safe.txt",
+        mime_type: "text/plain",
+    };
+    assert!(PreparedFiles::open(&root, &a, &[file], false).is_err());
+    let file = FileSelection {
+        path: &path,
+        name: "../path",
+        mime_type: "text/plain",
+    };
+    assert!(PreparedFiles::open(&root, &a, &[file], true).is_err());
+}
+#[test]
+fn strict_signed_storage_destinations() {
+    for good in [
+        "https://files.oaiusercontent.com/upload?sig=x",
+        "https://sdmnt-example.oaiusercontent.com/a?sig=x",
+        "https://store.blob.core.windows.net/a?sig=x",
+    ] {
+        assert!(
+            signed_url(good, &StoragePolicy::Production).is_ok(),
+            "{good}"
+        );
+    }
+    for bad in [
+        "http://files.oaiusercontent.com/upload?sig=x",
+        "https://files.oaiusercontent.com.evil.invalid/a?sig=x",
+        "https://files.oaiusercontent.com:444/a?sig=x",
+        "https://foo@files.oaiusercontent.com/a?sig=x",
+        "https://files.oaiusercontent.com/a?sig=x#fragment",
+        "https://files.oaiusercontent.com/a",
+        "https://127.0.0.1/a?sig=x",
+        "https://a.b.blob.core.windows.net/a?sig=x",
+        "https://cdn.oaiusercontent.com/a?sig=x",
+    ] {
+        assert!(
+            signed_url(bad, &StoragePolicy::Production).is_err(),
+            "{bad}"
+        );
+    }
+}

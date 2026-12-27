@@ -422,6 +422,11 @@ pub struct Snapshot {
     pub schedules: Vec<crate::schedule::Schedule>,
     #[serde(default, skip_serializing_if = "crate::slack::State::is_empty")]
     pub slack: crate::slack::State,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::prompts::PromptLibrary::is_empty"
+    )]
+    pub prompts: crate::prompts::PromptLibrary,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -435,6 +440,7 @@ impl Default for Snapshot {
             mcp_servers: vec![],
             schedules: vec![],
             slack: Default::default(),
+            prompts: Default::default(),
         }
     }
 }
@@ -500,6 +506,7 @@ impl Snapshot {
             }
         }
         self.slack.validate(&room_ids)?;
+        self.prompts.validate()?;
         Ok(())
     }
     pub fn add_account(&mut self, a: Account) -> Result<()> {
