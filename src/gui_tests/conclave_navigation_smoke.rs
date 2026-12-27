@@ -1970,3 +1970,178 @@ fn exercise_sidebar_layout(
     })
     .unwrap();
 }
+
+// Real keyboard path from a freshly mounted workspace, no click-to-focus
+// precondition. The only account and text values are entirely synthetic.
+#[test]
+fn startup_navigation_shortcut_focus_offscreen() {
+    std::thread::Builder::new()
+        .name("conclave-startup-shortcuts".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_startup_shortcuts)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_startup_shortcuts() {
+    use gpui_kit::Focusable as _;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let account = Account::new(
+        "Offline fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let id = account.id;
+    data.add_account(account).unwrap();
+    store.save(&data).unwrap();
+    let expected = std::fs::read(store.path()).unwrap();
+    let captured = Rc::new(RefCell::new(None::<Entity<View>>));
+    let output = captured.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(super::bind_navigation_keys);
+    let opening = cx.update(move |app| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1024.), px(768.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            app,
+            move |w, app| {
+                let view = app.new(move |cx| View::new(store, data, w, cx));
+                *output.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let window = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = captured.borrow_mut().take().unwrap();
+
+    cx.update_window(window, |_, w, app| {
+        w.render_frame(app);
+        assert!(view.read(app).selection == Selection::Workspace);
+        assert!(view.read(app).shortcut_focus.is_focused(w));
+        w.press("ctrl-k", app);
+        assert!(view.read(app).command_palette.is_some());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| {
+        w.render_frame(app);
+        let state = view.read(app).command_palette.as_ref().unwrap().1.clone();
+        assert!(state.read(app).focus_handle(app).is_focused(w));
+        assert!(!view.read(app).shortcut_focus.is_focused(w));
+    })
+    .unwrap();
+    let shot = cx
+        .capture_screenshot(window)
+        .expect("real WGPU startup keyboard palette");
+    assert!(shot.pixels().any(|p| p.0 != shot.get_pixel(0, 0).0));
+    if let Some(path) = std::env::var_os("CONCLAVE_STARTUP_PALETTE_SCREENSHOT") {
+        shot.save(path).unwrap();
+    }
+    cx.update_window(window, |_, w, app| w.press("escape", app))
+        .unwrap();
+    cx.run_until_parked();
+    cx.advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| {
+        w.render_frame(app);
+        assert!(view.read(app).command_palette.is_none());
+        assert!(view.read(app).shortcut_focus.is_focused(w));
+        w.press("ctrl-shift-p", app);
+        assert!(view.read(app).command_palette.is_some());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| w.press("escape", app))
+        .unwrap();
+    cx.advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| {
+        w.render_frame(app);
+        assert!(view.read(app).shortcut_focus.is_focused(w));
+        w.press("ctrl-shift-f", app);
+        assert!(view.read(app).selection == Selection::Search);
+        w.render_frame(app);
+        let search = view.read(app).search_query.read(app).focus_handle(app);
+        assert!(search.is_focused(w));
+        w.input("synthetic search", app);
+        assert_eq!(
+            view.read(app).search_query.read(app).value().as_ref(),
+            "synthetic search"
+        );
+        w.press("ctrl-k", app);
+        assert!(view.read(app).command_palette.is_some());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| w.press("escape", app))
+        .unwrap();
+    cx.advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| {
+        w.render_frame(app);
+        assert!(
+            view.read(app)
+                .search_query
+                .read(app)
+                .focus_handle(app)
+                .is_focused(w)
+        );
+        assert_eq!(
+            view.read(app).search_query.read(app).value().as_ref(),
+            "synthetic search"
+        );
+        // Remove the focused search input through a route transition. The
+        // nearest surviving application ancestor (not a modal) gets focus.
+        view.update(app, |v, cx| v.navigate(Selection::Workspace, w, cx));
+        w.render_frame(app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| {
+        w.render_frame(app);
+        assert!(view.read(app).shortcut_focus.is_focused(w));
+        w.click(SharedString::from(format!("account-{id}")), app);
+        assert!(view.read(app).selection == Selection::Account(id));
+        let composer = view.read(app).composer.read(app).focus_handle(app);
+        composer.focus(w, app);
+        w.render_frame(app);
+        w.input("keep this exact draft", app);
+        for shortcut in ["ctrl-k", "ctrl-shift-p", "ctrl-shift-f"] {
+            w.press(shortcut, app);
+            assert!(view.read(app).command_palette.is_none());
+            assert!(view.read(app).selection == Selection::Account(id));
+            assert!(composer.is_focused(w));
+            assert_eq!(
+                view.read(app).composer.read(app).value().as_ref(),
+                "keep this exact draft"
+            );
+        }
+        assert_eq!(
+            std::fs::read(view.read(app).store.path()).unwrap(),
+            expected
+        );
+        assert!(view.read(app).busy.is_empty());
+    })
+    .unwrap();
+}

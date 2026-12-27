@@ -601,6 +601,9 @@ struct PromptFill {
     reviewed: Option<prompt_variables::Expanded>,
 }
 struct View {
+    // The application shortcut scope is focusable but not an extra Tab stop.
+    shortcut_focus: FocusHandle,
+    _shortcut_focus_lost: Subscription,
     store: Store,
     data: Snapshot,
     credentials: Credentials,
@@ -770,6 +773,33 @@ fn appearance_mode(dark: bool) -> ThemeMode {
 }
 impl View {
     fn new(store: Store, data: Snapshot, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let shortcut_focus = cx.focus_handle();
+        // Claim initial focus only once, never from render. A real input or
+        // overlay that already owns focus keeps it.
+        if window.focused(cx).is_none() {
+            shortcut_focus.focus(window, cx);
+        }
+        let shortcut_focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            // The Kit window Root owns modal focus and its deferred restore.
+            // In particular, don't move focus out of a closing dialog: its
+            // previous focus path belongs to the overlay sibling, not View.
+            if window
+                .focused(cx)
+                .is_some_and(|focus| focus.is_rendered(window))
+                || window.has_active_dialog(cx)
+                || window.has_active_sheet(cx)
+            {
+                return;
+            }
+            if let Some(target) = window
+                .focus_lost_restore_target(cx)
+                .filter(|target| this.shortcut_focus.contains(target, window))
+            {
+                target.focus(window, cx);
+                window.defer(cx, |window, _| window.refresh());
+            }
+        });
         let status = "Local workspace • ready".into();
         let dark = appearance_dark(data.local_settings.appearance, window.appearance());
         Theme::change(appearance_mode(dark), Some(&mut *window), cx);
@@ -948,6 +978,8 @@ impl View {
                 .placeholder("Tool arguments (JSON object)")
         });
         Self {
+            shortcut_focus,
+            _shortcut_focus_lost: shortcut_focus_lost,
             store,
             data,
             credentials: Credentials::default(),
@@ -10982,6 +11014,7 @@ impl Render for View {
             !self.status.trim().is_empty() && self.status != "Local workspace • ready";
         v_flex()
             .id("conclave-root")
+            .track_focus(&self.shortcut_focus)
             .key_context("Conclave")
             .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_command_palette(w, cx)))
             .on_action(
@@ -11057,6 +11090,27 @@ impl Render for View {
             )
     }
 }
+fn bind_navigation_keys(cx: &mut App) {
+    let mac = cx.platform_info().is_mac();
+    cx.bind_keys([
+        KeyBinding::new(
+            if mac { "cmd-k" } else { "ctrl-k" },
+            OpenPalette,
+            Some("Conclave"),
+        ),
+        KeyBinding::new(
+            if mac { "cmd-shift-p" } else { "ctrl-shift-p" },
+            OpenPalette,
+            Some("Conclave"),
+        ),
+        KeyBinding::new(
+            if mac { "cmd-shift-f" } else { "ctrl-shift-f" },
+            OpenSearch,
+            Some("Conclave"),
+        ),
+    ]);
+}
+
 fn main() {
     let opened = (|| -> conclave::Result<(Store, Snapshot)> {
         let store = Store::configured_path()?.lock()?;
@@ -11074,24 +11128,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let mac = cx.platform_info().is_mac();
-            cx.bind_keys([
-                KeyBinding::new(
-                    if mac { "cmd-k" } else { "ctrl-k" },
-                    OpenPalette,
-                    Some("Conclave"),
-                ),
-                KeyBinding::new(
-                    if mac { "cmd-shift-p" } else { "ctrl-shift-p" },
-                    OpenPalette,
-                    Some("Conclave"),
-                ),
-                KeyBinding::new(
-                    if mac { "cmd-shift-f" } else { "ctrl-shift-f" },
-                    OpenSearch,
-                    Some("Conclave"),
-                ),
-            ]);
+            bind_navigation_keys(cx);
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1260.), px(820.)), cx)),
                 titlebar: Some(TitlebarOptions {

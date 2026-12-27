@@ -1640,7 +1640,7 @@ impl View {
                     .aria_expanded(self.native.details_open)
                     .on_click(cx.listener(move|this,_,_,cx|{
                         if this.selection!=Selection::Account(id)||this.dot_pane!=DotPane::Native||this.adding||this.app_settings_open||this.room_creating||this.group_management||this.workbench_tool.is_some(){return;}
-                        this.native.details_open=!this.native.details_open;cx.notify();
+                        this.native.details_open = !this.native.details_open;cx.notify();
                     }))
                     .child(h_flex().min_w_0().gap_2().items_center()
                         .child(div().size(rems(1.5)).flex_shrink_0().rounded_full().bg(rgb(ACCENT)).flex().items_center().justify_center().text_xs().text_color(rgb(WHITE)).child("N"))
