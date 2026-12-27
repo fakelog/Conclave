@@ -4726,11 +4726,6 @@ impl View {
         let Ok(a) = self.data.account(id).cloned() else {
             return;
         };
-        if self.data.dot_message_deleted_at(id, &message).is_some() {
-            self.status = "Remote message deleted; attachment download unavailable.".into();
-            cx.notify();
-            return;
-        }
         let Some(secret) = self.credentials.get(id) else {
             self.status = "Enter session credential first".into();
             cx.notify();
@@ -4829,6 +4824,11 @@ impl View {
         let Ok(a) = self.data.account(id).cloned() else {
             return;
         };
+        if self.data.dot_message_deleted_at(id, &message).is_some() {
+            self.status = "Remote message deleted; attachment download unavailable.".into();
+            cx.notify();
+            return;
+        }
         let Some(secret) = self.credentials.get(id) else {
             self.status = "Enter session credential first".into();
             cx.notify();
