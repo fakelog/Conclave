@@ -227,6 +227,21 @@ impl PromptLibrary {
         });
         Ok(results.into_iter().map(|(_, t)| t).collect())
     }
+    /// Record an explicit local template selection after the caller has
+    /// validated its exact draft replacement. Never edits the template text,
+    /// reads external context, or authorizes a send.
+    pub fn record_reviewed_selection(&mut self, expected: &PromptTemplate) -> Result<()> {
+        let t = self
+            .templates
+            .iter_mut()
+            .find(|t| t.id == expected.id)
+            .ok_or(Error::NotFound)?;
+        if t != expected {
+            return Err(Error::Conflict);
+        }
+        t.usage_count = t.usage_count.checked_add(1).ok_or(Error::Limit)?;
+        Ok(())
+    }
     /// Explicit draft insertion only. Never overwrite a draft and never
     /// expand a token with clipboard, account, date or credential data.
     pub fn copy_into_empty_draft(&mut self, id: Id, current: &str) -> Result<String> {

@@ -27,6 +27,8 @@ mod memory_migration;
 mod conclave_markdown;
 #[path = "conclave/native.rs"]
 mod conclave_native;
+#[path = "conclave/prompt_slash.rs"]
+mod prompt_slash;
 #[path = "conclave/prompt_variables.rs"]
 mod prompt_variables;
 #[path = "conclave/quarantine.rs"]
@@ -1303,6 +1305,7 @@ struct View {
     prompt_category_filter: Option<String>,
     prompt_delete_review: Option<Id>,
     prompt_fill: Option<PromptFill>,
+    slash_dismissed: Option<prompt_slash::SlashPin>,
     prompt_transfer_path: Entity<InputState>,
     prompt_transfer: Option<PromptTransfer>,
     schedule_name: Entity<InputState>,
@@ -1672,8 +1675,12 @@ impl View {
             }
             if this.prompt_fill.is_some() && !this.composer.read(cx).value().is_empty() {
                 this.prompt_fill = None;
-                cx.notify();
             }
+            if this.slash_dismissed.is_some() && this.composer_slash_pin(cx) != this.slash_dismissed
+            {
+                this.slash_dismissed = None;
+            }
+            cx.notify();
         })
         .detach();
         // BotArk's Ctrl/Cmd+Enter queues a follow-up. Here it is strictly
@@ -1700,6 +1707,7 @@ impl View {
                 return;
             }
             if let Selection::Account(id) = this.selection
+                && !this.has_matching_slash_suggestions(cx)
                 && this.unsent_disabled_reason(id, cx).is_none()
             {
                 this.enqueue_unsent(id, window, cx);
@@ -1840,6 +1848,7 @@ impl View {
             prompt_category_filter: None,
             prompt_delete_review: None,
             prompt_fill: None,
+            slash_dismissed: None,
             prompt_transfer_path,
             prompt_transfer: None,
             schedule_name,
@@ -8565,6 +8574,7 @@ impl View {
             // for another account, room, or non-chat view.
             self.clear_primary_observation();
             self.prompt_fill = None;
+            self.slash_dismissed = None;
             self.workspace_artifacts = false;
             self.artifact_open = None;
             self.artifact_kind = None;
@@ -11005,6 +11015,13 @@ impl View {
             .child(
                 v_flex()
                     .id("conversation-composer")
+                    .on_action(cx.listener(|this,_:&gpui_kit::component::input::Escape,_,cx|{
+                        if this.has_slash_suggestions(cx) {
+                            this.dismiss_slash_suggestions(cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
                     .flex_shrink_0()
                     .w_full()
                     .items_center()
@@ -11034,6 +11051,7 @@ impl View {
                     .when(is_dot&&self.reply_intent_pending(),|panel|panel.child(self.reply_panel(id,cx)))
                     .when(is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()),|panel|panel.child(self.composer_attachments_panel(id,cx)))
                     .when(is_dot || room || !self.kept_drafts.entries().is_empty(), |panel|panel.child(self.kept_drafts_panel(cx)))
+                    .when_some(self.composer_slash_panel(cx), |panel,suggestions|panel.child(suggestions))
                     .child(
                         h_flex().id("conversation-composer-frame")
                             .gap(px(4.)).p(px(7.)).rounded(px(22.)).border_1().border_color(rgb(LINE)).shadow_sm()

@@ -1150,3 +1150,218 @@ fn exercise_composer_queue_shortcut() {
         "Native Ctrl+Enter local queue: exact persisted item; Enter edits, IME/focus/attachment blocked, no send"
     );
 }
+
+#[test]
+fn native_literal_slash_prompt_direct_and_group() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            for (width, height) in [(1440., 900.), (1024., 768.)] {
+                exercise_literal_slash_prompt(width, height);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_literal_slash_prompt(width: f32, height: f32) {
+    use conclave::prompts::PromptDraft;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("slash.json")).lock().unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for suffix in ["direct", "one", "two"] {
+        let mut a = Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("slash-profile-{suffix}"));
+        a.remote_room = Some(format!("slash-room-{suffix}"));
+        ids.push(a.id);
+        data.add_account(a).unwrap();
+    }
+    let direct = ids[0];
+    let room = data
+        .create_owned_room(
+            "Slash group",
+            vec![ids[1], ids[2]],
+            conclave::RoomMode::Manual,
+        )
+        .unwrap();
+    let literal = data
+        .prompts
+        .create(
+            PromptDraft::new(
+                "Review",
+                "Check exact inputs",
+                None,
+                None,
+                Some("review".into()),
+            )
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    let variable = data
+        .prompts
+        .create(
+            PromptDraft::new(
+                "Review variables",
+                "Review {{clipboard}}",
+                None,
+                None,
+                Some("review-fill".into()),
+            )
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    store.save(&data).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let literal_id = SharedString::from(format!("composer-slash-{literal}"));
+    let variable_id = SharedString::from(format!("composer-slash-{variable}"));
+    let draft = "Прежде /review afterward";
+    let cursor = "Прежде /re".len();
+    let exact_text = "Прежде Check exact inputs afterward";
+    let exact_caret = "Прежде Check exact inputs".len();
+    for (selection, button) in [
+        (Selection::Account(direct), format!("account-{direct}")),
+        (Selection::Room(room), format!("room-{room}")),
+    ] {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(SharedString::from(button.clone()), cx);
+            view.update(cx, |v, cx| {
+                assert!(v.selection == selection);
+                v.inspector = false;
+                v.composer.update(cx, |input, cx| {
+                    input.set_value(draft, w, cx);
+                    input.set_selections(vec![(cursor..cursor, false)], cx);
+                    input.focus(w, cx);
+                });
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find("composer-slash-suggestions").visible());
+            assert!(w.find(literal_id.clone()).visible());
+            assert_eq!(w.find(variable_id.clone()).disabled(), Some(true));
+            // Exact stale caret cannot write even if it invokes the old row.
+            view.update(cx, |v, cx| {
+                let pin = v.composer_slash_pin(cx).unwrap();
+                let template = v.data.prompts.get(literal).unwrap().clone();
+                // Stale callbacks cannot insert from Settings or over a
+                // generic native modal, even if its source pin is unchanged.
+                v.app_settings_open = true;
+                v.select_slash_template(&pin, &template, w, cx);
+                assert_eq!(v.composer.read(cx).value().as_ref(), draft);
+                v.app_settings_open = false;
+                {
+                    use gpui_kit::component::WindowExt as _;
+                    w.open_dialog(cx, |dialog, _, _| dialog.title("Synthetic local modal"));
+                    assert!(w.has_active_dialog(cx));
+                    v.select_slash_template(&pin, &template, w, cx);
+                    assert_eq!(v.composer.read(cx).value().as_ref(), draft);
+                    w.close_all_dialogs(cx);
+                }
+                let mut changed = template.clone();
+                changed.draft.title.push('!');
+                v.select_slash_template(&pin, &changed, w, cx);
+                assert_eq!(v.composer.read(cx).value().as_ref(), draft);
+                v.composer.update(cx, |input, cx| {
+                    input.set_selections(vec![(0..0, false)], cx)
+                });
+                v.select_slash_template(&pin, &template, w, cx);
+                assert_eq!(v.composer.read(cx).value().as_ref(), draft);
+                v.composer.update(cx, |input, cx| {
+                    input.set_selections(vec![(cursor..cursor, false)], cx)
+                });
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("composer-slash-dismiss", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("composer-slash-suggestions").is_none());
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), draft);
+            // Change the query text; the dismissal is local to the old token.
+            view.update(cx, |v, cx| {
+                v.composer.update(cx, |input, cx| {
+                    input.set_value("Прежде /re afterward", w, cx);
+                    input.set_selections(vec![(cursor..cursor, false)], cx);
+                    input.focus(w, cx);
+                });
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find(literal_id.clone()).visible());
+            w.click(literal_id.clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(v.composer.read(cx).value().as_ref(), exact_text);
+            assert_eq!(
+                v.composer.read(cx).selections(),
+                vec![(exact_caret..exact_caret, false)]
+            );
+            assert!(v.data.dot_unsent.is_empty() && v.busy.is_empty());
+            assert!(v.data.messages(direct).is_empty());
+            assert!(
+                v.data
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == room)
+                    .unwrap()
+                    .messages
+                    .is_empty()
+            );
+            assert_eq!(v.data.prompts.get(variable).unwrap().usage_count, 0);
+            assert_eq!(v.store.load().unwrap().prompts, v.data.prompts);
+            view.update(cx, |v, cx| {
+                v.composer
+                    .update(cx, |input, cx| input.set_value("", w, cx));
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+    }
+    cx.update_window(handle, |_, _, cx| {
+        assert_eq!(
+            view.read(cx).data.prompts.get(literal).unwrap().usage_count,
+            2
+        )
+    })
+    .unwrap();
+    println!(
+        "Native literal slash suggestions: exact direct/group caret replacement, variable disabled, stale blocked, no sends {width}x{height}"
+    );
+}
