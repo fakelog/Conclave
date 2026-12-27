@@ -393,6 +393,7 @@ struct View {
     group_watch: Option<(Id, u64, usize, Id)>,
     group_overlap: BTreeSet<Id>,
     group_history_gaps: BTreeMap<Id, String>,
+    group_forward: Option<dotpool::room_forward::ForwardDraft>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
     dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
@@ -653,6 +654,7 @@ impl View {
             group_watch: None,
             group_overlap: BTreeSet::new(),
             group_history_gaps: BTreeMap::new(),
+            group_forward: None,
             dot_live: None,
             dot_live_mode: DotLiveMode::Sse,
             dot_threads_observed: None,
@@ -2110,6 +2112,7 @@ impl View {
                 let applied = weak.update(cx, |this, cx| -> dotpool::Result<()> {
                     if flag.load(Ordering::Acquire)
                         || this.selection != Selection::Account(id)
+                        || this.data.require_direct_owner(id).is_err()
                         || this.dot_pane != DotPane::Chat
                         || this.data.account(id)? != &expected
                         || !this.dot_live.as_ref().is_some_and(|(target, current)| {
@@ -2187,6 +2190,8 @@ impl View {
                 {
                     this.dot_live = None;
                     if this.selection == Selection::Account(id)
+                        && this.data.require_direct_owner(id).is_ok()
+                        && !this.busy.contains_key(&id)
                         && this.dot_pane == DotPane::Chat
                         && this.data.account(id).ok() == Some(&expected)
                     {
@@ -3402,11 +3407,10 @@ impl View {
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
         // Prevent an old live subscriber from merging a racing echo into the
         // exact Sending journal before this upload's receipt is finalized.
-        if self
-            .dot_live
-            .as_ref()
-            .is_some_and(|(target, _)| target.id == id)
-            && let Some((_, old_flag)) = self.dot_live.take()
+        // Keep the live lease until its actual worker completes. Group
+        // acquisition and a new subscription cannot ignore a stopping socket.
+        if let Some((target, old_flag)) = &self.dot_live
+            && target.id == id
         {
             old_flag.store(true, Ordering::Release);
         }
@@ -3610,7 +3614,10 @@ impl View {
         .detach();
     }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
-        if self.data.require_direct_owner(id).is_err() {
+        if self.selection != Selection::Account(id)
+            || self.group_management
+            || self.data.require_direct_owner(id).is_err()
+        {
             self.status = "This bot has no direct chat route while it belongs to a group.".into();
             cx.notify();
             return;
@@ -3845,6 +3852,16 @@ impl View {
                             && a.remote_room.is_some()))
             })
             && !self.proxy_locked(id)
+            && !self
+                .dot_live
+                .as_ref()
+                .is_some_and(|(target, _)| target.id == id)
+    }
+    fn ownership_busy_ids(&self) -> BTreeSet<Id> {
+        dotpool::room_dispatch_fence::include_live_lease(
+            self.busy.keys().copied(),
+            self.dot_live.as_ref().map(|(target, _)| target.id),
+        )
     }
     fn create_room(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.vault_busy {
@@ -3862,7 +3879,7 @@ impl View {
                 return Err(Error::Conflict);
             }
             let mut next = self.data.clone();
-            let busy = self.busy.keys().copied().collect();
+            let busy = self.ownership_busy_ids();
             dotpool::room_dispatch_fence::prepare_acquisition(&mut next, None, &ids, &busy)?;
             let id = next.create_owned_room(&name, ids, self.room_mode)?;
             self.store.save(&next)?;
@@ -3894,7 +3911,7 @@ impl View {
                 return Err(Error::Conflict);
             }
             let mut next = self.data.clone();
-            let busy = self.busy.keys().copied().collect();
+            let busy = self.ownership_busy_ids();
             if add {
                 dotpool::room_dispatch_fence::prepare_acquisition(
                     &mut next,
@@ -3920,6 +3937,55 @@ impl View {
         };
         cx.notify();
     }
+    fn prepare_group_forward(&mut self, room: Id, source: Id, target: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Room(room)
+            || self.vault_busy
+            || self.ownership_busy_ids().contains(&room)
+        {
+            return;
+        }
+        match dotpool::room_forward::ForwardDraft::prepare(&self.data, room, source, target) {
+            Ok(draft) => {
+                self.group_forward = Some(draft);
+                self.status =
+                    "Review exact group contribution and recipient before forwarding.".into();
+            }
+            Err(e) => {
+                self.group_forward = None;
+                self.status = format!("Group forward unavailable: {e}");
+            }
+        }
+        cx.notify();
+    }
+    fn confirm_group_forward(&mut self, room: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Room(room)
+            || self.vault_busy
+            || !self.composer.read(cx).value().trim().is_empty()
+        {
+            self.status = "Finish or copy the current composer draft first.".into();
+            cx.notify();
+            return;
+        }
+        let Some(draft) = self.group_forward.take() else {
+            return;
+        };
+        if draft.room() != room {
+            return;
+        }
+        let busy = self.ownership_busy_ids();
+        match self
+            .store
+            .queue_group_forward(&mut self.data, draft, true, &busy)
+        {
+            Ok(_) => {
+                self.status = "Reviewed group contribution queued exactly once.".into();
+                self.group_watch = Some((room, 0, 0, Id::new_v4()));
+                self.drive_room(room, cx);
+            }
+            Err(e) => self.status = format!("Forward not queued: {e}. Review again."),
+        }
+        cx.notify();
+    }
     fn send_room(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if self.vault_busy {
             return;
@@ -3929,21 +3995,11 @@ impl View {
             return;
         }
         let text = self.composer.read(cx).value().to_string();
-        let Some(room) = self.data.rooms.iter().find(|r| r.id == id) else {
+        if self.selection != Selection::Room(id) {
             return;
-        };
-        let names: BTreeMap<String, Id> = self
-            .data
-            .accounts
-            .iter()
-            .filter(|a| room.members.contains(&a.id))
-            .map(|a| (a.name.replace(' ', "_"), a.id))
-            .collect();
-        let mut targets = dotpool::mentions(&text, &names);
-        if targets.is_empty() {
-            targets = room.members.first().copied().into_iter().collect();
         }
         let result = (|| -> dotpool::Result<()> {
+            let targets = dotpool::group_address::group_user_targets(&self.data, id, &text)?;
             for target in &targets {
                 self.data.require_group_owner(id, *target)?;
                 if self.busy.contains_key(target) {
@@ -5246,6 +5302,7 @@ impl View {
             self.room_history_limits.clear();
             self.group_overlap.clear();
             self.group_history_gaps.clear();
+            self.group_forward = None;
             self.group_watch = match selection {
                 Selection::Room(id) => Some((id, 0, 0, Id::new_v4())),
                 _ => None,
@@ -6213,6 +6270,16 @@ impl View {
                                 .when_some(m.dot_file_upload.as_ref(), |element, journal| {
                                     element.children(journal.files.iter().map(|file| div().text_xs().text_color(rgb(MUTED)).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))
                                 })
+                                .when(room && m.role==Role::Assistant && m.delivery==Delivery::Accepted && m.member.is_some(),|bubble|{
+                                    let source=m.id;
+                                    let author=m.member;
+                                    bubble.child(h_flex().flex_wrap().gap_1().children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|target|{
+                                        if Some(*target)==author{return None;}
+                                        let account=self.data.account(*target).ok()?;
+                                        let target=*target;
+                                        Some(Button::new(SharedString::from(format!("forward-{source}-{target}"))).small().label(format!("Forward to {}",account.name)).disabled(busy||self.data.require_group_owner(id,target).is_err()).on_click(cx.listener(move|this,_,_,cx|this.prepare_group_forward(id,source,target,cx))))
+                                    })))
+                                })
                                 .when_some(m.image.as_ref(), |element, image| {
                                     element.child(div().text_xs().text_color(rgb(MUTED)).child(
                                         format!(
@@ -6225,6 +6292,16 @@ impl View {
                         },
                     ))),
             )
+            .when_some(self.group_forward.as_ref().filter(|d|room&&d.room()==id),|p,draft|{
+                p.child(v_flex().gap_2().p_3().border_t_1().border_color(rgb(LINE))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review forwarding {} → {}",draft.author().name,draft.target().name)))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Text only. No private history, attachments or local identifiers sent."))
+                    .child(div().id("group-forward-review").max_h(px(130.)).overflow_y_scroll().child(div().text_sm().child(draft.prompt().to_string())))
+                    .child(h_flex().gap_2()
+                        .child(Button::new("group-forward-confirm").primary().label("Confirm exact forward").disabled(busy).on_click(cx.listener(move|this,_,_,cx|this.confirm_group_forward(id,cx))))
+                        .child(Button::new("group-forward-discard").label("Discard").on_click(cx.listener(|this,_,_,cx|{this.group_forward=None;cx.notify();}))))
+                )
+            })
             .when_some(self.streaming.get(&id).cloned(), |p, text| {
                 p.child(
                     v_flex()
@@ -6254,13 +6331,17 @@ impl View {
                             .justify_between()
                             .items_center()
                             .child(div().text_xs().text_color(rgb(MUTED)).child(if room {
-                                "@Name_with_underscores to direct a turn"
+                                self.data.rooms.iter().find(|r| r.id == id)
+                                    .and_then(|r| match r.members.as_slice() {
+                                        [member] => self.data.account(*member).ok(),
+                                        _ => None,
+                                    })
+                                    .map(|a| format!("Only recipient: {} • @{} optional", a.name, dotpool::group_address::group_alias(&a.name)))
+                                    .unwrap_or_else(|| "Use exact @recipient aliases; multi-member groups require addressing".into())
+                            } else if is_dot && self.generic_files_pending(cx) {
+                                "Generic files selected • send or discard in Media".into()
                             } else {
-                                if is_dot && self.generic_files_pending(cx) {
-                                    "Generic files selected • send or discard in Media"
-                                } else {
-                                    "Text chat • explicit send"
-                                }
+                                "Text chat • explicit send".into()
                             }))
                             .when(is_dot, |bar| {
                                 bar.child(
@@ -7436,6 +7517,7 @@ impl View {
                             let exact=self.data.require_group_owner(id,member).is_ok();
                             v_flex().gap_1().border_1().border_color(rgb(LINE)).p_1()
                                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(a.name.clone()))
+                                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Alias: @{}",dotpool::group_address::group_alias(&a.name))))
                                 .child(div().text_xs().text_color(rgb(MUTED)).child(self.group_member_status(r,member)))
                                 .when_some(self.group_history_gaps.get(&member),|p,gap|p.child(div().text_xs().text_color(rgb(MUTED)).child(gap.clone())))
                                 .when(!exact,|p|p.child(div().text_xs().child("Ownership conflict: remove from one group to resolve.")))

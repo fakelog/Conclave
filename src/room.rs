@@ -86,6 +86,8 @@ pub struct Room {
     pub member_epochs: BTreeMap<Id, MemberEpoch>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_deliveries: BTreeMap<Id, MemberDelivery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_provenance: Vec<crate::room_forward::ForwardProvenance>,
     pub mode: RoomMode,
     pub caps: RelayCaps,
     pub messages: Vec<Message>,
@@ -108,6 +110,7 @@ impl Room {
             members,
             member_epochs: BTreeMap::new(),
             member_deliveries: BTreeMap::new(),
+            forward_provenance: Vec::new(),
             mode,
             caps: RelayCaps::default(),
             messages: vec![],
@@ -195,7 +198,8 @@ impl Room {
                 return Err(Error::Conflict);
             }
         }
-        validate_messages(&self.messages, known)
+        validate_messages(&self.messages, known)?;
+        crate::room_forward::validate_room(self, known)
     }
     pub fn submit(&mut self, prompt: String, targets: &[Id]) -> Result<()> {
         if self.active.is_some() || !self.queue.is_empty() {
@@ -269,7 +273,12 @@ impl Room {
             self.queue.clear();
             return Ok(());
         }
-        if self.mode != RoomMode::Autonomous || targets.is_empty() {
+        // A manually reviewed forward is one selected user action even
+        // when the room otherwise allows autonomous relay.
+        if self.forward_provenance.iter().any(|p| p.turn == id)
+            || self.mode != RoomMode::Autonomous
+            || targets.is_empty()
+        {
             return Ok(());
         }
         let depth = t.depth.saturating_add(1);

@@ -27,6 +27,18 @@ fn has_alias(s: &Snapshot, a: &Account) -> bool {
     s.accounts.iter().any(|b| dot_alias(a, b))
 }
 
+/// Include the direct live observer even while its cancellation is signalled.
+/// Only actual worker completion removes this lease. Ownership edits must
+/// not publish a new route while the old socket is unwinding.
+pub fn include_live_lease(
+    busy: impl IntoIterator<Item = Id>,
+    live_member: Option<Id>,
+) -> BTreeSet<Id> {
+    let mut ids: BTreeSet<_> = busy.into_iter().collect();
+    ids.extend(live_member);
+    ids
+}
+
 /// Gate direct send, history, watch, live, profile/session switch, and
 /// schedule admission **before** transport or transcript mutation.
 pub fn require_direct(s: &Snapshot, member: Id) -> Result<()> {
@@ -293,6 +305,22 @@ mod tests {
         s.append(b, m).unwrap();
         assert!(prepare_acquisition(&mut s, None, &[a, b], &BTreeSet::new()).is_err());
         assert!(s.schedules.iter().all(|job| job.next_at_ms.is_some()));
+    }
+    #[test]
+    fn active_or_stopping_direct_live_lease_blocks_ownership_until_worker_gone() {
+        let mut s = Snapshot::default();
+        let a = add(&mut s, "dot-a", "room-a");
+        job(&mut s, a);
+        let initial = serde_json::to_vec(&s).unwrap();
+        let held = include_live_lease([], Some(a));
+        // Cancellation must still pass Some(a); the worker remains alive.
+        assert!(prepare_acquisition(&mut s, None, &[a], &held).is_err());
+        assert_eq!(serde_json::to_vec(&s).unwrap(), initial);
+        let released = include_live_lease([], None);
+        assert_eq!(
+            prepare_acquisition(&mut s, None, &[a], &released).unwrap(),
+            1
+        );
     }
     #[test]
     fn grouped_alias_and_distinct_local_uuid_are_rejected() {

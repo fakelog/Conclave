@@ -4,7 +4,7 @@ use crate::{
     Account, Adapter, Delivery, Error, Id, MemberEpoch, Message, Result, Role, Room, RoomTurn,
     SendOutcome, Snapshot, Store,
 };
-use std::{collections::BTreeMap, sync::atomic::AtomicBool};
+use std::sync::atomic::AtomicBool;
 
 pub struct SyncRoomDispatch {
     room: Id,
@@ -130,18 +130,9 @@ impl Store {
                 // Only synchronous targets with unambiguous group ownership
                 // can be autonomously relayed. Dot observation/ACK does not
                 // establish relay capability.
-                let names: BTreeMap<String, Id> = state
-                    .accounts
-                    .iter()
-                    .filter(|a| {
-                        r.members.contains(&a.id)
-                            && a.provider.supported()
-                            && !a.provider.asynchronous()
-                            && state.require_group_owner(d.room, a.id).is_ok()
-                    })
-                    .map(|a| (a.name.replace(' ', "_"), a.id))
-                    .collect();
-                let targets = crate::mentions(&text, &names);
+                let relay = crate::group_address::group_relay_targets(state, d.room, &text);
+                let relay_blocked = relay.is_err();
+                let targets = relay.unwrap_or_default();
                 if let Err(error) = room_mut(&mut next, d.room)?.finish(d.turn.id, text, &targets) {
                     let mut failed = state.clone();
                     room_mut(&mut failed, d.room)?.fail(d.turn.id, true)?;
@@ -151,7 +142,14 @@ impl Store {
                 }
                 self.save(&next)?;
                 *state = next;
-                Ok(d.account.name)
+                Ok(if relay_blocked {
+                    format!(
+                        "{} (invalid, ambiguous or unsupported @relay; skipped)",
+                        d.account.name
+                    )
+                } else {
+                    d.account.name
+                })
             }
             other => {
                 let err = match other {
