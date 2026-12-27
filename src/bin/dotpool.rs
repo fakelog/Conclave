@@ -5451,6 +5451,17 @@ mod desktop_smoke {
     use std::sync::Arc;
     #[test]
     fn native_dot_offscreen_window() {
+        // GPUI's debug test thread defaults to a 2 MiB stack. The actual
+        // deeply nested native view needs a larger test-only rendering stack.
+        std::thread::Builder::new()
+            .name("dotpool-render-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(render_dot_fixture)
+            .expect("render test thread")
+            .join()
+            .expect("offscreen fixture completed");
+    }
+    fn render_dot_fixture() {
         let dir = tempfile::tempdir().expect("temporary synthetic workspace");
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
@@ -5538,15 +5549,24 @@ mod desktop_smoke {
             .update(|app| app.windows().last().copied())
             .expect("real GPUI window created");
         drop(opening);
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-        })
-        .unwrap();
+        let scale = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.scale_factor()
+            })
+            .unwrap();
         cx.run_until_parked();
         let output = cx
             .capture_screenshot(handle)
             .expect("real WGPU offscreen render");
-        assert_eq!(output.dimensions(), (1400, 1000));
+        assert!(scale.is_finite() && (1.0..=4.0).contains(&scale));
+        assert_eq!(
+            output.dimensions(),
+            (
+                (1400.0 * scale).round() as u32,
+                (1000.0 * scale).round() as u32
+            )
+        );
         assert!(
             output.pixels().any(|p| p.0 != output.get_pixel(0, 0).0),
             "window cannot be a blank frame"
@@ -5554,6 +5574,9 @@ mod desktop_smoke {
         if let Some(path) = std::env::var_os("DOTPOOL_SMOKE_SCREENSHOT") {
             output.save(path).unwrap();
         }
-        println!("DotPool real offscreen window 1400x1000; synthetic local history; no credential");
+        println!(
+            "DotPool real offscreen window logical 1400x1000, physical {:?}, scale {scale}; synthetic local history; no credential",
+            output.dimensions()
+        );
     }
 }
