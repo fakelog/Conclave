@@ -805,6 +805,7 @@ impl DotSavedPreview {
 /// In-memory composer selection, scoped to one exact group membership roster.
 /// Never saved, used for retries, or treated as authorization for a changed
 /// profile, remote room, account identity or later membership epoch.
+#[derive(PartialEq, Eq)]
 struct GroupRecipients {
     room: Id,
     roster: BTreeMap<Id, (Account, conclave::MemberEpoch)>,
@@ -838,6 +839,16 @@ impl GroupRecipients {
     fn matches(&self, data: &Snapshot, room: Id) -> bool {
         self.room == room
             && Self::capture(data, room).is_ok_and(|fresh| fresh.roster == self.roster)
+    }
+    /// Exact roster and selected chips shown in one frame. A stale retained
+    /// selection is not displayed, but is never silently replaced by a
+    /// callback captured for an earlier roster or earlier selected set.
+    fn presented(data: &Snapshot, room: Id, selection: Option<&Self>) -> conclave::Result<Self> {
+        let mut pin = Self::capture(data, room)?;
+        if let Some(previous) = selection.filter(|s| s.room == room && s.roster == pin.roster) {
+            pin.selected = previous.selected.clone();
+        }
+        Ok(pin)
     }
     fn toggle(&mut self, member: Id) -> conclave::Result<()> {
         if !self.roster.contains_key(&member) {
@@ -6574,47 +6585,53 @@ impl View {
     }
     fn choose_group_recipient(
         &mut self,
-        room: Id,
+        presented: &GroupRecipients,
         member: Option<Id>,
         all: bool,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use gpui_kit::component::WindowExt as _;
+        let room = presented.room;
         if self.selection != Selection::Room(room)
+            || self.group_management
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
             || self.vault_busy
             || self.busy.contains_key(&room)
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
         {
             return;
         }
-        if !all && member.is_none() {
-            self.group_recipients = None;
-            self.status = "Group recipients cleared.".into();
-            cx.notify();
-            return;
-        }
-        let result = (|| -> conclave::Result<usize> {
-            if !self
-                .group_recipients
-                .as_ref()
-                .is_some_and(|selected| selected.matches(&self.data, room))
-            {
-                self.group_recipients = Some(GroupRecipients::capture(&self.data, room)?);
+        let result = (|| -> conclave::Result<Option<GroupRecipients>> {
+            let mut current =
+                GroupRecipients::presented(&self.data, room, self.group_recipients.as_ref())?;
+            if &current != presented {
+                return Err(Error::Conflict);
             }
-            let selected = self.group_recipients.as_mut().ok_or(Error::Conflict)?;
+            if !all && member.is_none() {
+                return Ok(None);
+            }
             if all {
-                selected.select_all();
+                current.select_all();
             } else {
-                selected.toggle(member.ok_or(Error::Conflict)?)?;
+                current.toggle(member.ok_or(Error::Conflict)?)?;
             }
-            Ok(selected.selected.len())
+            Ok(Some(current))
         })();
         self.status = match result {
-            Ok(n) => format!(
-                "{n} explicitly selected recipients. Valid @aliases in the draft take precedence."
-            ),
-            Err(e) => {
-                self.group_recipients = None;
-                format!("Recipient selection blocked: {e}")
+            Ok(Some(selection)) => {
+                let count = selection.selected.len();
+                self.group_recipients = Some(selection);
+                format!("{count} explicitly selected recipients. Valid @aliases in the draft take precedence.")
             }
+            Ok(None) => {
+                self.group_recipients = None;
+                "Group recipients cleared.".into()
+            }
+            Err(_) => "Recipient choices changed; choose again from the current group. Draft and recipients unchanged.".into(),
         };
         cx.notify();
     }
@@ -11080,10 +11097,13 @@ impl View {
                     .px(px(32.)).pt(px(8.)).pb(px(20.))
                     .child(v_flex().w_full().max_w(px(796.)).gap_2()
                     .when_some(self.data.rooms.iter().find(|r|room&&r.id==id),|panel,r|{
-                        let chosen=self.group_recipients.as_ref().filter(|selection|selection.matches(&self.data,id));
+                        let presented=GroupRecipients::presented(&self.data,id,self.group_recipients.as_ref()).ok().map(std::rc::Rc::new);
+                        let chosen=presented.as_deref();
                         let explicit=group_text_has_explicit_recipient(&self.composer.read(cx).value());
                         let count=chosen.map_or(0,|selection|selection.selected.len());
                         let effective=composer_group_targets(&self.data,id,&self.composer.read(cx).value(),chosen);
+                        let all_pin=presented.clone();
+                        let clear_pin=presented.clone();
                         panel.child(v_flex().gap_1().child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(if explicit{
                             match effective {Ok(ids)=>format!("Explicit @aliases address {} recipient(s); chips ignored",ids.len()),Err(_)=>"Invalid or ambiguous @recipient; send blocked".into()}
                         }else{format!("Recipients: {count} selected • @aliases override chips")}))
@@ -11091,14 +11111,18 @@ impl View {
                             .children(r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|{
                                 let member=a.id;
                                 let selected=chosen.is_some_and(|selection|selection.selected.contains(&member));
+                                let pin=presented.clone();
                                 Button::new(SharedString::from(format!("group-recipient-{member}"))).small()
                                     .label(format!("{} {}",if selected{"✓"}else{"+"},a.name))
+                                    .accessibility_label(format!("Recipient {}",a.name))
+                                    .accessibility_id(format!("conclave.group.{id}.recipient.{member}"))
+                                    .aria_selected(selected)
                                     .when(selected,|button|button.primary())
-                                    .disabled(busy||self.data.require_group_owner(id,member).is_err())
-                                    .on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,Some(member),false,cx)))
+                                    .disabled(busy||pin.is_none()||self.data.require_group_owner(id,member).is_err())
+                                    .on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=pin.as_deref(){this.choose_group_recipient(pin,Some(member),false,w,cx)}))
                             }))))
-                            .child(Button::new("group-recipient-all").small().label("All").tooltip("Select all members").accessibility_label("Select all members").disabled(busy||group_unready).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,true,cx))))
-                            .child(Button::new("group-recipient-clear").small().label("Clear").disabled(busy||count==0).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,false,cx))))))
+                            .child(Button::new("group-recipient-all").small().label("All").tooltip("Select all members").accessibility_label("Select all members").disabled(busy||group_unready||all_pin.is_none()).on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=all_pin.as_deref(){this.choose_group_recipient(pin,None,true,w,cx)})))
+                            .child(Button::new("group-recipient-clear").small().label("Clear").accessibility_label("Clear selected recipients").disabled(busy||count==0||clear_pin.is_none()).on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=clear_pin.as_deref(){this.choose_group_recipient(pin,None,false,w,cx)})))))
                     })
                     .when(is_dot&&self.reply_intent_pending(),|panel|panel.child(self.reply_panel(id,cx)))
                     .when(is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()),|panel|panel.child(self.composer_attachments_panel(id,cx)))

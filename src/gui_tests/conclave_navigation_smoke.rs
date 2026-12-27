@@ -3334,3 +3334,207 @@ fn exercise_schedule_creation_review(width: f32, height: f32) {
     })
     .unwrap();
 }
+
+#[test]
+fn native_group_recipient_roster_action_and_accessibility() {
+    std::thread::Builder::new()
+        .name("group-recipient-action-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_recipient_action)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_recipient_action() {
+    use super::GroupRecipients;
+    use conclave::{Id, RoomMode};
+    use std::collections::BTreeSet;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for name in ["Alpha", "Beta", "Gamma"] {
+        let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("fixture-profile-{name}"));
+        a.remote_room = Some(format!("fixture-room-{name}"));
+        ids.push(a.id);
+        data.add_account(a).unwrap();
+    }
+    let [a, b, c]: [Id; 3] = ids.try_into().unwrap();
+    let group = data
+        .create_owned_room("Recipient fixture", vec![a, b], RoomMode::Manual)
+        .unwrap();
+    store.save(&data).unwrap();
+    let view_cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = view_cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = view_cell.borrow_mut().take().unwrap();
+    let chip = |id| SharedString::from(format!("group-recipient-{id}"));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("room-{group}")), cx);
+        assert!(view.read(cx).selection == Selection::Room(group));
+        assert_eq!(w.find(chip(a)).selected(), Some(false));
+        assert_eq!(w.find(chip(b)).selected(), Some(false));
+        assert_eq!(w.find(chip(b)).label(), Some("Recipient Beta"));
+        assert!(w.find(chip(b)).visible());
+        // Real pointer action updates the same accessible node's selected state.
+        w.click(chip(b), cx);
+        assert_eq!(w.find(chip(b)).selected(), Some(true));
+        assert_eq!(w.find(chip(a)).selected(), Some(false));
+        assert_eq!(
+            view.read(cx).group_recipients.as_ref().unwrap().selected,
+            BTreeSet::from([b])
+        );
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |i, cx| i.set_value("Local draft remains", w, cx));
+        });
+        // Actual keyboard Tab traversal from the existing workspace focus
+        // scope; the textarea may own Shift-Tab as an editing command.
+        let root_focus = view.read(cx).shortcut_focus.clone();
+        root_focus.focus(w, cx);
+        w.render_frame(cx);
+        for _ in 0..64 {
+            if w.find(chip(b)).focused() == Some(true) {
+                break;
+            }
+            w.press("tab", cx);
+        }
+        assert_eq!(
+            w.find(chip(b)).focused(),
+            Some(true),
+            "recipient must be keyboard reachable"
+        );
+        w.press("enter", cx);
+        assert_eq!(w.find(chip(b)).selected(), Some(false));
+        w.press("space", cx);
+        assert_eq!(w.find(chip(b)).selected(), Some(true));
+        assert_eq!(w.find(chip(b)).focused(), Some(true));
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "Local draft remains"
+        );
+        let before_add = GroupRecipients::presented(
+            &view.read(cx).data,
+            group,
+            view.read(cx).group_recipients.as_ref(),
+        )
+        .unwrap();
+        view.update(cx, |v, cx| {
+            // Simulate a roster mutation between a painted frame and its
+            // queued button action. Preserve the old selection for proof.
+            v.data.add_owned_member(group, c).unwrap();
+            v.store.save(&v.data).unwrap();
+            let after_add = std::fs::read(v.store.path()).unwrap();
+            v.choose_group_recipient(&before_add, None, true, w, cx);
+            assert!(v.status.contains("choices changed"));
+            assert_eq!(
+                v.group_recipients.as_ref().unwrap().selected,
+                BTreeSet::from([b])
+            );
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), after_add);
+            assert_eq!(v.composer.read(cx).value().as_ref(), "Local draft remains");
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find(chip(c)).selected(), Some(false));
+        let current_empty = GroupRecipients::presented(
+            &view.read(cx).data,
+            group,
+            view.read(cx).group_recipients.as_ref(),
+        )
+        .unwrap();
+        // Deliberate new All action against the now-painted three-member roster.
+        w.click("group-recipient-all", cx);
+        for id in [a, b, c] {
+            assert_eq!(w.find(chip(id)).selected(), Some(true));
+        }
+        let before_rejoin = GroupRecipients::presented(
+            &view.read(cx).data,
+            group,
+            view.read(cx).group_recipients.as_ref(),
+        )
+        .unwrap();
+        view.update(cx, |v, cx| {
+            let before = std::fs::read(v.store.path()).unwrap();
+            // Old same-roster click cannot undo a more recent selection.
+            v.choose_group_recipient(&current_empty, Some(b), false, w, cx);
+            assert!(v.status.contains("choices changed"));
+            assert_eq!(
+                v.group_recipients.as_ref().unwrap().selected,
+                BTreeSet::from([a, b, c])
+            );
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            let epoch = v.data.rooms[0].member_epoch(b).unwrap();
+            v.data.remove_owned_member(group, b).unwrap();
+            v.data.add_owned_member(group, b).unwrap();
+            assert_ne!(v.data.rooms[0].member_epoch(b).unwrap(), epoch);
+            v.store.save(&v.data).unwrap();
+            let after_rejoin = std::fs::read(v.store.path()).unwrap();
+            // Same local UUID, different membership epoch. A stale Toggle
+            // or Clear cannot silently select the new member or erase intent.
+            for (member, all) in [(Some(b), false), (None, false), (None, true)] {
+                v.choose_group_recipient(&before_rejoin, member, all, w, cx);
+                assert!(v.status.contains("choices changed"));
+                assert_eq!(
+                    v.group_recipients.as_ref().unwrap().selected,
+                    BTreeSet::from([a, b, c])
+                );
+                assert_eq!(std::fs::read(v.store.path()).unwrap(), after_rejoin);
+            }
+            assert_eq!(v.composer.read(cx).value().as_ref(), "Local draft remains");
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find(chip(b)).selected(), Some(false));
+        w.click(chip(b), cx);
+        assert_eq!(w.find(chip(b)).selected(), Some(true));
+        let v = view.read(cx);
+        assert_eq!(
+            v.group_recipients.as_ref().unwrap().selected,
+            BTreeSet::from([b])
+        );
+        assert!(v.group_recipients.as_ref().unwrap().matches(&v.data, group));
+        assert!(v.data.rooms[0].messages.is_empty() && v.data.rooms[0].queue.is_empty());
+        assert!(v.credentials.is_empty() && v.busy.is_empty());
+        assert_eq!(v.composer.read(cx).value().as_ref(), "Local draft remains");
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let frame = cx
+        .capture_screenshot(handle)
+        .expect("native recipient interaction frame");
+    assert!(frame.pixels().any(|p| p.0 != frame.get_pixel(0, 0).0));
+    println!(
+        "Group recipient roster witness: pointer+keyboard selected accessibility; stale All/Toggle/Clear reject roster, earlier selected set, and rejoin epoch; no send or draft loss."
+    );
+}
