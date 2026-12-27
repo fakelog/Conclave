@@ -1,0 +1,260 @@
+//! Actual native Settings & accounts arrangement and routing at standard and
+//! narrow desktop sizes. Synthetic local IDs only, no credentials or network.
+use super::{DotPane, Selection, View};
+use conclave::{Account, Provider, RoomMode, Snapshot, Store, room_ownership::RoomOwner};
+use gpui_kit::{
+    AppContext as _, Bounds, Entity, ScrollDelta, SharedString, WindowBounds, WindowOptions, point,
+    px, size, test::TestWindowExt,
+};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+#[test]
+fn settings_accounts_standard_layout_offscreen() {
+    run(1440., 900., "CONCLAVE_SETTINGS_STANDARD_SCREENSHOT");
+}
+#[test]
+fn settings_accounts_compact_layout_offscreen() {
+    run(1024., 768., "CONCLAVE_SETTINGS_COMPACT_SCREENSHOT");
+}
+fn run(width: f32, height: f32, screenshot: &'static str) {
+    std::thread::Builder::new()
+        .name("conclave-settings-layout-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || exercise(width, height, screenshot))
+        .expect("settings fixture thread")
+        .join()
+        .expect("settings fixture completed");
+}
+fn exercise(width: f32, height: f32, screenshot: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    // Deliberately not inserted in the alphabetical/provider order.
+    for (name, suffix, provider) in [
+        ("Zulu direct", "direct", Provider::Dot),
+        ("Local gateway", "local", Provider::Hermes),
+        ("Alpha grouped", "grouped", Provider::Dot),
+    ] {
+        let mut a = Account::new(
+            name,
+            provider,
+            provider.default_url(),
+            provider.default_model(),
+        )
+        .unwrap();
+        if provider == Provider::Dot {
+            a.remote_profile = Some(format!("fixture-profile-{suffix}"));
+            a.remote_room = Some(format!("fixture-room-{suffix}"));
+        }
+        ids.push(a.id);
+        data.add_account(a).unwrap();
+    }
+    let (direct, gateway, member) = (ids[0], ids[1], ids[2]);
+    let group = data
+        .create_owned_room("Fixture coordination group", vec![member], RoomMode::Manual)
+        .unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let button = |prefix: &str, id| SharedString::from(format!("{prefix}-{id}"));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).app_settings_open);
+        assert!(w.find("app-settings-back").visible());
+        assert!(w.find("app-settings-accounts").visible());
+        assert!(w.try_find("workbench-container").is_none());
+        // The center contains every actual local account, including a
+        // group-owned one that intentionally has no separate sidebar DM.
+        let first = w.find(button("app-account-row", member));
+        let second = w.find(button("app-account-row", direct));
+        let third = w.find(button("app-account-row", gateway));
+        assert!(first.visible() && second.visible() && third.visible());
+        assert!(
+            first.bounds().origin.y < second.bounds().origin.y
+                && second.bounds().origin.y < third.bounds().origin.y
+        );
+        assert!(w.try_find(button("account", member)).is_none());
+        for id in [direct, gateway, member] {
+            assert!(w.find(button("app-account-open", id)).visible());
+            assert!(w.find(button("app-account-settings", id)).visible());
+        }
+        assert!(
+            view.read(cx)
+                .data
+                .accounts
+                .iter()
+                .all(|a| !view.read(cx).credentials.contains(a.id))
+        );
+        assert_eq!(
+            view.read(cx).data.room_owner(member).unwrap(),
+            RoomOwner::Group(group)
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let output = cx
+        .capture_screenshot(handle)
+        .expect("real WGPU settings overview");
+    assert!(output.pixels().any(|p| p.0 != output.get_pixel(0, 0).0));
+    if let Some(path) = std::env::var_os(screenshot) {
+        output.save(path).unwrap();
+    }
+    let dimensions = output.dimensions();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        // Existing global credential and appearance IDs remain reachable.
+        if !w.find("appearance-light").visible() {
+            w.scroll(
+                "app-settings-scroll",
+                ScrollDelta::Pixels(point(px(0.), px(-500.))),
+                cx,
+            );
+        }
+        for id in [
+            "vault-open",
+            "vault-save",
+            "vault-lock",
+            "appearance-light",
+            "appearance-dark",
+            "appearance-system",
+        ] {
+            assert!(
+                w.find(id).visible(),
+                "settings control must remain reachable: {id}"
+            );
+        }
+        w.scroll(
+            "app-settings-scroll",
+            ScrollDelta::Pixels(point(px(0.), px(700.))),
+            cx,
+        );
+        w.render_frame(cx);
+        w.click(button("app-account-open", direct), cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).app_settings_open);
+        assert!(view.read(cx).selection == Selection::Account(direct));
+        assert!(view.read(cx).dot_pane == DotPane::Chat);
+        w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        // Account Settings is not a send or implicit sign-in action.
+        w.click(button("app-account-settings", direct), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).selection == Selection::Account(direct));
+        assert!(view.read(cx).dot_pane == DotPane::Settings);
+        assert!(view.read(cx).inspector);
+        assert!(!view.read(cx).group_management);
+        // A draft on the direct chat must survive an attempted settings
+        // navigation into another account's group-management route.
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |i, cx| i.set_value("Synthetic unsent draft", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        w.click(button("app-account-settings", member), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).app_settings_open);
+        assert!(view.read(cx).selection == Selection::Account(direct));
+        assert!(view.read(cx).status.contains("draft"));
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "Synthetic unsent draft"
+        );
+        w.click("app-settings-back", cx);
+        assert!(!view.read(cx).app_settings_open);
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |i, cx| i.set_value("", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        w.click(button("app-account-settings", member), cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).app_settings_open);
+        assert!(view.read(cx).selection == Selection::Account(member));
+        assert!(view.read(cx).group_management);
+        assert!(view.read(cx).dot_pane == DotPane::Settings);
+        assert!(w.find("return-to-owned-group").visible());
+        assert!(
+            w.try_find("send").is_none(),
+            "group management must not expose DM Send"
+        );
+        w.click("return-to-owned-group", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).selection == Selection::Room(group));
+        w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        w.click(button("app-account-open", member), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).selection == Selection::Room(group));
+        assert!(!view.read(cx).group_management);
+        w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        w.click(button("app-account-settings", gateway), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).selection == Selection::Account(gateway));
+        assert!(view.read(cx).inspector);
+        assert!(!view.read(cx).group_management);
+        w.click("app-settings-open", cx);
+        w.render_frame(cx);
+        w.click("app-settings-accounts", cx);
+        assert!(view.read(cx).selection == Selection::Workspace);
+        let v = view.read(cx);
+        assert!(
+            v.data
+                .accounts
+                .iter()
+                .all(|a| !v.credentials.contains(a.id))
+        );
+        assert!(v.busy.is_empty() && v.dot_live.is_none() && v.dot_watch.is_none());
+        assert!(
+            v.data
+                .accounts
+                .iter()
+                .all(|a| v.data.messages(a.id).is_empty())
+        );
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+    println!(
+        "Settings accounts: actual sorted local list, group/direct Open and settings-only management, draft fence, vault/appearance reachable, sidebar Back/Workspace; physical {dimensions:?}; no credentials/network/persisted mutation"
+    );
+}

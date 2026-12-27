@@ -7905,126 +7905,210 @@ impl View {
         self.app_settings_open = true;
         cx.notify();
     }
+    // Settings overview actions use the same exact local ownership and
+    // navigation fences as the sidebar. Choosing a grouped account never
+    // opens a parallel direct chat; management shows settings only.
+    fn app_settings_has_draft(&self, cx: &Context<Self>) -> bool {
+        !self.composer.read(cx).value().trim().is_empty()
+            || self.native.has_draft(cx)
+            || self.dot_image.is_some()
+            || self.generic_files_pending(cx)
+            || self.prompt_fill.is_some()
+    }
+    fn app_settings_account_route(
+        &mut self,
+        id: Id,
+        management: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use conclave::room_ownership::RoomOwner;
+        if !self.app_settings_open || self.vault_busy {
+            return;
+        }
+        let owner = match self.data.room_owner(id) {
+            Ok(owner) => owner,
+            Err(e) => {
+                self.status = format!("Account ownership changed; resolve the group conflict: {e}");
+                cx.notify();
+                return;
+            }
+        };
+        let (target, group_management) = match owner {
+            RoomOwner::Direct => (Selection::Account(id), false),
+            RoomOwner::Group(room) if management => {
+                if self.data.require_group_owner(room, id).is_err() {
+                    self.status = "Group ownership changed; review again.".into();
+                    cx.notify();
+                    return;
+                }
+                (Selection::Account(id), true)
+            }
+            RoomOwner::Group(room) => (Selection::Room(room), false),
+        };
+        if (self.selection != target || self.group_management != group_management)
+            && self.app_settings_has_draft(cx)
+        {
+            self.status =
+                "Finish or copy the current draft and attachments before changing targets.".into();
+            cx.notify();
+            return;
+        }
+        if matches!(owner, RoomOwner::Direct)
+            && self.selection == target
+            && self.dot_pane == DotPane::Native
+            && self.native.has_draft(cx)
+        {
+            self.status =
+                "Clear or copy the native draft before opening this account route.".into();
+            cx.notify();
+            return;
+        }
+        self.navigate_inner(target, group_management, w, cx);
+        if self.app_settings_open
+            || self.selection != target
+            || self.group_management != group_management
+        {
+            return;
+        }
+        if matches!(owner, RoomOwner::Direct) {
+            if management {
+                self.inspector = true;
+                self.workbench_page = WorkbenchPage::Chat;
+                self.workbench_section_closed = None;
+            }
+            if self
+                .data
+                .account(id)
+                .is_ok_and(|a| a.provider == Provider::Dot)
+            {
+                self.open_inspector_pane(
+                    id,
+                    if management {
+                        DotPane::Settings
+                    } else {
+                        DotPane::Chat
+                    },
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
     fn app_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .id("app-settings-page")
-            .size_full()
-            .overflow_y_scroll()
-            .p_6()
-            .gap_4()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        Button::new("app-settings-back")
-                            .small()
-                            .label("Back")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app_settings_open = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings & accounts"),
-                    ),
-            )
-            .child(div().text_sm().text_color(rgb(MUTED)).child(
-                "Local settings and credential vault. No account is connected automatically.",
-            ))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(div().text_sm().child(format!(
-                        "{} accounts • {} groups",
-                        self.data.accounts.len(),
-                        self.data.rooms.len()
-                    )))
-                    .child(
-                        Button::new("app-settings-accounts")
-                            .label("Workspace overview")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.navigate(Selection::Workspace, w, cx)
-                            })),
-                    ),
-            )
-            .child(div().h(px(1.)).bg(rgb(LINE)))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .max_w(px(650.))
-                    .w_full()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("ENCRYPTED CREDENTIAL VAULT"),
-                    )
-                    .child(Input::new(&self.vault_pass))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("vault-open")
-                                    .label("Unlock")
-                                    .disabled(self.vault_busy)
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.vault_action(false, w, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("vault-save")
-                                    .label("Save")
-                                    .disabled(self.vault_busy)
-                                    .on_click(
-                                        cx.listener(|this, _, w, cx| {
-                                            this.vault_action(true, w, cx)
-                                        }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        Button::new("vault-lock")
-                            .label("Clear session credentials")
-                            .disabled(self.clear_credentials_blocked())
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.clear_session_credentials(cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("APPEARANCE"),
-                    )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "Saved: {} • showing {}",
-                        self.data.local_settings.appearance.label(),
-                        if self.dark { "Dark" } else { "Light" }
-                    )))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .children(AppearancePreference::ALL.into_iter().map(|appearance| {
-                                let selected = self.data.local_settings.appearance == appearance;
-                                let button = Button::new(SharedString::from(format!(
-                                    "appearance-{}",
-                                    appearance.label().to_ascii_lowercase()
-                                )))
-                                .small()
-                                .label(appearance.label())
-                                .disabled(self.vault_busy)
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.set_appearance(appearance, w, cx)
-                                }));
-                                if selected { button.primary() } else { button }
-                            })),
-                    ),
-            )
+        use conclave::room_ownership::RoomOwner;
+        use gpui_kit::component::avatar::Avatar;
+        let mut accounts: Vec<_> = self.data.accounts.iter().collect();
+        accounts.sort_by(|a, b| {
+            a.provider
+                .label()
+                .cmp(b.provider.label())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then(a.id.cmp(&b.id))
+        });
+        let group_owned = accounts
+            .iter()
+            .filter(|a| matches!(self.data.room_owner(a.id), Ok(RoomOwner::Group(_))))
+            .count();
+        let conflicts = accounts
+            .iter()
+            .filter(|a| self.data.room_owner(a.id).is_err())
+            .count();
+        let session_credentials = accounts
+            .iter()
+            .filter(|a| self.credentials.contains(a.id))
+            .count();
+        let mut providers: BTreeMap<&str, usize> = BTreeMap::new();
+        for a in &accounts {
+            *providers.entry(a.provider.label()).or_default() += 1;
+        }
+        let line = rgb(if self.dark { 0x3d403a } else { LINE });
+        v_flex().id("app-settings-page").size_full().min_h_0().min_w_0().gap_2()
+            .child(h_flex().flex_shrink_0().px_4().py_3().gap_3().items_center().border_b_1().border_color(line)
+                .child(Button::new("app-settings-back").small().label("Back").on_click(cx.listener(|this,_,_,cx|{this.app_settings_open=false;cx.notify();})))
+                .child(v_flex().flex_1().min_w_0().gap_1()
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings & accounts"))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Local account overview · no automatic connection")))
+                .child(Button::new("app-settings-accounts").small().label("Workspace overview")
+                    .disabled(self.vault_busy)
+                    .on_click(cx.listener(|this,_,w,cx|{
+                        if this.app_settings_has_draft(cx) && (this.selection!=Selection::Workspace || this.group_management) {
+                            this.status="Finish or copy the current draft and attachments before changing targets.".into();cx.notify();return;
+                        }
+                        this.navigate(Selection::Workspace,w,cx);
+                    }))))
+            .child(v_flex().id("app-settings-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll().px_4().pb_4().gap_4()
+                .child(h_flex().gap_2().children([
+                    ("ACCOUNTS",accounts.len()),
+                    ("SESSION CREDENTIALS",session_credentials),
+                    ("GROUPS",self.data.rooms.len()),
+                    ("GROUP-OWNED",group_owned),
+                ].into_iter().map(|(label,count)|v_flex().flex_1().min_w_0().gap_1().p_2().border_1().rounded_md().border_color(line)
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                    .child(div().text_xl().font_weight(FontWeight::BOLD).child(count.to_string())))))
+                .child(div().text_xs().text_color(rgb(MUTED)).child("Session credential presence is not a verified login or remote bot status."))
+                .when(conflicts>0,|p|p.child(div().text_sm().child(format!("{conflicts} accounts need local ownership review."))))
+                .child(v_flex().gap_1()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Providers"))
+                    .when(providers.is_empty(),|p|p.child(div().text_xs().text_color(rgb(MUTED)).child("No local provider accounts.")))
+                    .child(h_flex().flex_wrap().gap_2().children(providers.into_iter().map(|(provider,count)|
+                        h_flex().gap_2().p_2().rounded_md().border_1().border_color(line)
+                            .child(div().text_sm().child(provider))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(count.to_string()))))))
+                .child(v_flex().gap_1()
+                    .child(h_flex().justify_between().items_center()
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Local accounts"))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{} total",accounts.len()))))
+                    .when(accounts.is_empty(),|p|p.child(div().text_sm().text_color(rgb(MUTED)).child("No accounts yet. Use + in the sidebar to add an account.")))
+                    .children(accounts.into_iter().map(|a|{
+                        let id=a.id;
+                        let owner=self.data.room_owner(id);
+                        let conflict=owner.is_err();
+                        let grouped=matches!(owner,Ok(RoomOwner::Group(_)));
+                        let owner_label=match owner {
+                            Ok(RoomOwner::Direct)=>"Direct account".into(),
+                            Ok(RoomOwner::Group(room))=>format!("Group-owned · {}",self.data.rooms.iter().find(|r|r.id==room).map(|r|r.name.as_str()).unwrap_or("Unknown group")),
+                            Err(_)=>"Ownership conflict — routing blocked".into(),
+                        };
+                        let mut state=if self.credentials.contains(id) {"Session credential present".to_string()}else{"No session credential".to_string()};
+                        if self.proxy_locked(id) && !self.vault_busy {state.push_str(" · Local work pinned");}
+                        if !a.provider.supported(){state.push_str(" · Adapter unavailable");}
+                        h_flex().id(SharedString::from(format!("app-account-row-{id}"))).w_full().min_w_0().gap_2().items_center().p_2().rounded_md().border_1().border_color(line)
+                            .child(Avatar::new().name(a.name.clone()).small().flex_shrink_0())
+                            .child(v_flex().flex_1().min_w_0().gap_1()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(a.name.clone()))
+                                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{} · {owner_label}",a.provider.label())))
+                                .child(div().text_xs().child(state))
+                                .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(format!("Local ID: {id}"))))
+                            .child(h_flex().flex_shrink_0().gap_1()
+                                .child(Button::new(SharedString::from(format!("app-account-open-{id}"))).small().label(if grouped{"Open group"}else{"Open chat"})
+                                    .disabled(conflict||self.vault_busy).on_click(cx.listener(move|this,_,w,cx|this.app_settings_account_route(id,false,w,cx))))
+                                .child(Button::new(SharedString::from(format!("app-account-settings-{id}"))).small().label("Settings")
+                                    .disabled(conflict||self.vault_busy).on_click(cx.listener(move|this,_,w,cx|this.app_settings_account_route(id,true,w,cx)))))
+                            .test_support()
+                    })))
+                .child(h_flex().items_start().flex_wrap().gap_3()
+                    .child(v_flex().flex_1().min_w(px(280.)).gap_2().p_3().border_1().rounded_md().border_color(line)
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Credential vault"))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child("Encrypted local vault. Unlock or save only when you choose."))
+                        .child(Input::new(&self.vault_pass))
+                        .child(h_flex().gap_2().flex_wrap()
+                            .child(Button::new("vault-open").label("Unlock").disabled(self.vault_busy)
+                                .on_click(cx.listener(|this,_,w,cx|this.vault_action(false,w,cx))))
+                            .child(Button::new("vault-save").label("Save").disabled(self.vault_busy)
+                                .on_click(cx.listener(|this,_,w,cx|this.vault_action(true,w,cx)))))
+                        .child(Button::new("vault-lock").label("Clear session credentials").disabled(self.clear_credentials_blocked())
+                            .on_click(cx.listener(|this,_,_,cx|this.clear_session_credentials(cx)))))
+                    .child(v_flex().flex_1().min_w(px(280.)).gap_2().p_3().border_1().rounded_md().border_color(line)
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Appearance"))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Saved: {} • showing {}",self.data.local_settings.appearance.label(),if self.dark{"Dark"}else{"Light"})))
+                        .child(h_flex().gap_1().flex_wrap().children(AppearancePreference::ALL.into_iter().map(|appearance|{
+                            let selected=self.data.local_settings.appearance==appearance;
+                            let button=Button::new(SharedString::from(format!("appearance-{}",appearance.label().to_ascii_lowercase())))
+                                .small().label(appearance.label()).disabled(self.vault_busy)
+                                .on_click(cx.listener(move|this,_,w,cx|this.set_appearance(appearance,w,cx)));
+                            if selected {button.primary()} else {button}
+                        }))))).test_support())
     }
     fn open_inspector_pane(&mut self, id: Id, pane: DotPane, cx: &mut Context<Self>) -> bool {
         if !self.allow_dot_pane(id, pane, cx) {
@@ -9751,3 +9835,7 @@ mod desktop_layout_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_chat_layout_smoke.rs"]
 mod desktop_chat_layout_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_settings_accounts_layout_smoke.rs"]
+mod desktop_settings_accounts_layout_smoke;
