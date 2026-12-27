@@ -97,19 +97,8 @@ struct View {
     inspector: bool,
 }
 impl View {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = std::env::var_os("DOTPOOL_DATA_PATH")
-            .map_or_else(Store::default_path, |p| Ok(Store::new(p.into())))
-            .expect("data path unavailable");
-        let (data, status) = match store.load() {
-            Ok(s) => (s, "Local workspace • ready".into()),
-            Err(e) => (
-                Snapshot::default(),
-                format!(
-                    "Cannot read workspace: {e}. Existing data is not overwritten until explicitly saved."
-                ),
-            ),
-        };
+    fn new(store: Store, data: Snapshot, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let status = "Local workspace • ready".into();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Account name"));
         let endpoint = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2684,9 +2673,23 @@ impl Render for View {
     }
 }
 fn main() {
+    let opened = (|| -> dotpool::Result<(Store, Snapshot)> {
+        let store = std::env::var_os("DOTPOOL_DATA_PATH")
+            .map_or_else(Store::default_path, |p| Ok(Store::new(p.into())))?
+            .lock()?;
+        let data = store.load()?;
+        Ok((store, data))
+    })();
+    let (store, data) = match opened {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("DotPool could not open workspace: {e}. Existing data was not changed.");
+            std::process::exit(1);
+        }
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             let mac = cx.platform_info().is_mac();
             cx.bind_keys([
@@ -2709,7 +2712,9 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            gpui_kit::open_window(opts, cx, |window, cx| cx.new(|cx| View::new(window, cx)))
-                .detach_and_log_err(cx);
+            gpui_kit::open_window(opts, cx, move |window, cx| {
+                cx.new(|cx| View::new(store, data, window, cx))
+            })
+            .detach_and_log_err(cx);
         });
 }

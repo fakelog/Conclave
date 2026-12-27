@@ -19,7 +19,8 @@ fn main() -> ExitCode {
 fn run() -> dotpool::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let store = env::var_os("DOTPOOL_DATA_PATH")
-        .map_or_else(Store::default_path, |p| Ok(Store::new(p.into())))?;
+        .map_or_else(Store::default_path, |p| Ok(Store::new(p.into())))?
+        .lock()?;
     let mut data = store.load()?;
     match args
         .iter()

@@ -9,6 +9,7 @@ use uuid::Uuid;
 pub const MAX_STORE_BYTES: u64 = 32 * 1024 * 1024;
 pub struct Store {
     path: PathBuf,
+    lease: Option<fs::File>,
 }
 impl Store {
     pub fn default_path() -> Result<Self> {
@@ -17,12 +18,65 @@ impl Store {
         Ok(Self::new(dirs.data_local_dir().join("workspace.json")))
     }
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, lease: None }
+    }
+    /// Hold the OS advisory lock for the entire read-modify-write session.
+    /// The persistent lock inode is never removed on drop: unlinking would let
+    /// another process acquire a different inode while an owner is still live.
+    pub fn lock(mut self) -> Result<Self> {
+        if self.lease.is_some() {
+            return Ok(self);
+        }
+        let name = self.path.file_name().ok_or(Error::Local)?.to_os_string();
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).map_err(|_| Error::Local)?;
+        let parent = parent.canonicalize().map_err(|_| Error::Local)?;
+        self.path = parent.join(&name);
+        // No symlink/alias of the data filename or sidecar. Parent aliases
+        // canonicalize to a single directory. This is cooperative locking,
+        // not a hostile shared-directory sandbox.
+        let check = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_file() => Ok(()),
+            Ok(_) => Err(Error::Local),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(Error::Local),
+        };
+        check(&self.path)?;
+        let mut lock_name = name;
+        lock_name.push(".dotpool-lock");
+        let lock_path = parent.join(lock_name);
+        check(&lock_path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lease = options.open(lock_path).map_err(|_| Error::Local)?;
+        if !lease.metadata().map_err(|_| Error::Local)?.is_file() {
+            return Err(Error::Local);
+        }
+        lease.try_lock().map_err(|_| Error::WorkspaceLocked)?;
+        self.lease = Some(lease);
+        Ok(self)
+    }
+    fn require_lock(&self) -> Result<()> {
+        if self.lease.is_none() {
+            Err(Error::WorkspaceLocked)
+        } else {
+            Ok(())
+        }
     }
     pub fn path(&self) -> &Path {
         &self.path
     }
     pub fn load(&self) -> Result<Snapshot> {
+        self.require_lock()?;
         let mut f = match fs::File::open(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Snapshot::default()),
@@ -59,6 +113,7 @@ impl Store {
         Ok(s)
     }
     pub fn save(&self, s: &Snapshot) -> Result<()> {
+        self.require_lock()?;
         s.validate()?;
         let b = serde_json::to_vec_pretty(s).map_err(|_| Error::Local)?;
         if b.len() as u64 > MAX_STORE_BYTES {
@@ -87,7 +142,9 @@ impl Store {
             fs::rename(&tmp, &self.path).map_err(|_| Error::Local)?;
             #[cfg(unix)]
             {
-                let _ = fs::File::open(parent).and_then(|f| f.sync_all());
+                fs::File::open(parent)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|_| Error::Local)?;
             }
             Ok(())
         })();
@@ -104,7 +161,7 @@ mod tests {
     #[test]
     fn roundtrip_and_unknown_after_restart() {
         let d = tempfile::tempdir().unwrap();
-        let st = Store::new(d.path().join("workspace.json"));
+        let st = Store::new(d.path().join("workspace.json")).lock().unwrap();
         let mut s = st.load().unwrap();
         let a = Account::new(
             "Hermes",
@@ -128,9 +185,46 @@ mod tests {
         );
     }
     #[test]
+    fn exclusive_lease_is_required_and_released_on_drop() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("workspace.json");
+        assert!(matches!(
+            Store::new(path.clone()).load(),
+            Err(Error::WorkspaceLocked)
+        ));
+        let first = Store::new(path.clone()).lock().unwrap();
+        assert!(matches!(
+            Store::new(path.clone()).lock(),
+            Err(Error::WorkspaceLocked)
+        ));
+        first.save(&Snapshot::default()).unwrap();
+        drop(first);
+        let second = Store::new(path).lock().unwrap();
+        assert!(second.load().is_ok());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn canonical_parent_and_symlink_path_are_not_parallel_workspaces() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let alias = d.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        let path = real.join("workspace.json");
+        let owner = Store::new(path.clone()).lock().unwrap();
+        owner.save(&Snapshot::default()).unwrap();
+        assert!(matches!(
+            Store::new(alias.join("workspace.json")).lock(),
+            Err(Error::WorkspaceLocked)
+        ));
+        symlink(&path, real.join("other.json")).unwrap();
+        assert!(Store::new(real.join("other.json")).lock().is_err());
+    }
+    #[test]
     fn rejects_corrupt_and_oversize() {
         let d = tempfile::tempdir().unwrap();
-        let st = Store::new(d.path().join("workspace.json"));
+        let st = Store::new(d.path().join("workspace.json")).lock().unwrap();
         fs::write(st.path(), b"{}").unwrap();
         assert!(st.load().is_err());
     }

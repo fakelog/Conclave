@@ -43,6 +43,8 @@ pub enum Error {
     NotFound,
     #[error("operation would violate workspace state")]
     Conflict,
+    #[error("workspace is locked by another DotPool process")]
+    WorkspaceLocked,
     #[error("local data could not be read or written")]
     Local,
 }
