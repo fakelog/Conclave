@@ -4,7 +4,7 @@ use std::{env, process::ExitCode, sync::atomic::AtomicBool};
 use uuid::Uuid;
 fn usage() {
     println!(
-        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl image-preview <approved-root> <image-file>\ndotpoolctl chats <account-id>\ndotpoolctl chat-new <account-id> <title>\ndotpoolctl chat-select <account-id> <default-or-session-id>\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl gemweb-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl gemweb-select <account-id> <conversation-id>\ndotpoolctl gemweb-history <account-id>\ndotpoolctl agy-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl agy-select <account-id> <conversation-id>\ndotpoolctl agy-history <account-id>\ndotpoolctl orca-bots <account-id>\ndotpoolctl orca-chats <account-id> <bot>\ndotpoolctl orca-select <account-id> <bot> <session>\ndotpoolctl orca-history <account-id>\ndotpoolctl cue-agents <account-id> (DOTPOOL_API_KEY = Manus API key)\ndotpoolctl cue-select <account-id> <agent-id>\ndotpoolctl cue-history <account-id>\ndotpoolctl cue-stop <account-id>\ndotpoolctl ds-targets <account-id> (DOTPOOL_API_KEY = explicit Cookie)\ndotpoolctl ds-select <account-id> <bot:id-or-room:id>\ndotpoolctl ds-history <account-id>\ndotpoolctl settings <account-id> <model> <temperature-or-default> <system-instruction>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
+        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl image-preview <approved-root> <image-file>\ndotpoolctl send-image <account-id> <approved-root> <image-file> <approved-image-sha256> <prompt> (DOTPOOL_API_KEY)\ndotpoolctl chats <account-id>\ndotpoolctl chat-new <account-id> <title>\ndotpoolctl chat-select <account-id> <default-or-session-id>\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl gemweb-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl gemweb-select <account-id> <conversation-id>\ndotpoolctl gemweb-history <account-id>\ndotpoolctl agy-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl agy-select <account-id> <conversation-id>\ndotpoolctl agy-history <account-id>\ndotpoolctl orca-bots <account-id>\ndotpoolctl orca-chats <account-id> <bot>\ndotpoolctl orca-select <account-id> <bot> <session>\ndotpoolctl orca-history <account-id>\ndotpoolctl cue-agents <account-id> (DOTPOOL_API_KEY = Manus API key)\ndotpoolctl cue-select <account-id> <agent-id>\ndotpoolctl cue-history <account-id>\ndotpoolctl cue-stop <account-id>\ndotpoolctl ds-targets <account-id> (DOTPOOL_API_KEY = explicit Cookie)\ndotpoolctl ds-select <account-id> <bot:id-or-room:id>\ndotpoolctl ds-history <account-id>\ndotpoolctl settings <account-id> <model> <temperature-or-default> <system-instruction>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
     );
 }
 fn main() -> ExitCode {
@@ -438,6 +438,56 @@ fn run() -> dotpool::Result<()> {
                 .set_proxy(if *route == "direct" { "" } else { route })?;
             store.save(&data)?;
             println!("Network route saved");
+        }
+        ["send-image", id, root, file, sha, prompt] => {
+            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let a = data.account(id)?.clone();
+            if !dotpool::attachment::supported(a.provider) {
+                return Err(dotpool::Error::Unsupported);
+            }
+            let secret = env::var("DOTPOOL_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(zeroize::Zeroizing::new)
+                .ok_or(dotpool::Error::MissingCredential)?;
+            let scope = dotpool::workspace::Scope::new(&[std::path::PathBuf::from(root)])?;
+            let image =
+                dotpool::attachment::PreparedImage::open(&scope, std::path::Path::new(file), true)?;
+            image.confirm(sha)?;
+            let adapter = Adapter::for_account(&a)?;
+            let mut msg = Message::new(Role::User, (*prompt).into(), None, Delivery::Sending)?;
+            msg.image = Some(image.receipt().clone());
+            let mid = data.append(id, msg)?;
+            store.save(&data)?;
+            match adapter.send_image(
+                &a,
+                Some(secret.as_str()),
+                data.messages(id),
+                &image,
+                sha,
+                mid,
+                &AtomicBool::new(false),
+            ) {
+                Ok(SendOutcome::Reply(text)) => {
+                    data.transition(id, mid, Delivery::Accepted)?;
+                    data.append(
+                        id,
+                        Message::new(Role::Assistant, text.clone(), Some(id), Delivery::Accepted)?,
+                    )?;
+                    store.save(&data)?;
+                    println!("{text}");
+                }
+                Ok(SendOutcome::Accepted { .. }) => {
+                    data.transition(id, mid, Delivery::Unknown)?;
+                    store.save(&data)?;
+                    return Err(dotpool::Error::Protocol);
+                }
+                Err(e) => {
+                    data.transition(id, mid, Delivery::Unknown)?;
+                    store.save(&data)?;
+                    return Err(e);
+                }
+            }
         }
         ["send", id, text] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;

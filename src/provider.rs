@@ -319,6 +319,12 @@ impl Adapter {
         mut delta: impl FnMut(&str),
     ) -> Result<SendOutcome> {
         a.validate()?;
+        if history
+            .iter()
+            .any(|m| m.id == request_id && m.image.is_some())
+        {
+            return Err(Error::Conflict);
+        }
         if a.provider.asynchronous() {
             return self.send(a, secret, history, request_id, cancel);
         }
@@ -400,6 +406,55 @@ impl Adapter {
         }
         Ok(SendOutcome::Reply(all))
     }
+    /// Send exact approved, ephemeral pixels with the latest user message.
+    /// Only the metadata persists; no retry or silent fallback to text.
+    pub fn send_image(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        history: &[Message],
+        image: &crate::attachment::PreparedImage,
+        approved_sha: &str,
+        request_id: Id,
+        cancel: &AtomicBool,
+    ) -> Result<SendOutcome> {
+        a.validate()?;
+        image.confirm(approved_sha)?;
+        if !crate::attachment::supported(a.provider) {
+            return Err(Error::Unsupported);
+        }
+        let latest = history
+            .last()
+            .filter(|m| {
+                m.id == request_id
+                    && m.role == Role::User
+                    && m.delivery == Delivery::Sending
+                    && m.image.as_ref() == Some(image.receipt())
+            })
+            .ok_or(Error::Conflict)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let base = validate_endpoint(a.provider, &a.base_url)?;
+        let bounded = bounded_history(history)?;
+        if bounded.last().map(|m| m.id) != Some(latest.id) {
+            return Err(Error::Conflict);
+        }
+        let body = image.body(a, &bounded, approved_sha)?;
+        let url = if a.provider == Provider::GeminiApi {
+            path(&base, &["models", &format!("{}:generateContent", a.model)])?
+        } else {
+            path(&base, &["chat", "completions"])?
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let v = Self::json(self.request(a, secret, url, reqwest::Method::POST, Some(body))?)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        parse_text_reply(a.provider, &v)
+    }
     pub fn send(
         &self,
         a: &Account,
@@ -409,6 +464,12 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<SendOutcome> {
         a.validate()?;
+        if history
+            .iter()
+            .any(|m| m.id == request_id && m.image.is_some())
+        {
+            return Err(Error::Conflict);
+        }
         if !a.provider.supported() {
             return Err(Error::Unsupported);
         }
@@ -492,31 +553,34 @@ impl Adapter {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let text = if a.provider == Provider::GeminiApi {
-            v.pointer("/candidates/0/content/parts")
-                .and_then(Value::as_array)
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(|p| p.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("")
-                })
-                .unwrap_or_default()
-        } else {
-            v.pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .into()
-        };
-        if text.trim().is_empty() {
-            return Err(Error::Protocol);
-        }
-        if text.len() > MAX_TEXT {
-            return Err(Error::Limit);
-        }
-        Ok(SendOutcome::Reply(text))
+        parse_text_reply(a.provider, &v)
     }
+}
+fn parse_text_reply(provider: Provider, v: &Value) -> Result<SendOutcome> {
+    let text = if provider == Provider::GeminiApi {
+        v.pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default()
+    } else {
+        v.pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into()
+    };
+    if text.trim().is_empty() {
+        return Err(Error::Protocol);
+    }
+    if text.len() > MAX_TEXT {
+        return Err(Error::Limit);
+    }
+    Ok(SendOutcome::Reply(text))
 }
 fn consume_frame(
     provider: Provider,

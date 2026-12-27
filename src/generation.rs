@@ -75,13 +75,20 @@ impl Account {
         Ok(())
     }
 }
+fn history_text(m: &Message) -> std::borrow::Cow<'_, str> {
+    if m.image.is_some() {
+        format!("{}\n[An image was attached to this turn; image pixels are not included in this later context.]",m.text).into()
+    } else {
+        m.text.as_str().into()
+    }
+}
 pub(crate) fn openai_body(a: &Account, history: &[&Message], stream: bool) -> Result<Value> {
     validate(a)?;
     let mut messages = vec![];
     if let Some(system) = &a.system_instruction {
         messages.push(json!({"role":"system","content":system}));
     }
-    messages.extend(history.iter().map(|m|json!({"role":match m.role{Role::User=>"user",Role::Assistant=>"assistant",Role::System=>"system"},"content":m.text})));
+    messages.extend(history.iter().map(|m|json!({"role":match m.role{Role::User=>"user",Role::Assistant=>"assistant",Role::System=>"system"},"content":history_text(m)})));
     let mut body = json!({"model":a.model,"messages":messages,"stream":stream});
     if let Some(milli) = a.temperature_milli {
         body["temperature"] = json!(f64::from(milli) / 1000.0);
@@ -90,7 +97,7 @@ pub(crate) fn openai_body(a: &Account, history: &[&Message], stream: bool) -> Re
 }
 pub(crate) fn gemini_body(a: &Account, history: &[&Message]) -> Result<Value> {
     validate(a)?;
-    let contents:Vec<_>=history.iter().filter(|m|m.role!=Role::System).map(|m|json!({"role":if m.role==Role::User{"user"}else{"model"},"parts":[{"text":m.text}]})).collect();
+    let contents:Vec<_>=history.iter().filter(|m|m.role!=Role::System).map(|m|json!({"role":if m.role==Role::User{"user"}else{"model"},"parts":[{"text":history_text(m)}]})).collect();
     let mut body = json!({"contents":contents});
     if let Some(system) = &a.system_instruction {
         body["systemInstruction"] = json!({"parts":[{"text":system}]});

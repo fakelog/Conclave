@@ -3257,6 +3257,14 @@ impl View {
                                     ),
                             )
                             .child(div().text_sm().child(m.text.clone()))
+                            .when_some(m.image.as_ref(), |element, image| {
+                                element.child(div().text_xs().text_color(rgb(MUTED)).child(
+                                    format!(
+                                        "Image: {}×{} • {} bytes • stored only as metadata",
+                                        image.width, image.height, image.bytes
+                                    ),
+                                ))
+                            })
                     }))),
             )
             .when_some(self.streaming.get(&id).cloned(), |p, text| {

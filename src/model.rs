@@ -345,6 +345,8 @@ pub struct Message {
     pub remote_id: Option<String>,
     #[serde(default)]
     pub final_deliverable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<crate::attachment::ImageReceipt>,
 }
 impl Message {
     pub fn new(role: Role, text: String, member: Option<Id>, delivery: Delivery) -> Result<Self> {
@@ -360,6 +362,7 @@ impl Message {
             delivery,
             member,
             remote_id: None,
+            image: None,
         })
     }
 }
@@ -559,6 +562,9 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
             || m.text.len() > MAX_TEXT
             || !msg_ids.insert(m.id)
             || m.member.is_some_and(|id| !ids.contains(&id))
+            || m.image
+                .as_ref()
+                .is_some_and(|i| m.role != Role::User || i.validate().is_err())
         {
             return Err(Error::Conflict);
         }
