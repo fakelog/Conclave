@@ -872,3 +872,179 @@ fn exercise_composer_attachment_chips(width: f32, height: f32) {
         "Native composer attachment chips: selection/review/remove files+image, exact route, no upload {width}x{height}"
     );
 }
+
+// Exercise the actual native Textarea keyboard action, not a direct call to
+// enqueue_unsent. Local-only store, no credentials or provider sends.
+#[test]
+fn native_composer_queue_shortcut_local_only() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_composer_queue_shortcut)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_composer_queue_shortcut() {
+    use gpui_kit::{EntityInputHandler, Focusable as _};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Account::new(
+        "Queue fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    a.remote_profile = Some("queue-profile".into());
+    a.remote_room = Some("queue-room".into());
+    let id = a.id;
+    let mut data = Snapshot::default();
+    data.add_account(a.clone()).unwrap();
+    let store = Store::new(dir.path().join("queue.json")).lock().unwrap();
+    store.save(&data).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let v = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        view.update(cx, |v, cx| {
+            v.dot_pane = DotPane::Chat;
+            v.inspector = false;
+            v.composer
+                .update(cx, |i, cx| i.set_value("queue me", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        view.read(cx)
+            .composer
+            .read(cx)
+            .focus_handle(cx)
+            .focus(w, cx);
+        w.render_frame(cx);
+        w.press("end", cx);
+        w.press("enter", cx);
+        w.press("shift-enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.composer.read(cx).value().as_ref(), "queue me\n\n");
+        assert!(v.data.dot_unsent.is_empty());
+        // Pending attachment rows are preserved; shortcut cannot queue text
+        // alone or invalidate the existing reviewed path.
+        view.update(cx, |v, cx| {
+            v.dot_files_input.update(cx, |i, cx| {
+                i.set_value("/tmp/synthetic.txt | synthetic.txt | text/plain", w, cx)
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.press("ctrl-enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        let v = view.read(cx);
+        assert!(v.data.dot_unsent.is_empty());
+        assert_eq!(v.composer.read(cx).value().as_ref(), "queue me\n\n");
+        assert!(!v.dot_files_input.read(cx).value().is_empty());
+        view.update(cx, |v, cx| {
+            v.dot_files_input.update(cx, |i, cx| i.set_value("", w, cx));
+            v.composer.update(cx, |i, cx| {
+                i.replace_and_mark_text_in_range(None, "あ", Some(0..1), w, cx);
+                assert!(i.is_composing());
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.press("ctrl-enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        assert!(view.read(cx).data.dot_unsent.is_empty());
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |i, cx| {
+                i.unmark_text(w, cx);
+                i.set_value("exact local text", w, cx);
+            });
+            v.shortcut_focus.focus(w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        // Focus elsewhere: no global shortcut acting on a hidden draft.
+        w.press("ctrl-enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        assert!(view.read(cx).data.dot_unsent.is_empty());
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "exact local text"
+        );
+        view.read(cx)
+            .composer
+            .read(cx)
+            .focus_handle(cx)
+            .focus(w, cx);
+        w.render_frame(cx);
+        assert_ne!(w.find("queue-locally").disabled(), Some(true));
+        w.press("ctrl-enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.data.dot_unsent.items().len(), 1);
+        assert_eq!(v.data.dot_unsent.items()[0].target(), &a);
+        assert_eq!(v.data.dot_unsent.items()[0].text(), "exact local text");
+        assert!(v.composer.read(cx).value().is_empty());
+        assert!(v.data.messages(id).is_empty() && v.busy.is_empty());
+        assert!(v.status.contains("nothing sent"));
+        let reloaded = v.store.load().unwrap();
+        assert_eq!(reloaded.dot_unsent.items(), v.data.dot_unsent.items());
+        // Repeated shortcut with empty draft cannot add an item.
+        w.press("ctrl-enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        assert_eq!(view.read(cx).data.dot_unsent.items().len(), 1);
+    })
+    .unwrap();
+    println!(
+        "Native Ctrl+Enter local queue: exact persisted item; Enter edits, IME/focus/attachment blocked, no send"
+    );
+}

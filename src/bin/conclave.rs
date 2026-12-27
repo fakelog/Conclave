@@ -1674,6 +1674,36 @@ impl View {
             }
         })
         .detach();
+        // BotArk's Ctrl/Cmd+Enter queues a follow-up. Here it is strictly
+        // the existing local-only queue, never a remote send or auto-drain.
+        // The GPUI textarea emits secondary PressEnter without inserting
+        // a newline; ordinary Enter and Shift+Enter keep their edit behavior.
+        cx.subscribe_in(&composer, window, |this, input, event, window, cx| {
+            use gpui_kit::component::{WindowExt as _, input::InputEvent};
+            if !matches!(
+                event,
+                InputEvent::PressEnter {
+                    secondary: true,
+                    shift: false
+                }
+            ) {
+                return;
+            }
+            let state = input.read(cx);
+            if state.is_composing()
+                || !state.focus_handle(cx).is_focused(window)
+                || window.has_active_dialog(cx)
+                || window.has_active_sheet(cx)
+            {
+                return;
+            }
+            if let Selection::Account(id) = this.selection
+                && this.unsent_disabled_reason(id, cx).is_none()
+            {
+                this.enqueue_unsent(id, window, cx);
+            }
+        })
+        .detach();
         let workspace_root =
             cx.new(|cx| InputState::new(window, cx).placeholder("Approved absolute folder"));
         let workspace_file =
@@ -10987,7 +11017,7 @@ impl View {
                                     let draft=self.composer.read(cx).value();
                                     (32.+22.*(draft.lines().map(|line|line.chars().count().saturating_sub(1)/55+1).sum::<usize>().saturating_sub(1) as f32)).min(200.)
                                 })).text_size(px(14.)).line_height(px(22.))))
-                            .when(is_dot, |bar|bar.child(Button::new("queue-locally").small().ghost().label("Queue").disabled(self.unsent_disabled_reason(id,cx).is_some()).tooltip(self.unsent_disabled_reason(id,cx).unwrap_or("Queue text locally without sending")).on_click(cx.listener(move|this,_,w,cx|this.enqueue_unsent(id,w,cx)))))
+                            .when(is_dot, |bar|bar.child(Button::new("queue-locally").small().ghost().label("Queue").disabled(self.unsent_disabled_reason(id,cx).is_some()).tooltip(self.unsent_disabled_reason(id,cx).unwrap_or(if cx.platform_info().is_mac() {"Queue text locally without sending (Cmd+Enter)"} else {"Queue text locally without sending (Ctrl+Enter)"})).on_click(cx.listener(move|this,_,w,cx|this.enqueue_unsent(id,w,cx)))))
                             .child(
                                 Button::new("send")
                                     .primary().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")
