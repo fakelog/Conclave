@@ -75,14 +75,12 @@ impl View {
                 .rename_dialog
                 .as_mut()
                 .filter(|d| d.input.entity_id() == observed.entity_id())
-            {
-                if d.review
+                && d.review
                     .as_ref()
                     .is_some_and(|review| review.label() != d.input.read(cx).value().trim())
-                {
-                    d.review = None;
-                    d.error = None;
-                }
+            {
+                d.review = None;
+                d.error = None;
             }
             cx.notify();
         })
