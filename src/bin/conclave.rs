@@ -8247,7 +8247,7 @@ impl View {
                 let current=self.schedule_create_review_current(cx);
                 v.child(v_flex().id("schedule-create-review").test_support().gap_1().p_3().border_1().border_color(rgb(LINE))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review {} → {} ({})",s.name,route.name,route.provider.label())))
-                    .child(div().text_xs().child(format!("Account {} • {}",route.id,s.recurrence_label())))
+                    .child(div().text_xs().child({let label=format!("Account {} • {}",route.id,s.recurrence_label());label.clone().test_text(label)}))
                     .when(route.provider==Provider::Dot,|p|p.child(div().text_xs().child(format!("Profile {} • Room {} • Workspace {}",route.remote_profile.as_deref().unwrap_or("unselected"),route.remote_room.as_deref().unwrap_or("unselected"),route.dot_account_id.as_deref().unwrap_or("default")))))
                     .child(div().text_xs().child(format!("First run: {}",review.first_slot_label())))
                     .when(s.zoned_calendar.is_some(),|p|p.child(div().text_xs().child("IANA civil time: first occurrence on clock rollback; nonexistent times run at the gap-end transition. Bundled TZDB version pinned.")))
