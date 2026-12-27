@@ -1,0 +1,361 @@
+//! Bounded, forward-only Dot history continuation. BotArk's MIT transport uses
+//! a fixed room GET plus after; legacy has_more alone never proves a token.
+//! Protocol evidence: beeper/chatgpt-dots pkg/chatgpt/client.go confirms
+//! next_cursor/prev_cursor and after/before query names. Only explicit returned
+//! next_cursor is followed in this forward scan; no guessed
+//! message ID, timestamp, previous cursor or URL. No live provider validation.
+use crate::{
+    Account, Credentials, Error, Id, Provider, Result, Snapshot,
+    active_route::RouteUse,
+    dot::{HistoryPage, MAX_PAGE, Merge, valid_id},
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
+use zeroize::Zeroizing;
+pub const MAX_FORWARD_PAGES: usize = 4;
+const MAX_CURSOR_BYTES: usize = 2048;
+
+/// Ephemeral exact credential and random generation from one Credentials
+/// snapshot. No secret or generation is serialized or printed.
+pub struct HistoryCredential {
+    account: Id,
+    generation: Id,
+    secret: Zeroizing<String>,
+}
+impl HistoryCredential {
+    pub fn capture(credentials: &Credentials, account: Id) -> Result<Self> {
+        let generation = credentials
+            .generation(account)
+            .ok_or(Error::MissingCredential)?;
+        let secret = credentials.get(account).ok_or(Error::MissingCredential)?;
+        Ok(Self {
+            account,
+            generation,
+            secret,
+        })
+    }
+    pub(crate) fn for_account(&self, a: &Account) -> Result<(&str, Id)> {
+        if a.id != self.account || self.generation.is_nil() {
+            return Err(Error::Conflict);
+        }
+        Ok((self.secret.as_str(), self.generation))
+    }
+}
+#[derive(Clone, Default)]
+pub(crate) struct PageCursors {
+    next: Option<String>,
+    previous: Option<String>,
+    reported_more: Option<bool>,
+    full_page: bool,
+    request: Option<CursorStamp>,
+}
+impl fmt::Debug for PageCursors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageCursors")
+            .field("next_present", &self.next.is_some())
+            .field("previous_present", &self.previous.is_some())
+            .field("reported_more", &self.reported_more)
+            .field("continuation", &self.request.is_some())
+            .finish()
+    }
+}
+fn cursor(v: &Value, name: &str) -> Result<Option<String>> {
+    match v.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        Some(Value::String(s))
+            if s.len() <= MAX_CURSOR_BYTES && !s.chars().any(char::is_control) =>
+        {
+            Ok(Some(s.clone()))
+        }
+        _ => Err(Error::Protocol),
+    }
+}
+impl PageCursors {
+    pub(crate) fn parse(v: &Value, full_page: bool) -> Result<Self> {
+        let reported_more = match v.get("has_more") {
+            None => None,
+            Some(v) => Some(v.as_bool().ok_or(Error::Protocol)?),
+        };
+        Ok(Self {
+            next: cursor(v, "next_cursor")?,
+            previous: cursor(v, "prev_cursor")?,
+            reported_more,
+            full_page,
+            request: None,
+        })
+    }
+    /// Explicit false terminates even if a server returns a cursor for future
+    /// reads; absent has_more + explicit next_cursor is a continuation. A
+    /// full page with no marker is uncertain, not proof of end; report a gap.
+    pub(crate) fn has_more(&self) -> bool {
+        self.reported_more
+            .unwrap_or(self.next.is_some() || self.full_page)
+    }
+    pub(crate) fn has_next(&self) -> bool {
+        self.next.is_some()
+    }
+    pub(crate) fn has_previous(&self) -> bool {
+        self.previous.is_some()
+    }
+    pub(crate) fn attach_request(&mut self, token: &ForwardToken) {
+        self.request = Some(token.stamp());
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+struct CursorStamp {
+    account: Id,
+    generation: Id,
+    token_sha: [u8; 32],
+}
+/// Only a parsed response can mint a continuation; cannot be constructed or
+/// reused by callers, persisted, or inserted into a path.
+pub(crate) struct ForwardToken {
+    account: Account,
+    generation: Id,
+    opaque: String,
+}
+impl ForwardToken {
+    pub(crate) fn value(&self, a: &Account, generation: Id) -> Result<&str> {
+        if a != &self.account || generation != self.generation {
+            return Err(Error::Conflict);
+        }
+        Ok(&self.opaque)
+    }
+    fn stamp(&self) -> CursorStamp {
+        CursorStamp {
+            account: self.account.id,
+            generation: self.generation,
+            token_sha: ring::digest::digest(&ring::digest::SHA256, self.opaque.as_bytes())
+                .as_ref()
+                .try_into()
+                .expect("SHA-256 length"),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryGap {
+    MissingForwardCursor,
+    CursorLoop,
+    RepeatedPage,
+    PageBudget,
+    SkippedRows,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CatchUpReport {
+    pub pages: usize,
+    pub observed_ids: usize,
+    pub duplicate_ids: usize,
+    pub empty_pages: usize,
+    pub skipped: usize,
+    pub has_more: bool,
+    pub has_previous_cursor: bool,
+    pub gaps: Vec<HistoryGap>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObservedDeletion {
+    pub remote_id: String,
+    pub deleted_at_ms: u64,
+}
+/// Collected pages from exactly one bounded GET chain. May carry an explicit
+/// gap; does not persist a resume token or claim complete remote history.
+pub struct HistoryCatchUp {
+    account: Account,
+    generation: Id,
+    pages: Vec<HistoryPage>,
+    ids: BTreeSet<String>,
+    deletions: BTreeMap<String, u64>,
+    report: CatchUpReport,
+}
+impl HistoryCatchUp {
+    pub fn report(&self) -> &CatchUpReport {
+        &self.report
+    }
+    pub fn observed_ids(&self) -> &BTreeSet<String> {
+        &self.ids
+    }
+    pub fn observed_deletions(&self) -> Vec<ObservedDeletion> {
+        self.deletions
+            .iter()
+            .map(|(remote_id, deleted_at_ms)| ObservedDeletion {
+                remote_id: remote_id.clone(),
+                deleted_at_ms: *deleted_at_ms,
+            })
+            .collect()
+    }
+    /// Atomic local merge across all pages. The GUI and locked CLI must save
+    /// the resulting scratch Snapshot before publishing. A credential/route
+    /// changed since the first request rejects the whole scan.
+    pub fn merge_direct(self, state: &mut Snapshot, credentials: &Credentials) -> Result<Merge> {
+        let id = self.account.id;
+        state.active_account_for(&self.account, RouteUse::Direct)?;
+        if credentials.generation(id) != Some(self.generation) {
+            return Err(Error::Conflict);
+        }
+        let mut next = state.clone();
+        let mut total = Merge::default();
+        for page in self.pages {
+            let merged = next.merge_dot_page(id, page)?;
+            total.added = total.added.checked_add(merged.added).ok_or(Error::Limit)?;
+            total.updated = total
+                .updated
+                .checked_add(merged.updated)
+                .ok_or(Error::Limit)?;
+        }
+        *state = next;
+        Ok(total)
+    }
+}
+pub(crate) struct ForwardScan {
+    result: HistoryCatchUp,
+    anchor: Option<String>,
+    used: BTreeSet<String>,
+    expected: Option<CursorStamp>,
+    finished: bool,
+}
+impl ForwardScan {
+    pub(crate) fn new(a: &Account, generation: Id, anchor: Option<&str>) -> Result<Self> {
+        a.validate()?;
+        if a.provider != Provider::Dot
+            || a.remote_profile.as_deref().is_none_or(|x| !valid_id(x))
+            || a.remote_room.as_deref().is_none_or(|x| !valid_id(x))
+            || generation.is_nil()
+            || anchor.is_some_and(|x| !valid_id(x))
+        {
+            return Err(Error::Invalid("history scan scope"));
+        }
+        let used = anchor.map(str::to_owned).into_iter().collect();
+        Ok(Self {
+            result: HistoryCatchUp {
+                account: a.clone(),
+                generation,
+                pages: vec![],
+                ids: BTreeSet::new(),
+                deletions: BTreeMap::new(),
+                report: CatchUpReport::default(),
+            },
+            anchor: anchor.map(str::to_owned),
+            used,
+            expected: None,
+            finished: false,
+        })
+    }
+    fn gap(&mut self, gap: HistoryGap) {
+        if !self.result.report.gaps.contains(&gap) {
+            self.result.report.gaps.push(gap);
+        }
+    }
+    pub(crate) fn accept(&mut self, page: HistoryPage) -> Result<Option<ForwardToken>> {
+        if self.finished
+            || self.result.pages.len() >= MAX_FORWARD_PAGES
+            || !page.matches_account(&self.result.account)
+            || page.cursors().request != self.expected
+        {
+            return Err(Error::Conflict);
+        }
+        // Continuation tokens are never an observed message anchor. Group
+        // ownership/projection logic must not infer after-anchor evidence.
+        if page.after()
+            != if self.result.pages.is_empty() {
+                self.anchor.as_deref()
+            } else {
+                None
+            }
+        {
+            return Err(Error::Conflict);
+        }
+        if page
+            .messages()
+            .len()
+            .saturating_add(page.tombstones().len())
+            .saturating_add(page.skipped())
+            > MAX_PAGE
+        {
+            return Err(Error::Limit);
+        }
+        let mut ids = BTreeSet::new();
+        for m in page.messages() {
+            let id = m
+                .remote_id
+                .as_deref()
+                .filter(|id| valid_id(id))
+                .ok_or(Error::Protocol)?;
+            if !ids.insert(id.to_owned()) {
+                return Err(Error::Conflict);
+            }
+        }
+        for t in page.tombstones() {
+            if !ids.insert(t.remote_id().to_owned()) {
+                return Err(Error::Conflict);
+            }
+        }
+        let repeat = ids.intersection(&self.result.ids).count();
+        let new = ids.len() - repeat;
+        if self.result.ids.len().saturating_add(new) > MAX_FORWARD_PAGES * MAX_PAGE {
+            return Err(Error::Limit);
+        }
+        self.result.report.pages += 1;
+        self.result.report.empty_pages += usize::from(ids.is_empty());
+        self.result.report.duplicate_ids += repeat;
+        self.result.report.skipped += page.skipped();
+        self.result.report.has_previous_cursor |= page.cursors().has_previous();
+        self.result.report.has_more = page.has_more();
+        if page.skipped() > 0 {
+            self.gap(HistoryGap::SkippedRows);
+        }
+        self.result.ids.extend(ids.iter().cloned());
+        self.result.report.observed_ids = self.result.ids.len();
+        for t in page.tombstones() {
+            self.result
+                .deletions
+                .entry(t.remote_id().to_owned())
+                .and_modify(|time| *time = (*time).max(t.deleted_at_ms()))
+                .or_insert(t.deleted_at_ms());
+        }
+        let next = page.cursors().next.clone();
+        let more = page.has_more();
+        self.result.pages.push(page);
+        if !more {
+            self.finished = true;
+            return Ok(None);
+        }
+        let Some(opaque) = next else {
+            self.gap(HistoryGap::MissingForwardCursor);
+            self.finished = true;
+            return Ok(None);
+        };
+        if !self.used.insert(opaque.clone()) {
+            self.gap(HistoryGap::CursorLoop);
+            self.finished = true;
+            return Ok(None);
+        }
+        if new == 0 && !ids.is_empty() {
+            self.gap(HistoryGap::RepeatedPage);
+            self.finished = true;
+            return Ok(None);
+        }
+        if self.result.pages.len() == MAX_FORWARD_PAGES {
+            self.gap(HistoryGap::PageBudget);
+            self.finished = true;
+            return Ok(None);
+        }
+        let token = ForwardToken {
+            account: self.result.account.clone(),
+            generation: self.result.generation,
+            opaque,
+        };
+        self.expected = Some(token.stamp());
+        Ok(Some(token))
+    }
+    pub(crate) fn finish(self) -> Result<HistoryCatchUp> {
+        if !self.finished || self.result.pages.is_empty() {
+            return Err(Error::Conflict);
+        }
+        Ok(self.result)
+    }
+}

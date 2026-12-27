@@ -3780,7 +3780,11 @@ impl View {
         if self.data.require_direct_owner(id).is_err() || self.proxy_locked(id) {
             return;
         }
-        let Ok(a) = self.data.account(id).cloned() else {
+        let Ok(a) = self
+            .data
+            .active_account(id, conclave::active_route::RouteUse::Direct)
+            .map(|a| a.account().clone())
+        else {
             return;
         };
         if let Some(cursor) = &after
@@ -3794,25 +3798,42 @@ impl View {
             cx.notify();
             return;
         }
-        let secret = self.credentials.get(id);
+        let credential =
+            match conclave::dot_history_cursor::HistoryCredential::capture(&self.credentials, id) {
+                Ok(credential) => credential,
+                Err(e) => {
+                    self.status = format!("Dot history not read: {e}");
+                    self.dot_watch = None;
+                    cx.notify();
+                    return;
+                }
+            };
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         if !auto {
-            self.status = "Reading selected Dot room…".into();
+            self.status = "Reading selected Dot room (bounded history catch-up)…".into();
         }
         cx.notify();
         let expected = a.clone();
+        let worker_flag = flag.clone();
         let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_history_page(
+            Adapter::for_account(&a)?.dot_history_catch_up(
                 &a,
-                secret.as_ref().map(|s| s.as_str()),
+                &credential,
                 after.as_deref(),
-                32,
+                &worker_flag,
             )
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
+                if !this
+                    .busy
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &flag))
+                {
+                    return;
+                }
                 this.busy.remove(&id);
                 if flag.load(Ordering::Acquire)
                     || (auto
@@ -3824,27 +3845,30 @@ impl View {
                     cx.notify();
                     return;
                 }
-                let merged = (|| -> conclave::Result<(conclave::dot::Merge, bool, usize)> {
-                    let page = result?;
-                    if this.data.require_direct_owner(id).is_err()
-                        || this.data.account(id)? != &expected
-                    {
-                        return Err(Error::Conflict);
-                    }
-                    let more = page.has_more();
-                    let skipped = page.skipped();
+                let merged = (|| -> conclave::Result<_> {
+                    let scan = result?;
+                    let report = scan.report().clone();
                     let mut next = this.data.clone();
-                    let count = next.merge_dot_page(id, page)?;
+                    let count = scan.merge_direct(&mut next, &this.credentials)?;
                     if count.added > 0 || count.updated > 0 {
                         this.store.save(&next)?;
                         this.data = next;
                     }
-                    Ok((count, more, skipped))
+                    Ok((count, report))
                 })();
                 this.status = match merged {
-                    Ok((count, more, skipped)) => format!(
-                        "Dot history: {} new, {} updated, {} skipped; more: {}",
-                        count.added, count.updated, skipped, more
+                    Ok((count, report)) => format!(
+                        "Dot history: {} pages, {} new, {} updated, {} skipped, {} repeated; {}",
+                        report.pages,
+                        count.added,
+                        count.updated,
+                        report.skipped,
+                        report.duplicate_ids,
+                        if report.gaps.is_empty() {
+                            "bounded window complete (not full server history)".into()
+                        } else {
+                            format!("incomplete: {:?}", report.gaps)
+                        }
                     ),
                     Err(e) => {
                         this.dot_watch = None;

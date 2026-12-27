@@ -525,3 +525,266 @@ fn reviewed_unsent_queue_exact_http_once_and_ambiguous_ack() {
     assert_eq!(state.messages(a.id).len(), 2);
     server.join().unwrap();
 }
+
+/// Private synthetic localhost transport only; production Adapter retains its
+/// fixed Dot origin. Assert exact opaque query values, no ambient requests.
+fn forward_fixture(
+    a: &Account,
+    generation: Id,
+    after: Option<&str>,
+    steps: Vec<(Option<String>, Value)>,
+) -> Result<crate::dot_history_cursor::HistoryCatchUp> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let root = url::Url::parse(&format!(
+        "http://{}/backend-api",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let worker = thread::spawn(move || {
+        for (expected, body) in steps {
+            let mut stream = accept_bounded(&listener);
+            let req = read_request(&mut stream);
+            assert_scope(&req, "cursor");
+            let parts = req.line.split_whitespace().collect::<Vec<_>>();
+            assert_eq!(parts[0], "GET");
+            let url = url::Url::parse(&format!("http://fixture{}", parts[1])).unwrap();
+            assert_eq!(
+                url.path(),
+                "/backend-api/messaging/rooms/room-cursor/messages"
+            );
+            let mut query = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
+            assert_eq!(query.remove("limit").as_deref(), Some("32"));
+            assert_eq!(query.remove("after"), expected);
+            assert!(query.is_empty(), "only exact bounded forward query fields");
+            assert!(req.body.is_empty());
+            write_response(&mut stream, body);
+        }
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < deadline {
+            assert!(
+                listener.accept().is_err(),
+                "unexpected continuation request"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let adapter = Adapter::for_account(a).unwrap();
+    let result = DotHttp {
+        adapter: &adapter,
+        account: a,
+        secret: Some("fixture-cursor-token"),
+        root,
+    }
+    .history_catch_up(after, generation, &AtomicBool::new(false));
+    worker.join().unwrap();
+    result
+}
+fn cursor_row(id: &str, text: &str, time: &str) -> Value {
+    json!({"id":id,"room_id":"room-cursor","role":"assistant","text":text,"created_at":time})
+}
+#[test]
+fn opaque_next_only_empty_page_overlap_and_tombstone_forward_merge() {
+    use crate::{Credentials, dot_history_cursor::HistoryCredential};
+    let a = make_account("cursor");
+    let mut credentials = Credentials::default();
+    credentials
+        .set(a.id, "fixture-cursor-token".into())
+        .unwrap();
+    let generation = HistoryCredential::capture(&credentials, a.id)
+        .unwrap()
+        .for_account(&a)
+        .unwrap()
+        .1;
+    let mut state = Snapshot::default();
+    state.add_account(a.clone()).unwrap();
+    let mut anchor = Message::new(Role::User, "anchor".into(), None, Delivery::Accepted).unwrap();
+    anchor.remote_id = Some("anchor".into());
+    anchor.created_at_ms = 1;
+    state.append(a.id, anchor).unwrap();
+    let scan=forward_fixture(&a,generation,Some("anchor"),vec![
+        (Some("anchor".into()),json!({"room_id":"room-cursor","next_cursor":"opaque+/=? space","prev_cursor":"older-token","items":[cursor_row("second","two","2026-01-01T00:00:02Z"),cursor_row("first","one","2026-01-01T00:00:01Z")]})),
+        (Some("opaque+/=? space".into()),json!({"items":[],"next_cursor":"opaque:second&"})),
+        (Some("opaque:second&".into()),json!({"items":[cursor_row("third","three","2026-01-01T00:00:03Z"),cursor_row("second","two updated","2026-01-01T00:00:02Z"),json!({"id":"first","room_id":"room-cursor","deleted_at":"2026-01-01T00:01:00Z"})],"has_more":false,"prev_cursor":"never-follow-this"})),
+    ]).unwrap();
+    let report = scan.report();
+    assert_eq!(
+        (
+            report.pages,
+            report.observed_ids,
+            report.empty_pages,
+            report.duplicate_ids
+        ),
+        (3, 3, 1, 2)
+    );
+    assert!(!report.has_more && report.has_previous_cursor && report.gaps.is_empty());
+    assert_eq!(scan.observed_deletions()[0].remote_id, "first");
+    let merge = scan.merge_direct(&mut state, &credentials).unwrap();
+    assert_eq!(merge.added, 3);
+    assert!(merge.updated >= 2);
+    let visible = state
+        .messages(a.id)
+        .iter()
+        .filter_map(|m| m.remote_id.as_deref())
+        .filter(|id| state.dot_message_deleted_at(a.id, id).is_none())
+        .collect::<Vec<_>>();
+    assert_eq!(visible, vec!["anchor", "second", "third"]);
+    assert!(state.dot_message_deleted_at(a.id, "first").is_some());
+    assert_eq!(
+        state
+            .messages(a.id)
+            .iter()
+            .find(|m| m.remote_id.as_deref() == Some("second"))
+            .unwrap()
+            .text,
+        "two updated"
+    );
+}
+#[test]
+fn forward_cursor_loop_empty_budget_repeated_page_and_legacy_gap() {
+    use crate::dot_history_cursor::HistoryGap;
+    let a = make_account("cursor");
+    let generation = Id::new_v4();
+    let repeated = forward_fixture(
+        &a,
+        generation,
+        None,
+        vec![
+            (None, json!({"items":[],"next_cursor":"loop"})),
+            (
+                Some("loop".into()),
+                json!({"items":[],"next_cursor":"loop"}),
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(repeated.report().pages, 2);
+    assert_eq!(repeated.report().gaps, vec![HistoryGap::CursorLoop]);
+    let row = cursor_row("same", "same", "2026-01-01T00:00:01Z");
+    let repeated = forward_fixture(
+        &a,
+        generation,
+        None,
+        vec![
+            (None, json!({"items":[row.clone()],"next_cursor":"first"})),
+            (
+                Some("first".into()),
+                json!({"items":[row],"next_cursor":"fresh-token"}),
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(repeated.report().duplicate_ids, 1);
+    assert_eq!(repeated.report().gaps, vec![HistoryGap::RepeatedPage]);
+    let budget = forward_fixture(
+        &a,
+        generation,
+        None,
+        (0..4)
+            .map(|i| {
+                (
+                    (i > 0).then(|| format!("cursor-{i}")),
+                    json!({"items":[],"next_cursor":format!("cursor-{}",i+1)}),
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(budget.report().pages, 4);
+    assert_eq!(budget.report().empty_pages, 4);
+    assert_eq!(budget.report().gaps, vec![HistoryGap::PageBudget]);
+    let legacy = forward_fixture(
+        &a,
+        generation,
+        None,
+        vec![(
+            None,
+            json!({"items":[],"has_more":true,"prev_cursor":"older-only"}),
+        )],
+    )
+    .unwrap();
+    assert_eq!(legacy.report().gaps, vec![HistoryGap::MissingForwardCursor]);
+    assert!(legacy.report().has_previous_cursor);
+    let full_rows = (0..32)
+        .map(|n| cursor_row(&format!("full-{n}"), "body", "2026-01-01T00:00:01Z"))
+        .collect::<Vec<_>>();
+    let full = forward_fixture(
+        &a,
+        generation,
+        None,
+        vec![(None, json!({"items":full_rows}))],
+    )
+    .unwrap();
+    assert!(full.report().has_more);
+    assert_eq!(full.report().gaps, vec![HistoryGap::MissingForwardCursor]);
+    assert_eq!(full.report().observed_ids, 32);
+
+    let explicit_end=forward_fixture(&a,generation,None,vec![(None,json!({"items":[],"has_more":false,"next_cursor":"future-anchor","prev_cursor":"older"}))]).unwrap();
+    assert!(explicit_end.report().gaps.is_empty() && !explicit_end.report().has_more);
+    let invalid = forward_fixture(
+        &a,
+        generation,
+        None,
+        vec![(None, json!({"items":[],"next_cursor":"bad\nvalue"}))],
+    );
+    assert!(matches!(invalid, Err(Error::Protocol)));
+}
+#[test]
+fn forward_scan_rejects_stale_credential_generation_and_exact_account_change() {
+    use crate::{Credentials, dot_history_cursor::ForwardScan};
+    let a = make_account("cursor");
+    let mut credentials = Credentials::default();
+    credentials
+        .set(a.id, "fixture-cursor-token".into())
+        .unwrap();
+    let generation = credentials.generation(a.id).unwrap();
+    let mut state = Snapshot::default();
+    state.add_account(a.clone()).unwrap();
+    let scan = forward_fixture(
+        &a,
+        generation,
+        None,
+        vec![(
+            None,
+            json!({"items":[cursor_row("new","new","2026-01-01T00:00:01Z")]}),
+        )],
+    )
+    .unwrap();
+    credentials.remove(a.id);
+    credentials
+        .set(a.id, "fixture-cursor-token".into())
+        .unwrap();
+    assert!(matches!(
+        scan.merge_direct(&mut state, &credentials),
+        Err(Error::Conflict)
+    ));
+    assert!(state.messages(a.id).is_empty());
+    let mut tracker = ForwardScan::new(&a, generation, None).unwrap();
+    let token = tracker
+        .accept(
+            parse_page(
+                &a,
+                None,
+                32,
+                &json!({"items":[],"next_cursor":"scope-bound"}),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        token
+            .value(&a, credentials.generation(a.id).unwrap())
+            .is_err()
+    );
+    let mut wrong = a.clone();
+    wrong.remote_room = Some("other-room".into());
+    assert!(token.value(&wrong, generation).is_err());
+    // A naked page parsed without the exact returned continuation stamp is
+    // never accepted as the next step, even under the same room.
+    assert!(
+        tracker
+            .accept(parse_page(&a, None, 32, &json!({"items":[]})).unwrap())
+            .is_err()
+    );
+}

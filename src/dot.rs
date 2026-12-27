@@ -500,6 +500,7 @@ pub struct HistoryPage {
     after: Option<String>,
     messages: Vec<Message>,
     tombstones: Vec<RemoteTombstone>,
+    cursors: crate::dot_history_cursor::PageCursors,
     has_more: bool,
     skipped: usize,
 }
@@ -525,6 +526,20 @@ impl HistoryPage {
     }
     pub fn has_more(&self) -> bool {
         self.has_more
+    }
+    pub fn has_next_cursor(&self) -> bool {
+        self.cursors.has_next()
+    }
+    pub fn has_previous_cursor(&self) -> bool {
+        self.cursors.has_previous()
+    }
+    pub(crate) fn cursors(&self) -> &crate::dot_history_cursor::PageCursors {
+        &self.cursors
+    }
+    pub(crate) fn matches_account(&self, a: &Account) -> bool {
+        target(a).is_ok_and(|(profile, room)| {
+            a.id == self.account && profile == self.profile && room == self.room
+        })
     }
     pub fn skipped(&self) -> usize {
         self.skipped
@@ -552,10 +567,8 @@ fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Resu
     if list.len() > limit {
         return Err(Error::Limit);
     }
-    let has_more = match v.get("has_more") {
-        Some(v) => v.as_bool().ok_or(Error::Protocol)?,
-        None => false,
-    };
+    let cursors = crate::dot_history_cursor::PageCursors::parse(v, list.len() == limit)?;
+    let has_more = cursors.has_more();
     let mut seen = BTreeSet::new();
     let mut messages = Vec::new();
     let mut skipped = 0;
@@ -585,6 +598,7 @@ fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Resu
         after: after.map(str::to_owned),
         messages,
         tombstones,
+        cursors,
         has_more,
         skipped,
     })
@@ -946,6 +960,7 @@ fn live_event(a: &Account, v: &Value) -> Result<Option<LiveObservation>> {
                 after: None,
                 messages,
                 tombstones,
+                cursors: Default::default(),
                 has_more: false,
                 skipped: 0,
             }))))
@@ -2171,6 +2186,58 @@ impl<'a> DotHttp<'a> {
             )?)?,
         )
     }
+    fn history_forward_page(
+        &self,
+        token: &crate::dot_history_cursor::ForwardToken,
+        generation: Id,
+    ) -> Result<HistoryPage> {
+        let (_, room) = target(self.account)?;
+        let cursor = token.value(self.account, generation)?;
+        let mut u = path(&self.root, &["messaging", "rooms", room, "messages"])?;
+        u.query_pairs_mut()
+            .append_pair("limit", &MAX_PAGE.to_string())
+            .append_pair("after", cursor);
+        // Do not hand an opaque continuation to the legacy message-anchor
+        // parser or group projection. It is only valid within this GET chain.
+        let mut page = parse_page(
+            self.account,
+            None,
+            MAX_PAGE,
+            &Adapter::json(self.adapter.request(
+                self.account,
+                self.secret,
+                u,
+                reqwest::Method::GET,
+                None,
+            )?)?,
+        )?;
+        page.cursors.attach_request(token);
+        Ok(page)
+    }
+    fn history_catch_up(
+        &self,
+        after: Option<&str>,
+        generation: Id,
+        cancel: &AtomicBool,
+    ) -> Result<crate::dot_history_cursor::HistoryCatchUp> {
+        let mut scan =
+            crate::dot_history_cursor::ForwardScan::new(self.account, generation, after)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let mut page = self.history_page(after, MAX_PAGE)?;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            match scan.accept(page)? {
+                Some(token) => {
+                    page = self.history_forward_page(&token, generation)?;
+                }
+                None => return scan.finish(),
+            }
+        }
+    }
 }
 impl Adapter {
     pub(crate) fn dot_send_image(
@@ -2342,6 +2409,18 @@ impl Adapter {
     ) -> Result<HistoryPage> {
         DotHttp::new(self, a, secret)?.history_page(after, limit)
     }
+    /// One bounded read chain with exact credential-generation pin. No
+    /// guessed cursor, retries, write requests, or automatic resume token.
+    pub fn dot_history_catch_up(
+        &self,
+        a: &Account,
+        credential: &crate::dot_history_cursor::HistoryCredential,
+        after: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<crate::dot_history_cursor::HistoryCatchUp> {
+        let (secret, generation) = credential.for_account(a)?;
+        DotHttp::new(self, a, Some(secret))?.history_catch_up(after, generation, cancel)
+    }
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Merge {
@@ -2406,6 +2485,7 @@ impl Snapshot {
                     after: None,
                     messages: vec![*message],
                     tombstones: vec![],
+                    cursors: Default::default(),
                     has_more: false,
                     skipped: 0,
                 };
@@ -2419,6 +2499,7 @@ impl Snapshot {
                     after: None,
                     messages: vec![],
                     tombstones: vec![*tombstone],
+                    cursors: Default::default(),
                     has_more: false,
                     skipped: 0,
                 };

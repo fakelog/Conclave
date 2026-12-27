@@ -686,18 +686,36 @@ fn run() -> conclave::Result<()> {
             }
             let secret = data
                 .active_account_for(&a, RouteUse::Direct)?
-                .cli_credential();
-            let page = data
+                .cli_credential()
+                .ok_or(conclave::Error::MissingCredential)?;
+            let mut credentials = conclave::Credentials::default();
+            credentials.set(id, secret.to_string())?;
+            let credential =
+                conclave::dot_history_cursor::HistoryCredential::capture(&credentials, id)?;
+            let scan = data
                 .adapter_for_active(&a, RouteUse::Direct)?
-                .dot_history_page(&a, secret.as_ref().map(|s| s.as_str()), after, 32)?;
-            let messages = page.messages().to_vec();
-            let has_more = page.has_more();
-            let skipped = page.skipped();
-            let result = data.merge_dot_page(id, page)?;
+                .dot_history_catch_up(&a, &credential, after, &AtomicBool::new(false))?;
+            let report = scan.report().clone();
+            let observed = scan.observed_ids().clone();
+            let tombstones = scan.observed_deletions();
+            let result = scan.merge_direct(&mut data, &credentials)?;
+            // Return only currently visible observed rows in canonical local
+            // order; never print stale deleted content or opaque cursor tokens.
+            let messages = data
+                .messages(id)
+                .iter()
+                .filter(|m| {
+                    m.remote_id.as_deref().is_some_and(|remote| {
+                        observed.contains(remote)
+                            && data.dot_message_deleted_at(id, remote).is_none()
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
             store.save(&data)?;
             println!(
                 "{}",
-                serde_json::json!({"messages":messages,"has_more":has_more,"skipped":skipped,"merge":result})
+                serde_json::json!({"messages":messages,"has_more":report.has_more,"skipped":report.skipped,"merge":result,"tombstones":tombstones,"scan":report})
             );
         }
         ["chats", id] => {

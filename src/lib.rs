@@ -13,6 +13,7 @@ pub mod dot_auth_status;
 pub mod dot_celsius;
 pub mod dot_credentials;
 pub mod dot_goal;
+pub mod dot_history_cursor;
 pub mod dot_memory_snapshot;
 pub mod dot_native;
 pub mod dot_native_cli;
