@@ -233,12 +233,32 @@ fn exercise(width: f32, height: f32) {
         assert!(w.find("prompt-reset-local").visible());
         w.click("prompt-reset-local", cx);
         w.click("workbench-tool-close", cx);
+        assert!(view.read(cx).workbench_tool.is_none());
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
+        assert!(
+            w.try_find("workbench-tool-close").is_none(),
+            "dialog exit completed"
+        );
         w.click("workbench-context", cx);
         w.render_frame(cx);
         assert!(w.find("read-context").visible());
         w.click("workbench-tool-close", cx);
+        assert!(view.read(cx).workbench_tool.is_none());
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
+        assert!(
+            w.try_find("workbench-tool-close").is_none(),
+            "dialog exit completed"
+        );
         w.click("workbench-export", cx);
         w.render_frame(cx);
         assert!(w.find("review-transcript-html").visible());
@@ -248,7 +268,17 @@ fn exercise(width: f32, height: f32) {
     capture_frame(&mut cx, "export");
     cx.update_window(handle, |_, w, cx| {
         w.click("workbench-tool-close", cx);
+        assert!(view.read(cx).workbench_tool.is_none());
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
+        assert!(
+            w.try_find("workbench-tool-close").is_none(),
+            "dialog exit completed"
+        );
         w.click("app-settings-open", cx);
         w.click("app-settings-vault", cx);
         assert!(w.find("vault-open").visible());
