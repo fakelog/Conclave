@@ -817,3 +817,308 @@ fn forward_scan_rejects_stale_credential_generation_and_exact_account_change() {
             .is_err()
     );
 }
+
+fn group_history_fixture() -> (
+    tempfile::TempDir,
+    Store,
+    Snapshot,
+    crate::Credentials,
+    Account,
+    Id,
+    Id,
+    Id,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("group-cursors.json"))
+        .lock()
+        .unwrap();
+    let a = make_account("cursor");
+    let b = make_account("other");
+    let c = make_account("third");
+    let (aid, bid, cid) = (a.id, b.id, c.id);
+    let mut state = Snapshot::default();
+    for account in [&a, &b, &c] {
+        state.add_account(account.clone()).unwrap();
+    }
+    let mut prior = Message::new(
+        Role::Assistant,
+        "PRIVATE-retained-prior".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    prior.remote_id = Some("prior-private".into());
+    prior.created_at_ms = 1;
+    state.append(aid, prior).unwrap();
+    let owner = state
+        .create_owned_room(
+            "Group history fixture",
+            vec![aid, bid, cid],
+            RoomMode::Manual,
+        )
+        .unwrap();
+    store.save(&state).unwrap();
+    let dispatch = claim(&store, &mut state, owner, aid, "owned request");
+    let completion = dispatch.send_via_fixture(|_, _| {
+        Ok(crate::SendOutcome::Accepted {
+            remote_id: Some("owned-anchor".into()),
+        })
+    });
+    store
+        .finish_dot_room_dispatch(&mut state, completion)
+        .unwrap();
+    let mut credentials = crate::Credentials::default();
+    credentials.set(aid, "fixture-cursor-token".into()).unwrap();
+    (dir, store, state, credentials, a, owner, bid, cid)
+}
+fn fixture_stamp(ms: u64) -> String {
+    let date = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).unwrap();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        date.year(),
+        date.month() as u8,
+        date.day(),
+        date.hour(),
+        date.minute(),
+        date.second(),
+        date.millisecond()
+    )
+}
+#[test]
+fn group_forward_cursor_chain_atomically_preserves_ownership_pending_and_active_queue() {
+    use crate::dot_history_cursor::GroupHistoryScope;
+    let (_dir, store, mut state, credentials, a, owner, bid, cid) = group_history_fixture();
+    let aid = a.id;
+    // A different member's durable claim and one queued turn stay immutable;
+    // no observed reply may finish them or automatically forward anything.
+    room_mut(&mut state, owner)
+        .submit("next explicit group work".into(), &[bid, cid])
+        .unwrap();
+    let _pending_dispatch = store
+        .claim_dot_room_turn(&mut state, owner, true)
+        .unwrap()
+        .unwrap();
+    assert!(room(&state, owner).active.is_some());
+    assert_eq!(room(&state, owner).queue.len(), 1);
+    let before = serde_json::to_value(&state).unwrap();
+    let (scope, _credential) =
+        GroupHistoryScope::capture(&state, &credentials, owner, aid, true).unwrap();
+    let anchor = scope.after().map(str::to_owned);
+    assert_eq!(anchor.as_deref(), Some("owned-anchor"));
+    let generation = credentials.generation(aid).unwrap();
+    let timestamp =
+        fixture_stamp(room(&state, owner).member_epoch(aid).unwrap().joined_at_ms + 1000);
+    let unknown = |id: &str, text: &str| json!({"id":id,"room_id":"room-cursor","role":"assistant","account_user_id":"fixture-dot","text":text});
+    let scan=forward_fixture(&a,generation,anchor.as_deref(),vec![
+        (Some("owned-anchor".into()),json!({"items":[unknown("first-anchored","[FINAL] observed not causal"),unknown("prior-private","PRIVATE-retained-prior")],"next_cursor":"opaque group+/=?"})),
+        (Some("opaque group+/=?".into()),json!({"items":[cursor_row("timed","timestamped contribution",&timestamp),unknown("pending-unsure","[FINAL] not correlated"),unknown("pending-deleted","pending deletion")],"next_cursor":"opaque second"})),
+        (Some("opaque second".into()),json!({"items":[cursor_row("timed","timestamped contribution",&timestamp),json!({"id":"pending-deleted","room_id":"room-cursor","deleted_at":"2026-03-01T00:01:00Z"})],"has_more":false})),
+    ]).unwrap();
+    assert_eq!(scan.report().pages, 3);
+    assert_eq!(scan.report().duplicate_ids, 2);
+    assert!(scan.report().gaps.is_empty());
+    let observed_ms =
+        crate::now_ms().max(room(&state, owner).member_epoch(aid).unwrap().joined_at_ms);
+    let batch = scan
+        .merge_group(&mut state, &credentials, &scope, observed_ms)
+        .unwrap();
+    assert_eq!(batch.pending.pending_in_epoch, 1);
+    assert_eq!(batch.pending.retired, 1);
+    assert_eq!(batch.unknown_unanchored, 2);
+    let rows = &room(&state, owner).messages;
+    assert_eq!(
+        rows.iter()
+            .filter(|m| m.remote_id.as_deref() == Some("first-anchored"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|m| m.remote_id.as_deref() == Some("timed"))
+            .count(),
+        1
+    );
+    assert!(!rows.iter().any(|m| matches!(
+        m.remote_id.as_deref(),
+        Some("pending-unsure" | "pending-deleted" | "prior-private")
+    )));
+    assert!(rows.iter().all(|m| !m.final_deliverable));
+    assert!(
+        state
+            .messages(aid)
+            .iter()
+            .any(|m| m.remote_id.as_deref() == Some("pending-unsure"))
+    );
+    assert!(
+        state
+            .dot_message_deleted_at(aid, "pending-deleted")
+            .is_some()
+    );
+    let after = serde_json::to_value(&state).unwrap();
+    for field in [
+        "active",
+        "queue",
+        "turns",
+        "visits",
+        "max_depth",
+        "paused",
+        "mode",
+        "caps",
+        "member_deliveries",
+        "members",
+        "member_epochs",
+    ] {
+        assert_eq!(
+            before["rooms"][0][field], after["rooms"][0][field],
+            "group coordination {field} changed"
+        );
+    }
+    assert_eq!(before["accounts"], after["accounts"]);
+    assert_eq!(
+        before["conversations"][bid.to_string()],
+        after["conversations"][bid.to_string()]
+    );
+    assert_eq!(
+        before["conversations"][cid.to_string()],
+        after["conversations"][cid.to_string()]
+    );
+    store.save(&state).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(store.path()).unwrap()).unwrap(),
+        after
+    );
+}
+#[test]
+fn group_forward_rejects_stale_epoch_revoked_credential_and_late_page_conflict() {
+    use crate::dot_history_cursor::GroupHistoryScope;
+    let (_dir, store, state, credentials, a, owner, bid, _) = group_history_fixture();
+    let aid = a.id;
+    let generation = credentials.generation(aid).unwrap();
+    let (scope, _credential) =
+        GroupHistoryScope::capture(&state, &credentials, owner, aid, true).unwrap();
+    let anchor = scope.after().map(str::to_owned);
+    let one = || {
+        vec![(
+            anchor.clone(),
+            json!({"items":[{"id":"observed","room_id":"room-cursor","role":"assistant","account_user_id":"fixture-dot","text":"first"}]}),
+        )]
+    };
+    // Changing a sibling membership also invalidates the group/epoch pin;
+    // same exact member and remote room alone do not authorize this batch.
+    let scan = forward_fixture(&a, generation, anchor.as_deref(), one()).unwrap();
+    let mut changed = state.clone();
+    changed.remove_owned_member(owner, bid).unwrap();
+    changed.add_owned_member(owner, bid).unwrap();
+    let before = serde_json::to_value(&changed).unwrap();
+    assert!(matches!(
+        scan.merge_group(&mut changed, &credentials, &scope, crate::now_ms()),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(serde_json::to_value(&changed).unwrap(), before);
+
+    let scan = forward_fixture(&a, generation, anchor.as_deref(), one()).unwrap();
+    let mut changed = state.clone();
+    let mut rekeyed = credentials.clone();
+    rekeyed.remove(aid);
+    rekeyed.set(aid, "fixture-cursor-token".into()).unwrap();
+    let before = serde_json::to_value(&changed).unwrap();
+    assert!(matches!(
+        scan.merge_group(&mut changed, &rekeyed, &scope, crate::now_ms()),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(serde_json::to_value(&changed).unwrap(), before);
+
+    // A valid first page would add source + projected group reply. A later
+    // same-ID role conflict rejects the entire batch, not just that page.
+    let scan=forward_fixture(&a,generation,anchor.as_deref(),vec![
+        (anchor.clone(),json!({"items":[{"id":"conflict","room_id":"room-cursor","role":"assistant","account_user_id":"fixture-dot","text":"first good"}],"next_cursor":"next"})),
+        (Some("next".into()),json!({"items":[{"id":"conflict","room_id":"room-cursor","role":"user","account_user_id":"fixture-human","text":"wrong role"}],"has_more":false})),
+    ]).unwrap();
+    let original_bytes = std::fs::read(store.path()).unwrap();
+    let mut changed = state;
+    let before = serde_json::to_value(&changed).unwrap();
+    assert!(
+        scan.merge_group(&mut changed, &credentials, &scope, crate::now_ms())
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(&changed).unwrap(), before);
+    assert_eq!(std::fs::read(store.path()).unwrap(), original_bytes);
+}
+
+#[test]
+fn group_forward_watch_stop_and_unproven_continuation_actor_abort_without_merge() {
+    use crate::dot_history_cursor::GroupHistoryScope;
+    let (_dir, store, state, credentials, a, owner, _, _) = group_history_fixture();
+    let aid = a.id;
+    let (scope, _credential) =
+        GroupHistoryScope::capture(&state, &credentials, owner, aid, true).unwrap();
+    let generation = credentials.generation(aid).unwrap();
+    let anchor = scope.after().map(str::to_owned);
+    let prior = std::fs::read(store.path()).unwrap();
+    // The established room proof precedes the first history GET. Cancelling
+    // while that GET is in flight must not start an opaque continuation.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let root = url::Url::parse(&format!(
+        "http://{}/backend-api",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    let server_flag = flag.clone();
+    let worker = thread::spawn(move || {
+        serve_proof(&listener, "cursor");
+        let mut socket = accept_bounded(&listener);
+        let req = read_request(&mut socket);
+        history_req(&req, "cursor", "owned-anchor");
+        server_flag.store(true, Ordering::Release);
+        write_response(
+            &mut socket,
+            json!({"items":[{"id":"cancelled-first","role":"assistant","account_user_id":"fixture-dot","text":"not committed"}],"next_cursor":"never-request"}),
+        );
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < deadline {
+            assert!(
+                listener.accept().is_err(),
+                "cancelled observation continued"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let adapter = Adapter::for_account(&a).unwrap();
+    let result = DotHttp {
+        adapter: &adapter,
+        account: &a,
+        secret: Some("fixture-cursor-token"),
+        root,
+    }
+    .history_catch_up(anchor.as_deref(), generation, &flag);
+    worker.join().unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(std::fs::read(store.path()).unwrap(), prior);
+    // Later pages must use the same proven participants, never normalize a
+    // foreign actor with a heuristic role or merge the valid earlier page.
+    let result = forward_fixture(
+        &a,
+        generation,
+        anchor.as_deref(),
+        vec![
+            (
+                anchor.clone(),
+                json!({"items":[{"id":"valid-first","role":"assistant","account_user_id":"fixture-dot","text":"valid"}],"next_cursor":"next-verified"}),
+            ),
+            (
+                Some("next-verified".into()),
+                json!({"items":[{"id":"foreign","role":"assistant","account_user_id":"unproven-outsider","text":"foreign"}]}),
+            ),
+        ],
+    );
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(store.path()).unwrap(), prior);
+    assert!(
+        state.rooms[0]
+            .messages
+            .iter()
+            .all(|m| m.remote_id.as_deref() != Some("valid-first"))
+    );
+}

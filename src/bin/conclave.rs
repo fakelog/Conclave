@@ -750,6 +750,67 @@ struct PromptTransfer {
     preview_index: usize,
     feedback: Option<(String, bool)>,
 }
+/// A group read lease survives Stop/navigation until its actual worker
+/// completes. Changing the watch generation cancels further GET pages but
+/// never removes a busy worker or releases the member for another route.
+struct GroupObservationLease {
+    room: Id,
+    generation: Id,
+    flag: Arc<AtomicBool>,
+}
+impl GroupObservationLease {
+    fn matches(&self, room: Id, generation: Id, flag: &Arc<AtomicBool>) -> bool {
+        self.room == room && self.generation == generation && Arc::ptr_eq(&self.flag, flag)
+    }
+}
+fn cancel_superseded_group_observations(
+    leases: &BTreeMap<Id, GroupObservationLease>,
+    next: Option<(Id, u64, usize, Id)>,
+) {
+    for lease in leases.values() {
+        if !next.is_some_and(|(room, _, _, generation)| {
+            room == lease.room && generation == lease.generation
+        }) {
+            lease.flag.store(true, Ordering::Release);
+        }
+    }
+}
+#[cfg(test)]
+mod group_observation_lease_tests {
+    use super::{GroupObservationLease, cancel_superseded_group_observations};
+    use conclave::Id;
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    #[test]
+    fn watch_stop_cancels_chain_without_releasing_worker_and_same_generation_does_not_cancel() {
+        let member = Id::new_v4();
+        let room = Id::new_v4();
+        let generation = Id::new_v4();
+        let flag = Arc::new(AtomicBool::new(false));
+        let leases = BTreeMap::from([(
+            member,
+            GroupObservationLease {
+                room,
+                generation,
+                flag: flag.clone(),
+            },
+        )]);
+        cancel_superseded_group_observations(&leases, Some((room, 100, 2, generation)));
+        assert!(!flag.load(Ordering::Acquire));
+        cancel_superseded_group_observations(&leases, Some((room, 0, 0, Id::new_v4())));
+        assert!(flag.load(Ordering::Acquire));
+        assert!(leases.contains_key(&member));
+        assert!(leases[&member].matches(room, generation, &flag));
+        assert!(!leases[&member].matches(room, generation, &Arc::new(AtomicBool::new(false))));
+        cancel_superseded_group_observations(&leases, None);
+        assert!(leases.contains_key(&member));
+    }
+}
 struct View {
     // The application shortcut scope is focusable but not an extra Tab stop.
     shortcut_focus: FocusHandle,
@@ -886,6 +947,7 @@ struct View {
     saved_document: Option<saved_document::SavedDocumentDialog>,
     dot_watch: Option<conclave::dot::Watch>,
     group_watch: Option<(Id, u64, usize, Id)>,
+    group_observation_leases: BTreeMap<Id, GroupObservationLease>,
     group_overlap: BTreeSet<Id>,
     group_history_gaps: BTreeMap<Id, String>,
     group_forward: Option<conclave::room_forward::ForwardDraft>,
@@ -1366,6 +1428,7 @@ impl View {
             saved_document: None,
             dot_watch: None,
             group_watch: None,
+            group_observation_leases: BTreeMap::new(),
             group_overlap: BTreeSet::new(),
             group_history_gaps: BTreeMap::new(),
             group_forward: None,
@@ -1794,7 +1857,7 @@ impl View {
                 // not local transcripts, prompt input or the encrypted vault.
                 self.native.invalidate_all();
                 self.group_forward = None;
-                self.group_watch = None;
+                self.set_group_watch(None);
                 self.dot_watch = None;
                 self.dots.clear();
                 self.dot_threads_observed = None;
@@ -5691,7 +5754,7 @@ impl View {
         {
             Ok(_) => {
                 self.status = "Reviewed group contribution queued exactly once.".into();
-                self.group_watch = Some((room, 0, 0, Id::new_v4()));
+                self.set_group_watch(Some((room, 0, 0, Id::new_v4())));
                 self.drive_room(room, cx);
             }
             Err(e) => self.status = format!("Forward not queued: {e}. Review again."),
@@ -5751,8 +5814,12 @@ impl View {
         self.restored_draft = None;
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
         self.group_recipients = None;
-        self.group_watch = Some((id, 0, 0, Id::new_v4()));
+        self.set_group_watch(Some((id, 0, 0, Id::new_v4())));
         self.drive_room(id, cx);
+    }
+    fn set_group_watch(&mut self, next: Option<(Id, u64, usize, Id)>) {
+        cancel_superseded_group_observations(&self.group_observation_leases, next);
+        self.group_watch = next;
     }
     /// Only the selected owning group is observed; no separate DM route.
     fn group_watch_tick(&mut self, cx: &mut Context<Self>) {
@@ -5760,7 +5827,7 @@ impl View {
             return;
         };
         if self.selection != Selection::Room(room) {
-            self.group_watch = None;
+            self.set_group_watch(None);
             return;
         }
         let now = conclave::now_ms();
@@ -5768,7 +5835,7 @@ impl View {
             return;
         }
         let Some(r) = self.data.rooms.iter().find(|r| r.id == room) else {
-            self.group_watch = None;
+            self.set_group_watch(None);
             return;
         };
         let members: Vec<_> = r
@@ -5782,16 +5849,16 @@ impl View {
             })
             .collect();
         if members.is_empty() {
-            self.group_watch = Some((room, now.saturating_add(10_000), 0, generation));
+            self.set_group_watch(Some((room, now.saturating_add(10_000), 0, generation)));
             return;
         }
         let count = members.len().min(4);
-        self.group_watch = Some((
+        self.set_group_watch(Some((
             room,
             now.saturating_add(10_000),
             (offset + count) % members.len(),
             generation,
-        ));
+        )));
         for i in 0..count {
             self.refresh_group_dot_member(
                 room,
@@ -5803,10 +5870,10 @@ impl View {
     }
     fn toggle_group_watch(&mut self, room: Id, cx: &mut Context<Self>) {
         if self.group_watch.is_some_and(|(id, _, _, _)| id == room) {
-            self.group_watch = None;
+            self.set_group_watch(None);
             self.status = "Group observation stopped (read only).".into();
         } else {
-            self.group_watch = Some((room, 0, 0, Id::new_v4()));
+            self.set_group_watch(Some((room, 0, 0, Id::new_v4())));
             self.group_watch_tick(cx);
             self.status = "Observing Dot members in this group (read only).".into();
         }
@@ -5823,85 +5890,88 @@ impl View {
             || self.vault_busy
             || self.busy.contains_key(&room)
             || self.busy.contains_key(&member)
+            || self.group_observation_leases.contains_key(&member)
+            || !self
+                .group_watch
+                .is_some_and(|(id, _, _, g)| id == room && g == generation)
+            || !self.credentials.contains(member)
         {
             return;
         }
-        let Ok(a) = self.data.account(member).cloned() else {
-            return;
-        };
-        let Some(r) = self.data.rooms.iter().find(|r| r.id == room) else {
-            return;
-        };
-        let Ok(epoch) = r.member_epoch(member) else {
-            return;
-        };
-        let Some(secret) = self.credentials.get(member) else {
-            return;
-        };
-        // Prefer the exact accepted group-send cursor so even replies lacking
-        // timestamps can be placed in the group. Never infer causal reply IDs.
-        let after = r
-            .member_deliveries
-            .get(&member)
-            .filter(|d| d.epoch == epoch.id)
-            .and_then(|d| {
-                self.data.messages(member).iter().find(|m| {
-                    m.id == d.turn
-                        && m.delivery == Delivery::Accepted
-                        && m.remote_id.as_deref() == Some(d.remote_id.as_str())
-                })
-            })
-            .and_then(|m| m.remote_id.clone());
-        let after = if self.group_overlap.remove(&member) {
-            None
-        } else {
-            after
-        };
-        let Ok(mut scan) = conclave::room_watch_cursor::RoomWatchCursor::capture(
+        let prefer_anchor = !self.group_overlap.contains(&member);
+        let (scope, credential) = match conclave::dot_history_cursor::GroupHistoryScope::capture(
             &self.data,
-            member,
+            &self.credentials,
             room,
-            after.as_deref(),
-        ) else {
-            return;
+            member,
+            prefer_anchor,
+        ) {
+            Ok(scope) => scope,
+            Err(e) => {
+                self.group_history_gaps
+                    .insert(member, format!("Group observation blocked: {e}"));
+                cx.notify();
+                return;
+            }
         };
+        self.group_overlap.remove(&member);
+        let a = scope.account().clone();
+        let after = scope.after().map(str::to_owned);
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(member, flag.clone());
+        self.group_observation_leases.insert(
+            member,
+            GroupObservationLease {
+                room,
+                generation,
+                flag: flag.clone(),
+            },
+        );
+        let worker_flag = flag.clone();
         let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_history_page(
+            Adapter::for_account(&a)?.dot_history_catch_up(
                 &a,
-                Some(secret.as_str()),
+                &credential,
                 after.as_deref(),
-                32,
+                &worker_flag,
             )
         });
         cx.spawn(async move|weak,cx|{
             let result=task.await;
             let _=weak.update(cx,|this,cx|{
+                if !this.group_observation_leases.get(&member).is_some_and(|lease|lease.matches(room,generation,&flag)){return;}
+                this.group_observation_leases.remove(&member);
                 if !this.busy.get(&member).is_some_and(|current|Arc::ptr_eq(current,&flag)){return;}
                 this.busy.remove(&member);
                 if flag.load(Ordering::Acquire) || this.selection!=Selection::Room(room) || !this.group_watch.is_some_and(|(id,_,_,g)|id==room&&g==generation) {cx.notify();return;}
                 let merged=(||->conclave::Result<_>{
                     let mut next=this.data.clone();
-                    let page=result?;
-                    let report=scan.inspect_page(&next,&page)?;
-                    let pending=next.merge_group_observation_page(member,room,page,conclave::now_ms())?;
+                    let scan=result?;
+                    let report=scan.report().clone();
+                    let batch=scan.merge_group(&mut next,&this.credentials,&scope,conclave::now_ms())?;
+                    let pending=batch.pending;
                     let changed=pending.merged;
                     if changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0||pending.newly_pending>0||pending.promoted>0||pending.retired>0{this.store.save(&next)?;this.data=next;}
-                    Ok((changed,report,pending.pending_in_epoch))
+                    Ok((batch,report))
                 })();
                 match merged{
-                    Ok((count,report,pending))=>{
-                        if pending>0{this.group_history_gaps.insert(member,format!("{} source observations await reliable ordering",pending));}
+                    Ok((batch,report))=>{
+                        let count=batch.pending.merged;
+                        let mut details=Vec::new();
                         if !report.gaps.is_empty(){
-                            this.group_history_gaps.insert(member,format!("History incomplete: {:?}",report.gaps));
-                            if report.has_more && scan.after().is_some(){this.group_overlap.insert(member);}
-                            this.status=format!("Group history window incomplete: {} new, {} updated.",count.group.added,count.group.updated);
+                            details.push(format!("History window incomplete: {:?}",report.gaps));
+                            if report.has_more && scope.after().is_some(){this.group_overlap.insert(member);}
+                        }
+                        if batch.pending.pending_in_epoch>0 {details.push(format!("{} source observations await reliable ordering",batch.pending.pending_in_epoch));}
+                        if batch.unknown_unanchored>0 {details.push(format!("{} timestamp-less observations without an accepted anchor",batch.unknown_unanchored));}
+                        if !details.is_empty(){
+                            this.group_history_gaps.insert(member,details.join(" • "));
+                            this.status=format!("Group observation: {} pages, {} new, {} updated; ordering gaps remain.",report.pages,count.group.added,count.group.updated);
                         }else if count.group.added>0||count.group.updated>0{
-                            this.status=format!("Group observation: {} new, {} updated; remote messages, not inferred turn replies.",count.group.added,count.group.updated);
+                            this.status=format!("Group observation: {} pages, {} new, {} updated; remote messages, not inferred turn replies.",report.pages,count.group.added,count.group.updated);
                         }
                     },
-                    Err(e)=>{this.status=format!("Group member observation stopped: {e}");this.group_watch=None;},
+                    Err(e)=>{this.status=format!("Group member observation stopped: {e}");this.set_group_watch(None);},
                 }
                 cx.notify();
             });
@@ -5945,7 +6015,7 @@ impl View {
                     Err(e)=>format!("Dot group delivery uncertain: {e}. No retry."),
                 };
                 if this.selection==Selection::Room(id)&&let Some((room,_,offset,generation))=this.group_watch&&room==id {
-                    this.group_watch=Some((id,0,offset,generation));
+                    this.set_group_watch(Some((id,0,offset,generation)));
                     this.group_watch_tick(cx);
                 }
                 cx.notify();
@@ -6049,9 +6119,11 @@ impl View {
             })
             .detach();
         }
-        if let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) {
-            self.group_watch = None;
-            room.stop();
+        if self.data.rooms.iter().any(|r| r.id == id) {
+            self.set_group_watch(None);
+            if let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) {
+                room.stop();
+            }
             self.save();
         }
         self.status =
@@ -7575,10 +7647,10 @@ impl View {
             self.dot_outbox_review = None;
             self.group_forward = None;
             self.group_recipients = None;
-            self.group_watch = match selection {
+            self.set_group_watch(match selection {
                 Selection::Room(id) => Some((id, 0, 0, Id::new_v4())),
                 _ => None,
-            };
+            });
         }
         self.room_history_member = None;
         if management {

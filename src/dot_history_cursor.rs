@@ -5,9 +5,11 @@
 //! next_cursor is followed in this forward scan; no guessed
 //! message ID, timestamp, previous cursor or URL. No live provider validation.
 use crate::{
-    Account, Credentials, Error, Id, Provider, Result, Snapshot,
+    Account, Credentials, Delivery, Error, Id, MemberEpoch, Provider, Result, Role, Snapshot,
     active_route::RouteUse,
     dot::{HistoryPage, MAX_PAGE, Merge, valid_id},
+    room_pending_observation::PendingMerge,
+    room_watch_cursor::RoomWatchCursor,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -45,6 +47,115 @@ impl HistoryCredential {
         Ok((self.secret.as_str(), self.generation))
     }
 }
+/// Exact owner/member roster, epoch, accepted legacy anchor and credential
+/// generation captured before a group read chain. Unlike a provider cursor,
+/// this is a local ownership proof, not a request or causal-response ID.
+pub struct GroupHistoryScope {
+    account: Account,
+    owner: Id,
+    members: Vec<(Account, MemberEpoch)>,
+    generation: Id,
+    boundary: RoomWatchCursor,
+}
+fn group_members(state: &Snapshot, owner: Id) -> Result<Vec<(Account, MemberEpoch)>> {
+    let mut rooms = state.rooms.iter().filter(|r| r.id == owner);
+    let r = rooms.next().ok_or(Error::NotFound)?;
+    if rooms.next().is_some() || r.members.is_empty() {
+        return Err(Error::Conflict);
+    }
+    r.members
+        .iter()
+        .map(|id| {
+            let account = state
+                .active_account(*id, RouteUse::Group(owner))?
+                .account()
+                .clone();
+            Ok((account, r.member_epoch(*id)?))
+        })
+        .collect()
+}
+impl GroupHistoryScope {
+    /// Prefer only the current exact accepted user-delivery anchor. Explicit
+    /// overlap reads or a missing/deleted anchor start unanchored; unknown
+    /// timestamps then remain private/pending under the existing ledger.
+    pub fn capture(
+        state: &Snapshot,
+        credentials: &Credentials,
+        owner: Id,
+        member: Id,
+        prefer_anchor: bool,
+    ) -> Result<(Self, HistoryCredential)> {
+        let account = state
+            .active_account(member, RouteUse::Group(owner))?
+            .account()
+            .clone();
+        let members = group_members(state, owner)?;
+        let credential = HistoryCredential::capture(credentials, member)?;
+        let (_, generation) = credential.for_account(&account)?;
+        let r = state
+            .rooms
+            .iter()
+            .find(|r| r.id == owner)
+            .ok_or(Error::NotFound)?;
+        let epoch = r.member_epoch(member)?;
+        let anchor = prefer_anchor
+            .then(|| r.member_deliveries.get(&member))
+            .flatten()
+            .filter(|d| {
+                d.epoch == epoch.id && state.dot_message_deleted_at(member, &d.remote_id).is_none()
+            })
+            .and_then(|d| {
+                let mut rows = state
+                    .messages(member)
+                    .iter()
+                    .filter(|m| m.remote_id.as_deref() == Some(d.remote_id.as_str()));
+                let m = rows.next()?;
+                (rows.next().is_none()
+                    && m.id == d.turn
+                    && m.role == Role::User
+                    && m.member == Some(member)
+                    && m.delivery == Delivery::Accepted)
+                    .then_some(d.remote_id.as_str())
+            });
+        let boundary = RoomWatchCursor::capture(state, member, owner, anchor)?;
+        Ok((
+            Self {
+                account,
+                owner,
+                members,
+                generation,
+                boundary,
+            },
+            credential,
+        ))
+    }
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+    pub fn after(&self) -> Option<&str> {
+        self.boundary.after()
+    }
+    fn validate(&self, state: &Snapshot, credentials: &Credentials) -> Result<()> {
+        state.active_account_for(&self.account, RouteUse::Group(self.owner))?;
+        if credentials.generation(self.account.id) != Some(self.generation)
+            || group_members(state, self.owner)? != self.members
+            || self
+                .after()
+                .is_some_and(|a| state.dot_message_deleted_at(self.account.id, a).is_some())
+        {
+            return Err(Error::Conflict);
+        }
+        self.boundary.validate(state)
+    }
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GroupCatchUpMerge {
+    pub pending: PendingMerge,
+    /// Distinct timestamp-less assistant observations on unanchored pages,
+    /// not necessarily pending and never counted as causal group replies.
+    pub unknown_unanchored: usize,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PageCursors {
     next: Option<String>,
@@ -209,6 +320,98 @@ impl HistoryCatchUp {
         }
         *state = next;
         Ok(total)
+    }
+    /// Merge the bounded read chain into the exact exclusive owning group.
+    /// Only the initial page may retain the accepted user message anchor.
+    /// Every opaque continuation is unanchored for existing projection and
+    /// pending-ledger semantics. No turn finish, relay, counter or queue
+    /// mutation. All pages succeed in scratch state or none are published.
+    pub fn merge_group(
+        self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        scope: &GroupHistoryScope,
+        observed_ms: u64,
+    ) -> Result<GroupCatchUpMerge> {
+        if self.account != scope.account
+            || self.generation != scope.generation
+            || self
+                .pages
+                .first()
+                .is_none_or(|p| p.after() != scope.after())
+            || self.pages.iter().skip(1).any(|p| p.after().is_some())
+        {
+            return Err(Error::Conflict);
+        }
+        scope.validate(state, credentials)?;
+        let mut next = state.clone();
+        let mut total = PendingMerge::default();
+        let mut unknown = BTreeSet::new();
+        for page in self.pages {
+            if page.after().is_none() {
+                for m in page
+                    .messages()
+                    .iter()
+                    .filter(|m| m.role == Role::Assistant && m.created_at_ms == 0)
+                {
+                    unknown.insert(m.remote_id.as_deref().ok_or(Error::Protocol)?.to_owned());
+                }
+            }
+            let part = next.merge_group_observation_page(
+                scope.account.id,
+                scope.owner,
+                page,
+                observed_ms,
+            )?;
+            total.merged.history.added = total
+                .merged
+                .history
+                .added
+                .checked_add(part.merged.history.added)
+                .ok_or(Error::Limit)?;
+            total.merged.history.updated = total
+                .merged
+                .history
+                .updated
+                .checked_add(part.merged.history.updated)
+                .ok_or(Error::Limit)?;
+            total.merged.group.added = total
+                .merged
+                .group
+                .added
+                .checked_add(part.merged.group.added)
+                .ok_or(Error::Limit)?;
+            total.merged.group.updated = total
+                .merged
+                .group
+                .updated
+                .checked_add(part.merged.group.updated)
+                .ok_or(Error::Limit)?;
+            total.newly_pending = total
+                .newly_pending
+                .checked_add(part.newly_pending)
+                .ok_or(Error::Limit)?;
+            total.promoted = total
+                .promoted
+                .checked_add(part.promoted)
+                .ok_or(Error::Limit)?;
+            total.retired = total
+                .retired
+                .checked_add(part.retired)
+                .ok_or(Error::Limit)?;
+            total.pending_in_epoch = part.pending_in_epoch;
+        }
+        // The read chain itself may legitimately tombstone its old anchor.
+        // Still verify the roster/owner/epoch before publishing, but do not
+        // assume that deletion evidence invalidates its earlier valid use.
+        if group_members(&next, scope.owner)? != scope.members {
+            return Err(Error::Conflict);
+        }
+        *state = next;
+        Ok(GroupCatchUpMerge {
+            pending: total,
+            unknown_unanchored: unknown.len(),
+        })
     }
 }
 pub(crate) struct ForwardScan {

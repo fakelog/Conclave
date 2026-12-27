@@ -2296,7 +2296,11 @@ impl<'a> DotHttp<'a> {
         token: &crate::dot_history_cursor::ForwardToken,
         generation: Id,
         proof: &crate::dot_room_proof::DotRoomProof,
+        cancel: &AtomicBool,
     ) -> Result<HistoryPage> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         let secret = Adapter::cred(self.account, self.secret)?;
         if !proof.matches(self.account, secret) {
             return Err(Error::Conflict);
@@ -2307,6 +2311,10 @@ impl<'a> DotHttp<'a> {
         u.query_pairs_mut()
             .append_pair("limit", &MAX_PAGE.to_string())
             .append_pair("after", cursor);
+        // Stop/navigation may have cancelled the prior page during validation.
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         // Do not hand an opaque continuation to the legacy message-anchor
         // parser or group projection. It is only valid within this GET chain.
         let mut page = parse_page_with_proof(
@@ -2345,7 +2353,7 @@ impl<'a> DotHttp<'a> {
             }
             match scan.accept(page)? {
                 Some(token) => {
-                    page = self.history_forward_page(&token, generation, &proof)?;
+                    page = self.history_forward_page(&token, generation, &proof, cancel)?;
                 }
                 None => return scan.finish(),
             }
