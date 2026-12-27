@@ -985,8 +985,15 @@ mod direct_transcript_search_tests {
 }
 /// One explicit, in-memory fill form bound to the exact direct conversation
 /// and template revisions. It never writes values to the prompt library.
+enum PromptFillTarget {
+    Empty(Box<Account>),
+    Slash(Box<prompt_slash::SlashPin>),
+}
 struct PromptFill {
-    account: Account,
+    id: Id,
+    dialog: gpui_kit::component::dialog::DialogId,
+    target: PromptFillTarget,
+    focus: FocusHandle,
     template: conclave::prompts::PromptTemplate,
     parsed: prompt_variables::Template,
     fields: Vec<(String, Entity<InputState>)>,
@@ -1672,7 +1679,11 @@ impl View {
             if this.composer.read(cx).value().is_empty() {
                 this.restored_draft = None;
             }
-            if this.prompt_fill.is_some() && !this.composer.read(cx).value().is_empty() {
+            if this
+                .prompt_fill
+                .as_ref()
+                .is_some_and(|fill| !this.prompt_fill_scope_ok(fill, cx))
+            {
                 this.prompt_fill = None;
             }
             if this.slash_dismissed.is_some() && this.composer_slash_pin(cx) != this.slash_dismissed
@@ -6199,6 +6210,11 @@ impl View {
         .detach();
     }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_fill.is_some() {
+            self.status = "Finish or cancel the prompt review before sending.".into();
+            cx.notify();
+            return;
+        }
         if self.reply_intent_pending() {
             self.status =
                 "Cancel reply selection or use Send reply; no ordinary send or upload.".into();
@@ -6659,6 +6675,11 @@ impl View {
         cx.notify();
     }
     fn send_room(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_fill.is_some() {
+            self.status = "Finish or cancel the prompt review before sending.".into();
+            cx.notify();
+            return;
+        }
         if self.reply_intent_pending() {
             self.status =
                 "Cancel reply selection or use Send reply; no ordinary send or upload.".into();
@@ -11106,7 +11127,7 @@ impl View {
                             .child(
                                 Button::new("send")
                                     .primary().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")
-                                    .disabled(self.reply_intent_pending()||busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()||self.direct_dot_text_send_blocked(id))) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
+                                    .disabled(self.prompt_fill.is_some() || self.reply_intent_pending()||busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()||self.direct_dot_text_send_blocked(id))) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)
@@ -11369,28 +11390,98 @@ impl View {
         self.data.require_direct_owner(id)?;
         self.data.account(id)
     }
+    fn begin_prompt_fill(
+        &mut self,
+        target: PromptFillTarget,
+        dialog: gpui_kit::component::dialog::DialogId,
+        template: conclave::prompts::PromptTemplate,
+        parsed: prompt_variables::Template,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fields = parsed
+            .names
+            .iter()
+            .map(|name| {
+                let name = name.clone();
+                let field =
+                    cx.new(|cx| InputState::new(w, cx).placeholder(format!("Value for {name}")));
+                cx.observe(&field, |_, _, cx| cx.notify()).detach();
+                (name, field)
+            })
+            .collect();
+        self.prompt_fill = Some(PromptFill {
+            id: Id::new_v4(),
+            dialog,
+            target,
+            focus: cx.focus_handle(),
+            template,
+            parsed,
+            fields,
+            reviewed: None,
+        });
+    }
+    fn prompt_fill_scope_ok(&self, fill: &PromptFill, cx: &Context<Self>) -> bool {
+        if self.workbench_tool != Some((fill.dialog, self.selection, WorkbenchPage::Prompts))
+            || !self.prompt_tool_scope_ok(cx)
+            || self.app_settings_open
+            || self.data.prompts.get(fill.template.id).ok() != Some(&fill.template)
+        {
+            return false;
+        }
+        match &fill.target {
+            PromptFillTarget::Empty(account) => self
+                .prompt_fill_target(cx)
+                .is_ok_and(|a| a == account.as_ref()),
+            PromptFillTarget::Slash(pin) => self.slash_fill_matches(pin, fill.dialog, cx),
+        }
+    }
     fn current_fill_values(fill: &PromptFill, cx: &Context<Self>) -> BTreeMap<String, String> {
         fill.fields
             .iter()
             .map(|(name, field)| (name.clone(), field.read(cx).value().to_string()))
             .collect()
     }
-    fn review_prompt_fill(&mut self, cx: &mut Context<Self>) {
-        let result = (|| -> conclave::Result<prompt_variables::Expanded> {
-            let fill = self.prompt_fill.as_ref().ok_or(Error::Conflict)?;
-            if self.prompt_fill_target(cx)? != &fill.account
-                || self.data.prompts.get(fill.template.id)? != &fill.template
-            {
-                return Err(Error::Conflict);
-            }
-            fill.parsed.expand(&Self::current_fill_values(fill, cx))
-        })();
+    fn prompt_fill_expanded(
+        &self,
+        fill: &PromptFill,
+        cx: &Context<Self>,
+    ) -> conclave::Result<prompt_variables::Expanded> {
+        if !self.prompt_fill_scope_ok(fill, cx) {
+            return Err(Error::Conflict);
+        }
+        let expanded = fill.parsed.expand(&Self::current_fill_values(fill, cx))?;
+        match &fill.target {
+            PromptFillTarget::Empty(_) => Ok(expanded),
+            PromptFillTarget::Slash(pin) => pin.replace_expanded(expanded),
+        }
+    }
+    fn prompt_fill_action_ok(&self, expected: Id, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        self.prompt_fill.as_ref().is_some_and(|fill| {
+            fill.id == expected
+                && self.prompt_fill_scope_ok(fill, cx)
+                && w.has_active_dialog(cx)
+                && (!matches!(fill.target, PromptFillTarget::Slash(_))
+                    || fill.focus.contains_focused(w, cx))
+        })
+    }
+    fn review_prompt_fill(&mut self, expected: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.prompt_fill_action_ok(expected, w, cx) {
+            return;
+        }
+        let result = self
+            .prompt_fill
+            .as_ref()
+            .ok_or(Error::Conflict)
+            .and_then(|fill| self.prompt_fill_expanded(fill, cx));
         match result {
             Ok(expanded) => {
                 if let Some(fill) = self.prompt_fill.as_mut() {
                     fill.reviewed = Some(expanded);
                 }
-                self.status = "Review filled prompt text before inserting. No message sent.".into();
+                self.status =
+                    "Review the complete resulting draft before inserting. No message sent.".into();
             }
             Err(e) => {
                 if let Some(fill) = self.prompt_fill.as_mut() {
@@ -11401,41 +11492,73 @@ impl View {
         }
         cx.notify();
     }
-    fn confirm_prompt_fill(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> conclave::Result<()> {
+    fn confirm_prompt_fill(&mut self, expected: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.prompt_fill_action_ok(expected, w, cx) {
+            return;
+        }
+        let result = (|| -> conclave::Result<bool> {
             let fill = self.prompt_fill.take().ok_or(Error::Conflict)?;
-            if self.prompt_fill_target(cx)? != &fill.account
-                || self.data.prompts.get(fill.template.id)? != &fill.template
-            {
-                return Err(Error::Conflict);
-            }
-            let expanded = fill.parsed.expand(&Self::current_fill_values(&fill, cx))?;
+            let expanded = self.prompt_fill_expanded(&fill, cx)?;
             if fill.reviewed.as_ref() != Some(&expanded) {
                 return Err(Error::Conflict);
             }
             let mut next = self.data.clone();
-            let literal = next
-                .prompts
-                .copy_into_empty_draft(fill.template.id, &self.composer.read(cx).value())?;
-            if literal != fill.template.draft.body {
-                return Err(Error::Conflict);
+            let slash = matches!(fill.target, PromptFillTarget::Slash(_));
+            if slash {
+                next.prompts.record_reviewed_selection(&fill.template)?;
+            } else {
+                let literal = next
+                    .prompts
+                    .copy_into_empty_draft(fill.template.id, &self.composer.read(cx).value())?;
+                if literal != fill.template.draft.body {
+                    return Err(Error::Conflict);
+                }
             }
             self.store.save(&next)?;
             self.data = next;
+            if slash {
+                self.close_workbench_tool(w, cx);
+            }
             self.composer.update(cx, |input, cx| {
                 input.set_value(expanded.text, w, cx);
                 input.set_selections(vec![(expanded.cursor..expanded.cursor, false)], cx);
                 input.focus(w, cx);
             });
-            Ok(())
+            if slash {
+                self.dismiss_slash_suggestions(cx);
+            }
+            Ok(slash)
         })();
         self.status = match result {
-            Ok(()) => {
+            Ok(true) => {
+                "Reviewed prompt inserted at the slash token. Review again before sending.".into()
+            }
+            Ok(false) => {
                 "Reviewed prompt inserted into empty local draft. Review again before sending."
                     .into()
             }
             Err(e) => format!("Prompt not inserted: {e}. Open a fresh review."),
         };
+        cx.notify();
+    }
+    fn cancel_prompt_fill(&mut self, expected: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .prompt_fill
+            .as_ref()
+            .is_none_or(|fill| fill.id != expected)
+        {
+            return;
+        }
+        let slash = self
+            .prompt_fill
+            .as_ref()
+            .is_some_and(|fill| matches!(fill.target, PromptFillTarget::Slash(_)));
+        self.prompt_fill = None;
+        if slash {
+            self.close_workbench_tool(w, cx);
+            self.composer.read(cx).focus_handle(cx).focus(w, cx);
+            self.dismiss_slash_suggestions(cx);
+        }
         cx.notify();
     }
     fn prompt_insert(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
@@ -11458,26 +11581,17 @@ impl View {
                     let template = self.data.prompts.get(id)?.clone();
                     let parsed = prompt_variables::Template::parse(&template.draft.body)?;
                     if parsed.needs_review {
-                        self.prompt_fill = None;
-                        let fields = parsed
-                            .names
-                            .iter()
-                            .map(|name| {
-                                let name = name.clone();
-                                let input = cx.new(|cx| {
-                                    InputState::new(w, cx).placeholder(format!("Value for {name}"))
-                                });
-                                cx.observe(&input, |_, _, cx| cx.notify()).detach();
-                                (name, input)
-                            })
-                            .collect();
-                        self.prompt_fill = Some(PromptFill {
-                            account,
+                        let Some((dialog, _, WorkbenchPage::Prompts)) = self.workbench_tool else {
+                            return Err(Error::Conflict);
+                        };
+                        self.begin_prompt_fill(
+                            PromptFillTarget::Empty(Box::new(account)),
+                            dialog,
                             template,
                             parsed,
-                            fields,
-                            reviewed: None,
-                        });
+                            w,
+                            cx,
+                        );
                         return Ok(false);
                     }
                 }
@@ -11849,26 +11963,32 @@ impl View {
         }
         // BotArk LibraryBody: an editor replaces the list; variable review is
         // another transient, pinned view, never stacked underneath other forms.
-        if let Some(fill) = self.prompt_fill.as_ref().filter(|fill| {
-            self.prompt_fill_target(cx)
-                .is_ok_and(|a| a == &fill.account)
-        }) {
+        if let Some(fill) = self
+            .prompt_fill
+            .as_ref()
+            .filter(|fill| self.prompt_fill_scope_ok(fill, cx))
+        {
+            let session = fill.id;
+            let slash = matches!(fill.target, PromptFillTarget::Slash(_));
             let still_reviewed = fill.reviewed.as_ref().is_some_and(|reviewed| {
-                fill.parsed
-                    .expand(&Self::current_fill_values(fill, cx))
+                self.prompt_fill_expanded(fill, cx)
                     .is_ok_and(|expanded| expanded == *reviewed)
             });
-            return v_flex().id("prompt-variable-form").gap_1().p_2().border_1().border_color(rgb(LINE))
+            return v_flex().id("prompt-variable-form").track_focus(&fill.focus).gap_1().p_2().border_1().border_color(rgb(LINE))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Fill template: {}",fill.template.draft.title)))
                     .child(div().text_xs().text_color(rgb(MUTED)).child("All values are manually typed. date, bot and clipboard are plain explicit fields; no implicit context access."))
                     .child(div().id("prompt-variable-inputs").max_h(px(240.)).overflow_y_scroll().child(v_flex().gap_1().children(fill.fields.iter().enumerate().map(|(index,(name,field))|v_flex().gap_1()
                         .child(div().text_xs().child(name.clone())).child(div().id(SharedString::from(format!("prompt-variable-{index}"))).child(Input::new(field)).test_support())))))
-                    .child(Button::new("prompt-variable-review").label("Review expanded text").on_click(cx.listener(|this,_,_,cx|this.review_prompt_fill(cx))))
+                    .when_some(match &fill.target {PromptFillTarget::Slash(pin)=>Some(pin.target_label()),_=>None},|p,label|p
+                        .child(div().text_xs().child(label))
+                        .child(div().text_xs().child("Only the selected slash token is replaced. The preview includes your complete resulting draft, with its original prefix and suffix.")))
+                    .child(Button::new("prompt-variable-review").label("Review expanded text").on_click(cx.listener(move|this,_,w,cx|this.review_prompt_fill(session,w,cx))))
                     .when_some(fill.reviewed.as_ref(),|p,reviewed|p
                         .child(div().text_xs().child(if still_reviewed{"Exact reviewed text (not inserted)"}else{"Values changed. Review again before inserting."}))
                         .child(div().id("prompt-variable-preview").max_h(px(200.)).overflow_y_scroll().child(div().text_sm().child(reviewed.text.clone())).test_support())
-                        .child(Button::new("prompt-variable-confirm").primary().label("Insert reviewed local draft").disabled(!still_reviewed).on_click(cx.listener(|this,_,w,cx|this.confirm_prompt_fill(w,cx)))))
-                    .child(Button::new("prompt-variable-cancel").label("Discard values").on_click(cx.listener(|this,_,_,cx|{this.prompt_fill=None;cx.notify();})))
+                        .when(slash,|p|p.child(div().text_xs().child(format!("Caret byte offset in resulting draft: {}",reviewed.cursor))))
+                        .child(Button::new("prompt-variable-confirm").primary().label("Insert reviewed local draft").disabled(!still_reviewed).on_click(cx.listener(move|this,_,w,cx|this.confirm_prompt_fill(session,w,cx)))))
+                    .child(Button::new("prompt-variable-cancel").label("Discard values").on_click(cx.listener(move|this,_,w,cx|this.cancel_prompt_fill(session,w,cx))))
                     .test_support().into_any_element();
         }
         if self.prompt_editor_open {
@@ -14237,10 +14357,11 @@ impl Render for View {
             self.search_open = None;
         }
         self.sync_virtual_direct(cx);
-        if self.prompt_fill.as_ref().is_some_and(|fill| {
-            self.prompt_fill_target(cx).ok() != Some(&fill.account)
-                || self.data.prompts.get(fill.template.id).ok() != Some(&fill.template)
-        }) {
+        if self
+            .prompt_fill
+            .as_ref()
+            .is_some_and(|fill| !self.prompt_fill_scope_ok(fill, cx))
+        {
             self.prompt_fill = None;
         }
         let center = if self.app_settings_open {

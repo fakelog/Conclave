@@ -1223,7 +1223,7 @@ fn exercise_literal_slash_prompt(width: f32, height: f32) {
         .create(
             PromptDraft::new(
                 "Review variables",
-                "Review {{clipboard}}",
+                "Review {{clipboard}} / {{date}} {{cursor}} done",
                 None,
                 None,
                 Some("review-fill".into()),
@@ -1270,10 +1270,13 @@ fn exercise_literal_slash_prompt(width: f32, height: f32) {
     let cursor = "Прежде /re".len();
     let exact_text = "Прежде Check exact inputs afterward";
     let exact_caret = "Прежде Check exact inputs".len();
-    for (selection, button) in [
+    for (round, (selection, button)) in [
         (Selection::Account(direct), format!("account-{direct}")),
         (Selection::Room(room), format!("room-{room}")),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             w.click(SharedString::from(button.clone()), cx);
@@ -1290,7 +1293,7 @@ fn exercise_literal_slash_prompt(width: f32, height: f32) {
             w.render_frame(cx);
             assert!(w.find("composer-slash-suggestions").visible());
             assert!(w.find(literal_id.clone()).visible());
-            assert_eq!(w.find(variable_id.clone()).disabled(), Some(true));
+            assert_ne!(w.find(variable_id.clone()).disabled(), Some(true));
             // Exact stale caret cannot write even if it invokes the old row.
             view.update(cx, |v, cx| {
                 let pin = v.composer_slash_pin(cx).unwrap();
@@ -1362,7 +1365,208 @@ fn exercise_literal_slash_prompt(width: f32, height: f32) {
                     .messages
                     .is_empty()
             );
-            assert_eq!(v.data.prompts.get(variable).unwrap().usage_count, 0);
+            assert_eq!(
+                v.data.prompts.get(variable).unwrap().usage_count,
+                round as u64
+            );
+            assert_eq!(v.store.load().unwrap().prompts, v.data.prompts);
+            // Begin a real slash variable review with prefix/suffix still in
+            // the composer. No field is inferred from clipboard/date/account.
+            view.update(cx, |v, cx| {
+                v.composer.update(cx, |input, cx| {
+                    input.set_value("Прежде /review-fill afterward", w, cx);
+                    let caret = "Прежде /review-fi".len();
+                    input.set_selections(vec![(caret..caret, false)], cx);
+                    input.focus(w, cx);
+                });
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click(variable_id.clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            let fill = v.prompt_fill.as_ref().unwrap();
+            assert!(w.find("prompt-variable-form").visible());
+            assert!(w.try_find("prompt-variable-confirm").is_none());
+            assert_eq!(
+                fill.fields
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["clipboard", "date"]
+            );
+            assert!(
+                fill.fields
+                    .iter()
+                    .all(|(_, field)| field.read(cx).value().is_empty())
+            );
+            assert_eq!(
+                v.composer.read(cx).value().as_ref(),
+                "Прежде /review-fill afterward"
+            );
+            // Cancel preserves exact token, selection and no usage.
+            w.click("prompt-variable-cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.prompt_fill.is_none() && v.workbench_tool.is_none());
+            assert_eq!(
+                v.composer.read(cx).value().as_ref(),
+                "Прежде /review-fill afterward"
+            );
+            let caret = "Прежде /review-fi".len();
+            assert_eq!(
+                v.composer.read(cx).selections(),
+                vec![(caret..caret, false)]
+            );
+            assert_eq!(
+                v.data.prompts.get(variable).unwrap().usage_count,
+                round as u64
+            );
+            view.update(cx, |v, cx| {
+                v.composer.update(cx, |input, cx| {
+                    let caret = "Прежде /review-f".len();
+                    input.set_selections(vec![(caret..caret, false)], cx);
+                    input.focus(w, cx);
+                });
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click(variable_id.clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(view.read(cx).prompt_fill.is_some());
+            w.click("prompt-variable-0", cx);
+            w.input("manual {{date}}", cx);
+            w.click("prompt-variable-1", cx);
+            w.input("manual-date", cx);
+            w.click("prompt-variable-review", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            let fill = v.prompt_fill.as_ref().unwrap();
+            let reviewed = fill
+                .reviewed
+                .as_ref()
+                .unwrap_or_else(|| panic!("review blocked: {}", v.status));
+            assert_eq!(
+                reviewed.text,
+                "Прежде Review manual {{date}} / manual-date  done afterward"
+            );
+            assert_eq!(
+                reviewed.cursor,
+                "Прежде Review manual {{date}} / manual-date ".len()
+            );
+            assert_eq!(
+                v.composer.read(cx).value().as_ref(),
+                "Прежде /review-fill afterward"
+            );
+            // Even a stale send/queue callback is local-only and cannot
+            // send the literal slash token while a review is pending.
+            view.update(cx, |v, cx| {
+                match selection {
+                    Selection::Account(id) => {
+                        v.enqueue_unsent(id, w, cx);
+                        v.send_account(id, w, cx);
+                    }
+                    Selection::Room(id) => v.send_room(id, w, cx),
+                    _ => unreachable!(),
+                }
+                assert!(v.data.dot_unsent.is_empty() && v.busy.is_empty());
+                assert_eq!(
+                    v.composer.read(cx).value().as_ref(),
+                    "Прежде /review-fill afterward"
+                );
+            });
+            // Change a value after review; old preview remains visible but
+            // cannot confirm before explicit fresh review.
+            w.click("prompt-variable-1", cx);
+            w.press("ctrl-a", cx);
+            w.input("changed", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("prompt-variable-confirm").disabled(), Some(true));
+            w.click("prompt-variable-1", cx);
+            w.press("ctrl-a", cx);
+            w.input("manual-date", cx);
+            w.click("prompt-variable-review", cx);
+            w.render_frame(cx);
+            assert_ne!(w.find("prompt-variable-confirm").disabled(), Some(true));
+            // Scope, dialog and session must still match. Stale nonce
+            // cannot consume the current reviewed form.
+            view.update(cx, |v, cx| {
+                let old = conclave::Id::new_v4();
+                v.confirm_prompt_fill(old, w, cx);
+                assert!(v.prompt_fill.is_some());
+                let session = v.prompt_fill.as_ref().unwrap().id;
+                let original_selection = v.composer.read(cx).selections();
+                v.composer.update(cx, |input, cx| {
+                    input.set_selections(vec![(0..0, false)], cx)
+                });
+                v.confirm_prompt_fill(session, w, cx);
+                assert!(v.prompt_fill.is_some());
+                v.composer
+                    .update(cx, |input, cx| input.set_selections(original_selection, cx));
+                let dialog = v.workbench_tool.take();
+                v.confirm_prompt_fill(session, w, cx);
+                assert!(v.prompt_fill.is_some());
+                v.workbench_tool = dialog;
+                assert_eq!(
+                    v.composer.read(cx).value().as_ref(),
+                    "Прежде /review-fill afterward"
+                );
+            });
+            w.click("prompt-variable-confirm", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.prompt_fill.is_none() && v.workbench_tool.is_none());
+            assert_eq!(
+                v.composer.read(cx).value().as_ref(),
+                "Прежде Review manual {{date}} / manual-date  done afterward"
+            );
+            let caret = "Прежде Review manual {{date}} / manual-date ".len();
+            assert_eq!(
+                v.composer.read(cx).selections(),
+                vec![(caret..caret, false)]
+            );
+            assert_eq!(
+                v.data.prompts.get(variable).unwrap().usage_count,
+                round as u64 + 1
+            );
+            assert!(
+                v.data.dot_unsent.is_empty()
+                    && v.busy.is_empty()
+                    && v.data.messages(direct).is_empty()
+            );
+            assert!(
+                v.data
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == room)
+                    .unwrap()
+                    .messages
+                    .is_empty()
+            );
             assert_eq!(v.store.load().unwrap().prompts, v.data.prompts);
             view.update(cx, |v, cx| {
                 v.composer
@@ -1381,6 +1585,6 @@ fn exercise_literal_slash_prompt(width: f32, height: f32) {
     })
     .unwrap();
     println!(
-        "Native literal slash suggestions: exact direct/group caret replacement, variable disabled, stale blocked, no sends {width}x{height}"
+        "Native literal + reviewed variable slash suggestions: exact direct/group caret replacement, cancel and stale blocked, no sends {width}x{height}"
     );
 }

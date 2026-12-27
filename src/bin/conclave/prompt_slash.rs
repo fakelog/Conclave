@@ -1,4 +1,4 @@
-//! Local, explicit literal slash suggestions. BotArk's parseSlashQuery
+//! Local, explicit literal and reviewed-variable slash suggestions. BotArk's parseSlashQuery
 //! (MIT, src/shared/promptTemplates.ts) defines the token boundary.
 //! We never read context, expand variables implicitly, send or queue here.
 use super::*;
@@ -56,13 +56,39 @@ pub(super) struct SlashPin {
     query: SlashQuery,
 }
 
+impl SlashPin {
+    pub(super) fn target_label(&self) -> String {
+        match &self.route {
+            SlashRoute::Direct(account, _) => format!("Direct · {}", account.name),
+            SlashRoute::Group { name, .. } => format!("Group · {name}"),
+        }
+    }
+    pub(super) fn replace_expanded(
+        &self,
+        expanded: prompt_variables::Expanded,
+    ) -> conclave::Result<prompt_variables::Expanded> {
+        let len = self
+            .draft
+            .len()
+            .checked_sub(self.query.range.len())
+            .and_then(|len| len.checked_add(expanded.text.len()))
+            .ok_or(Error::Limit)?;
+        if len > conclave::model::MAX_TEXT || !expanded.text.is_char_boundary(expanded.cursor) {
+            return Err(Error::Limit);
+        }
+        let cursor = self.query.range.start + expanded.cursor;
+        let mut text = self.draft.clone();
+        text.replace_range(self.query.range.clone(), &expanded.text);
+        Ok(prompt_variables::Expanded { text, cursor })
+    }
+}
 impl View {
-    fn slash_route(&self, cx: &App) -> Option<SlashRoute> {
+    fn slash_route(&self, cx: &App, reviewing: bool) -> Option<SlashRoute> {
         if self.group_management
             || self.app_settings_open
             || self.adding
             || self.room_creating
-            || self.workbench_tool.is_some()
+            || (!reviewing && self.workbench_tool.is_some())
             || self.command_palette.is_some()
             || self.rename_dialog.is_some()
             || self.install_account_dialog.is_some()
@@ -77,7 +103,7 @@ impl View {
             || self.reply_intent_pending()
             || self.attachment_draft_pending(cx)
             || self.native.has_draft(cx)
-            || self.prompt_fill.is_some()
+            || (!reviewing && self.prompt_fill.is_some())
             || self.restored_draft_stale()
             || self.vault_busy
         {
@@ -125,6 +151,9 @@ impl View {
         }
     }
     pub(super) fn composer_slash_pin(&self, cx: &App) -> Option<SlashPin> {
+        self.capture_slash_pin(cx, false)
+    }
+    fn capture_slash_pin(&self, cx: &App, reviewing: bool) -> Option<SlashPin> {
         let input = self.composer.read(cx);
         if input.is_composing() {
             return None;
@@ -139,13 +168,26 @@ impl View {
         let cursor = selection.start;
         let draft = input.value().to_string();
         let query = slash_query(&draft, cursor)?;
-        let route = self.slash_route(cx)?;
+        let route = self.slash_route(cx, reviewing)?;
         Some(SlashPin {
             route,
             draft,
             cursor,
             query,
         })
+    }
+
+    /// Reacquire the exact original unmodified slash draft while its pinned
+    /// prompt-library modal is active. No other modal may grant insertion.
+    pub(super) fn slash_fill_matches(
+        &self,
+        pin: &SlashPin,
+        dialog: gpui_kit::component::dialog::DialogId,
+        cx: &App,
+    ) -> bool {
+        self.workbench_tool == Some((dialog, self.selection, WorkbenchPage::Prompts))
+            && self.prompt_tool_scope_ok(cx)
+            && self.capture_slash_pin(cx, true).as_ref() == Some(pin)
     }
 
     fn visible_slash_pin(&self, cx: &App) -> Option<SlashPin> {
@@ -176,21 +218,40 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         use gpui_kit::component::WindowExt as _;
-        let result = (|| -> conclave::Result<()> {
+        let result = (|| -> conclave::Result<bool> {
             if w.has_active_dialog(cx)
                 || w.has_active_sheet(cx)
                 || self.visible_slash_pin(cx).as_ref() != Some(pin)
                 || self.data.prompts.get(expected.id)? != expected
-                || prompt_variables::Template::parse(&expected.draft.body)?.needs_review
             {
                 return Err(Error::Conflict);
             }
-            let mut output = pin.draft.clone();
-            output.replace_range(pin.query.range.clone(), &expected.draft.body);
-            if output.len() > conclave::model::MAX_TEXT {
-                return Err(Error::Limit);
+            let parsed = prompt_variables::Template::parse(&expected.draft.body)?;
+            if parsed.needs_review {
+                self.open_workbench_tool(WorkbenchPage::Prompts, w, cx);
+                let Some((dialog, _, WorkbenchPage::Prompts)) = self.workbench_tool else {
+                    return Err(Error::Conflict);
+                };
+                if !self.slash_fill_matches(pin, dialog, cx) {
+                    self.close_workbench_tool(w, cx);
+                    return Err(Error::Conflict);
+                }
+                self.begin_prompt_fill(
+                    PromptFillTarget::Slash(Box::new(pin.clone())),
+                    dialog,
+                    expected.clone(),
+                    parsed,
+                    w,
+                    cx,
+                );
+                return Ok(false);
             }
-            let caret = pin.query.range.start + expected.draft.body.len();
+            let expanded = pin.replace_expanded(prompt_variables::Expanded {
+                text: expected.draft.body.clone(),
+                cursor: expected.draft.body.len(),
+            })?;
+            let output = expanded.text;
+            let caret = expanded.cursor;
             let mut next = self.data.clone();
             next.prompts.record_reviewed_selection(expected)?;
             self.store.save(&next)?;
@@ -201,10 +262,14 @@ impl View {
                 input.focus(w, cx);
             });
             self.slash_dismissed = self.composer_slash_pin(cx);
-            Ok(())
+            Ok(true)
         })();
         self.status = match result {
-            Ok(()) => "Literal prompt inserted at the slash token. Review before sending.".into(),
+            Ok(true) => "Literal prompt inserted at the slash token. Review before sending.".into(),
+            Ok(false) => {
+                "Fill explicit values and review the complete resulting draft. Nothing inserted."
+                    .into()
+            }
             Err(e) => format!("Prompt not inserted: {e}. Select a fresh suggestion."),
         };
         cx.notify();
@@ -214,7 +279,6 @@ impl View {
         let pin = Arc::new(self.visible_slash_pin(cx)?);
         let items = self.data.prompts.search(&pin.query.query).ok()?;
         let count = items.len();
-        let direct = matches!(pin.route, SlashRoute::Direct(..));
         let (border, background, muted) = (
             cx.theme().border,
             cx.theme().background,
@@ -269,21 +333,47 @@ impl View {
                     .child("No matching local templates. Your text is unchanged."),
             );
         } else {
-            panel=panel.child(div().id("composer-slash-list").max_h(px(132.)).overflow_y_scroll()
-                .child(v_flex().gap_1().children(items.into_iter().take(50).map(|t|{
-                    let expected=t.clone();
-                    let literal=prompt_variables::Template::parse(&t.draft.body).is_ok_and(|parsed|!parsed.needs_review);
-                    let pin=pin.clone();
-                    let label=match &t.draft.trigger {
-                        Some(trigger)=>format!("{}  /{}",t.draft.title,trigger),
-                        None=>t.draft.title.clone(),
-                    };
-                    let title=if literal { label } else if direct {format!("{label} · use reviewed library fill")} else {format!("{label} · variable fill unavailable in group")};
-                    Button::new(SharedString::from(format!("composer-slash-{}",t.id))).small().ghost()
-                        .label(title).disabled(!literal)
-                        .tooltip(if literal {"Replace only the slash token in the current draft"} else if direct {"Clear the slash token and use the library's explicit reviewed variable fill"} else {"Variable templates require the direct conversation's reviewed fill; group slash insertion is literal only"})
-                        .on_click(cx.listener(move|this,_,w,cx|this.select_slash_template(&pin,&expected,w,cx)))
-                }))));
+            panel = panel.child(
+                div()
+                    .id("composer-slash-list")
+                    .max_h(px(132.))
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .children(items.into_iter().take(50).map(|t| {
+                                let expected = t.clone();
+                                let parsed = prompt_variables::Template::parse(&t.draft.body);
+                                let valid = parsed.is_ok();
+                                let needs_review = parsed.is_ok_and(|parsed| parsed.needs_review);
+                                let pin = pin.clone();
+                                let label = match &t.draft.trigger {
+                                    Some(trigger) => format!("{}  /{}", t.draft.title, trigger),
+                                    None => t.draft.title.clone(),
+                                };
+                                let title = if needs_review {
+                                    format!("{label} · fill / review")
+                                } else {
+                                    label
+                                };
+                                Button::new(SharedString::from(format!("composer-slash-{}", t.id)))
+                                    .small()
+                                    .ghost()
+                                    .label(title)
+                                    .disabled(!valid)
+                                    .tooltip(if !valid {
+                                        "Template cannot be parsed safely"
+                                    } else if needs_review {
+                                        "Review the complete local draft with manually typed values"
+                                    } else {
+                                        "Replace only the slash token in the current draft"
+                                    })
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.select_slash_template(&pin, &expected, w, cx)
+                                    }))
+                            })),
+                    ),
+            );
         }
         Some(panel.test_support().into_any_element())
     }
