@@ -4,7 +4,7 @@ use std::{env, process::ExitCode, sync::atomic::AtomicBool};
 use uuid::Uuid;
 fn usage() {
     println!(
-        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl gemweb-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl gemweb-select <account-id> <conversation-id>\ndotpoolctl gemweb-history <account-id>\ndotpoolctl agy-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl agy-select <account-id> <conversation-id>\ndotpoolctl agy-history <account-id>\ndotpoolctl orca-bots <account-id>\ndotpoolctl orca-chats <account-id> <bot>\ndotpoolctl orca-select <account-id> <bot> <session>\ndotpoolctl orca-history <account-id>\ndotpoolctl cue-agents <account-id> (DOTPOOL_API_KEY = Manus API key)\ndotpoolctl cue-select <account-id> <agent-id>\ndotpoolctl cue-history <account-id>\ndotpoolctl cue-stop <account-id>\ndotpoolctl ds-targets <account-id> (DOTPOOL_API_KEY = explicit Cookie)\ndotpoolctl ds-select <account-id> <bot:id-or-room:id>\ndotpoolctl ds-history <account-id>\ndotpoolctl settings <account-id> <model> <temperature-or-default> <system-instruction>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
+        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl chats <account-id>\ndotpoolctl chat-new <account-id> <title>\ndotpoolctl chat-select <account-id> <default-or-session-id>\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl gemweb-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl gemweb-select <account-id> <conversation-id>\ndotpoolctl gemweb-history <account-id>\ndotpoolctl agy-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl agy-select <account-id> <conversation-id>\ndotpoolctl agy-history <account-id>\ndotpoolctl orca-bots <account-id>\ndotpoolctl orca-chats <account-id> <bot>\ndotpoolctl orca-select <account-id> <bot> <session>\ndotpoolctl orca-history <account-id>\ndotpoolctl cue-agents <account-id> (DOTPOOL_API_KEY = Manus API key)\ndotpoolctl cue-select <account-id> <agent-id>\ndotpoolctl cue-history <account-id>\ndotpoolctl cue-stop <account-id>\ndotpoolctl ds-targets <account-id> (DOTPOOL_API_KEY = explicit Cookie)\ndotpoolctl ds-select <account-id> <bot:id-or-room:id>\ndotpoolctl ds-history <account-id>\ndotpoolctl settings <account-id> <model> <temperature-or-default> <system-instruction>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
     );
 }
 fn main() -> ExitCode {
@@ -57,6 +57,34 @@ fn run() -> dotpool::Result<()> {
             data.add_account(a)?;
             store.save(&data)?;
             println!("{id}");
+        }
+        ["chats", id] => {
+            let account = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let a = data.account(account)?;
+            if !dotpool::sessions::supported(a.provider) {
+                return Err(dotpool::Error::Unsupported);
+            }
+            println!(
+                "{}",
+                serde_json::json!({"active":a.local_session,"default":"Default chat","sessions":data.local_sessions.iter().filter(|r|r.account==account).collect::<Vec<_>>()})
+            );
+        }
+        ["chat-new", id, title] => {
+            let account = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let session = data.create_local_session(account, title)?;
+            store.save(&data)?;
+            println!("{session}");
+        }
+        ["chat-select", id, session] => {
+            let account = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let session = if *session == "default" {
+                None
+            } else {
+                Some(Uuid::parse_str(session).map_err(|_| dotpool::Error::Invalid("session id"))?)
+            };
+            data.select_local_session(account, session)?;
+            store.save(&data)?;
+            println!("{}", data.local_title(account)?);
         }
         ["schedules"] => println!(
             "{}",

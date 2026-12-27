@@ -33,6 +33,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Outbox states, no auto retry on ambiguous POST | Core locally verified |
 | SSE parser | Locally verified incremental parser; native live preview and bounded provider stream path implemented; hosted/native GUI verification pending |
 | Login browsers, token/JSON migration, isolated persistent credentials | Planned; session mask only |
+| Named local API chats | OpenAI-compatible, Gemini API, Grok API, Qwen/Doubao: independent named transcripts and original default chat, GUI/CLI create/select, exact account/session schedule pin, no remote session creation; native Hermes routes remain separate. |
 | Transcript search | Native local search across account, room and archived sessions; bounded results, Unicode snippets, exact-message read-only preview and CLI. Core search tests verified |
 | Command palette | Native filterable navigation to accounts, rooms and workspace panels; Ctrl/Cmd+Shift+P and search shortcut. Runtime acceptance pending |
 | Native media, rich canvas, PDF and markdown | Planned |

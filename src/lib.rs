@@ -20,6 +20,7 @@ pub mod regional;
 pub mod room;
 pub mod schedule;
 pub mod search;
+pub mod sessions;
 pub mod slack;
 pub mod sse;
 pub mod store;

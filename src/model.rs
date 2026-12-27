@@ -172,6 +172,9 @@ pub struct Account {
     pub antigravity_conversation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_web_conversation: Option<String>,
+    /// Named local API chat. None is the original default conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_session: Option<Id>,
     /// Explicit, credential-free network route; None means direct, never environment proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
@@ -198,6 +201,7 @@ impl Account {
             orca_session: None,
             antigravity_conversation: None,
             gemini_web_conversation: None,
+            local_session: None,
             proxy: None,
         };
         account.validate()?;
@@ -248,6 +252,9 @@ impl Account {
             && !crate::regional::valid_model(&self.model)
         {
             return Err(Error::Invalid("regional provider model"));
+        }
+        if self.local_session.is_some() && !crate::sessions::supported(self.provider) {
+            return Err(Error::Invalid("local API session provider"));
         }
         crate::generation::validate(self)?;
         crate::cue::validate_selection(self)?;
@@ -370,6 +377,8 @@ pub struct Snapshot {
     pub conversations: BTreeMap<Id, Conversation>,
     #[serde(default)]
     pub saved_sessions: BTreeMap<String, Conversation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_sessions: Vec<crate::sessions::LocalSession>,
     pub rooms: Vec<crate::room::Room>,
     #[serde(default)]
     pub mcp_servers: Vec<crate::mcp::Server>,
@@ -385,6 +394,7 @@ impl Default for Snapshot {
             accounts: vec![],
             conversations: BTreeMap::new(),
             saved_sessions: BTreeMap::new(),
+            local_sessions: vec![],
             rooms: vec![],
             mcp_servers: vec![],
             schedules: vec![],
@@ -425,6 +435,7 @@ impl Snapshot {
             }
             validate_messages(&c.messages, &ids)?;
         }
+        crate::sessions::validate(self)?;
         if self.mcp_servers.len() > 64 {
             return Err(Error::Limit);
         }
@@ -478,7 +489,9 @@ impl Snapshot {
     /// Preserve a local conversation when selecting a different remote session.
     /// The old and new session identifiers are scoped to one account.
     pub fn switch_remote(&mut self, id: Id, old: Option<&str>, new: &str) -> Result<()> {
-        self.account(id)?;
+        if crate::sessions::supported(self.account(id)?.provider) {
+            return Err(Error::Unsupported);
+        }
         if old == Some(new) {
             return Ok(());
         }

@@ -38,3 +38,7 @@ cargo run --locked --no-default-features --bin dotpoolctl -- providers
 Account metadata and transcripts are local plaintext JSON in the user's application-data directory; secret strings are session-only unless explicitly saved into the Argon2id/XChaCha20-Poly1305 vault. OS keychain migration is not yet implemented. No telemetry. The native providers have separate exact origin or explicit HTTPS/loopback endpoint validation. No auto-login, session-cookie capture, proxy rotation, or automated CAPTCHA. No live production account was tested. Upstream product features not listed as implemented are not silently simulated.
 
 The MIT notice from BotArk is preserved in [LICENSE](LICENSE). See [attribution](docs/ATTRIBUTION.md).
+
+### Named local API chats
+
+For stateless compatible text APIs, use the account panel to create/select an empty named chat or return to the default conversation. CLI: `dotpoolctl chats ACCOUNT`, `dotpoolctl chat-new ACCOUNT TITLE`, `dotpoolctl chat-select ACCOUNT default|SESSION_UUID`. Switching preserves complete transcripts and does not contact providers. Existing schedules only dispatch when the exact original account and session are active.

@@ -63,6 +63,7 @@ struct View {
     edit_proxy: Entity<InputState>,
     api_settings_target: Option<Id>,
     api_model: Entity<InputState>,
+    session_name: Entity<InputState>,
     api_temperature: Entity<InputState>,
     api_system: Entity<TextareaState>,
     search_query: Entity<InputState>,
@@ -138,6 +139,8 @@ impl View {
         });
         let model = cx.new(|cx| InputState::new(window, cx).placeholder("Model"));
         let new_proxy = cx.new(|cx| InputState::new(window, cx).placeholder("Optional proxy URL"));
+        let session_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New local chat name"));
         let api_model = cx.new(|cx| InputState::new(window, cx).placeholder("API model ID"));
         let api_temperature =
             cx.new(|cx| InputState::new(window, cx).placeholder("Temperature 0–2 (blank default)"));
@@ -246,6 +249,7 @@ impl View {
             edit_proxy,
             api_settings_target: None,
             api_model,
+            session_name,
             api_temperature,
             api_system,
             search_query,
@@ -357,6 +361,50 @@ impl View {
                 r.members.contains(&id)
                     && (self.busy.contains_key(&r.id) || r.active.is_some() || !r.queue.is_empty())
             })
+    }
+    fn change_local_session(
+        &mut self,
+        id: Id,
+        session: Option<Id>,
+        create: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || !self.composer.read(cx).value().trim().is_empty()
+        {
+            self.status =
+                "Finish the current operation and clear or save your draft before switching chats."
+                    .into();
+            cx.notify();
+            return;
+        }
+        let name = self.session_name.read(cx).value().to_string();
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            if create {
+                next.create_local_session(id, &name)?;
+            } else {
+                next.select_local_session(id, session)?;
+            }
+            self.store.save(&next)?;
+            self.data = next;
+            self.search_open = None;
+            self.search_results = Default::default();
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.session_name.update(cx, |i, cx| i.set_value("", w, cx));
+                self.status = format!(
+                    "Local chat: {}",
+                    self.data.local_title(id).unwrap_or("Unknown")
+                );
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+        cx.notify();
     }
     fn edit_generation(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if self.proxy_locked(id) {
@@ -3311,6 +3359,20 @@ impl View {
                                         cx.listener(move |this, _, w, cx| this.unlock(id, w, cx)),
                                     ),
                             );
+                    if dotpool::sessions::supported(a.provider) {
+                        let locked = self.proxy_locked(id);
+                        panel=panel.child(div().font_semibold().child(format!("Local chat: {}",self.data.local_title(id).unwrap_or("Unknown"))))
+                            .child(Button::new("local-default").label("Default chat").disabled(locked || a.local_session.is_none()).on_click(cx.listener(move |this,_,w,cx|this.change_local_session(id,None,false,w,cx))))
+                            .child(div().id("local-chat-list").max_h(px(200.)).overflow_y_scroll().child(v_flex().gap_1().children(
+                                self.data.local_sessions.iter().filter(|r|r.account==id).map(|r| {
+                                    let sid=r.id;
+                                    Button::new(SharedString::from(format!("local-{sid}"))).label(r.title.clone()).disabled(locked || a.local_session==Some(sid)).on_click(cx.listener(move |this,_,w,cx|this.change_local_session(id,Some(sid),false,w,cx)))
+                                })
+                            )))
+                            .child(Input::new(&self.session_name))
+                            .child(Button::new("local-new").label("Create empty local chat").disabled(locked).on_click(cx.listener(move |this,_,w,cx|this.change_local_session(id,None,true,w,cx))))
+                            .child(div().text_xs().child("Local transcript only. Switching never sends a request; scheduled prompts remain pinned to their original chat."));
+                    }
                     if dotpool::generation::supported(a.provider) {
                         panel = panel.child(
                             Button::new("api-settings")
