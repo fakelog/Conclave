@@ -134,7 +134,8 @@ fn exact_multi_file_protocol_over_localhost() {
         b"changed after review",
     )
     .unwrap();
-    let m = message();
+    let mut m = message();
+    m.dot_file_upload = Some(crate::DotFileJournal::new(&a, &m.text, &receipts).unwrap());
     let approved = p.approve(&a, &m, &receipts, true).unwrap();
     let (root, join) = fixture(false);
     let result = approved
@@ -232,7 +233,8 @@ fn finalization_failure_does_not_send_partial_batch() {
     let dir = tempfile::tempdir().unwrap();
     let p = draft(&a, &dir);
     let r = p.receipts().to_vec();
-    let m = message();
+    let mut m = message();
+    m.dot_file_upload = Some(crate::DotFileJournal::new(&a, &m.text, &r).unwrap());
     let (root, join) = fixture(true);
     assert!(matches!(
         p.approve(&a, &m, &r, true).unwrap().send_inner(
@@ -253,7 +255,8 @@ fn no_unreviewed_files_or_changed_target_can_send() {
     let dir = tempfile::tempdir().unwrap();
     let p = draft(&a, &dir);
     let mut r = p.receipts().to_vec();
-    let m = message();
+    let mut m = message();
+    m.dot_file_upload = Some(crate::DotFileJournal::new(&a, &m.text, &r).unwrap());
     r[0].sha256 = "0".repeat(64);
     assert!(p.approve(&a, &m, &r, true).is_err());
     let p = draft(&a, &dir);

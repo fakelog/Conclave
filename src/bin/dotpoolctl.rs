@@ -4,7 +4,7 @@ use std::{env, process::ExitCode, sync::atomic::AtomicBool};
 use uuid::Uuid;
 fn usage() {
     println!(
-        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl image-preview <approved-root> <image-file>\ndotpoolctl send-image <account-id> <approved-root> <image-file> <approved-image-sha256> <prompt> (DOTPOOL_API_KEY)\ndotpoolctl dot-workspace <account-id> <workspace-id-or-default>\ndotpoolctl dot-download <account-id> <remote-message-id> <file-id> <new-output-path> (DOTPOOL_API_KEY)\ndotpoolctl dots <account-id> (DOTPOOL_API_KEY)\ndotpoolctl dot-profile-create <account-id> <name> (interactive review; DOTPOOL_API_KEY)\ndotpoolctl dot-rate-limits <account-id>\ndotpoolctl dot-model-roster <account-id>\ndotpoolctl dot-delete <account-id> <profile-or-page> <target-id> (interactive review)\ndotpoolctl dot-select <account-id> <profile-id> (DOTPOOL_API_KEY)\ndotpoolctl dot-library-download <account-id> <observed-node-id> <observed-file-id> <new-output-path> (DOTPOOL_API_KEY)\ndotpoolctl dot-memory-export <account-id> (explicit private account/workspace memories to stdout)\ndotpoolctl dot-runtime-status <account-id> (read-only)\ndotpoolctl dot-runtime-change <account-id> <profile-id> <expected-running-or-paused> <pause-or-resume>\ndotpoolctl dot-library <account-id> (read-only, DOTPOOL_API_KEY)\ndotpoolctl dot-page-create <account-id> <document-or-spatial> <title> (explicit create)\ndotpoolctl dot-threads <account-id> (read-only, DOTPOOL_API_KEY)\ndotpoolctl dot-goal <account-id> (read-only, DOTPOOL_API_KEY)\ndotpoolctl dot-goal-set <account-id> <thread-id> <expected-goal-sha256> <goal>\ndotpoolctl dot-goal-clear <account-id> <thread-id> <expected-goal-sha256>\ndotpoolctl dot-celsius <account-id> (one bounded observation session)\ndotpoolctl dot-live <account-id> (single bounded subscription, DOTPOOL_API_KEY)\ndotpoolctl dot-history <account-id> [after-message-id] (DOTPOOL_API_KEY)\ndotpoolctl chats <account-id>\ndotpoolctl chat-new <account-id> <title>\ndotpoolctl chat-select <account-id> <default-or-session-id>\ndotpoolctl prompts [query]\ndotpoolctl prompt-add <title> <trigger-or-dash> <category-or-dash> <body>\ndotpoolctl prompt-edit <id> <title> <trigger-or-dash> <category-or-dash> <body>\ndotpoolctl prompt-show <id>\ndotpoolctl prompt-pin <id> <yes-or-no>\ndotpoolctl prompt-delete <id> confirm-delete\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-calendar <account-id> <name> <daily@HH:MMZ-or-weekly@mon@HH:MMZ> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl schedule-edit <schedule-id> <name> <prompt> (saves paused)\ndotpoolctl schedule-rearm-once <schedule-id> <delay-minutes> (paused unconsumed once only)\ndotpoolctl schedule-history <schedule-id>\ndotpoolctl schedule-delete <schedule-id> confirm-delete (paused or consumed only)\ndotpoolctl gemweb-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl gemweb-select <account-id> <conversation-id>\ndotpoolctl gemweb-history <account-id>\ndotpoolctl agy-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl agy-select <account-id> <conversation-id>\ndotpoolctl agy-history <account-id>\ndotpoolctl orca-bots <account-id>\ndotpoolctl orca-chats <account-id> <bot>\ndotpoolctl orca-select <account-id> <bot> <session>\ndotpoolctl orca-history <account-id>\ndotpoolctl cue-agents <account-id> (DOTPOOL_API_KEY = Manus API key)\ndotpoolctl cue-select <account-id> <agent-id>\ndotpoolctl cue-history <account-id>\ndotpoolctl cue-stop <account-id>\ndotpoolctl ds-targets <account-id> (DOTPOOL_API_KEY = explicit Cookie)\ndotpoolctl ds-select <account-id> <bot:id-or-room:id>\ndotpoolctl ds-history <account-id>\ndotpoolctl settings <account-id> <model> <temperature-or-default> <system-instruction>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
+        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl image-preview <approved-root> <image-file>\ndotpoolctl dot-files-preview <account-id> <approved-root> <prompt> <file> <display-name> <mime> [more triples]\ndotpoolctl dot-send-files <account-id> <approved-root> <approval-sha256> <prompt> <file> <display-name> <mime> [more triples] (DOTPOOL_API_KEY)\ndotpoolctl send-image <account-id> <approved-root> <image-file> <approved-image-sha256> <prompt> (DOTPOOL_API_KEY)\ndotpoolctl dot-workspace <account-id> <workspace-id-or-default>\ndotpoolctl dot-download <account-id> <remote-message-id> <file-id> <new-output-path> (DOTPOOL_API_KEY)\ndotpoolctl dots <account-id> (DOTPOOL_API_KEY)\ndotpoolctl dot-profile-create <account-id> <name> (interactive review; DOTPOOL_API_KEY)\ndotpoolctl dot-rate-limits <account-id>\ndotpoolctl dot-model-roster <account-id>\ndotpoolctl dot-delete <account-id> <profile-or-page> <target-id> (interactive review)\ndotpoolctl dot-select <account-id> <profile-id> (DOTPOOL_API_KEY)\ndotpoolctl dot-library-download <account-id> <observed-node-id> <observed-file-id> <new-output-path> (DOTPOOL_API_KEY)\ndotpoolctl dot-memory-export <account-id> (explicit private account/workspace memories to stdout)\ndotpoolctl dot-runtime-status <account-id> (read-only)\ndotpoolctl dot-runtime-change <account-id> <profile-id> <expected-running-or-paused> <pause-or-resume>\ndotpoolctl dot-library <account-id> (read-only, DOTPOOL_API_KEY)\ndotpoolctl dot-page-create <account-id> <document-or-spatial> <title> (explicit create)\ndotpoolctl dot-threads <account-id> (read-only, DOTPOOL_API_KEY)\ndotpoolctl dot-goal <account-id> (read-only, DOTPOOL_API_KEY)\ndotpoolctl dot-goal-set <account-id> <thread-id> <expected-goal-sha256> <goal>\ndotpoolctl dot-goal-clear <account-id> <thread-id> <expected-goal-sha256>\ndotpoolctl dot-celsius <account-id> (one bounded observation session)\ndotpoolctl dot-live <account-id> (single bounded subscription, DOTPOOL_API_KEY)\ndotpoolctl dot-history <account-id> [after-message-id] (DOTPOOL_API_KEY)\ndotpoolctl chats <account-id>\ndotpoolctl chat-new <account-id> <title>\ndotpoolctl chat-select <account-id> <default-or-session-id>\ndotpoolctl prompts [query]\ndotpoolctl prompt-add <title> <trigger-or-dash> <category-or-dash> <body>\ndotpoolctl prompt-edit <id> <title> <trigger-or-dash> <category-or-dash> <body>\ndotpoolctl prompt-show <id>\ndotpoolctl prompt-pin <id> <yes-or-no>\ndotpoolctl prompt-delete <id> confirm-delete\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-calendar <account-id> <name> <daily@HH:MMZ-or-weekly@mon@HH:MMZ> <prompt>\ndotpoolctl schedule-run-now <schedule-id> (DOTPOOL_API_KEY)\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl schedule-edit <schedule-id> <name> <prompt> (saves paused)\ndotpoolctl schedule-rearm-once <schedule-id> <delay-minutes> (paused unconsumed once only)\ndotpoolctl schedule-history <schedule-id>\ndotpoolctl schedule-delete <schedule-id> confirm-delete (paused or consumed only)\ndotpoolctl gemweb-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl gemweb-select <account-id> <conversation-id>\ndotpoolctl gemweb-history <account-id>\ndotpoolctl agy-list <account-id> (DOTPOOL_API_KEY = credential JSON)\ndotpoolctl agy-select <account-id> <conversation-id>\ndotpoolctl agy-history <account-id>\ndotpoolctl orca-bots <account-id>\ndotpoolctl orca-chats <account-id> <bot>\ndotpoolctl orca-select <account-id> <bot> <session>\ndotpoolctl orca-history <account-id>\ndotpoolctl cue-agents <account-id> (DOTPOOL_API_KEY = Manus API key)\ndotpoolctl cue-select <account-id> <agent-id>\ndotpoolctl cue-history <account-id>\ndotpoolctl cue-stop <account-id>\ndotpoolctl ds-targets <account-id> (DOTPOOL_API_KEY = explicit Cookie)\ndotpoolctl ds-select <account-id> <bot:id-or-room:id>\ndotpoolctl ds-history <account-id>\ndotpoolctl settings <account-id> <model> <temperature-or-default> <system-instruction>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
     );
 }
 fn main() -> ExitCode {
@@ -1002,6 +1002,56 @@ fn run() -> dotpool::Result<()> {
             store.save(&data)?;
             println!("Network route saved");
         }
+        ["dot-files-preview", id, root, prompt, files @ ..] => {
+            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let a = data.account(id)?;
+            let (prepared, journal) = prepare_dot_files(a, root, prompt, files)?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "account_name":a.name, "endpoint":a.base_url,"proxy":a.proxy,
+                "prompt":prompt, "journal":journal,
+                "warning":"Raw files (including embedded metadata) will be uploaded only after exact manifest approval"
+            })).map_err(|_|dotpool::Error::Local)?);
+            drop(prepared);
+        }
+        [
+            "dot-send-files" | "send-files",
+            id,
+            root,
+            sha,
+            prompt,
+            files @ ..,
+        ] => {
+            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let a = data.account(id)?.clone();
+            let (prepared, journal) = prepare_dot_files(&a, root, prompt, files)?;
+            if *sha != journal.approval_sha256 {
+                return Err(dotpool::Error::Conflict);
+            }
+            let secret = env::var("DOTPOOL_API_KEY")
+                .ok()
+                .map(zeroize::Zeroizing::new)
+                .ok_or(dotpool::Error::MissingCredential)?;
+            if secret.trim().is_empty()
+                || secret.len() > 16384
+                || secret.chars().any(char::is_control)
+            {
+                return Err(dotpool::Error::Invalid("credential"));
+            }
+            let mut msg = Message::new(Role::User, (*prompt).into(), None, Delivery::Sending)?;
+            msg.dot_file_upload = Some(journal.clone());
+            let approved = prepared.approve(&a, &msg, &journal.files, true)?;
+            store.claim_dot_file_message(&mut data, id, msg.clone())?;
+            let result = approved.send(&a, &msg, Some(secret.as_str()), &AtomicBool::new(false));
+            match store.finish_dot_file_message(&mut data, id, &msg, result)? {
+                SendOutcome::Accepted {
+                    remote_id: Some(remote_id),
+                } => println!(
+                    "{}",
+                    serde_json::json!({"status":"accepted","remote_id":remote_id})
+                ),
+                _ => return Err(dotpool::Error::Protocol),
+            }
+        }
         ["send-image", id, root, file, sha, prompt] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
             let a = data.account(id)?.clone();
@@ -1113,4 +1163,36 @@ fn run() -> dotpool::Result<()> {
         _ => return Err(dotpool::Error::Invalid("arguments; use --help")),
     }
     Ok(())
+}
+
+fn prepare_dot_files(
+    account: &Account,
+    root: &str,
+    prompt: &str,
+    files: &[&str],
+) -> dotpool::Result<(dotpool::dot_upload::PreparedFiles, dotpool::DotFileJournal)> {
+    if prompt.trim().is_empty()
+        || prompt.len() > dotpool::MAX_TEXT
+        || files.is_empty()
+        || !files.len().is_multiple_of(3)
+        || files.len() / 3 > dotpool::dot_upload::MAX_FILES
+    {
+        return Err(dotpool::Error::Invalid(
+            "provide prompt and 1-8 file/name/MIME triples",
+        ));
+    }
+    let selections: Vec<_> = files
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|f| dotpool::dot_upload::FileSelection {
+            path: std::path::Path::new(f[0]),
+            name: f[1],
+            mime_type: f[2],
+        })
+        .collect();
+    let scope = dotpool::workspace::Scope::new(&[std::path::PathBuf::from(root)])?;
+    let prepared = dotpool::dot_upload::PreparedFiles::open(&scope, account, &selections, true)?;
+    let journal = dotpool::DotFileJournal::new(account, prompt, prepared.receipts())?;
+    Ok((prepared, journal))
 }

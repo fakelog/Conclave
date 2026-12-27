@@ -361,6 +361,103 @@ pub enum Delivery {
     Cancelled,
     Unknown,
 }
+/// Durable metadata for one explicitly approved generic Dot upload. No source
+/// paths, bytes, credentials, upload URLs, or remote file capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DotFileJournal {
+    pub account: Id,
+    pub profile: String,
+    pub room: String,
+    pub workspace: Option<String>,
+    pub files: Vec<crate::dot_upload::FileReceipt>,
+    pub approval_sha256: String,
+}
+impl DotFileJournal {
+    /// The review digest binds the exact selected account (including route),
+    /// prompt and ordered receipt list. It is local authorization metadata,
+    /// not a proof of remote identity.
+    pub fn new(
+        a: &Account,
+        prompt: &str,
+        files: &[crate::dot_upload::FileReceipt],
+    ) -> Result<Self> {
+        a.validate()?;
+        if a.provider != Provider::Dot || prompt.trim().is_empty() || prompt.len() > MAX_TEXT {
+            return Err(Error::Invalid("Dot file message"));
+        }
+        Self::validate_files(files)?;
+        let profile = a
+            .remote_profile
+            .clone()
+            .filter(|s| crate::dot::valid_id(s))
+            .ok_or(Error::Invalid("select exact Dot profile"))?;
+        let room = a
+            .remote_room
+            .clone()
+            .filter(|s| crate::dot::valid_id(s))
+            .ok_or(Error::Invalid("select exact Dot room"))?;
+        let input = serde_json::to_vec(&("dotpool.dot-file-approval.v1", a, prompt, files))
+            .map_err(|_| Error::Local)?;
+        let approval_sha256 = ring::digest::digest(&ring::digest::SHA256, &input)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(Self {
+            account: a.id,
+            profile,
+            room,
+            workspace: a.dot_account_id.clone(),
+            files: files.to_vec(),
+            approval_sha256,
+        })
+    }
+    fn validate_files(files: &[crate::dot_upload::FileReceipt]) -> Result<()> {
+        if files.is_empty() || files.len() > crate::dot_upload::MAX_FILES {
+            return Err(Error::Limit);
+        }
+        let mut names = BTreeSet::new();
+        let mut total = 0u64;
+        for f in files {
+            f.validate()?;
+            if !names.insert(&f.name) {
+                return Err(Error::Conflict);
+            }
+            total = total.checked_add(f.bytes).ok_or(Error::Limit)?;
+        }
+        if total > crate::dot_upload::MAX_BATCH_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+    pub fn validate(&self) -> Result<()> {
+        Self::validate_files(&self.files)?;
+        if !crate::dot::valid_id(&self.profile)
+            || !crate::dot::valid_id(&self.room)
+            || self
+                .workspace
+                .as_ref()
+                .is_some_and(|s| !crate::dot::valid_id(s) || !s.is_ascii())
+            || self.approval_sha256.len() != 64
+            || !self
+                .approval_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(Error::Invalid("Dot file journal"));
+        }
+        Ok(())
+    }
+    pub fn matches(
+        &self,
+        account: &Account,
+        prompt: &str,
+        reviewed_files: &[crate::dot_upload::FileReceipt],
+    ) -> Result<bool> {
+        Ok(self == &Self::new(account, prompt, reviewed_files)?)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
@@ -379,6 +476,8 @@ pub struct Message {
     pub image: Option<crate::attachment::ImageReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dot_attachments: Vec<crate::dot::RemoteAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot_file_upload: Option<DotFileJournal>,
 }
 impl Message {
     pub fn new(role: Role, text: String, member: Option<Id>, delivery: Delivery) -> Result<Self> {
@@ -396,6 +495,7 @@ impl Message {
             remote_id: None,
             image: None,
             dot_attachments: Vec::new(),
+            dot_file_upload: None,
         })
     }
 }
@@ -466,6 +566,20 @@ impl Snapshot {
                 return Err(Error::Conflict);
             }
             validate_messages(&c.messages, &ids)?;
+            let a = self.account(c.account)?;
+            if c.messages
+                .iter()
+                .filter_map(|m| m.dot_file_upload.as_ref())
+                .any(|j| {
+                    a.provider != Provider::Dot
+                        || j.account != c.account
+                        || Some(j.profile.as_str()) != a.remote_profile.as_deref()
+                        || Some(j.room.as_str()) != a.remote_room.as_deref()
+                        || j.workspace != a.dot_account_id
+                })
+            {
+                return Err(Error::Conflict);
+            }
         }
         for (key, c) in &self.saved_sessions {
             if !key.starts_with(&format!("{}:", c.account))
@@ -476,6 +590,19 @@ impl Snapshot {
                 return Err(Error::Conflict);
             }
             validate_messages(&c.messages, &ids)?;
+            let a = self.account(c.account)?;
+            if c.messages
+                .iter()
+                .filter_map(|m| m.dot_file_upload.as_ref())
+                .any(|j| {
+                    a.provider != Provider::Dot
+                        || j.account != c.account
+                        || *key != format!("{}:remote:{}", c.account, j.room)
+                        || j.workspace != a.dot_account_id
+                })
+            {
+                return Err(Error::Conflict);
+            }
         }
         crate::sessions::validate(self)?;
         if self.mcp_servers.len() > 64 {
@@ -501,6 +628,9 @@ impl Snapshot {
         let mut room_ids = BTreeSet::new();
         for room in &self.rooms {
             room.validate(&ids)?;
+            if room.messages.iter().any(|m| m.dot_file_upload.is_some()) {
+                return Err(Error::Conflict);
+            }
             if !room_ids.insert(room.id) {
                 return Err(Error::Conflict);
             }
@@ -607,6 +737,21 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
                 && (m.remote_id.is_none()
                     || m.role == Role::System
                     || m.dot_attachments.iter().any(|a| a.validate().is_err())))
+            || m.dot_file_upload.as_ref().is_some_and(|j| {
+                j.validate().is_err()
+                    || !ids.contains(&j.account)
+                    || m.role != Role::User
+                    || m.member.is_some()
+                    || m.image.is_some()
+                    || !matches!(
+                        m.delivery,
+                        Delivery::Sending | Delivery::Accepted | Delivery::Unknown
+                    )
+                    || (m.delivery == Delivery::Accepted) != m.remote_id.is_some()
+                    || m.remote_id
+                        .as_ref()
+                        .is_some_and(|id| !crate::dot::valid_id(id))
+            })
             || m.image
                 .as_ref()
                 .is_some_and(|i| m.role != Role::User || i.validate().is_err())
@@ -615,4 +760,88 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
         }
     }
     Ok(())
+}
+
+impl crate::Store {
+    /// Persist one exact Sending journal before the caller is allowed to
+    /// dispatch the consumed approval. No files or provider calls occur here.
+    pub fn claim_dot_file_message(
+        &self,
+        state: &mut Snapshot,
+        id: Id,
+        message: Message,
+    ) -> Result<()> {
+        let account = state.account(id)?;
+        let journal = message.dot_file_upload.as_ref().ok_or(Error::Conflict)?;
+        if message.delivery != Delivery::Sending
+            || message.role != Role::User
+            || message.remote_id.is_some()
+            || !message.dot_attachments.is_empty()
+            || !journal.matches(account, &message.text, &journal.files)?
+            || state
+                .messages(id)
+                .iter()
+                .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
+        {
+            return Err(Error::Conflict);
+        }
+        let mut next = state.clone();
+        next.append(id, message)?;
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
+    /// Correlate only the original pending journal. Every unconfirmed network
+    /// result becomes Unknown, never automatically retried. If persistence
+    /// fails, the durable Sending row recovers as Unknown after restart.
+    pub fn finish_dot_file_message(
+        &self,
+        state: &mut Snapshot,
+        id: Id,
+        expected: &Message,
+        result: Result<crate::SendOutcome>,
+    ) -> Result<crate::SendOutcome> {
+        if expected.delivery != Delivery::Sending
+            || expected.dot_file_upload.is_none()
+            || !state.messages(id).iter().any(|m| m == expected)
+        {
+            return Err(Error::Conflict);
+        }
+        let result = match result {
+            Ok(crate::SendOutcome::Accepted {
+                remote_id: Some(remote),
+            }) if crate::dot::valid_id(&remote)
+                && !state
+                    .messages(id)
+                    .iter()
+                    .any(|m| m.remote_id.as_deref() == Some(remote.as_str())) =>
+            {
+                Ok(crate::SendOutcome::Accepted {
+                    remote_id: Some(remote),
+                })
+            }
+            Ok(_) => Err(Error::Protocol),
+            Err(e) => Err(e),
+        };
+        let mut next = state.clone();
+        next.transition(
+            id,
+            expected.id,
+            if result.is_ok() {
+                Delivery::Accepted
+            } else {
+                Delivery::Unknown
+            },
+        )?;
+        if let Ok(crate::SendOutcome::Accepted { remote_id }) = &result {
+            next.conversations
+                .get_mut(&id)
+                .and_then(|c| c.messages.iter_mut().find(|m| m.id == expected.id))
+                .ok_or(Error::Conflict)?
+                .remote_id = remote_id.clone();
+        }
+        self.save(&next)?;
+        *state = next;
+        result
+    }
 }

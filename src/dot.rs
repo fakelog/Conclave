@@ -1323,6 +1323,7 @@ impl<'a> DotHttp<'a> {
     ) -> Result<crate::SendOutcome> {
         if latest.role != Role::User
             || latest.delivery != Delivery::Sending
+            || latest.dot_file_upload.is_some()
             || latest.image.as_ref() != Some(image.receipt())
         {
             return Err(Error::Conflict);
@@ -1382,6 +1383,7 @@ impl<'a> DotHttp<'a> {
             || latest.role != Role::User
             || latest.delivery != Delivery::Sending
             || latest.image.is_some()
+            || latest.dot_file_upload.is_some()
         {
             return Err(Error::Conflict);
         }

@@ -1,7 +1,7 @@
-//! Source-derived, explicit existing-thread Dot App-Server text turns.
-//! MIT BotArk dotClient.ts: initialize, thread/read, turn/start and notifications.
-//! No implicit thread creation/resume, Calpico fallback, local tool execution,
-//! approval handling, proxy bypass, credentials retrieval or retry.
+//! Source-derived, explicit Dot App-Server thread and text-turn operations.
+//! MIT BotArk dotClient.ts: initialize, thread/start, thread/resume, thread/read,
+//! turn/start, turn/interrupt and notifications. No implicit thread creation,
+//! fallback, approval overrides, local tool execution, credential retrieval or retry.
 use crate::{
     Account, Adapter, Error, Id, Provider, Result,
     dot::valid_id,
@@ -21,6 +21,14 @@ const MAX_EARLY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ITEMS: usize = 128;
 const MAX_TEXT: usize = 256 * 1024;
 const DEADLINE: Duration = Duration::from_secs(120);
+const INTERRUPT_DEADLINE: Duration = Duration::from_secs(20);
+
+fn valid_option(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 
 /// Explicit account-local native thread selection. Never infer from a Calpico room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -30,9 +38,7 @@ pub struct NativeThreadTarget {
 }
 impl NativeThreadTarget {
     pub fn new(a: &Account, thread: &str) -> Result<Self> {
-        if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
-            return Err(Error::Unsupported);
-        }
+        Self::validate_account(a)?;
         if !valid_id(thread)
             || a.remote_room.as_deref() == Some(thread)
             || a.remote_profile.as_deref() == Some(thread)
@@ -43,6 +49,12 @@ impl NativeThreadTarget {
             account: a.id,
             thread: thread.into(),
         })
+    }
+    fn validate_account(a: &Account) -> Result<()> {
+        if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
+            return Err(Error::Unsupported);
+        }
+        Ok(())
     }
     pub fn account(&self) -> Id {
         self.account
@@ -71,13 +83,7 @@ pub struct NativeTurnDraft {
 }
 impl NativeTurnDraft {
     pub fn new(target: NativeThreadTarget, model: &str, effort: &str, text: &str) -> Result<Self> {
-        let option = |s: &str, max| {
-            !s.is_empty()
-                && s.len() <= max
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        };
-        if !option(model, 160) || !option(effort, 64) {
+        if !valid_option(model, 160) || !valid_option(effort, 64) {
             return Err(Error::Invalid("explicit native model and effort"));
         }
         if text.trim().is_empty()
@@ -128,6 +134,19 @@ pub enum NativeTurnEvent {
     /// Cumulative text for this exact assistant item (not combined with other items).
     Message(NativeMessageObservation),
     Tool(NativeToolObservation),
+    /// Exact same-socket interrupt status; acknowledgement alone is not confirmation.
+    InterruptStatus {
+        turn_id: String,
+        status: NativeInterruptStatus,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum NativeInterruptStatus {
+    RequestSent,
+    Acknowledged,
+    ConfirmedInterrupted,
+    RemoteCompleted,
+    RemoteFailed,
 }
 
 struct Session {
@@ -211,19 +230,19 @@ impl Session {
         self.call(1, "initialize", json!({"clientInfo":{"name":"dotpool","title":"DotPool","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), cancel)?;
         self.send(json!({"jsonrpc":"2.0","method":"initialized"}), cancel)
     }
-    fn thread_read(
+    fn read_bound(
         &mut self,
+        id: u64,
         target: &NativeThreadTarget,
         cancel: &AtomicBool,
     ) -> Result<NativeThreadObservation> {
-        self.initialize(cancel)?;
         let v = self.call(
-            2,
+            id,
             "thread/read",
             json!({"threadId":target.thread()}),
             cancel,
         )?;
-        if v.pointer("/thread/id").and_then(Value::as_str) != Some(target.thread()) {
+        if observed_thread_id(&v)? != target.thread() {
             return Err(Error::Conflict);
         }
         let status = v
@@ -236,19 +255,91 @@ impl Session {
             status: status.into(),
         })
     }
+    fn thread_read(
+        &mut self,
+        target: &NativeThreadTarget,
+        cancel: &AtomicBool,
+    ) -> Result<NativeThreadObservation> {
+        self.initialize(cancel)?;
+        self.read_bound(2, target, cancel)
+    }
+    fn thread_start(
+        &mut self,
+        a: &Account,
+        model: &str,
+        cancel: &AtomicBool,
+    ) -> Result<NativeThreadObservation> {
+        NativeThreadTarget::validate_account(a)?;
+        if !valid_option(model, 160) {
+            return Err(Error::Invalid("explicit native model"));
+        }
+        self.initialize(cancel)?;
+        // No approvalPolicy override; preserve server policy. Never retry creation.
+        let created = self.call(
+            2,
+            "thread/start",
+            json!({"model":model,"serviceTier":"fast"}),
+            cancel,
+        )?;
+        let target = NativeThreadTarget::new(a, observed_thread_id(&created)?)?;
+        self.read_bound(3, &target, cancel)
+    }
+    fn thread_resume(
+        &mut self,
+        target: &NativeThreadTarget,
+        model: &str,
+        cancel: &AtomicBool,
+    ) -> Result<NativeThreadObservation> {
+        if !valid_option(model, 160) {
+            return Err(Error::Invalid("explicit native model"));
+        }
+        self.initialize(cancel)?;
+        // Never substitute a different ID, read-only fallback, or silently start another thread.
+        let resumed = self.call(
+            2,
+            "thread/resume",
+            json!({"threadId":target.thread(),"model":model,"serviceTier":"fast"}),
+            cancel,
+        )?;
+        if observed_thread_id(&resumed)? != target.thread() {
+            return Err(Error::Conflict);
+        }
+        self.read_bound(3, target, cancel)
+    }
     fn turn(
         &mut self,
         draft: &NativeTurnDraft,
         cancel: &AtomicBool,
+        event: impl FnMut(NativeTurnEvent),
+    ) -> Result<NativeTurnObservation> {
+        let observed = self.thread_read(draft.target(), cancel)?;
+        self.turn_bound(3, observed, draft, cancel, event)
+    }
+    fn turn_resumed(
+        &mut self,
+        draft: &NativeTurnDraft,
+        cancel: &AtomicBool,
+        event: impl FnMut(NativeTurnEvent),
+    ) -> Result<NativeTurnObservation> {
+        let observed = self.thread_resume(draft.target(), &draft.model, cancel)?;
+        self.turn_bound(4, observed, draft, cancel, event)
+    }
+    fn turn_bound(
+        &mut self,
+        start_id: u64,
+        observed: NativeThreadObservation,
+        draft: &NativeTurnDraft,
+        cancel: &AtomicBool,
         mut event: impl FnMut(NativeTurnEvent),
     ) -> Result<NativeTurnObservation> {
-        let observed = self.thread_read(&draft.target, cancel)?;
-        if !matches!(observed.status.as_str(), "idle" | "ready" | "completed") {
+        if observed.target != draft.target
+            || !matches!(observed.status.as_str(), "idle" | "ready" | "completed")
+        {
             return Err(Error::Conflict);
         }
         // Existing thread only. Never disable approvals or set a sandbox policy.
         self.request(
-            3,
+            start_id,
             "turn/start",
             json!({
                 "threadId": draft.target.thread(),
@@ -261,7 +352,7 @@ impl Session {
         let mut early_bytes = 0usize;
         let accepted = loop {
             let frame = self.read(cancel)?;
-            if let Some(result) = Self::response(&frame, 3)? {
+            if let Some(result) = Self::response(&frame, start_id)? {
                 if result
                     .get("threadId")
                     .is_some_and(|v| v.as_str() != Some(draft.target.thread()))
@@ -289,14 +380,20 @@ impl Session {
         let mut state = TurnState::new(draft.target.clone(), accepted.clone());
         event(NativeTurnEvent::Accepted { turn_id: accepted });
         for frame in early {
-            self.guard(cancel)?;
+            // Early frames were already received before acceptance; account for
+            // an exact terminal signal before issuing a now-obsolete interrupt.
             if state.observe(frame, &mut event)? {
                 return Ok(state.finish());
             }
         }
         loop {
-            let frame = self.read(cancel)?;
-            self.guard(cancel)?;
+            if cancel.load(Ordering::Acquire) {
+                return self.interrupt(start_id + 1, &state, &mut event);
+            }
+            let frame = match self.read(cancel) {
+                Err(Error::Cancelled) => return self.interrupt(start_id + 1, &state, &mut event),
+                other => other?,
+            };
             if frame.get("id").is_some() {
                 return Err(Error::Conflict);
             }
@@ -305,11 +402,138 @@ impl Session {
             }
         }
     }
+    /// Only called after the exact start response was accepted on this socket.
+    /// Local cancellation disarms ordinary reads, not this bounded, single
+    /// interrupt. An ack alone is not a confirmed remote terminal transition.
+    fn interrupt<F: FnMut(NativeTurnEvent)>(
+        &mut self,
+        id: u64,
+        state: &TurnState,
+        event: &mut F,
+    ) -> Result<NativeTurnObservation> {
+        let cancel_interrupt = AtomicBool::new(false);
+        self.deadline = self.deadline.min(Instant::now() + INTERRUPT_DEADLINE);
+        let target = &state.result.target;
+        let turn_id = &state.result.turn_id;
+        let emit = |event: &mut F, status| {
+            event(NativeTurnEvent::InterruptStatus {
+                turn_id: turn_id.clone(),
+                status,
+            })
+        };
+        self.request(
+            id,
+            "turn/interrupt",
+            json!({"threadId":target.thread(),"turnId":turn_id}),
+            &cancel_interrupt,
+        )?;
+        emit(event, NativeInterruptStatus::RequestSent);
+        let mut acknowledged = false;
+        loop {
+            let frame = self.read(&cancel_interrupt)?;
+            if let Some(result) = Self::response(&frame, id)? {
+                if acknowledged {
+                    return Err(Error::Conflict);
+                }
+                if result
+                    .get("threadId")
+                    .is_some_and(|v| v.as_str() != Some(target.thread()))
+                    || result
+                        .get("turnId")
+                        .is_some_and(|v| v.as_str() != Some(turn_id))
+                    || result
+                        .pointer("/turn/id")
+                        .is_some_and(|v| v.as_str() != Some(turn_id))
+                {
+                    return Err(Error::Conflict);
+                }
+                if !result.is_null() && !result.is_object() {
+                    return Err(Error::Protocol);
+                }
+                acknowledged = true;
+                emit(event, NativeInterruptStatus::Acknowledged);
+                continue;
+            }
+            if let Some(terminal) = interrupt_terminal(&frame, target, turn_id)? {
+                emit(event, terminal);
+                // Preserve the local cancellation result; status event distinguishes
+                // confirmed interrupted from a completion/failure racing the stop.
+                return Err(Error::Cancelled);
+            }
+        }
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
         self.ws.close();
     }
+}
+fn observed_thread_id(v: &Value) -> Result<&str> {
+    let id = v
+        .pointer("/thread/id")
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s))
+        .ok_or(Error::Protocol)?;
+    if v.get("threadId").is_some_and(|x| x.as_str() != Some(id)) {
+        return Err(Error::Conflict);
+    }
+    Ok(id)
+}
+fn interrupt_terminal(
+    frame: &Value,
+    target: &NativeThreadTarget,
+    turn_id: &str,
+) -> Result<Option<NativeInterruptStatus>> {
+    let method = frame
+        .get("method")
+        .and_then(Value::as_str)
+        .ok_or(Error::Protocol)?;
+    if !matches!(method, "turn/completed" | "turn/failed" | "error") {
+        return Ok(None);
+    }
+    let p = frame
+        .get("params")
+        .and_then(Value::as_object)
+        .ok_or(Error::Protocol)?;
+    if p.get("threadId").and_then(Value::as_str) != Some(target.thread()) {
+        return Ok(None);
+    }
+    let direct = p.get("turnId").and_then(Value::as_str);
+    let nested = p
+        .get("turn")
+        .and_then(|v| v.get("id"))
+        .and_then(Value::as_str);
+    if direct.is_some() && nested.is_some() && direct != nested {
+        return Err(Error::Conflict);
+    }
+    if direct.or(nested) != Some(turn_id) {
+        return Ok(None);
+    }
+    Ok(match method {
+        "turn/completed" => {
+            let turn = p.get("turn").ok_or(Error::Protocol)?;
+            Some(if turn.get("error").is_some_and(|v| !v.is_null()) {
+                NativeInterruptStatus::RemoteFailed
+            } else {
+                match turn.get("status").and_then(Value::as_str) {
+                    Some("interrupted" | "cancelled" | "canceled") => {
+                        NativeInterruptStatus::ConfirmedInterrupted
+                    }
+                    Some("completed") => NativeInterruptStatus::RemoteCompleted,
+                    Some("failed") => NativeInterruptStatus::RemoteFailed,
+                    _ => return Err(Error::Protocol),
+                }
+            })
+        }
+        "turn/failed" => Some(NativeInterruptStatus::RemoteFailed),
+        "error"
+            if p.get("willRetry").and_then(Value::as_bool) == Some(false)
+                || p.get("will_retry").and_then(Value::as_bool) == Some(false) =>
+        {
+            Some(NativeInterruptStatus::RemoteFailed)
+        }
+        _ => None,
+    })
 }
 fn remote_failure(error: Option<&Value>) -> Error {
     // Classify, never expose potentially sensitive raw remote errors.
@@ -551,6 +775,14 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<Session> {
         target.verify(a)?;
+        Self::native_account_session(a, secret, cancel)
+    }
+    fn native_account_session(
+        a: &Account,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<Session> {
+        NativeThreadTarget::validate_account(a)?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
@@ -569,8 +801,36 @@ impl Adapter {
     ) -> Result<NativeThreadObservation> {
         Self::native_session(a, secret, target, cancel)?.thread_read(target, cancel)
     }
-    /// One explicitly requested text turn. No retry, local approvals, or remote
-    /// cancellation claim; cancellation/transport error after acceptance remains ambiguous.
+    /// Explicit fresh thread creation followed by exact ID readback. A lost
+    /// response may leave an orphan remote thread; do not retry automatically.
+    pub fn dot_native_thread_start(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        model: &str,
+        cancel: &AtomicBool,
+    ) -> Result<NativeThreadObservation> {
+        if !valid_option(model, 160) {
+            return Err(Error::Invalid("explicit native model"));
+        }
+        Self::native_account_session(a, secret, cancel)?.thread_start(a, model, cancel)
+    }
+    /// Explicit existing-thread resume with matching server ID and same-socket readback.
+    pub fn dot_native_thread_resume(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        target: &NativeThreadTarget,
+        model: &str,
+        cancel: &AtomicBool,
+    ) -> Result<NativeThreadObservation> {
+        if !valid_option(model, 160) {
+            return Err(Error::Invalid("explicit native model"));
+        }
+        Self::native_session(a, secret, target, cancel)?.thread_resume(target, model, cancel)
+    }
+    /// One explicitly requested text turn; after accepted remote ID only, a local
+    /// stop requests one exact same-socket interrupt. See status event for certainty.
     pub fn dot_native_turn(
         &self,
         a: &Account,
@@ -580,6 +840,17 @@ impl Adapter {
         event: impl FnMut(NativeTurnEvent),
     ) -> Result<NativeTurnObservation> {
         Self::native_session(a, secret, draft.target(), cancel)?.turn(draft, cancel, event)
+    }
+    /// Resume, exact read and send on a single socket. Never falls back to thread creation.
+    pub fn dot_native_turn_resumed(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        draft: &NativeTurnDraft,
+        cancel: &AtomicBool,
+        event: impl FnMut(NativeTurnEvent),
+    ) -> Result<NativeTurnObservation> {
+        Self::native_session(a, secret, draft.target(), cancel)?.turn_resumed(draft, cancel, event)
     }
 }
 
@@ -626,9 +897,7 @@ mod tests {
         )
         .unwrap()
     }
-    fn fixture(
-        thread_id: &'static str,
-        status: &'static str,
+    fn initialized_fixture(
         run: impl FnOnce(&mut Ws) + Send + 'static,
     ) -> (Session, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -663,15 +932,6 @@ mod tests {
                 recv(&mut ws),
                 json!({"jsonrpc":"2.0","method":"initialized"})
             );
-            assert_eq!(
-                recv(&mut ws),
-                json!({"jsonrpc":"2.0","id":2,"method":"thread/read","params":{"threadId":"th-native"}})
-            );
-            result(
-                &mut ws,
-                2,
-                json!({"thread":{"id":thread_id,"status":{"type":status}}}),
-            );
             run(&mut ws);
         });
         (
@@ -680,6 +940,24 @@ mod tests {
             ),
             server,
         )
+    }
+    fn fixture(
+        thread_id: &'static str,
+        status: &'static str,
+        run: impl FnOnce(&mut Ws) + Send + 'static,
+    ) -> (Session, thread::JoinHandle<()>) {
+        initialized_fixture(move |ws| {
+            assert_eq!(
+                recv(ws),
+                json!({"jsonrpc":"2.0","id":2,"method":"thread/read","params":{"threadId":"th-native"}})
+            );
+            result(
+                ws,
+                2,
+                json!({"thread":{"id":thread_id,"status":{"type":status}}}),
+            );
+            run(ws);
+        })
     }
     fn start(ws: &mut Ws) {
         assert_eq!(
@@ -694,6 +972,281 @@ mod tests {
                 | Err(tungstenite::Error::ConnectionClosed)
                 | Err(tungstenite::Error::AlreadyClosed)
         ));
+    }
+    #[test]
+    fn explicit_thread_start_exact_readback_no_turn() {
+        let a = account();
+        let (mut rpc, server) = initialized_fixture(|ws| {
+            assert_eq!(
+                recv(ws),
+                json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"model":"gpt-6-astra","serviceTier":"fast"}})
+            );
+            result(ws, 2, json!({"thread":{"id":"new-thread"}}));
+            assert_eq!(
+                recv(ws),
+                json!({"jsonrpc":"2.0","id":3,"method":"thread/read","params":{"threadId":"new-thread"}})
+            );
+            result(
+                ws,
+                3,
+                json!({"thread":{"id":"new-thread","status":{"type":"idle"}}}),
+            );
+            close_only(ws);
+        });
+        let observed = rpc
+            .thread_start(&a, "gpt-6-astra", &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(observed.target.account(), a.id);
+        assert_eq!(observed.target.thread(), "new-thread");
+        assert_eq!(observed.status, "idle");
+        drop(rpc);
+        server.join().unwrap();
+    }
+    #[test]
+    fn thread_start_missing_id_or_changed_readback_fails_without_retry() {
+        for missing in [true, false] {
+            let a = account();
+            let (mut rpc, server) = initialized_fixture(move |ws| {
+                assert_eq!(
+                    recv(ws),
+                    json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"model":"gpt-6-astra","serviceTier":"fast"}})
+                );
+                if missing {
+                    result(ws, 2, json!({"thread":{}}));
+                } else {
+                    result(ws, 2, json!({"thread":{"id":"new-thread"}}));
+                    assert_eq!(
+                        recv(ws),
+                        json!({"jsonrpc":"2.0","id":3,"method":"thread/read","params":{"threadId":"new-thread"}})
+                    );
+                    result(
+                        ws,
+                        3,
+                        json!({"thread":{"id":"other-thread","status":{"type":"idle"}}}),
+                    );
+                }
+                close_only(ws);
+            });
+            let e = rpc.thread_start(&a, "gpt-6-astra", &AtomicBool::new(false));
+            if missing {
+                assert!(matches!(e, Err(Error::Protocol)));
+            } else {
+                assert!(matches!(e, Err(Error::Conflict)));
+            }
+            drop(rpc);
+            server.join().unwrap();
+        }
+    }
+    fn resume(ws: &mut Ws, id: &str) {
+        assert_eq!(
+            recv(ws),
+            json!({"jsonrpc":"2.0","id":2,"method":"thread/resume","params":{"threadId":"th-native","model":"gpt-6-astra","serviceTier":"fast"}})
+        );
+        result(ws, 2, json!({"thread":{"id":id}}));
+    }
+    fn resumed_read(ws: &mut Ws) {
+        assert_eq!(
+            recv(ws),
+            json!({"jsonrpc":"2.0","id":3,"method":"thread/read","params":{"threadId":"th-native"}})
+        );
+        result(
+            ws,
+            3,
+            json!({"thread":{"id":"th-native","status":{"type":"idle"}}}),
+        );
+    }
+    #[test]
+    fn exact_resume_and_read_no_fallback() {
+        let draft = draft();
+        for returned in ["th-native", "foreign"] {
+            let (mut rpc, server) = initialized_fixture(move |ws| {
+                resume(ws, returned);
+                if returned == "th-native" {
+                    resumed_read(ws);
+                }
+                close_only(ws);
+            });
+            let r = rpc.thread_resume(draft.target(), "gpt-6-astra", &AtomicBool::new(false));
+            if returned == "th-native" {
+                assert_eq!(r.unwrap().target, draft.target);
+            } else {
+                assert!(matches!(r, Err(Error::Conflict)));
+            }
+            drop(rpc);
+            server.join().unwrap();
+        }
+    }
+    #[test]
+    fn exact_resumed_turn_and_interrupt_after_accepted_id() {
+        let (mut rpc, server) = initialized_fixture(|ws| {
+            resume(ws, "th-native");
+            resumed_read(ws);
+            assert_eq!(
+                recv(ws),
+                json!({"jsonrpc":"2.0","id":4,"method":"turn/start","params":{"threadId":"th-native","input":[{"type":"text","text":"hello"}],"model":"gpt-6-astra","effort":"medium","serviceTier":"fast"}})
+            );
+            result(ws, 4, json!({"turn":{"id":"u"}}));
+            assert_eq!(
+                recv(ws),
+                json!({"jsonrpc":"2.0","id":5,"method":"turn/interrupt","params":{"threadId":"th-native","turnId":"u"}})
+            );
+            // Foreign transition is ignored; ack is intermediate only.
+            note(
+                ws,
+                "turn/completed",
+                json!({"threadId":"foreign","turn":{"id":"u","status":"interrupted"}}),
+            );
+            result(ws, 5, json!({}));
+            note(
+                ws,
+                "turn/completed",
+                json!({"threadId":"th-native","turn":{"id":"other","status":"interrupted"}}),
+            );
+            note(
+                ws,
+                "turn/completed",
+                json!({"threadId":"th-native","turn":{"id":"u","status":"interrupted"}}),
+            );
+            close_only(ws);
+        });
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let r = rpc.turn_resumed(&draft(), &cancel, |e| {
+            if matches!(e, NativeTurnEvent::Accepted { .. }) {
+                cancel.store(true, Ordering::Release);
+            }
+            events.push(e);
+        });
+        assert!(matches!(r, Err(Error::Cancelled)));
+        assert_eq!(
+            events,
+            vec![
+                NativeTurnEvent::Accepted {
+                    turn_id: "u".into()
+                },
+                NativeTurnEvent::InterruptStatus {
+                    turn_id: "u".into(),
+                    status: NativeInterruptStatus::RequestSent
+                },
+                NativeTurnEvent::InterruptStatus {
+                    turn_id: "u".into(),
+                    status: NativeInterruptStatus::Acknowledged
+                },
+                NativeTurnEvent::InterruptStatus {
+                    turn_id: "u".into(),
+                    status: NativeInterruptStatus::ConfirmedInterrupted
+                },
+            ]
+        );
+        drop(rpc);
+        server.join().unwrap();
+    }
+    #[test]
+    fn interrupt_ack_wrong_id_and_completion_race() {
+        for wrong in [true, false] {
+            let (mut rpc, server) = fixture("th-native", "idle", move |ws| {
+                start(ws);
+                result(ws, 3, json!({"turn":{"id":"u"}}));
+                assert_eq!(
+                    recv(ws),
+                    json!({"jsonrpc":"2.0","id":4,"method":"turn/interrupt","params":{"threadId":"th-native","turnId":"u"}})
+                );
+                if wrong {
+                    result(ws, 4, json!({"turnId":"wrong"}));
+                } else {
+                    note(
+                        ws,
+                        "turn/completed",
+                        json!({"threadId":"th-native","turn":{"id":"u","status":"completed"}}),
+                    );
+                }
+                close_only(ws);
+            });
+            let cancel = AtomicBool::new(false);
+            let mut events = Vec::new();
+            let r = rpc.turn(&draft(), &cancel, |e| {
+                if matches!(e, NativeTurnEvent::Accepted { .. }) {
+                    cancel.store(true, Ordering::Release);
+                }
+                events.push(e);
+            });
+            if wrong {
+                assert!(matches!(r, Err(Error::Conflict)));
+                assert_eq!(events.len(), 2);
+            } else {
+                assert!(matches!(r, Err(Error::Cancelled)));
+                assert_eq!(
+                    events.last(),
+                    Some(&NativeTurnEvent::InterruptStatus {
+                        turn_id: "u".into(),
+                        status: NativeInterruptStatus::RemoteCompleted
+                    })
+                );
+            }
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                NativeTurnEvent::InterruptStatus {
+                    status: NativeInterruptStatus::ConfirmedInterrupted,
+                    ..
+                }
+            )));
+            drop(rpc);
+            server.join().unwrap();
+        }
+    }
+    #[test]
+    fn interrupt_ack_without_terminal_is_not_confirmed() {
+        let (mut rpc, server) = fixture("th-native", "idle", |ws| {
+            start(ws);
+            result(ws, 3, json!({"turn":{"id":"u"}}));
+            assert_eq!(
+                recv(ws),
+                json!({"jsonrpc":"2.0","id":4,"method":"turn/interrupt","params":{"threadId":"th-native","turnId":"u"}})
+            );
+            result(ws, 4, json!({}));
+            // Closing before an exact terminal event leaves remote status ambiguous.
+            ws.close(None).unwrap();
+        });
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let r = rpc.turn(&draft(), &cancel, |e| {
+            if matches!(e, NativeTurnEvent::Accepted { .. }) {
+                cancel.store(true, Ordering::Release);
+            }
+            events.push(e);
+        });
+        assert!(matches!(r, Err(Error::Transport)));
+        assert_eq!(
+            events.last(),
+            Some(&NativeTurnEvent::InterruptStatus {
+                turn_id: "u".into(),
+                status: NativeInterruptStatus::Acknowledged
+            })
+        );
+        drop(rpc);
+        server.join().unwrap();
+    }
+    #[test]
+    fn cancel_before_acceptance_never_sends_interrupt() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let server_cancel = cancel.clone();
+        let (mut rpc, server) = fixture("th-native", "idle", move |ws| {
+            start(ws);
+            server_cancel.store(true, Ordering::Release);
+            // Wake the client without providing an accepted remote ID.
+            note(
+                ws,
+                "turn/started",
+                json!({"threadId":"th-native","turn":{"id":"not-acknowledged"}}),
+            );
+            close_only(ws);
+        });
+        let r = rpc.turn(&draft(), &cancel, |_| {
+            panic!("no accepted ID or interrupt event")
+        });
+        assert!(matches!(r, Err(Error::Cancelled)));
+        drop(rpc);
+        server.join().unwrap();
     }
     #[test]
     fn real_loopback_native_turn_exact_scope_and_tools() {

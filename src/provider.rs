@@ -258,7 +258,7 @@ impl Adapter {
         a.validate()?;
         if history
             .iter()
-            .any(|m| m.id == request_id && m.image.is_some())
+            .any(|m| m.id == request_id && (m.image.is_some() || m.dot_file_upload.is_some()))
         {
             return Err(Error::Conflict);
         }
@@ -404,7 +404,7 @@ impl Adapter {
         a.validate()?;
         if history
             .iter()
-            .any(|m| m.id == request_id && m.image.is_some())
+            .any(|m| m.id == request_id && (m.image.is_some() || m.dot_file_upload.is_some()))
         {
             return Err(Error::Conflict);
         }

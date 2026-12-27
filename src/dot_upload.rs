@@ -201,6 +201,10 @@ impl PreparedFiles {
             || latest.text.len() > MAX_TEXT
             || latest.image.is_some()
             || !latest.dot_attachments.is_empty()
+            || latest.dot_file_upload.as_ref().is_none_or(|j| {
+                !j.matches(account, &latest.text, reviewed_receipts)
+                    .unwrap_or(false)
+            })
         {
             return Err(Error::Conflict);
         }
