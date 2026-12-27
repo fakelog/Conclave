@@ -1748,6 +1748,35 @@ impl Snapshot {
         *self = next;
         Ok(())
     }
+    pub fn merge_celsius_observation(
+        &mut self,
+        id: Id,
+        event: crate::dot_celsius::CelsiusObservation,
+    ) -> Result<Merge> {
+        let a = self.account(id)?;
+        let (profile, room) = target(a)?;
+        if event.account != id || event.profile != profile || event.room != room {
+            return Err(Error::Conflict);
+        }
+        match event.event {
+            crate::dot_celsius::CelsiusEvent::Message { message, .. } => {
+                if message.role != Role::Assistant || message.remote_id.is_none() {
+                    return Err(Error::Protocol);
+                }
+                let page = HistoryPage {
+                    account: id,
+                    profile: profile.into(),
+                    room: room.into(),
+                    after: None,
+                    messages: vec![*message],
+                    has_more: false,
+                    skipped: 0,
+                };
+                self.merge_dot_page(id, page)
+            }
+            crate::dot_celsius::CelsiusEvent::Activity { .. } => Ok(Merge::default()),
+        }
+    }
     /// Merge by remote ID, not by text/time. Existing local delivery and image
     /// receipts survive; updates never change a known role. All-or-nothing.
     pub fn merge_dot_page(&mut self, id: Id, page: HistoryPage) -> Result<Merge> {

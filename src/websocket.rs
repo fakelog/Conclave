@@ -139,6 +139,42 @@ impl Endpoint {
             ))),
         })
     }
+    /// Discovery-issued Celsius endpoint only. BotArk DotAdapter documents
+    /// wss://ws.chatgpt.com/p20/ws/user/... and dotClient.test.ts fixes that
+    /// host. No bearer, cookies, or subprotocol credentials are forwarded.
+    pub(crate) fn dot_celsius(raw: &str) -> Result<Self> {
+        if raw.len() > 4096 || raw.chars().any(char::is_control) {
+            return Err(Error::Limit);
+        }
+        let u = Url::parse(raw).map_err(|_| Error::Protocol)?;
+        if u.scheme() != "wss"
+            || u.host_str() != Some("ws.chatgpt.com")
+            || u.port_or_known_default() != Some(443)
+            || !u
+                .path()
+                .strip_prefix("/p20/ws/user/")
+                .is_some_and(|s| !s.is_empty())
+            || !u.username().is_empty()
+            || u.password().is_some()
+            || u.fragment().is_some()
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(Self {
+            url: u,
+            origin: Some("https://chatgpt.com"),
+            protocols: None,
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn celsius_fixture(addr: std::net::SocketAddr) -> Self {
+        assert!(addr.ip().is_loopback());
+        Self {
+            url: Url::parse(&format!("ws://{addr}/p20/ws/user/fixture")).unwrap(),
+            origin: Some("https://chatgpt.com"),
+            protocols: None,
+        }
+    }
     #[cfg(test)]
     pub(crate) fn dot_fixture(addr: std::net::SocketAddr, token: &str) -> Self {
         assert!(addr.ip().is_loopback());
@@ -314,6 +350,17 @@ impl Socket {
             self.closed = true;
             Error::Transport
         })
+    }
+    pub(crate) fn ping(&mut self) -> Result<()> {
+        if self.closed {
+            return Err(Error::Transport);
+        }
+        self.inner
+            .send(Message::Ping(Vec::new().into()))
+            .map_err(|_| {
+                self.closed = true;
+                Error::Transport
+            })
     }
     pub fn close(&mut self) {
         if !self.closed {
