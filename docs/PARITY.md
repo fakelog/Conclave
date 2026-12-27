@@ -4,7 +4,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 
 | Area | Status / boundary |
 |---|---|
-| Rust project, gpui-kit + gpui-fast native shell | Implemented; Linux GUI build/runtime pending |
+| Rust project, gpui-kit + gpui-fast native shell | Implemented; Linux native binary linked repeatedly, virtual/physical window rendering and live provider acceptance pending |
 | Account list, direct conversation, workspace canvas, workbench | Implemented initial UI; Linux native cargo check and build passed at stage 4; runtime/other OS pending |
 | Atomic local metadata and transcript persistence | Locally verified atomic persistence; process-exclusive OS lock for GUI/CLI read-modify-write sessions, corrupted workspace fails closed; no encrypted transcript migration yet |
 | Per-account network routing | Explicit HTTP(S)/SOCKS5(H) URL, no credentials in config, no ambient proxy or direct fallback; CLI and native UI configuration implemented; proxy fixture verification pending |
@@ -28,7 +28,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Transcript search | Native local search across account, room and archived sessions; bounded results, Unicode snippets, exact-message read-only preview and CLI. Verification pending |
 | Command palette | Native filterable navigation to accounts, rooms and workspace panels; Ctrl/Cmd+Shift+P and search shortcut. Runtime acceptance pending |
 | Native media, rich canvas, PDF and markdown | Planned |
-| Schedules | Native one-time/interval direct-account prompts while app runs, exact target pin, atomic claim and run history, missed/blocked skip, pause/resume recurring. Verification pending; daily/weekly/cron, rooms, manual Run now and background service planned |
+| Schedules | Native one-time/interval direct-account prompts while app runs, exact target pin, atomic claim and run history, missed/blocked skip, pause/resume recurring. CLI add/pause/resume and scoped tick permit headless use; real fixture verification pending. Daily/weekly/cron, rooms, manual Run now and background service planned |
 | Mobile sync, encrypted bundles, peer sync | Planned |
 | Native MSI/DMG/Windows package and Linux distribution | Planned; CI configured |
 | Full OS-native app behavior on macOS / Windows / Linux | Runtime acceptance pending |

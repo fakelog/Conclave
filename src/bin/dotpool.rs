@@ -1430,7 +1430,6 @@ impl View {
         cx.notify();
     }
     fn schedule_tick(&mut self, cx: &mut Context<Self>) {
-        use dotpool::schedule::Outcome;
         let now = dotpool::now_ms();
         let due: Vec<_> = self
             .data
@@ -1445,21 +1444,17 @@ impl View {
                 || self.data.account(aid).is_ok_and(|a| {
                     a.provider == Provider::Hermes && a.base_url.starts_with("http://127.0.0.1:")
                 });
-            let mut next = self.data.clone();
-            let dispatch = match next.claim_schedule(sid, now, busy, available) {
+            let dispatch = match self
+                .store
+                .claim_due(&mut self.data, sid, now, busy, available)
+            {
                 Ok(d) => d,
                 Err(e) => {
-                    self.status = format!("Schedule claim blocked: {e}");
+                    self.status = format!("Schedule blocked before dispatch: {e}");
                     cx.notify();
                     continue;
                 }
             };
-            if let Err(e) = self.store.save(&next) {
-                self.status = format!("Schedule blocked before dispatch: {e}");
-                cx.notify();
-                continue;
-            }
-            self.data = next;
             let Some(d) = dispatch else {
                 self.status = "Schedule slot skipped; see history".into();
                 cx.notify();
@@ -1484,56 +1479,14 @@ impl View {
                 let result = task.await;
                 let _ = weak.update(cx, |this, cx| {
                     this.busy.remove(&aid);
-                    let outcome = match result {
-                        Ok(SendOutcome::Reply(text)) => {
-                            let _ = this.data.transition(aid, run, Delivery::Accepted);
-                            if let Ok(m) =
-                                Message::new(Role::Assistant, text, Some(aid), Delivery::Accepted)
-                            {
-                                let _ = this.data.append(aid, m);
-                            }
-                            Outcome::Accepted
-                        }
-                        Ok(SendOutcome::Accepted { remote_id }) => {
-                            let _ = this.data.transition(aid, run, Delivery::Accepted);
-                            if let Some(m) = this
-                                .data
-                                .conversations
-                                .get_mut(&aid)
-                                .and_then(|c| c.messages.iter_mut().find(|m| m.id == run))
-                            {
-                                m.remote_id = remote_id;
-                            }
-                            Outcome::Accepted
-                        }
-                        Err(e) => {
-                            let ambiguous = matches!(
-                                e,
-                                Error::Transport
-                                    | Error::Protocol
-                                    | Error::Cancelled
-                                    | Error::Limit
-                            );
-                            let _ = this.data.transition(
-                                aid,
-                                run,
-                                if ambiguous {
-                                    Delivery::Unknown
-                                } else {
-                                    Delivery::Failed
-                                },
-                            );
-                            if ambiguous {
-                                Outcome::Unknown
-                            } else {
-                                Outcome::Failed
-                            }
-                        }
-                    };
-                    if let Some(s) = this.data.schedules.iter_mut().find(|s| s.id == sid) {
-                        let _ = s.finish(run, outcome, dotpool::now_ms());
-                    }
-                    this.status = format!("Scheduled run: {outcome:?}");
+                    this.status =
+                        match this
+                            .data
+                            .finish_schedule(sid, run, result, dotpool::now_ms())
+                        {
+                            Ok(outcome) => format!("Scheduled run: {outcome:?}"),
+                            Err(e) => format!("Scheduled result not correlated: {e}"),
+                        };
                     this.save();
                     cx.notify();
                 });

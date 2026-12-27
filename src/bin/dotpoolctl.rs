@@ -4,7 +4,7 @@ use std::{env, process::ExitCode, sync::atomic::AtomicBool};
 use uuid::Uuid;
 fn usage() {
     println!(
-        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl schedules\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
+        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl schedules\ndotpoolctl schedule-add <account-id> <name> <delay-minutes> <repeat-minutes-or-once> <prompt>\ndotpoolctl schedule-tick <account-id>  (DOTPOOL_API_KEY environment; only that account)\ndotpoolctl schedule-pause <schedule-id>\ndotpoolctl schedule-resume <schedule-id>\ndotpoolctl models <account-id>  (DOTPOOL_API_KEY environment)\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
     );
 }
 fn main() -> ExitCode {
@@ -62,6 +62,85 @@ fn run() -> dotpool::Result<()> {
             "{}",
             serde_json::to_string_pretty(&data.schedules).map_err(|_| dotpool::Error::Local)?
         ),
+        ["schedule-add", id, name, delay, repeat, prompt] => {
+            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let account = data.account(aid)?.clone();
+            let delay = delay
+                .parse()
+                .map_err(|_| dotpool::Error::Invalid("delay minutes"))?;
+            let repeat = if *repeat == "once" {
+                None
+            } else {
+                Some(
+                    repeat
+                        .parse()
+                        .map_err(|_| dotpool::Error::Invalid("repeat minutes"))?,
+                )
+            };
+            let job = dotpool::schedule::Schedule::new(
+                account,
+                name,
+                prompt,
+                dotpool::now_ms(),
+                delay,
+                repeat,
+            )?;
+            let sid = data.add_schedule(job)?;
+            store.save(&data)?;
+            println!("{sid}");
+        }
+        [command @ ("schedule-pause" | "schedule-resume"), id] => {
+            let sid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("schedule id"))?;
+            let job = data
+                .schedules
+                .iter_mut()
+                .find(|s| s.id == sid)
+                .ok_or(dotpool::Error::NotFound)?;
+            if *command == "schedule-pause" {
+                job.pause();
+            } else {
+                job.resume(dotpool::now_ms())?;
+            }
+            store.save(&data)?;
+        }
+        ["schedule-tick", id] => {
+            let aid = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let account = data.account(aid)?.clone();
+            let secret = env::var("DOTPOOL_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(zeroize::Zeroizing::new);
+            let available = secret.is_some()
+                || account.provider == Provider::Hermes
+                    && account.base_url.starts_with("http://127.0.0.1:");
+            let now = dotpool::now_ms();
+            let due: Vec<_> = data
+                .schedules
+                .iter()
+                .filter(|s| s.target.id == aid && s.due(now))
+                .map(|s| s.id)
+                .collect();
+            for sid in due {
+                let Some(dispatch) =
+                    store.claim_due(&mut data, sid, dotpool::now_ms(), false, available)?
+                else {
+                    println!("{sid} skipped");
+                    continue;
+                };
+                let result = Adapter::for_account(&dispatch.account).and_then(|adapter| {
+                    adapter.send(
+                        &dispatch.account,
+                        secret.as_ref().map(|s| s.as_str()),
+                        &[dispatch.message],
+                        dispatch.run,
+                        &AtomicBool::new(false),
+                    )
+                });
+                let outcome = data.finish_schedule(sid, dispatch.run, result, dotpool::now_ms())?;
+                store.save(&data)?;
+                println!("{sid} {outcome:?}");
+            }
+        }
         ["models", id] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
             let a = data.account(id)?;

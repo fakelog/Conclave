@@ -1,6 +1,6 @@
 //! Persistent, locally clocked prompt schedules, adapted from the claim-before-
 //! dispatch design in BotArk schedules (MIT). No unattended provider login.
-use crate::{Account, Delivery, Error, Id, Message, Provider, Result, Role, Snapshot};
+use crate::{Account, Delivery, Error, Id, Message, Provider, Result, Role, SendOutcome, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -223,6 +223,72 @@ pub struct Dispatch {
     pub message: Message,
 }
 impl Snapshot {
+    /// Complete precisely one pending scheduled message. A duplicate or
+    /// changed schedule/run reference cannot alter another conversation.
+    pub fn finish_schedule(
+        &mut self,
+        schedule: Id,
+        run: Id,
+        result: Result<SendOutcome>,
+        now: u64,
+    ) -> Result<Outcome> {
+        let index = self
+            .schedules
+            .iter()
+            .position(|s| s.id == schedule)
+            .ok_or(Error::NotFound)?;
+        let target = self.schedules[index].target.id;
+        if !self.schedules[index]
+            .history
+            .iter()
+            .any(|r| r.id == run && r.outcome == Outcome::Claimed)
+            || !self
+                .messages(target)
+                .iter()
+                .any(|m| m.id == run && m.delivery == Delivery::Sending)
+        {
+            return Err(Error::Conflict);
+        }
+        let (outcome, delivery, reply, remote) = match result {
+            Ok(SendOutcome::Reply(text)) => {
+                (Outcome::Accepted, Delivery::Accepted, Some(text), None)
+            }
+            Ok(SendOutcome::Accepted { remote_id }) => {
+                (Outcome::Accepted, Delivery::Accepted, None, remote_id)
+            }
+            Err(e) => {
+                let ambiguous = matches!(
+                    e,
+                    Error::Transport
+                        | Error::Protocol
+                        | Error::Cancelled
+                        | Error::Limit
+                        | Error::Http(500..=599)
+                );
+                if ambiguous {
+                    (Outcome::Unknown, Delivery::Unknown, None, None)
+                } else {
+                    (Outcome::Failed, Delivery::Failed, None, None)
+                }
+            }
+        };
+        self.transition(target, run, delivery)?;
+        if let Some(m) = self
+            .conversations
+            .get_mut(&target)
+            .and_then(|c| c.messages.iter_mut().find(|m| m.id == run))
+        {
+            m.remote_id = remote;
+        }
+        if let Some(text) = reply
+            && let Ok(m) = Message::new(Role::Assistant, text, Some(target), Delivery::Accepted)
+        {
+            // A full transcript must not turn an accepted response into a retry.
+            let _ = self.append(target, m);
+        }
+        self.schedules[index].finish(run, outcome, now)?;
+        Ok(outcome)
+    }
     pub fn add_schedule(&mut self, schedule: Schedule) -> Result<Id> {
         schedule.validate()?;
         if self.schedules.len() >= MAX_SCHEDULES

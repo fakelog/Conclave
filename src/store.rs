@@ -115,6 +115,22 @@ impl Store {
         }
         Ok(s)
     }
+    /// Commit the claim and the Sending transcript in one durable snapshot.
+    /// Nothing is returned to a dispatcher if persistence fails.
+    pub fn claim_due(
+        &self,
+        state: &mut Snapshot,
+        id: crate::Id,
+        now: u64,
+        busy: bool,
+        credential: bool,
+    ) -> Result<Option<crate::schedule::Dispatch>> {
+        let mut next = state.clone();
+        let dispatch = next.claim_schedule(id, now, busy, credential)?;
+        self.save(&next)?;
+        *state = next;
+        Ok(dispatch)
+    }
     pub fn save(&self, s: &Snapshot) -> Result<()> {
         self.require_lock()?;
         s.validate()?;
