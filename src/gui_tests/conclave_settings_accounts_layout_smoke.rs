@@ -372,6 +372,7 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
     })
     .unwrap();
+    exercise_vault_scope(&mut cx, handle, &view, direct, &baseline);
     // Optional actual screenshots of each native Settings page. Keep the
     // interactive fixture and capture together so no mock UI is substituted.
     if let Some(path) = std::env::var_os(screenshot) {
@@ -403,4 +404,134 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
     println!(
         "Settings accounts: actual sorted local list, group/direct Open and settings-only management, draft fence, vault/appearance reachable, sidebar Back/Workspace; physical {dimensions:?}; no credentials/network/persisted mutation"
     );
+}
+
+/// Native event/observer boundaries mirror separate real user input events.
+/// No actual encrypted vault operation or provider connection is attempted.
+fn exercise_vault_scope(
+    cx: &mut gpui_kit::HeadlessAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<View>,
+    direct: conclave::Id,
+    baseline: &[u8],
+) {
+    let input = cx.update(|app| view.read(app).vault_pass.clone());
+    let open_vault = |cx: &mut gpui_kit::HeadlessAppContext| {
+        cx.update_window(handle, |_, w, app| {
+            w.render_frame(app);
+            if !view.read(app).app_settings_open {
+                w.click("app-settings-open", app);
+            }
+            crate::app_settings::click_settings_page(w, "Password Vault", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    open_vault(cx);
+    let stale_pin = cx
+        .update_window(handle, |_, w, app| {
+            input.read(app).focus_handle(app).focus(w, app);
+            w.input("synthetic-draft-only", app);
+            assert!(!input.read(app).value().is_empty());
+            view.read(app).app_settings_scope_pin(app)
+        })
+        .unwrap();
+    cx.update_window(handle, |_, w, app| {
+        crate::app_settings::click_settings_page(w, "General & Security", app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, app| {
+        assert!(input.read(app).value().is_empty());
+        // Explicitly invoke the previous page's event; no hidden unlock/save
+        // or local clear may start with an abandoned scope pin.
+        view.update(app, |v, cx| {
+            v.credentials
+                .set(direct, "fixture-not-real".into())
+                .unwrap();
+            v.vault_action_from_settings(&stale_pin, true, w, cx);
+            v.vault_action_from_settings(&stale_pin, false, w, cx);
+            v.clear_session_credentials_from_settings(&stale_pin, cx);
+            assert!(v.credentials.contains(direct));
+            assert!(!v.vault_busy);
+            assert!(!v.store.path().with_file_name("credentials.vault").exists());
+        });
+    })
+    .unwrap();
+    open_vault(cx);
+    cx.update_window(handle, |_, w, app| {
+        assert!(input.read(app).value().is_empty());
+        input.read(app).focus_handle(app).focus(w, app);
+        w.press("ctrl-z", app);
+        assert!(
+            input.read(app).value().is_empty(),
+            "old text must not be undoable"
+        );
+        view.update(app, |v, cx| {
+            assert!(v.vault_settings_visible(cx));
+            assert!(v.app_settings_scope_pin(cx) != stale_pin);
+            v.clear_session_credentials_from_settings(&stale_pin, cx);
+            assert!(v.credentials.contains(direct));
+        });
+        w.render_frame(app);
+        // Current actual Button still performs the existing fenced local
+        // clear, using only a synthetic direct-account session value.
+        w.click("vault-lock", app);
+        assert!(!view.read(app).credentials.contains(direct));
+        assert_eq!(
+            std::fs::read(view.read(app).store.path()).unwrap(),
+            baseline
+        );
+        input.read(app).focus_handle(app).focus(w, app);
+        w.input("synthetic-search-draft", app);
+        assert!(!input.read(app).value().is_empty());
+        let state = view.read(app).app_settings_state.clone();
+        state.read(app).focus_handle(app).focus(w, app);
+        w.input("unlock", app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, app| {
+        // A query still showing the complete Vault workflow is not departure.
+        assert!(view.read(app).vault_settings_visible(app));
+        assert!(w.find("vault-open").visible());
+        assert!(!input.read(app).value().is_empty());
+        w.press("escape", app);
+        w.input("Local gateway", app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, app| {
+        assert!(w.try_find("vault-open").is_none());
+        assert!(input.read(app).value().is_empty());
+        w.press("escape", app);
+    })
+    .unwrap();
+    for exit in [
+        "app-settings-back".to_owned(),
+        format!("account-{direct}"),
+        "new-room".into(),
+    ] {
+        open_vault(cx);
+        cx.update_window(handle, |_, w, app| {
+            input.read(app).focus_handle(app).focus(w, app);
+            w.input("synthetic-abandoned-draft", app);
+            assert!(!input.read(app).value().is_empty());
+            w.click(SharedString::from(exit.clone()), app);
+            assert!(!view.read(app).app_settings_open);
+            assert!(input.read(app).value().is_empty());
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    cx.update_window(handle, |_, w, app| {
+        assert!(view.read(app).room_creating);
+        w.click("workspace", app);
+        let v = view.read(app);
+        assert!(!v.room_creating && !v.app_settings_open);
+        assert!(v.credentials.is_empty() && !v.vault_busy && v.busy.is_empty());
+        assert!(!v.store.path().with_file_name("credentials.vault").exists());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+    })
+    .unwrap();
 }
