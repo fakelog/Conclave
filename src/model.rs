@@ -73,7 +73,12 @@ impl Provider {
     pub fn supported(self) -> bool {
         matches!(
             self,
-            Self::Dot | Self::Hermes | Self::GeminiApi | Self::OpenAiCompatible | Self::GrokApi
+            Self::Dot
+                | Self::Hermes
+                | Self::GeminiApi
+                | Self::OpenAiCompatible
+                | Self::GrokApi
+                | Self::Hark
         )
     }
     pub fn default_url(self) -> &'static str {
@@ -83,6 +88,7 @@ impl Provider {
             Self::GeminiApi => "https://generativelanguage.googleapis.com/v1beta",
             Self::OpenAiCompatible => "https://api.openai.com/v1",
             Self::GrokApi => "https://api.x.ai/v1",
+            Self::Hark => "https://app.hark.com/api",
             _ => "",
         }
     }
@@ -111,6 +117,8 @@ pub struct Account {
     pub remote_profile: Option<String>,
     #[serde(default)]
     pub hermes_session: Option<String>,
+    #[serde(default)]
+    pub hark_project: Option<String>,
 }
 impl Account {
     pub fn new(name: &str, provider: Provider, base_url: &str, model: &str) -> Result<Self> {
@@ -123,6 +131,7 @@ impl Account {
             remote_room: None,
             remote_profile: None,
             hermes_session: None,
+            hark_project: None,
         };
         account.validate()?;
         Ok(account)
@@ -136,7 +145,7 @@ impl Account {
             crate::provider::validate_endpoint(self.provider, &self.base_url)?;
         }
         if self.provider.supported()
-            && self.provider != Provider::Dot
+            && !matches!(self.provider, Provider::Dot | Provider::Hark)
             && (self.model.is_empty()
                 || self.model.len() > 160
                 || self.model.chars().any(char::is_control))

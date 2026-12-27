@@ -5,14 +5,15 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Area | Status / boundary |
 |---|---|
 | Rust project, gpui-kit + gpui-fast native shell | Implemented; Linux GUI build/runtime pending |
-| Account list, direct conversation, workspace canvas, workbench | Implemented initial UI; Linux native cargo check passed at stage 3; GUI runtime/other OS pending |
+| Account list, direct conversation, workspace canvas, workbench | Implemented initial UI; Linux native cargo check and build passed at stage 4; runtime/other OS pending |
 | Atomic local metadata and transcript persistence | Locally verified; no encrypted transcript migration yet |
 | Credential isolation | Session-only default, explicit Argon2id/XChaCha20-Poly1305 vault; OS keychain migration planned |
 | Dot profile discovery, exact room selection, messages POST/history | Implemented experimental; no live credential testing, rich media/realtime/refresh/profiles/goal management planned |
 | Hermes | OpenAI-compatible chat and native session list/create/select/history, correlated SSE events, explicit once/deny approval and confirmed stop implemented; live Hermes acceptance, jobs and skills planned |
 | Gemini API | Text and SSE streaming implemented; model discovery, multimodal and usage planned |
 | Grok API | API-compatible text request implemented; native Grok Bot multi-bot protocol planned |
-| Antigravity, Gemini Web, Meta Muse, Hark | Planned; never pretend a backend exists |
+| Hark | Explicit session cookie, project list/create/select, async idempotent text send and bounded history snapshot/patch implemented; live provider, project deletion, live browser previews and tools pending |
+| Antigravity, Gemini Web, Meta Muse | Planned; never pretend a backend exists |
 | Cue, Doubao, Qwen, Orca, DS Bot | Planned |
 | OpenAI-compatible API | Real local HTTP integration test passed |
 | Manual rooms and capped auto @relay | Initial implementation; tests cover hop and final conditions; no unbounded relay |

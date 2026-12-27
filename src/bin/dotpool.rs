@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 use dotpool::{
     Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role, Room,
     RoomMode, SendOutcome, Snapshot, Store,
+    hark::Project as HarkProject,
     hermes::{Approval, Event as HermesEvent, Session as HermesSession},
 };
 use gpui_kit::{
@@ -60,6 +61,7 @@ struct View {
     streaming: BTreeMap<Id, String>,
     dots: BTreeMap<Id, Vec<RemoteDot>>,
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
+    hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     hermes_runs: BTreeMap<Id, String>,
     approvals: BTreeMap<Id, BTreeMap<String, Approval>>,
     approving: BTreeSet<(Id, String)>,
@@ -122,6 +124,7 @@ impl View {
             streaming: BTreeMap::new(),
             dots: BTreeMap::new(),
             hermes_sessions: BTreeMap::new(),
+            hark_projects: BTreeMap::new(),
             hermes_runs: BTreeMap::new(),
             approvals: BTreeMap::new(),
             approving: BTreeSet::new(),
@@ -303,6 +306,8 @@ impl View {
             Adapter::new().and_then(|c| {
                 if a.provider == Provider::Hermes {
                     c.hermes_history(&a, secret.as_ref().map(|s| s.as_str()))
+                } else if a.provider == Provider::Hark {
+                    c.hark_history(&a, secret.as_ref().map(|s| s.as_str()))
                 } else {
                     c.dot_history(&a, secret.as_ref().map(|s| s.as_str()))
                 }
@@ -457,6 +462,74 @@ impl View {
         })
         .detach();
     }
+    fn hark_projects(&mut self, id: Id, create: bool, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Loading Hark projects…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let c = Adapter::new()?;
+            if create {
+                Ok::<_, Error>(vec![c.hark_create_project(
+                    &a,
+                    secret.as_ref().map(|s| s.as_str()),
+                    "DotPool",
+                )?])
+            } else {
+                c.hark_projects(&a, secret.as_ref().map(|s| s.as_str()))
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                match result {
+                    Ok(projects) => {
+                        if !flag.load(Ordering::Acquire) {
+                            if create {
+                                if let Some(project) = projects.first() {
+                                    this.select_hark(id, project.clone(), cx);
+                                }
+                            }
+                            this.hark_projects.insert(id, projects);
+                            this.status = "Hark projects updated".into();
+                        }
+                    }
+                    Err(e) => this.status = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn select_hark(&mut self, id: Id, project: HarkProject, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let old = self
+            .data
+            .account(id)
+            .ok()
+            .and_then(|a| a.hark_project.clone());
+        if let Err(e) = self.data.switch_remote(id, old.as_deref(), &project.id) {
+            self.status = e.to_string();
+            cx.notify();
+            return;
+        }
+        if let Ok(a) = self.data.account_mut(id) {
+            a.hark_project = Some(project.id);
+            self.status = format!("Selected Hark project: {}", project.title);
+            self.save();
+        }
+        cx.notify();
+    }
     fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.contains_key(&id) {
             return;
@@ -472,6 +545,11 @@ impl View {
         }
         if a.provider == Provider::Dot && a.remote_room.is_none() {
             self.status = "Select a Dot profile before sending.".into();
+            cx.notify();
+            return;
+        }
+        if a.provider == Provider::Hark && a.hark_project.is_none() {
+            self.status = "Select a Hark project before sending.".into();
             cx.notify();
             return;
         }
@@ -590,7 +668,7 @@ impl View {
                         {
                             m.remote_id = remote_id;
                         }
-                        this.status = "Accepted by Dot. Refresh history for replies.".into();
+                        this.status = "Accepted by provider. Refresh history for replies.".into();
                     }
                     Err(e) => {
                         let ambiguous = matches!(
@@ -685,7 +763,9 @@ impl View {
         };
         // Native Dot delivery is asynchronous; never pretend an accepted POST is a
         // reply or autonomously relay an uncorrelated message.
-        if account.provider == Provider::Dot || !account.provider.supported() {
+        if matches!(account.provider, Provider::Dot | Provider::Hark)
+            || !account.provider.supported()
+        {
             if let Some(r) = self.data.rooms.iter_mut().find(|r| r.id == id) {
                 let _ = r.fail(turn.id, false);
             }
@@ -1026,7 +1106,10 @@ impl View {
                                 a.name,
                                 a.name.replace(' ', "_")
                             ))
-                            .disabled(a.provider == Provider::Dot || !a.provider.supported())
+                            .disabled(
+                                matches!(a.provider, Provider::Dot | Provider::Hark)
+                                    || !a.provider.supported(),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.room_members.remove(&id) {
                                     this.room_members.insert(id);
@@ -1447,6 +1530,59 @@ impl View {
                                 );
                             }
                         }
+                    }
+                    if a.provider == Provider::Hark {
+                        panel =
+                            panel
+                                .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                    "Enter your own Hark Cookie header; no browser extraction.",
+                                ))
+                                .child(
+                                    Button::new("list-hark")
+                                        .label("List Hark projects")
+                                        .disabled(self.busy.contains_key(&id))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.hark_projects(id, false, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("create-hark")
+                                        .label("New project")
+                                        .disabled(self.busy.contains_key(&id))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.hark_projects(id, true, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("refresh-hark")
+                                        .label("Refresh project history")
+                                        .disabled(
+                                            self.busy.contains_key(&id) || a.hark_project.is_none(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.refresh_history(id, cx)
+                                        })),
+                                )
+                                .child(
+                                    v_flex().gap_1().children(
+                                        self.hark_projects
+                                            .get(&id)
+                                            .into_iter()
+                                            .flatten()
+                                            .cloned()
+                                            .map(|project| {
+                                                let label = project.title.clone();
+                                                Button::new(SharedString::from(format!(
+                                                    "hark-project-{}",
+                                                    project.id
+                                                )))
+                                                .label(label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_hark(id, project.clone(), cx)
+                                                }))
+                                            }),
+                                    ),
+                                );
                     }
                 }
             }

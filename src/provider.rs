@@ -35,6 +35,9 @@ pub fn validate_endpoint(p: Provider, raw: &str) -> Result<Url> {
         Provider::Dot if u.as_str().trim_end_matches('/') != p.default_url() => {
             return Err(Error::Invalid("Dot origin fixed to chatgpt.com"));
         }
+        Provider::Hark if u.as_str().trim_end_matches('/') != p.default_url() => {
+            return Err(Error::Invalid("Hark origin fixed to app.hark.com"));
+        }
         Provider::GrokApi if u.as_str().trim_end_matches('/') != p.default_url() => {
             return Err(Error::Invalid("Grok origin fixed to api.x.ai"));
         }
@@ -238,7 +241,7 @@ impl Adapter {
         mut delta: impl FnMut(&str),
     ) -> Result<SendOutcome> {
         a.validate()?;
-        if a.provider == Provider::Dot {
+        if matches!(a.provider, Provider::Dot | Provider::Hark) {
             return self.send(a, secret, history, request_id, cancel);
         }
         if !a.provider.supported() {
@@ -338,6 +341,9 @@ impl Adapter {
             .ok_or(Error::Invalid("empty prompt"))?;
         if latest.text.len() > MAX_TEXT {
             return Err(Error::Limit);
+        }
+        if a.provider == Provider::Hark {
+            return self.hark_send(a, secret, &latest.text, request_id);
         }
         let base = validate_endpoint(a.provider, &a.base_url)?;
         if a.provider == Provider::Dot {
