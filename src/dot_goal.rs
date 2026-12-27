@@ -114,6 +114,67 @@ pub struct DotCatalogModel {
     pub display_name: String,
     pub hidden: bool,
     pub is_default: bool,
+    /// Typed optional wire observations; missing is not a server default.
+    /// BotArk returns model/list as unknown. Field names are from upstream
+    /// openai/codex app-server protocol v2 Model and ReasoningEffortOption:
+    /// https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/src/protocol/v2/model.rs
+    pub description: Option<String>,
+    pub supported_reasoning_efforts: Option<Vec<DotReasoningEffort>>,
+    pub default_reasoning_effort: Option<String>,
+    pub input_modalities: Option<Vec<String>>,
+    pub model_specialty: Option<String>,
+    pub multi_agent_version: Option<String>,
+    pub service_tiers: Option<Vec<DotModelServiceTier>>,
+    pub default_service_tier: Option<String>,
+    /// Legacy advertised speed tiers, distinct from serviceTiers.
+    pub additional_speed_tiers: Option<Vec<String>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DotReasoningEffort {
+    pub reasoning_effort: String,
+    pub description: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DotModelServiceTier {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+/// Explicit user-selected pair from an observed (not verified entitlement)
+/// roster. Use model, not the display name or catalog row ID, on native wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DotNativeModelSelection {
+    pub model: String,
+    pub effort: String,
+}
+impl DotModelRoster {
+    pub fn select_native(&self, row_id: &str, effort: &str) -> Result<DotNativeModelSelection> {
+        let row = self
+            .models
+            .iter()
+            .find(|m| m.id == row_id)
+            .ok_or(Error::NotFound)?;
+        fn valid(s: &str, max: usize) -> bool {
+            !s.is_empty()
+                && s.len() <= max
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        }
+        if !valid(&row.model, 160) || !valid(effort, 64) {
+            return Err(Error::Invalid("explicit native model and effort"));
+        }
+        if !row
+            .supported_reasoning_efforts
+            .as_ref()
+            .is_some_and(|options| options.iter().any(|o| o.reasoning_effort == effort))
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok(DotNativeModelSelection {
+            model: row.model.clone(),
+            effort: effort.into(),
+        })
+    }
 }
 fn observed_text(v: &Value, max: usize) -> Result<String> {
     let s = v.as_str().ok_or(Error::Protocol)?;
@@ -184,6 +245,83 @@ fn parse_rate_limits(v: &Value) -> Result<DotRateLimits> {
         secondary: window("secondary", "secondaryUsedPct", "secondaryResetsAt")?,
     })
 }
+const MAX_MODEL_OPTIONS: usize = 32;
+const MAX_MODEL_DESCRIPTION: usize = 4096;
+const MAX_OPTION_DESCRIPTION: usize = 1024;
+fn model_description(v: &Value, limit: usize) -> Result<String> {
+    let s = v.as_str().ok_or(Error::Protocol)?;
+    // Plain text only; do not render as markup or execute/linkify contents.
+    if s.len() > limit
+        || s.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\t'))
+                || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(s.into())
+}
+fn model_option(v: &Value) -> Result<String> {
+    let s = v.as_str().ok_or(Error::Protocol)?;
+    // Wire option names are identifiers rather than free-form UI labels.
+    if s.is_empty()
+        || s.len() > 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(s.into())
+}
+fn optional_model_list<T>(
+    v: Option<&Value>,
+    parse: impl Fn(&Value) -> Result<T>,
+    key: impl Fn(&T) -> &str,
+) -> Result<Option<Vec<T>>> {
+    let Some(v) = v else {
+        return Ok(None);
+    };
+    let rows = v.as_array().ok_or(Error::Protocol)?;
+    if rows.len() > MAX_MODEL_OPTIONS {
+        return Err(Error::Limit);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        let option = parse(row)?;
+        if !seen.insert(key(&option).to_owned()) {
+            return Err(Error::Conflict);
+        }
+        result.push(option);
+    }
+    Ok(Some(result))
+}
+fn reasoning_option(v: &Value) -> Result<DotReasoningEffort> {
+    Ok(DotReasoningEffort {
+        reasoning_effort: model_option(v.get("reasoningEffort").ok_or(Error::Protocol)?)?,
+        description: model_description(
+            v.get("description").ok_or(Error::Protocol)?,
+            MAX_OPTION_DESCRIPTION,
+        )?,
+    })
+}
+fn service_tier(v: &Value) -> Result<DotModelServiceTier> {
+    Ok(DotModelServiceTier {
+        id: model_option(v.get("id").ok_or(Error::Protocol)?)?,
+        name: observed_text(v.get("name").ok_or(Error::Protocol)?, 256)?,
+        description: model_description(
+            v.get("description").ok_or(Error::Protocol)?,
+            MAX_OPTION_DESCRIPTION,
+        )?,
+    })
+}
+fn required_if_present<T>(
+    v: Option<&Value>,
+    parse: impl FnOnce(&Value) -> Result<T>,
+) -> Result<Option<T>> {
+    v.map(parse).transpose()
+}
 fn parse_model_roster(v: &Value) -> Result<DotModelRoster> {
     let rows = v
         .get("data")
@@ -209,6 +347,44 @@ fn parse_model_roster(v: &Value) -> Result<DotModelRoster> {
             display_name: string("displayName")?,
             hidden: flag("hidden")?,
             is_default: flag("isDefault")?,
+            description: required_if_present(obj.get("description"), |v| {
+                model_description(v, MAX_MODEL_DESCRIPTION)
+            })?,
+            supported_reasoning_efforts: optional_model_list(
+                obj.get("supportedReasoningEfforts"),
+                reasoning_option,
+                |o| &o.reasoning_effort,
+            )?,
+            default_reasoning_effort: required_if_present(
+                obj.get("defaultReasoningEffort"),
+                model_option,
+            )?,
+            input_modalities: optional_model_list(
+                obj.get("inputModalities"),
+                model_option,
+                String::as_str,
+            )?,
+            model_specialty: obj
+                .get("modelSpecialty")
+                .filter(|v| !v.is_null())
+                .map(|v| observed_text(v, 256))
+                .transpose()?,
+            multi_agent_version: obj
+                .get("multiAgentVersion")
+                .filter(|v| !v.is_null())
+                .map(model_option)
+                .transpose()?,
+            service_tiers: optional_model_list(obj.get("serviceTiers"), service_tier, |o| &o.id)?,
+            default_service_tier: obj
+                .get("defaultServiceTier")
+                .filter(|v| !v.is_null())
+                .map(model_option)
+                .transpose()?,
+            additional_speed_tiers: optional_model_list(
+                obj.get("additionalSpeedTiers"),
+                model_option,
+                String::as_str,
+            )?,
         });
     }
     Ok(DotModelRoster {
@@ -642,6 +818,113 @@ mod tests {
         assert!(parse_model_roster(&json!({"data":[{"id":"broken"}]})).is_err());
         assert!(parse_model_roster(&json!({"data":[],"nextCursor":{} })).is_err());
     }
+    fn complete_model_row() -> Value {
+        json!({
+            "id":"fixture-row-id","model":"fixture-model-slug","displayName":"Fixture",
+            "description":"A synthetic catalog row","hidden":true,"isDefault":false,
+            "supportedReasoningEfforts":[{"reasoningEffort":"medium","description":"balanced"},{"reasoningEffort":"ultra","description":""}],
+            "defaultReasoningEffort":"medium",
+            "inputModalities":["text","image"],"modelSpecialty":"fixture specialty",
+            "multiAgentVersion":"v2","serviceTiers":[{"id":"fast","name":"Fast","description":"Synthetic tier"}],
+            "defaultServiceTier":"fast","additionalSpeedTiers":["fast"],
+            "availableAccessPrograms":{"opaque":"not copied"},"unrecognizedPayload":"not copied"
+        })
+    }
+    #[test]
+    fn model_roster_wire_metadata_and_explicit_selection() {
+        let roster =
+            parse_model_roster(&json!({"data":[complete_model_row()],"nextCursor":null})).unwrap();
+        let m = &roster.models[0];
+        assert_eq!(m.description.as_deref(), Some("A synthetic catalog row"));
+        assert_eq!(m.default_reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            m.supported_reasoning_efforts.as_ref().unwrap()[1].reasoning_effort,
+            "ultra"
+        );
+        assert_eq!(
+            m.input_modalities.as_ref().unwrap(),
+            &vec!["text".to_string(), "image".to_string()]
+        );
+        assert_eq!(m.service_tiers.as_ref().unwrap()[0].id, "fast");
+        assert_eq!(m.default_service_tier.as_deref(), Some("fast"));
+        assert_eq!(m.multi_agent_version.as_deref(), Some("v2"));
+        assert_eq!(
+            roster.select_native("fixture-row-id", "ultra").unwrap(),
+            DotNativeModelSelection {
+                model: "fixture-model-slug".into(),
+                effort: "ultra".into()
+            }
+        );
+        assert!(matches!(
+            roster.select_native("fixture-row-id", "high"),
+            Err(Error::Unsupported)
+        ));
+        assert!(
+            roster
+                .select_native("fixture-model-slug", "medium")
+                .is_err()
+        );
+        assert!(roster.select_native("fixture-row-id", "").is_err());
+        let value = serde_json::to_value(&roster).unwrap();
+        assert_eq!(
+            value["models"][0]["supported_reasoning_efforts"][1]["description"],
+            ""
+        );
+        assert!(value["models"][0].get("availableAccessPrograms").is_none());
+        assert!(value["models"][0].get("unrecognizedPayload").is_none());
+        let old=parse_model_roster(&json!({"data":[{"id":"old","model":"old","displayName":"Legacy","hidden":false,"isDefault":true}]})).unwrap();
+        assert!(old.models[0].supported_reasoning_efforts.is_none());
+        assert!(old.models[0].default_reasoning_effort.is_none());
+        assert!(old.select_native("old", "medium").is_err());
+        let mut raw = complete_model_row();
+        raw["supportedReasoningEfforts"] = json!([]);
+        raw["description"] = json!("");
+        let empty = parse_model_roster(&json!({"data":[raw]})).unwrap();
+        assert_eq!(empty.models[0].supported_reasoning_efforts, Some(vec![]));
+        assert_eq!(empty.models[0].description.as_deref(), Some(""));
+        assert!(empty.select_native("fixture-row-id", "medium").is_err());
+    }
+    #[test]
+    fn malformed_model_metadata_is_not_a_fallback() {
+        for (field, bad) in [
+            ("description", json!(null)),
+            ("description", json!("x".repeat(MAX_MODEL_DESCRIPTION + 1))),
+            ("description", json!("text\u{001b}")),
+            ("description", json!("text\u{202e}")),
+            ("supportedReasoningEfforts", json!(null)),
+            (
+                "supportedReasoningEfforts",
+                json!([{"reasoningEffort":"medium"}]),
+            ),
+            (
+                "supportedReasoningEfforts",
+                json!([{"reasoningEffort":"medium","description":"a"},{"reasoningEffort":"medium","description":"b"}]),
+            ),
+            (
+                "supportedReasoningEfforts",
+                json!([{"reasoningEffort":"bad effort","description":"x"}]),
+            ),
+            ("inputModalities", json!(["text", "text"])),
+            (
+                "inputModalities",
+                json!(vec!["text"; MAX_MODEL_OPTIONS + 1]),
+            ),
+            ("defaultReasoningEffort", json!("")),
+            ("serviceTiers", json!([{"id":"fast","name":"Fast"}])),
+            ("defaultServiceTier", json!(true)),
+        ] {
+            let mut row = complete_model_row();
+            row[field] = bad;
+            assert!(
+                parse_model_roster(&json!({"data":[row]})).is_err(),
+                "{field}"
+            );
+        }
+        let mut row = complete_model_row();
+        row["model"] = json!("not/native");
+        let roster = parse_model_roster(&json!({"data":[row]})).unwrap();
+        assert!(roster.select_native("fixture-row-id", "medium").is_err());
+    }
     #[test]
     fn usage_and_roster_exact_loopback_rpc() {
         use std::{net::TcpListener, thread};
@@ -656,7 +939,7 @@ mod tests {
             (
                 "model/list",
                 json!({"includeHidden":true,"cursor":null,"limit":100}),
-                json!({"data":[{"id":"fixture-id","model":"fixture-model","displayName":"Fixture","hidden":true,"isDefault":false}],"nextCursor":"fixture-next"}),
+                json!({"data":[complete_model_row()],"nextCursor":"fixture-next"}),
                 false,
             ),
             (
@@ -725,7 +1008,14 @@ mod tests {
             let cancel = AtomicBool::new(false);
             if method == "model/list" {
                 let roster = rpc.model_roster(&cancel).unwrap();
-                assert_eq!(roster.models[0].id, "fixture-id");
+                assert_eq!(roster.models[0].id, "fixture-row-id");
+                assert_eq!(
+                    roster
+                        .select_native("fixture-row-id", "ultra")
+                        .unwrap()
+                        .model,
+                    "fixture-model-slug"
+                );
                 assert!(roster.more_available);
                 assert!(roster.models[0].hidden);
             } else if wrong_id {

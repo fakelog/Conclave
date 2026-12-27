@@ -68,6 +68,62 @@ mod group_navigation_tests {
     use super::{Selection, route_chat_selection};
     use dotpool::{Account, Provider, RoomMode, Snapshot};
     #[test]
+    fn group_composer_uuid_selection_and_mentions_fail_closed() {
+        use super::{GroupRecipients, composer_group_targets};
+        use std::collections::BTreeSet;
+        let mut data = Snapshot::default();
+        let mut members = Vec::new();
+        for name in ["Same Bot", "Same_Bot", "Unique"] {
+            let a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            let id = a.id;
+            data.add_account(a).unwrap();
+            members.push(id);
+        }
+        let room = data
+            .create_owned_room("fixture", members.clone(), RoomMode::Manual)
+            .unwrap();
+        let [a, b, c] = [members[0], members[1], members[2]];
+        assert!(composer_group_targets(&data, room, "no address", None).is_err());
+        let mut chosen = GroupRecipients::capture(&data, room).unwrap();
+        assert!(composer_group_targets(&data, room, "no address", Some(&chosen)).is_err());
+        chosen.toggle(a).unwrap();
+        assert_eq!(
+            composer_group_targets(&data, room, "email a@b.invalid", Some(&chosen)).unwrap(),
+            vec![a]
+        );
+        assert_eq!(
+            composer_group_targets(&data, room, "(@Unique)", Some(&chosen)).unwrap(),
+            vec![c]
+        );
+        for text in ["@unknown", "@Same_Bot", "@Unique @missing", "@"] {
+            assert!(
+                composer_group_targets(&data, room, text, Some(&chosen)).is_err(),
+                "{text}"
+            );
+        }
+        chosen.select_all();
+        assert_eq!(
+            composer_group_targets(&data, room, "all selected", Some(&chosen))
+                .unwrap()
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([a, b, c])
+        );
+        data.remove_owned_member(room, b).unwrap();
+        assert!(composer_group_targets(&data, room, "stale membership", Some(&chosen)).is_err());
+        assert_eq!(
+            composer_group_targets(&data, room, "@Unique", Some(&chosen)).unwrap(),
+            vec![c]
+        );
+        data.remove_owned_member(room, c).unwrap();
+        assert!(composer_group_targets(&data, room, "sole member still explicit", None).is_err());
+        assert_eq!(
+            composer_group_targets(&data, room, "@Same_Bot", None).unwrap(),
+            vec![a]
+        );
+        assert!(data.rooms[0].messages.is_empty() && data.rooms[0].queue.is_empty());
+    }
+    #[test]
     fn group_owned_route_resolves_and_restores() {
         let mut data = Snapshot::default();
         let a = Account::new(
@@ -312,6 +368,85 @@ struct DotSavedText {
     snapshot: dotpool::download_preview::SavedTextPreview,
     visible: bool,
 }
+/// In-memory composer selection, scoped to one exact group membership roster.
+/// Never saved, used for retries, or treated as authorization for a changed
+/// profile, remote room, account identity or later membership epoch.
+struct GroupRecipients {
+    room: Id,
+    roster: BTreeMap<Id, (Account, dotpool::MemberEpoch)>,
+    selected: BTreeSet<Id>,
+}
+impl GroupRecipients {
+    fn capture(data: &Snapshot, room: Id) -> dotpool::Result<Self> {
+        let r = data
+            .rooms
+            .iter()
+            .find(|r| r.id == room)
+            .ok_or(Error::NotFound)?;
+        let mut roster = BTreeMap::new();
+        for member in &r.members {
+            data.require_group_owner(room, *member)?;
+            let account = data.account(*member)?.clone();
+            let epoch = r.member_epoch(*member)?;
+            if roster.insert(*member, (account, epoch)).is_some() {
+                return Err(Error::Conflict);
+            }
+        }
+        if roster.is_empty() {
+            return Err(Error::Invalid("no group members"));
+        }
+        Ok(Self {
+            room,
+            roster,
+            selected: BTreeSet::new(),
+        })
+    }
+    fn matches(&self, data: &Snapshot, room: Id) -> bool {
+        self.room == room
+            && Self::capture(data, room).is_ok_and(|fresh| fresh.roster == self.roster)
+    }
+    fn toggle(&mut self, member: Id) -> dotpool::Result<()> {
+        if !self.roster.contains_key(&member) {
+            return Err(Error::Conflict);
+        }
+        if !self.selected.remove(&member) {
+            self.selected.insert(member);
+        }
+        Ok(())
+    }
+    fn select_all(&mut self) {
+        self.selected = self.roster.keys().copied().collect();
+    }
+}
+// Exact token-start grammar mirrors group_address's public user resolver.
+// A recognized explicit @ must be validated by that core resolver, never
+// rescued by a checkbox selection. Embedded email addresses are not mentions.
+fn group_text_has_explicit_recipient(text: &str) -> bool {
+    const LEADING: &[char] = &['(', '[', '{', '<', '"', '\''];
+    text.split_whitespace()
+        .any(|raw| raw.trim_start_matches(LEADING).starts_with('@'))
+}
+fn composer_group_targets(
+    data: &Snapshot,
+    room: Id,
+    text: &str,
+    selection: Option<&GroupRecipients>,
+) -> dotpool::Result<Vec<Id>> {
+    if group_text_has_explicit_recipient(text) {
+        return dotpool::group_address::group_user_targets(data, room, text);
+    }
+    let selection = selection.ok_or(Error::Invalid("choose group recipients or exact @aliases"))?;
+    if !selection.matches(data, room) {
+        return Err(Error::Conflict);
+    }
+    if selection.selected.is_empty() {
+        return Err(Error::Invalid("choose group recipients or exact @aliases"));
+    }
+    for member in &selection.selected {
+        data.require_group_owner(room, *member)?;
+    }
+    Ok(selection.selected.iter().copied().collect())
+}
 struct View {
     store: Store,
     data: Snapshot,
@@ -399,6 +534,7 @@ struct View {
     group_overlap: BTreeSet<Id>,
     group_history_gaps: BTreeMap<Id, String>,
     group_forward: Option<dotpool::room_forward::ForwardDraft>,
+    group_recipients: Option<GroupRecipients>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
     dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
@@ -668,6 +804,7 @@ impl View {
             group_overlap: BTreeSet::new(),
             group_history_gaps: BTreeMap::new(),
             group_forward: None,
+            group_recipients: None,
             dot_live: None,
             dot_live_mode: DotLiveMode::Sse,
             dot_threads_observed: None,
@@ -748,6 +885,7 @@ impl View {
                 self.group_management = false;
                 self.room_history_member = None;
                 self.room_history_limits.clear();
+                self.group_recipients = None;
                 self.dot_pane = if self.credentials.contains(id) {
                     DotPane::Profiles
                 } else {
@@ -1363,7 +1501,7 @@ impl View {
         cx.spawn(async move|weak,cx|{
             let result=task.await;let _=weak.update(cx,|this,cx|{
                 this.busy.remove(&id);
-                this.status=match result{Ok(r)=>format!("Dot creation acknowledged: {} • {}. Discover profiles then select explicitly.",r.id,r.observed_name),Err(e)=>format!("Creation not confirmed: {e}. Discover profiles before retrying manually; no automatic retry.")};cx.notify();
+                this.status=match result{Ok(r)=>format!("Dot creation acknowledged: {} • {} • requested color {:?}, observed {:?}. Discover profiles then select explicitly.",r.id,r.observed_name,r.requested_color,r.observed_color),Err(e)=>format!("Creation not confirmed: {e}. Discover profiles before retrying manually; no automatic retry.")};cx.notify();
             });
         }).detach();
     }
@@ -3959,12 +4097,60 @@ impl View {
             self.data = next;
             self.room_history_member = None;
             self.room_history_limits.clear();
+            self.group_recipients = None;
+            self.group_forward = None;
             Ok(())
         })();
         self.status=match result{
             Ok(()) if add=>"Member joined. Separate direct chat is now routed to this group; old messages are not sent.".into(),
             Ok(())=>"Member removed. Direct chat is visible again if no other group owns it; all histories retained.".into(),
             Err(e)=>format!("Membership unchanged: {e}"),
+        };
+        cx.notify();
+    }
+    fn choose_group_recipient(
+        &mut self,
+        room: Id,
+        member: Option<Id>,
+        all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection != Selection::Room(room)
+            || self.vault_busy
+            || self.busy.contains_key(&room)
+        {
+            return;
+        }
+        if !all && member.is_none() {
+            self.group_recipients = None;
+            self.status = "Group recipients cleared.".into();
+            cx.notify();
+            return;
+        }
+        let result = (|| -> dotpool::Result<usize> {
+            if !self
+                .group_recipients
+                .as_ref()
+                .is_some_and(|selected| selected.matches(&self.data, room))
+            {
+                self.group_recipients = Some(GroupRecipients::capture(&self.data, room)?);
+            }
+            let selected = self.group_recipients.as_mut().ok_or(Error::Conflict)?;
+            if all {
+                selected.select_all();
+            } else {
+                selected.toggle(member.ok_or(Error::Conflict)?)?;
+            }
+            Ok(selected.selected.len())
+        })();
+        self.status = match result {
+            Ok(n) => format!(
+                "{n} explicitly selected recipients. Valid @aliases in the draft take precedence."
+            ),
+            Err(e) => {
+                self.group_recipients = None;
+                format!("Recipient selection blocked: {e}")
+            }
         };
         cx.notify();
     }
@@ -4029,8 +4215,20 @@ impl View {
         if self.selection != Selection::Room(id) {
             return;
         }
+        if !group_text_has_explicit_recipient(&text)
+            && self
+                .group_recipients
+                .as_ref()
+                .is_some_and(|selection| !selection.matches(&self.data, id))
+        {
+            self.group_recipients = None;
+            self.status = "Group targets changed. Choose recipients again; draft preserved.".into();
+            cx.notify();
+            return;
+        }
         let result = (|| -> dotpool::Result<()> {
-            let targets = dotpool::group_address::group_user_targets(&self.data, id, &text)?;
+            let targets =
+                composer_group_targets(&self.data, id, &text, self.group_recipients.as_ref())?;
             for target in &targets {
                 self.data.require_group_owner(id, *target)?;
                 if self.busy.contains_key(target) {
@@ -4053,6 +4251,7 @@ impl View {
             return;
         }
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
+        self.group_recipients = None;
         self.group_watch = Some((id, 0, 0, Id::new_v4()));
         self.drive_room(id, cx);
     }
@@ -5337,6 +5536,7 @@ impl View {
             self.group_overlap.clear();
             self.group_history_gaps.clear();
             self.group_forward = None;
+            self.group_recipients = None;
             self.group_watch = match selection {
                 Selection::Room(id) => Some((id, 0, 0, Id::new_v4())),
                 _ => None,
@@ -6331,7 +6531,7 @@ impl View {
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review forwarding {} → {}",draft.author().name,draft.target().name)))
                     .child(div().text_xs().text_color(rgb(MUTED)).child("Text only. No private history, attachments or local identifiers sent."))
                     .when_some(draft.target().remote_room.clone(),|p,remote_room|p.child(div().text_xs().text_color(rgb(MUTED)).child(format!("Pinned target room: {remote_room}"))))
-                    .child(div().id("group-forward-review").max_h(px(130.)).overflow_y_scroll().child(div().text_sm().child(draft.prompt().to_string())))
+                    .child(div().id("group-forward-review").max_h(px(130.)).overflow_y_scroll().child(div().text_sm().child(draft.prompt().to_string())).test_support())
                     .child(h_flex().gap_2()
                         .child(Button::new("group-forward-confirm").primary().label("Confirm exact forward").disabled(busy).on_click(cx.listener(move|this,_,_,cx|this.confirm_group_forward(id,cx))))
                         .child(Button::new("group-forward-discard").label("Discard").on_click(cx.listener(|this,_,_,cx|{this.group_forward=None;cx.notify();}))))
@@ -6360,23 +6560,38 @@ impl View {
                     .gap_2()
                     .border_t_1()
                     .border_color(rgb(LINE))
+                    .when_some(self.data.rooms.iter().find(|r|room&&r.id==id),|panel,r|{
+                        let chosen=self.group_recipients.as_ref().filter(|selection|selection.matches(&self.data,id));
+                        let explicit=group_text_has_explicit_recipient(&self.composer.read(cx).value());
+                        let count=chosen.map_or(0,|selection|selection.selected.len());
+                        let effective=composer_group_targets(&self.data,id,&self.composer.read(cx).value(),chosen);
+                        panel.child(v_flex().gap_1().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if explicit{
+                            match effective {Ok(ids)=>format!("Explicit @aliases address {} recipient(s); chips ignored",ids.len()),Err(_)=>"Invalid or ambiguous @recipient; send blocked".into()}
+                        }else{format!("Recipients: {count} selected • select by name or type exact @aliases")}))
+                        .child(div().id("group-recipient-chips").max_h(px(84.)).overflow_y_scroll().child(h_flex().flex_wrap().gap_1()
+                            .children(r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|{
+                                let member=a.id;
+                                let selected=chosen.is_some_and(|selection|selection.selected.contains(&member));
+                                Button::new(SharedString::from(format!("group-recipient-{member}"))).small()
+                                    .label(format!("{} {}",if selected{"✓"}else{"+"},a.name))
+                                    .when(selected,|button|button.primary())
+                                    .disabled(busy||self.data.require_group_owner(id,member).is_err())
+                                    .on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,Some(member),false,cx)))
+                            }))
+                            .child(Button::new("group-recipient-all").small().label("Select all members").disabled(busy||group_unready).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,true,cx))))
+                            .child(Button::new("group-recipient-clear").small().label("Clear").disabled(busy||count==0).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,false,cx)))))))
+                    })
                     .child(Textarea::new(&self.composer).max_h(px(150.)))
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
                             .child(div().text_xs().text_color(rgb(MUTED)).child(if room {
-                                self.data.rooms.iter().find(|r| r.id == id)
-                                    .and_then(|r| match r.members.as_slice() {
-                                        [member] => self.data.account(*member).ok(),
-                                        _ => None,
-                                    })
-                                    .map(|a| format!("Only recipient: {} • @{} optional", a.name, dotpool::group_address::group_alias(&a.name)))
-                                    .unwrap_or_else(|| "Use exact @recipient aliases; multi-member groups require addressing".into())
+                                "Explicit group recipient selection • no implicit destination"
                             } else if is_dot && self.generic_files_pending(cx) {
-                                "Generic files selected • send or discard in Media".into()
+                                "Generic files selected • send or discard in Media"
                             } else {
-                                "Text chat • explicit send".into()
+                                "Text chat • explicit send"
                             }))
                             .when(is_dot, |bar| {
                                 bar.child(
@@ -6394,7 +6609,7 @@ impl View {
                                 Button::new("send")
                                     .primary()
                                     .label("Send")
-                                    .disabled(busy || dot_unready || group_unready || (is_dot && self.generic_files_pending(cx)))
+                                    .disabled(busy || dot_unready || group_unready || (is_dot && self.generic_files_pending(cx)) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)
@@ -6756,8 +6971,9 @@ impl View {
                                 .child(v_flex().gap_2().children(
                                     self.dots.get(&id).into_iter().flatten().cloned().map(|d| {
                                         let label = format!(
-                                            "{}{}{}",
+                                            "{}{}{}{}",
                                             d.name,
+                                            d.color.as_ref().map_or(String::new(), |c|format!(" • color: {c}")),
                                             if d.primary { " • primary" } else { "" },
                                             if d.paused == Some(true) {
                                                 " • paused"
@@ -7077,6 +7293,18 @@ impl View {
                                     .child(div().id("dot-usage-roster").max_h(px(240.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.models.iter().map(|m| {
                                         v_flex().gap_1().child(div().text_sm().child(m.display_name.clone()))
                                             .child(div().text_xs().child(format!("{} • {}{}{}", m.model, m.id, if m.hidden {" • hidden"} else {""}, if m.is_default {" • default"} else {""})))
+                                            .when_some(m.description.as_ref(),|p,desc|p.child(div().text_xs().child(desc.clone())))
+                                            .when_some(m.default_reasoning_effort.as_ref(),|p,e|p.child(div().text_xs().child(format!("Reported default effort: {e} (not selected)"))))
+                                            .when_some(m.input_modalities.as_ref(),|p,modalities|p.child(div().text_xs().child(format!("Reported modalities: {}",modalities.join(", ")))))
+                                            .when_some(m.service_tiers.as_ref(),|p,tiers|p.child(div().text_xs().child(format!("Reported service tiers: {}",tiers.iter().map(|tier|tier.name.as_str()).collect::<Vec<_>>().join(", ")))))
+                                            .when_some(m.supported_reasoning_efforts.as_ref(),|p,efforts|p.children(efforts.iter().map(|e|{
+                                                let row=m.id.clone();
+                                                let effort=e.reasoning_effort.clone();
+                                                let label=format!("Use {} • {}",m.display_name,effort);
+                                                let valid=roster.select_native(&row,&effort).is_ok();
+                                                v_flex().gap_1().child(div().text_xs().child(e.description.clone()))
+                                                .child(Button::new(SharedString::from(format!("native-model-{}-{}",row,effort))).small().label(label).disabled(!valid||self.group_management||self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.native_apply_catalog_selection(id,&row,&effort,w,cx))))
+                                            })))
                                     })))));
                         }
                         if self.dot_pane == DotPane::Goals {

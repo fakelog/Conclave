@@ -294,6 +294,58 @@ fn exercise_group_membership() {
             "joining must not copy private history into group context"
         );
 
+        // Real recipient pointer controls: no implicit first or all, exact
+        // UUID chips (not aliases), @ takes precedence, unknown @ cannot
+        // fall back to the selected chips. No Send action is invoked.
+        assert!(
+            super::composer_group_targets(&view.read(cx).data, owner, "fixture", None).is_err()
+        );
+        window.click(button("group-recipient", joining), cx);
+        assert_eq!(
+            super::composer_group_targets(
+                &view.read(cx).data,
+                owner,
+                "one fixture",
+                view.read(cx).group_recipients.as_ref()
+            )
+            .unwrap(),
+            vec![joining]
+        );
+        window.click("group-recipient-all", cx);
+        assert_eq!(
+            super::composer_group_targets(
+                &view.read(cx).data,
+                owner,
+                "both fixture",
+                view.read(cx).group_recipients.as_ref()
+            )
+            .unwrap()
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([anchor, joining])
+        );
+        assert_eq!(
+            super::composer_group_targets(
+                &view.read(cx).data,
+                owner,
+                "@group_anchor",
+                view.read(cx).group_recipients.as_ref()
+            )
+            .unwrap(),
+            vec![anchor]
+        );
+        assert!(
+            super::composer_group_targets(
+                &view.read(cx).data,
+                owner,
+                "@missing",
+                view.read(cx).group_recipients.as_ref()
+            )
+            .is_err()
+        );
+        window.click("group-recipient-clear", cx);
+        assert!(view.read(cx).group_recipients.is_none());
+        assert!(view.read(cx).data.rooms[0].queue.is_empty());
         // Synthetic remote observation is projected exactly once through the
         // same core routine, with no real HTTP or WebSocket calls.
         view.update(cx, |v, cx| {
@@ -355,6 +407,25 @@ fn exercise_group_membership() {
             1,
             "one rendered canonical group observation"
         );
+        // Actual group contribution forward preview. It pins the observed
+        // message and exact other member; discard without claiming or sending.
+        window.click(
+            SharedString::from(format!("forward-{projected}-{anchor}")),
+            cx,
+        );
+        assert!(window.try_find("group-forward-review").is_some());
+        {
+            let app = view.read(cx);
+            let draft = app.group_forward.as_ref().expect("forward review");
+            assert_eq!(draft.source().id, projected);
+            assert_eq!(draft.target().id, anchor);
+            assert!(draft.prompt().contains("New group observation (synthetic)"));
+            assert!(!draft.prompt().contains("Original private answer"));
+            assert!(app.data.rooms[0].queue.is_empty());
+        }
+        window.click("group-forward-discard", cx);
+        assert!(view.read(cx).group_forward.is_none());
+        assert!(view.read(cx).data.rooms[0].queue.is_empty());
         // Synthetic older local history makes the real group expansion control
         // appear, while keeping the existing pre-join DM visibility assertion.
         let mut oldest = None;
@@ -466,7 +537,13 @@ fn exercise_group_membership() {
         window.click("return-to-owned-group", cx);
         assert!(view.read(cx).selection == Selection::Room(owner));
         assert!(!view.read(cx).group_management);
+        window.click("group-recipient-all", cx);
+        assert!(view.read(cx).group_recipients.is_some());
         window.click(button("leave-member", joining), cx);
+        assert!(
+            view.read(cx).group_recipients.is_none(),
+            "membership change must clear recipient review"
+        );
         assert_eq!(
             view.read(cx).data.room_owner(joining).unwrap(),
             RoomOwner::Direct

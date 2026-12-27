@@ -124,6 +124,47 @@ fn preview_text(s: &str, max: usize) -> String {
     out
 }
 impl View {
+    /// Explicitly use one advertised row/effort pair in the separate native
+    /// editor. No auto selection, route fallback, entitlement or dispatch.
+    pub(super) fn native_apply_catalog_selection(
+        &mut self,
+        id: Id,
+        row: &str,
+        effort: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || self.group_management
+        {
+            return;
+        }
+        let result = (|| -> dotpool::Result<_> {
+            let account = self.data.account(id)?;
+            let (target, roster) = self.dot_usage_models.as_ref().ok_or(Error::NotFound)?;
+            if target != account || account.proxy.is_some() || account.dot_account_id.is_some() {
+                return Err(Error::Conflict);
+            }
+            roster.select_native(row, effort)
+        })();
+        match result {
+            Ok(pair) if self.allow_dot_pane(id, DotPane::Native, cx) => {
+                self.native
+                    .model
+                    .update(cx, |i, cx| i.set_value(&pair.model, w, cx));
+                self.native
+                    .effort
+                    .update(cx, |i, cx| i.set_value(&pair.effort, w, cx));
+                self.native.review = None;
+                self.dot_pane = DotPane::Native;
+                self.status="Explicit observed model and effort copied into Native editor. Not sent; entitlement unknown.".into();
+            }
+            Ok(_) => {}
+            Err(e) => self.status = format!("Catalog selection unavailable: {e}"),
+        }
+        cx.notify();
+    }
     pub(super) fn allow_dot_pane(&mut self, id: Id, pane: DotPane, cx: &mut Context<Self>) -> bool {
         if pane == DotPane::Native {
             if self.group_management
