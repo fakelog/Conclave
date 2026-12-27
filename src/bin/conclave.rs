@@ -6511,41 +6511,381 @@ impl View {
             .collect();
         finals.sort_by_key(|row| std::cmp::Reverse(row.3));
         finals.truncate(20);
-        v_flex().size_full().min_h_0().gap_4().p_6()
-            .child(h_flex().items_center().justify_between().child(div().text_xl().font_weight(FontWeight::BOLD).child("Workspace"))
-                .child(Button::new("dashboard-add").primary().label("Connect a provider").on_click(cx.listener(|this,_,_,cx|{this.adding=true;cx.notify();}))))
-            .child(h_flex().gap_2().children([
-                ("ACCOUNTS",self.data.accounts.len()),("GROUPS",self.data.rooms.len()),("LOCAL ACTIVITY",summary.active_routes),("NEEDS REVIEW",summary.attention_records),
-            ].into_iter().map(|(label,n)|v_flex().flex_1().gap_1().p_3().rounded_md().border_1().border_color(rgb(LINE)).child(div().text_xs().text_color(rgb(MUTED)).child(label)).child(div().text_xl().font_weight(FontWeight::BOLD).child(n.to_string())))))
-            .child(div().id("workspace-overview-scroll").flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_3()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Local activity"))
-                .child(div().text_xs().text_color(rgb(MUTED)).child("Workers, queues and delivery records on this device; not a remote bot status."))
-                .when(summary.routes.is_empty(),|p|p.child(div().text_sm().text_color(rgb(MUTED)).child("No local activity or unresolved records.")))
-                .children(summary.routes.iter().map(|(target,status)|{
-                    let (name,selection)=match target{
-                        Target::Group(room)=>(self.data.rooms.iter().find(|r|r.id==*room).map(|r|r.name.clone()).unwrap_or_else(||"Group".into()),Some(Selection::Room(*room))),
-                        Target::Account(account)=>(self.data.account(*account).map(|a|a.name.clone()).unwrap_or_else(|_|"Account".into()),Some(Selection::Account(*account))),
-                        Target::Conflict(account)=>(self.data.account(*account).map(|a|format!("{} · ownership conflict",a.name)).unwrap_or_else(|_|"Ownership conflict".into()),None),
-                    };
-                    v_flex().p_3().gap_1().rounded_md().border_1().border_color(rgb(LINE))
-                        .child(h_flex().justify_between().items_center().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
-                            .when_some(selection,|row,selection|row.child(Button::new(SharedString::from(format!("workspace-route-{target:?}"))).small().label("Open").on_click(cx.listener(move|this,_,w,cx|this.navigate(selection,w,cx))))))
-                        .when(status.active(),|row|row.child(div().text_xs().child(format!("Local busy markers {} · queued/active turns {} · Native claims {}",status.local_workers,status.queued_turns,status.native_active))))
-                        .when(status.unresolved_delivery+status.failed_delivery>0,|row|row.child(div().text_xs().child(format!("Delivery: {} unknown · {} failed",status.unresolved_delivery,status.failed_delivery))))
-                        .when(status.native_unresolved>0,|row|row.child(div().text_xs().child(format!("Native records requiring review: {}",status.native_unresolved))))
-                        .when(status.ownership_conflict,|row|row.child(div().text_xs().child("Resolve the conflicting group membership before routing.")))
-                        .when(status.group_paused,|row|row.child(div().text_xs().child("Group paused: delivery or provider needs review")))
-                        .when(status.schedule_attention>0,|row|row.child(div().text_xs().child(format!("Schedules needing review: {}",status.schedule_attention))))
-                }))
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Final deliverables"))
-                .when(finals.is_empty(),|p|p.child(div().text_sm().text_color(rgb(MUTED)).child("No group final deliverables yet.")))
-                .children(finals.into_iter().map(|(room,msg,name,_,text)|{
-                    let snippet:String=text.chars().take(280).collect();
-                    v_flex().gap_1().p_3().border_1().rounded_md().border_color(rgb(LINE))
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(name.to_string()))
-                        .child(div().text_sm().child(snippet))
-                        .child(Button::new(SharedString::from(format!("workspace-final-{msg}"))).small().label("Open group").on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Room(room),w,cx))))
-                }))))
+
+        // Each owner route appears exactly once. Attention takes precedence
+        // over work-only rows; its local busy/queued claims remain visible.
+        let mut attention_rows = Vec::new();
+        let mut activity_rows = Vec::new();
+        for (target, status) in &summary.routes {
+            let (name, selection) = match target {
+                Target::Group(room) => (
+                    self.data
+                        .rooms
+                        .iter()
+                        .find(|r| r.id == *room)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| "Group".into()),
+                    Some(Selection::Room(*room)),
+                ),
+                Target::Account(account) => (
+                    self.data
+                        .account(*account)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|_| "Account".into()),
+                    Some(Selection::Account(*account)),
+                ),
+                Target::Conflict(account) => (
+                    self.data
+                        .account(*account)
+                        .map(|a| format!("{} · ownership conflict", a.name))
+                        .unwrap_or_else(|_| "Ownership conflict".into()),
+                    None,
+                ),
+            };
+            let attention = status.attention();
+            let mut local = Vec::new();
+            if status.local_workers > 0 {
+                local.push(format!("Busy markers {}", status.local_workers));
+            }
+            if status.queued_turns > 0 {
+                local.push(format!("Queued/active turns {}", status.queued_turns));
+            }
+            if status.native_active > 0 {
+                local.push(format!("Native claims {}", status.native_active));
+            }
+            let details = local.join(" · ");
+            let row = v_flex()
+                .min_w_0()
+                .p_2()
+                .gap_1()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(LINE))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(name),
+                                )
+                                .when(attention > 0, |p| {
+                                    p.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                        "{attention} review record{}",
+                                        if attention == 1 { "" } else { "s" }
+                                    )))
+                                }),
+                        )
+                        .when_some(selection, |row, selection| {
+                            row.child(
+                                Button::new(SharedString::from(format!(
+                                    "workspace-route-{target:?}"
+                                )))
+                                .small()
+                                .label("Open")
+                                .on_click(cx.listener(
+                                    move |this, _, w, cx| this.navigate(selection, w, cx),
+                                )),
+                            )
+                        }),
+                )
+                .when(
+                    status.unresolved_delivery + status.failed_delivery > 0,
+                    |row| {
+                        row.child(div().text_xs().child(format!(
+                            "Delivery: {} unknown · {} failed",
+                            status.unresolved_delivery, status.failed_delivery
+                        )))
+                    },
+                )
+                .when(status.native_unresolved > 0, |row| {
+                    row.child(div().text_xs().child(format!(
+                        "Native records requiring review: {}",
+                        status.native_unresolved
+                    )))
+                })
+                .when(status.ownership_conflict, |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .child("Resolve conflicting group membership before routing."),
+                    )
+                })
+                .when(status.group_paused, |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .child("Group paused: delivery or provider needs review"),
+                    )
+                })
+                .when(status.schedule_attention > 0, |row| {
+                    row.child(div().text_xs().child(format!(
+                        "Schedules needing review: {}",
+                        status.schedule_attention
+                    )))
+                })
+                .when(!details.is_empty(), |row| {
+                    row.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "{}{}",
+                        if attention > 0 {
+                            "Also locally active: "
+                        } else {
+                            ""
+                        },
+                        details
+                    )))
+                });
+            if attention > 0 {
+                attention_rows.push(row);
+            } else if status.active() {
+                activity_rows.push(row);
+            }
+        }
+        let attention_count = attention_rows.len();
+        let activity_count = activity_rows.len();
+        let finals_count = finals.len();
+        let has_overlap = summary
+            .routes
+            .values()
+            .any(|s| s.attention() > 0 && s.active());
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .gap_3()
+            .p_4()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Workspace"),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                "{} account{} · {} group{}",
+                                self.data.accounts.len(),
+                                if self.data.accounts.len() == 1 {
+                                    ""
+                                } else {
+                                    "s"
+                                },
+                                self.data.rooms.len(),
+                                if self.data.rooms.len() == 1 { "" } else { "s" }
+                            ))),
+                    )
+                    .child(
+                        Button::new("dashboard-add")
+                            .primary()
+                            .small()
+                            .label("Connect provider")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adding = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex().gap_2().children(
+                    [
+                        ("LOCAL ACTIVITY", summary.active_routes, "Owner routes"),
+                        ("NEEDS REVIEW", summary.attention_records, "Local records"),
+                    ]
+                    .into_iter()
+                    .map(|(label, n, scope)| {
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(n.to_string()),
+                                    )
+                                    .child(div().text_xs().text_color(rgb(MUTED)).child(scope)),
+                            )
+                    }),
+                ),
+            )
+            .child(
+                div().text_xs().text_color(rgb(MUTED)).child(
+                    "Local workers, queues and delivery records only — not remote bot status.",
+                ),
+            )
+            .child(
+                div()
+                    .id("workspace-overview-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Needs review"),
+                                            )
+                                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                                format!(
+                                                    "{attention_count} route{}",
+                                                    if attention_count == 1 { "" } else { "s" }
+                                                ),
+                                            )),
+                                    )
+                                    .when(attention_count == 0, |p| {
+                                        p.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .child("No unresolved local records."),
+                                        )
+                                    })
+                                    .children(attention_rows),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(if has_overlap {
+                                                        "Other local activity"
+                                                    } else {
+                                                        "Local activity"
+                                                    }),
+                                            )
+                                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                                format!(
+                                                    "{activity_count} route{}",
+                                                    if activity_count == 1 { "" } else { "s" }
+                                                ),
+                                            )),
+                                    )
+                                    .when(has_overlap, |p| {
+                                        p.child(div().text_xs().text_color(rgb(MUTED)).child(
+                                            "Active routes needing review are listed above.",
+                                        ))
+                                    })
+                                    .when(activity_count == 0 && !has_overlap, |p| {
+                                        p.child(div().text_xs().text_color(rgb(MUTED)).child(
+                                            "No local workers, queued turns or Native claims.",
+                                        ))
+                                    })
+                                    .children(activity_rows),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Final deliverables"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(MUTED))
+                                                    .child(format!("{finals_count} recent")),
+                                            ),
+                                    )
+                                    .when(finals_count == 0, |p| {
+                                        p.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .child("No group final deliverables yet."),
+                                        )
+                                    })
+                                    .children(finals.into_iter().map(
+                                        |(room, msg, name, _, text)| {
+                                            let snippet: String = text.chars().take(280).collect();
+                                            v_flex()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .p_2()
+                                                .border_1()
+                                                .rounded_md()
+                                                .border_color(rgb(LINE))
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_start()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .text_color(rgb(MUTED))
+                                                                .child(name.to_string()),
+                                                        )
+                                                        .child(
+                                                            Button::new(SharedString::from(
+                                                                format!("workspace-final-{msg}"),
+                                                            ))
+                                                            .small()
+                                                            .label("Open group")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, w, cx| {
+                                                                    this.navigate(
+                                                                        Selection::Room(room),
+                                                                        w,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                                .child(div().text_sm().child(snippet))
+                                        },
+                                    )),
+                            ),
+                    ),
+            )
     }
     fn retained_member_rows<'a>(
         &'a self,
@@ -9076,3 +9416,7 @@ mod desktop_dot_observation_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_workspace_dashboard_smoke.rs"]
 mod desktop_workspace_dashboard_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_workspace_dashboard_layout_smoke.rs"]
+mod desktop_workspace_dashboard_layout_smoke;
