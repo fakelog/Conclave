@@ -1,0 +1,463 @@
+//! ChatGPT Dot (Calpico) native profile / history subset, adapted from the
+//! MIT BotArk dotClient.ts and dotNormalizers.ts. No implicit profile creation,
+//! credentials, retries, or default selection. The upstream "after" cursor is
+//! a provider message ID, not a locally fabricated offset.
+use crate::provider::{path, validate_endpoint};
+use crate::{
+    Account, Adapter, Delivery, Error, Id, MAX_TEXT, Message, Provider, Result, Role, Snapshot,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+pub const MAX_PAGE: usize = 32;
+pub const MAX_PROFILES: usize = 25;
+pub fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && !matches!(s, "." | "..")
+        && !s
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
+}
+fn string<'a>(v: &'a Value, paths: &[&str]) -> Option<&'a str> {
+    paths
+        .iter()
+        .find_map(|p| v.pointer(p).and_then(Value::as_str))
+}
+fn clean(s: &str, max: usize) -> bool {
+    s.len() <= max && !s.chars().any(char::is_control)
+}
+fn message_id(v: &Value) -> Option<String> {
+    let raw = v.get("id").or_else(|| v.get("message_id"))?;
+    let id = raw
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| raw.as_u64().map(|n| n.to_string()))?;
+    valid_id(&id).then_some(id)
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub room: String,
+    pub primary: bool,
+    pub thread: Option<String>,
+    pub status: Option<String>,
+    pub paused: Option<bool>,
+}
+impl Profile {
+    fn validate(&self) -> Result<()> {
+        if !valid_id(&self.id)
+            || !valid_id(&self.room)
+            || self.name.trim().is_empty()
+            || !clean(&self.name, 256)
+            || self.thread.as_ref().is_some_and(|s| !valid_id(s))
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|s| !clean(s, 64) || s == "deleting")
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+}
+pub fn parse_profile(v: &Value) -> Result<Profile> {
+    let p = Profile {
+        id: string(v, &["/id"]).unwrap_or_default().into(),
+        name: string(
+            v,
+            &[
+                "/display_name",
+                "/displayName",
+                "/messaging_room_preview/name",
+            ],
+        )
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Dot")
+        .trim()
+        .into(),
+        room: string(v, &["/messaging_room_id", "/messagingRoomId"])
+            .unwrap_or_default()
+            .into(),
+        primary: v
+            .get("is_primary")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        thread: string(v, &["/active_root_thread_id", "/activeRootThreadId"])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        status: string(v, &["/status"]).map(str::to_owned),
+        paused: v.get("is_paused").and_then(Value::as_bool),
+    };
+    p.validate()?;
+    Ok(p)
+}
+pub fn parse_roster(v: &Value) -> Result<Vec<Profile>> {
+    let items = v
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or(Error::Protocol)?;
+    if items.len() > MAX_PROFILES {
+        return Err(Error::Limit);
+    }
+    let mut ids = BTreeSet::new();
+    let mut rooms = BTreeSet::new();
+    let mut out = Vec::new();
+    for row in items {
+        if row.get("status").and_then(Value::as_str) == Some("deleting") {
+            continue;
+        }
+        // Profiles being provisioned may not yet have a room. Never auto-create.
+        if string(row, &["/messaging_room_id", "/messagingRoomId"]).is_none_or(str::is_empty) {
+            continue;
+        }
+        let p = parse_profile(row)?;
+        if !ids.insert(p.id.clone()) || !rooms.insert(p.room.clone()) {
+            return Err(Error::Conflict);
+        }
+        out.push(p);
+    }
+    Ok(out)
+}
+fn target(a: &Account) -> Result<(&str, &str)> {
+    if a.provider != Provider::Dot {
+        return Err(Error::Unsupported);
+    }
+    let (Some(profile), Some(room)) = (&a.remote_profile, &a.remote_room) else {
+        return Err(Error::Invalid("select an exact Dot profile and room"));
+    };
+    if !valid_id(profile) || !valid_id(room) {
+        return Err(Error::Invalid("Dot target"));
+    }
+    Ok((profile, room))
+}
+fn base(a: &Account) -> Result<url::Url> {
+    if a.provider != Provider::Dot {
+        return Err(Error::Unsupported);
+    }
+    validate_endpoint(a.provider, &a.base_url)
+}
+pub(crate) fn normalize_message(v: &Value, room: &str) -> Option<Message> {
+    if v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
+        return None;
+    }
+    let id = message_id(v)?;
+    let text = string(v, &["/content/text", "/text"])?;
+    if text.trim().is_empty() || text.len() > MAX_TEXT {
+        return None;
+    }
+    let actor = string(v, &["/author"]).unwrap_or_default();
+    let account_user = string(v, &["/account_user_id"]).unwrap_or_default();
+    let role = string(v, &["/role"]).unwrap_or_default();
+    let role = if account_user.starts_with("calpico-member-")
+        || role == "assistant"
+        || matches!(actor, "aeon" | "assistant" | "bot")
+    {
+        Role::Assistant
+    } else if role == "user" || actor == "user" || !account_user.is_empty() {
+        Role::User
+    } else {
+        return None;
+    };
+    let mut msg = Message::new(role, text.into(), None, Delivery::Accepted).ok()?;
+    msg.remote_id = Some(id);
+    msg.created_at_ms = string(v, &["/created_at"])
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok())
+        .unwrap_or(0);
+    Some(msg)
+}
+/// Page bound to exact account/profile/room when parsed; no untrusted cursor
+/// can change the path. has_more is observational, not automatic pagination.
+#[derive(Debug, Clone)]
+pub struct HistoryPage {
+    account: Id,
+    profile: String,
+    room: String,
+    after: Option<String>,
+    messages: Vec<Message>,
+    has_more: bool,
+    skipped: usize,
+}
+impl HistoryPage {
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+    pub fn has_more(&self) -> bool {
+        self.has_more
+    }
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+    pub fn after(&self) -> Option<&str> {
+        self.after.as_deref()
+    }
+    pub fn room(&self) -> &str {
+        &self.room
+    }
+}
+fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Result<HistoryPage> {
+    let (profile, room) = target(a)?;
+    if !(1..=MAX_PAGE).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
+        return Err(Error::Invalid("history page"));
+    }
+    if v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
+        return Err(Error::Conflict);
+    }
+    let list = v
+        .get("items")
+        .or_else(|| v.get("data"))
+        .and_then(Value::as_array)
+        .ok_or(Error::Protocol)?;
+    if list.len() > limit {
+        return Err(Error::Limit);
+    }
+    let has_more = match v.get("has_more") {
+        Some(v) => v.as_bool().ok_or(Error::Protocol)?,
+        None => false,
+    };
+    let mut seen = BTreeSet::new();
+    let mut messages = Vec::new();
+    let mut skipped = 0;
+    for row in list {
+        if let Some(m) = normalize_message(row, room) {
+            let remote = m.remote_id.as_ref().ok_or(Error::Protocol)?;
+            if Some(remote.as_str()) == after || !seen.insert(remote.clone()) {
+                return Err(Error::Conflict);
+            }
+            messages.push(m);
+        } else {
+            skipped += 1;
+        }
+    }
+    messages.reverse();
+    Ok(HistoryPage {
+        account: a.id,
+        profile: profile.into(),
+        room: room.into(),
+        after: after.map(str::to_owned),
+        messages,
+        has_more,
+        skipped,
+    })
+}
+impl Adapter {
+    pub fn dot_profiles(&self, a: &Account, secret: Option<&str>) -> Result<Vec<Profile>> {
+        let mut u = path(&base(a)?, &["tbo"])?;
+        u.query_pairs_mut().append_pair("limit", "25");
+        parse_roster(&Self::json(self.request(
+            a,
+            secret,
+            u,
+            reqwest::Method::GET,
+            None,
+        )?)?)
+    }
+    pub fn dot_profile(&self, a: &Account, secret: Option<&str>, id: &str) -> Result<Profile> {
+        if !valid_id(id) {
+            return Err(Error::Invalid("Dot profile id"));
+        }
+        let u = path(&base(a)?, &["tbo", id])?;
+        let p = parse_profile(&Self::json(self.request(
+            a,
+            secret,
+            u,
+            reqwest::Method::GET,
+            None,
+        )?)?)?;
+        if p.id != id {
+            return Err(Error::Conflict);
+        }
+        Ok(p)
+    }
+    pub fn dot_history_page(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<HistoryPage> {
+        let (_, room) = target(a)?;
+        if !(1..=MAX_PAGE).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
+            return Err(Error::Invalid("history page"));
+        }
+        let mut u = path(&base(a)?, &["messaging", "rooms", room, "messages"])?;
+        u.query_pairs_mut().append_pair("limit", &limit.to_string());
+        if let Some(after) = after {
+            u.query_pairs_mut().append_pair("after", after);
+        }
+        parse_page(
+            a,
+            after,
+            limit,
+            &Self::json(self.request(a, secret, u, reqwest::Method::GET, None)?)?,
+        )
+    }
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Merge {
+    pub added: usize,
+    pub updated: usize,
+}
+impl Snapshot {
+    pub fn choose_dot(&mut self, id: Id, p: &Profile) -> Result<()> {
+        p.validate()?;
+        let a = self.account(id)?;
+        if a.provider != Provider::Dot {
+            return Err(Error::Unsupported);
+        }
+        if self
+            .messages(id)
+            .iter()
+            .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
+            || self
+                .schedules
+                .iter()
+                .any(|s| s.target.id == id && s.pending())
+        {
+            return Err(Error::Conflict);
+        }
+        if a.remote_room.as_deref() == Some(p.room.as_str())
+            && a.remote_profile.as_ref().is_some_and(|old| old != &p.id)
+        {
+            return Err(Error::Conflict);
+        }
+        let old = a.remote_room.clone();
+        let mut next = self.clone();
+        next.switch_remote(id, old.as_deref(), &p.room)?;
+        let a = next.account_mut(id)?;
+        a.remote_profile = Some(p.id.clone());
+        a.remote_room = Some(p.room.clone());
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+    /// Merge by remote ID, not by text/time. Existing local delivery and image
+    /// receipts survive; updates never change a known role. All-or-nothing.
+    pub fn merge_dot_page(&mut self, id: Id, page: HistoryPage) -> Result<Merge> {
+        let a = self.account(id)?;
+        let (profile, room) = target(a)?;
+        if id != page.account || profile != page.profile || room != page.room {
+            return Err(Error::Conflict);
+        }
+        let mut next = self.clone();
+        let mut known = BTreeMap::new();
+        for (i, m) in next.messages(id).iter().enumerate() {
+            if let Some(remote) = &m.remote_id
+                && known.insert(remote.clone(), i).is_some()
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        if let Some(after) = &page.after
+            && !known.contains_key(after)
+        {
+            return Err(Error::Conflict);
+        }
+        let mut count = Merge::default();
+        for row in page.messages {
+            let remote = row.remote_id.as_ref().ok_or(Error::Protocol)?;
+            if let Some(&i) = known.get(remote) {
+                let prev = &mut next
+                    .conversations
+                    .get_mut(&id)
+                    .ok_or(Error::Conflict)?
+                    .messages[i];
+                if prev.role != row.role {
+                    return Err(Error::Conflict);
+                }
+                let mut changed = false;
+                if prev.text != row.text && prev.member.is_none() && prev.role == Role::Assistant {
+                    prev.text = row.text;
+                    changed = true;
+                }
+                if row.created_at_ms != 0 && row.created_at_ms != prev.created_at_ms {
+                    prev.created_at_ms = row.created_at_ms;
+                    changed = true;
+                }
+                if changed {
+                    count.updated += 1;
+                }
+            } else {
+                next.append(id, row)?;
+                count.added += 1;
+            }
+        }
+        if let Some(c) = next.conversations.get_mut(&id) {
+            // Valid timestamps allow placement of fetched older messages. Unknown
+            // times retain relative order after dated rows, not fabricated times.
+            c.messages.sort_by_key(|m| {
+                if m.created_at_ms == 0 {
+                    u64::MAX
+                } else {
+                    m.created_at_ms
+                }
+            });
+        }
+        next.validate()?;
+        *self = next;
+        Ok(count)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn profile(id: &str, room: &str) -> Profile {
+        parse_profile(
+            &json!({"id":id,"messaging_room_id":room,"display_name":"Dot","is_paused":false}),
+        )
+        .unwrap()
+    }
+    fn fixture() -> (Snapshot, Id) {
+        let mut s = Snapshot::default();
+        let a = Account::new("dot", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let id = a.id;
+        s.add_account(a).unwrap();
+        s.choose_dot(id, &profile("dot-a", "room-a")).unwrap();
+        (s, id)
+    }
+    #[test]
+    fn profiles_exact_scope_and_no_implicit_selection() {
+        assert!(parse_roster(&json!({"items":[{"id":"a","messaging_room_id":"r"},{"id":"b","messaging_room_id":"r"}]})).is_err());
+        let list=parse_roster(&json!({"items":[{"id":"a","messagingRoomId":"r","displayName":"Ada","activeRootThreadId":"t","is_paused":true},{"id":"new"},{"id":"old","status":"deleting"}]})).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].thread.as_deref(), Some("t"));
+        assert_eq!(list[0].paused, Some(true));
+        let (mut s, id) = fixture();
+        assert!(s.choose_dot(id, &profile("dot-other", "room-a")).is_err());
+        assert_eq!(
+            s.account(id).unwrap().remote_profile.as_deref(),
+            Some("dot-a")
+        );
+    }
+    #[test]
+    fn exact_history_merge_update_order_dedup_and_switch_fence() {
+        let (mut s, id) = fixture();
+        let a = s.account(id).unwrap().clone();
+        let v = json!({"has_more":true,"items":[
+            {"id":"new","room_id":"room-a","role":"assistant","created_at":"2026-01-01T00:00:02Z","content":{"text":"partial"}},
+            {"id":"old","role":"user","created_at":"2026-01-01T00:00:01Z","text":"hello"},
+            {"id":"foreign","room_id":"other","role":"assistant","text":"no"}]});
+        let p = parse_page(&a, None, 32, &v).unwrap();
+        assert!(p.has_more());
+        assert_eq!(p.skipped(), 1);
+        assert_eq!(s.merge_dot_page(id, p.clone()).unwrap().added, 2);
+        let prior = s.messages(id)[1].id;
+        assert_eq!(s.merge_dot_page(id, p).unwrap().added, 0);
+        let updated=parse_page(&a,Some("old"),32,&json!({"items":[{"id":"new","role":"assistant","text":"complete","created_at":"2026-01-01T00:00:02Z"}]})).unwrap();
+        assert_eq!(s.merge_dot_page(id, updated.clone()).unwrap().updated, 1);
+        assert_eq!(s.messages(id)[1].text, "complete");
+        assert_eq!(s.messages(id)[1].id, prior);
+        s.choose_dot(id, &profile("dot-b", "room-b")).unwrap();
+        assert!(s.merge_dot_page(id, updated).is_err());
+        assert!(s.messages(id).is_empty());
+        s.choose_dot(id, &profile("dot-a", "room-a")).unwrap();
+        assert_eq!(s.messages(id).len(), 2);
+        assert!(parse_page(&a, Some("old"), 32, &v).is_err());
+    }
+}

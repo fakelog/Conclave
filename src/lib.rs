@@ -4,6 +4,7 @@
 pub mod antigravity;
 pub mod attachment;
 pub mod cue;
+pub mod dot;
 pub mod dsbot;
 pub mod export;
 pub mod gemini_web;

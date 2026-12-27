@@ -42,3 +42,7 @@ The MIT notice from BotArk is preserved in [LICENSE](LICENSE). See [attribution]
 ### Named local API chats
 
 For stateless compatible text APIs, use the account panel to create/select an empty named chat or return to the default conversation. CLI: `dotpoolctl chats ACCOUNT`, `dotpoolctl chat-new ACCOUNT TITLE`, `dotpoolctl chat-select ACCOUNT default|SESSION_UUID`. Switching preserves complete transcripts and does not contact providers. Existing schedules only dispatch when the exact original account and session are active.
+
+### Linux / Dot priority
+
+The primary target is now the native ChatGPT Dot client on Linux. Other providers remain available as experimental modules; Slack and Windows/macOS parity are deferred. For explicit authorized Dot credentials, `dotpoolctl dots ACCOUNT` lists profiles; `dotpoolctl dot-select ACCOUNT PROFILE` re-reads exact profile details before binding the room. `dotpoolctl dot-history ACCOUNT [AFTER_MESSAGE_ID]` uses the selected room and persists scoped observations; `has_more` is reported without assuming a pagination direction. No automatic profile creation or credential acquisition.

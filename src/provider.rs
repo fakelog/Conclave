@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 use url::Url;
+#[cfg(test)]
 use uuid::Uuid;
 
 const MAX_BODY: u64 = 8 * 1024 * 1024;
@@ -120,13 +121,7 @@ pub(crate) fn path(base: &Url, segments: &[&str]) -> Result<Url> {
     }
     Ok(u)
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteDot {
-    pub id: String,
-    pub name: String,
-    pub room: String,
-    pub primary: bool,
-}
+pub use crate::dot::Profile as RemoteDot;
 #[derive(Debug)]
 pub enum SendOutcome {
     Reply(String),
@@ -236,76 +231,13 @@ impl Adapter {
         Self::checked(req.send())
     }
     pub fn dots(&self, a: &Account, secret: Option<&str>) -> Result<Vec<RemoteDot>> {
-        if a.provider != Provider::Dot {
-            return Err(Error::Unsupported);
-        }
-        let base = validate_endpoint(a.provider, &a.base_url)?;
-        let mut u = path(&base, &["tbo"])?;
-        u.query_pairs_mut().append_pair("limit", "25");
-        let val = Self::json(self.request(a, secret, u, reqwest::Method::GET, None)?)?;
-        let items = val
-            .get("items")
-            .and_then(Value::as_array)
-            .ok_or(Error::Protocol)?;
-        let mut out = vec![];
-        for v in items.iter().take(25) {
-            let id = v.get("id").and_then(Value::as_str).unwrap_or("");
-            let room = v
-                .get("messaging_room_id")
-                .or_else(|| v.get("messagingRoomId"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if id.is_empty()
-                || room.is_empty()
-                || v.get("status").and_then(Value::as_str) == Some("deleting")
-            {
-                continue;
-            }
-            out.push(RemoteDot {
-                id: id.into(),
-                name: v
-                    .get("display_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Dot")
-                    .into(),
-                room: room.into(),
-                primary: v
-                    .get("is_primary")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            });
-        }
-        Ok(out)
+        self.dot_profiles(a, secret)
     }
     pub fn dot_history(&self, a: &Account, secret: Option<&str>) -> Result<Vec<Message>> {
-        if a.provider != Provider::Dot {
-            return Err(Error::Unsupported);
-        }
-        let room = a
-            .remote_room
-            .as_deref()
-            .ok_or(Error::Invalid("select a Dot room first"))?;
-        let mut u = path(
-            &validate_endpoint(a.provider, &a.base_url)?,
-            &["messaging", "rooms", room, "messages"],
-        )?;
-        u.query_pairs_mut().append_pair("limit", "32");
-        let v = Self::json(self.request(a, secret, u, reqwest::Method::GET, None)?)?;
-        let items = v
-            .get("items")
-            .or_else(|| v.get("data"))
-            .and_then(Value::as_array)
-            .ok_or(Error::Protocol)?;
-        let mut out = vec![];
-        for v in items.iter().take(32) {
-            if let Some(m) = normalize_dot(v, room) {
-                out.push(m);
-            }
-        }
-        // Calpico returns newest first; timestamps, when present, remain provider text
-        // and are not treated as authorization or an idempotency key.
-        out.reverse();
-        Ok(out)
+        Ok(self
+            .dot_history_page(a, secret, None, 32)?
+            .messages()
+            .to_vec())
     }
     /// Incremental text reply. No retry or implicit downgrade after a request
     /// has been transmitted. Dot is asynchronous and returns delivery only.
@@ -667,47 +599,6 @@ fn bounded_history(history: &[Message]) -> Result<Vec<&Message>> {
         Ok(out)
     }
 }
-fn normalize_dot(v: &Value, room: &str) -> Option<Message> {
-    let id = v.get("id").or_else(|| v.get("message_id"))?.as_str()?;
-    if id.is_empty() || id.len() > 512 {
-        return None;
-    }
-    if v.get("room_id")
-        .and_then(Value::as_str)
-        .is_some_and(|r| r != room)
-    {
-        return None;
-    }
-    let text = v
-        .pointer("/content/text")
-        .or_else(|| v.get("text"))?
-        .as_str()?;
-    if text.trim().is_empty() || text.len() > MAX_TEXT {
-        return None;
-    }
-    let actor = v.get("author").and_then(Value::as_str).unwrap_or("");
-    let account_user = v
-        .get("account_user_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let role = if account_user.starts_with("calpico-member-")
-        || v.get("role").and_then(Value::as_str) == Some("assistant")
-        || matches!(actor, "aeon" | "assistant" | "bot")
-    {
-        Role::Assistant
-    } else if actor == "user"
-        || v.get("role").and_then(Value::as_str) == Some("user")
-        || !account_user.is_empty()
-    {
-        Role::User
-    } else {
-        return None;
-    };
-    let mut m = Message::new(role, text.into(), None, Delivery::Accepted).ok()?;
-    m.id = Uuid::new_v4();
-    m.remote_id = Some(id.into());
-    Some(m)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,8 +619,11 @@ mod tests {
     #[test]
     fn normalized_dot_filters_other_room_and_unknown_actor() {
         let x = json!({"id":"m","room_id":"r","author":"aeon","content":{"text":"hello"}});
-        assert_eq!(normalize_dot(&x, "r").unwrap().role, Role::Assistant);
-        assert!(normalize_dot(&x, "else").is_none());
+        assert_eq!(
+            crate::dot::normalize_message(&x, "r").unwrap().role,
+            Role::Assistant
+        );
+        assert!(crate::dot::normalize_message(&x, "else").is_none());
     }
     #[test]
     fn openai_compatible_real_loopback_fixture() {
