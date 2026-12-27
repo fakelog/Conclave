@@ -38,6 +38,62 @@ pub struct ReplySendJournal {
     remote_target: String,
     target_sha256: String,
     approval_sha256: String,
+    /// Separate passive observation. Does not change the original receipt,
+    /// bind another remote ID, merge records or authorize any send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    existing_history_match: Option<ExistingHistoryMatch>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingHistoryMatch {
+    canonical_local_id: Id,
+    remote_sha256: String,
+    relation_sha256: String,
+    observation_sha256: String,
+    receipt_sha256: String,
+}
+/// An observation from a later verified read, never an acknowledgment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExistingHistoryMatchDisplay {
+    MatchingRowVisible,
+    HistoricalMatchUnavailable,
+}
+impl ExistingHistoryMatchDisplay {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MatchingRowVisible => {
+                "Matching verified history row observed. Original send receipt remains Unknown."
+            }
+            Self::HistoricalMatchUnavailable => {
+                "Historical matching row no longer available here. Original send receipt remains Unknown."
+            }
+        }
+    }
+}
+impl ExistingHistoryMatch {
+    fn checksum(&self, approval: &str, request: Id) -> Result<String> {
+        hash(&(
+            "conclave.reply-existing-history-match.v1",
+            approval,
+            request,
+            self.canonical_local_id,
+            &self.remote_sha256,
+            &self.relation_sha256,
+            &self.observation_sha256,
+        ))
+    }
+    fn valid(&self, approval: &str, request: Id, target: Id) -> bool {
+        !self.canonical_local_id.is_nil()
+            && self.canonical_local_id != request
+            && self.canonical_local_id != target
+            && valid_hash(&self.remote_sha256)
+            && valid_hash(&self.relation_sha256)
+            && valid_hash(&self.observation_sha256)
+            && self
+                .checksum(approval, request)
+                .is_ok_and(|h| h == self.receipt_sha256)
+    }
 }
 impl ReplySendJournal {
     fn new(account: &Account, target: &Message, outbound: &Message) -> Result<Self> {
@@ -50,6 +106,7 @@ impl ReplySendJournal {
             remote_target: target.remote_id.clone().ok_or(Error::Conflict)?,
             target_sha256: hash(&("conclave.reply-target.v1", target))?,
             approval_sha256: String::new(),
+            existing_history_match: None,
         };
         journal.approval_sha256 = journal.compute(account, outbound)?;
         journal.validate()?;
@@ -95,6 +152,63 @@ impl ReplySendJournal {
             && self
                 .compute(account, outbound)
                 .is_ok_and(|h| h == self.approval_sha256)
+    }
+    pub(crate) fn validate_existing_history_match(&self, message: &Message) -> bool {
+        self.existing_history_match.as_ref().is_none_or(|receipt| {
+            message.delivery == Delivery::Unknown
+                && message.remote_id.is_none()
+                && receipt.valid(&self.approval_sha256, message.id, self.target)
+        })
+    }
+    pub(crate) fn existing_history_match_key(&self) -> Option<(Id, &str)> {
+        self.existing_history_match
+            .as_ref()
+            .map(|m| (m.canonical_local_id, m.remote_sha256.as_str()))
+    }
+    pub(crate) fn existing_history_display(
+        &self,
+        state: &Snapshot,
+        account: &Account,
+        local: &Message,
+    ) -> Option<ExistingHistoryMatchDisplay> {
+        let receipt = self.existing_history_match.as_ref()?;
+        if !self.route_matches(account)
+            || !self.validate_existing_history_match(local)
+            || state.active_account_for(account, RouteUse::Direct).is_err()
+        {
+            return None;
+        }
+        let visible = self.matches_outbound(account, local)
+            && state
+                .dot_message_deleted_at(account.id, &self.remote_target)
+                .is_none()
+            && state
+                .messages(account.id)
+                .iter()
+                .find(|row| row.id == receipt.canonical_local_id)
+                .is_some_and(|row| {
+                    row.role == Role::User
+                        && text_target(row)
+                        && row.member.is_none()
+                        && row.text == local.text
+                        && row.remote_id.as_deref().is_some_and(|remote| {
+                            state.dot_message_deleted_at(account.id, remote).is_none()
+                                && hash(&("conclave.reply-existing-remote.v1", remote))
+                                    .is_ok_and(|h| h == receipt.remote_sha256)
+                        })
+                        && row
+                            .dot_observation
+                            .as_ref()
+                            .and_then(|o| o.reply.as_ref())
+                            .is_some_and(|rel| {
+                                hash(rel).is_ok_and(|h| h == receipt.relation_sha256)
+                            })
+                });
+        Some(if visible {
+            ExistingHistoryMatchDisplay::MatchingRowVisible
+        } else {
+            ExistingHistoryMatchDisplay::HistoricalMatchUnavailable
+        })
     }
     fn matches_target(&self, target: &Message) -> bool {
         target.id == self.target
@@ -426,7 +540,12 @@ impl ReplyHistoryEvidence {
     /// This is observation of a remote accepted message, not a retry or send
     /// authorization. Surrounding caller owns verified HTTP scope and
     /// credential-generation fence. Any ambiguity leaves the journal intact.
-    pub(crate) fn reconcile(&self, state: &mut Snapshot, account: &Account, row: &Message) -> bool {
+    fn eligible_claim<'a>(
+        &self,
+        state: &'a Snapshot,
+        account: &Account,
+        row: &Message,
+    ) -> Option<&'a ReplySendJournal> {
         if state.active_account_for(account, RouteUse::Direct).is_err()
             || state
                 .dot_message_deleted_at(account.id, &self.remote)
@@ -434,23 +553,14 @@ impl ReplyHistoryEvidence {
             || state
                 .dot_message_deleted_at(account.id, &self.target)
                 .is_some()
-            || state
-                .messages(account.id)
-                .iter()
-                .any(|m| m.remote_id.as_deref() == Some(self.remote.as_str()))
         {
-            return false;
+            return None;
         }
-        let Some(local) = state
+        let local = state
             .messages(account.id)
             .iter()
-            .find(|m| m.id == self.request)
-        else {
-            return false;
-        };
-        let Some(journal) = local.dot_reply_send.as_ref() else {
-            return false;
-        };
+            .find(|m| m.id == self.request)?;
+        let journal = local.dot_reply_send.as_ref()?;
         if local.delivery != Delivery::Unknown
             || local.role != Role::User
             || local.member.is_some()
@@ -458,11 +568,23 @@ impl ReplyHistoryEvidence {
             || local.outbox_reviewed_at_ms.is_some()
             || local.dot_observation.is_some()
             || !local.dot_attachments.is_empty()
+            || journal.existing_history_match.is_some()
             || !journal.matches_outbound(account, local)
             || journal.remote_target != self.target
             || local.text != row.text
             || !exact_target(state, account, journal.target)
                 .is_ok_and(|target| journal.matches_target(target))
+        {
+            return None;
+        }
+        Some(journal)
+    }
+    pub(crate) fn reconcile(&self, state: &mut Snapshot, account: &Account, row: &Message) -> bool {
+        if self.eligible_claim(state, account, row).is_none()
+            || state
+                .messages(account.id)
+                .iter()
+                .any(|m| m.remote_id.as_deref() == Some(self.remote.as_str()))
         {
             return false;
         }
@@ -479,6 +601,103 @@ impl ReplyHistoryEvidence {
         if row.created_at_ms != 0 {
             local.created_at_ms = row.created_at_ms;
         }
+        true
+    }
+
+    /// A complete verified later read can attest a matching *existing*
+    /// canonical row, but the older local row has no durable import-vs-send
+    /// origin. Keep both rows, all metadata, and original Unknown receipt.
+    pub(crate) fn observe_existing(
+        &self,
+        state: &mut Snapshot,
+        account: &Account,
+        row: &Message,
+    ) -> bool {
+        let Some(journal) = self.eligible_claim(state, account, row) else {
+            return false;
+        };
+        let mut known = state
+            .messages(account.id)
+            .iter()
+            .filter(|m| m.remote_id.as_deref() == Some(self.remote.as_str()));
+        let Some(canonical) = known.next() else {
+            return false;
+        };
+        let Some(relation) = row.dot_observation.as_ref().and_then(|o| o.reply.as_ref()) else {
+            return false;
+        };
+        if known.next().is_some()
+            || canonical.id == self.request
+            || canonical.id == journal.target
+            || canonical.role != Role::User
+            || canonical.member.is_some()
+            || !text_target(canonical)
+            || canonical.dot_reply_send.is_some()
+            || canonical.outbox_reviewed_at_ms.is_some()
+            || canonical.final_deliverable
+            || canonical.text != row.text
+            || (canonical.created_at_ms != 0
+                && row.created_at_ms != 0
+                && canonical.created_at_ms != row.created_at_ms)
+            || canonical.dot_observation.as_ref().is_some_and(|o| {
+                o.unsupported_widget_entries.is_some_and(|n| n != 0)
+                    || o.reply.as_ref().is_some_and(|r| r != relation)
+                    || o.updated_at_ns.is_some_and(|rev| {
+                        crate::dot_observation::message_revision(row).is_none_or(|new| new < rev)
+                    })
+            })
+        {
+            return false;
+        }
+        let Ok(remote_sha256) = hash(&("conclave.reply-existing-remote.v1", self.remote.as_str()))
+        else {
+            return false;
+        };
+        // An existing match for either the local canonical UUID or exact
+        // remote identity is competing evidence, never a second claim.
+        if state
+            .messages(account.id)
+            .iter()
+            .filter_map(|m| m.dot_reply_send.as_ref())
+            .filter_map(ReplySendJournal::existing_history_match_key)
+            .any(|(id, remote)| id == canonical.id || remote == remote_sha256)
+        {
+            return false;
+        }
+        let Ok(relation_sha256) = hash(relation) else {
+            return false;
+        };
+        let Ok(observation_sha256) = hash(&(
+            "conclave.reply-existing-observation.v1",
+            self.request,
+            &self.remote,
+            &self.target,
+            &row.text,
+            row.created_at_ms,
+            &row.dot_observation,
+        )) else {
+            return false;
+        };
+        let mut receipt = ExistingHistoryMatch {
+            canonical_local_id: canonical.id,
+            remote_sha256,
+            relation_sha256,
+            observation_sha256,
+            receipt_sha256: String::new(),
+        };
+        let Ok(checksum) = receipt.checksum(&journal.approval_sha256, self.request) else {
+            return false;
+        };
+        receipt.receipt_sha256 = checksum;
+        let Some(journal) = state
+            .conversations
+            .get_mut(&account.id)
+            .and_then(|c| c.messages.iter_mut().find(|m| m.id == self.request))
+            .and_then(|m| m.dot_reply_send.as_mut())
+        else {
+            return false;
+        };
+        journal.existing_history_match = Some(receipt);
         true
     }
 }

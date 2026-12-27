@@ -11198,6 +11198,7 @@ impl View {
             v_flex().gap_1().border_1().border_color(rgb(LINE)).rounded_md().p_2()
                 .child(div().id(SharedString::from(format!("outbox-state-{message}-{:?}",row.state))).text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{:?}",row.state)).test_support())
                 .child(div().text_xs().child(snippet))
+                .when_some(row.existing_reply_history,|p,observed|p.child(div().id(SharedString::from(format!("outbox-reply-history-{message}"))).text_xs().child(observed.label()).test_support()))
                 .when_some(row.remote_id.as_ref(),|p,remote|p.child(div().text_xs().child(format!("Observed remote user ID: {remote}"))))
                 .when_some(row.image.as_ref(),|p,image|p.child(div().text_xs().child(format!("Image receipt: {} bytes • {}",image.bytes,image.sha256))))
                 .when_some(row.files.as_ref(),|p,files|p.children(files.files.iter().map(|f|div().text_xs().child(format!("{} · {} bytes · {}",f.name,f.bytes,f.sha256))))

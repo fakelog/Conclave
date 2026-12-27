@@ -3236,16 +3236,22 @@ impl Snapshot {
                 continue;
             }
             if let Some(counts) = reply_counts
-                && !known.contains_key(remote)
                 && let Some(evidence) = page
                     .reply_history
                     .evidence
                     .iter()
                     .find(|e| e.remote == *remote && counts.get(&e.request) == Some(&1))
-                && evidence.reconcile(&mut next, a, &row)
             {
-                count.updated += 1;
-                continue;
+                if known.contains_key(remote) {
+                    // Existing canonical record has no known import origin.
+                    // Observe match separately; still merge ordinary metadata.
+                    if evidence.observe_existing(&mut next, a, &row) {
+                        count.updated += 1;
+                    }
+                } else if evidence.reconcile(&mut next, a, &row) {
+                    count.updated += 1;
+                    continue;
+                }
             }
             if let Some(&i) = known.get(remote) {
                 let prev = &mut next
@@ -8213,6 +8219,274 @@ mod reply_send_tests {
                 } else {
                     Delivery::Accepted
                 }
+            );
+        }
+    }
+    /// Real loopback read only; exact profile, DM proof, one history GET.
+    fn read_reply_window(
+        a: &Account,
+        credentials: &crate::Credentials,
+        body: Value,
+    ) -> crate::dot_history_cursor::HistoryCatchUp {
+        let (root, h) = fixture_server(vec![
+            (PROFILE, profile(), None),
+            (ROOM, room(), None),
+            (HISTORY, body, None),
+        ]);
+        let adapter = Adapter::for_account(a).unwrap();
+        let http = DotHttp {
+            adapter: &adapter,
+            account: a,
+            secret: Some("fixture-reply-token"),
+            root,
+        };
+        let scan = http
+            .history_catch_up(
+                None,
+                credentials.generation(a.id).unwrap(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        h.join().unwrap();
+        scan
+    }
+    fn outbox_match(
+        state: &Snapshot,
+        account: Id,
+        message: Id,
+    ) -> Option<crate::dot_reply_send::ExistingHistoryMatchDisplay> {
+        state
+            .dot_outbox(account, 0, 100, true)
+            .unwrap()
+            .records
+            .into_iter()
+            .find(|r| r.id == message)
+            .unwrap()
+            .existing_reply_history
+    }
+    #[test]
+    fn later_exact_existing_history_annotates_unknown_without_rewriting_either_record() {
+        use crate::dot_reply_send::ExistingHistoryMatchDisplay::{
+            HistoricalMatchUnavailable, MatchingRowVisible,
+        };
+        let (_dir, store, mut state, credentials, a, target_id) = fixture();
+        let id = unknown_claim(&store, &mut state, &credentials, &a, target_id);
+        let raw = observed_reply(id);
+        // Initial incomplete GET keeps both distinct records.
+        assert_eq!(
+            read_reply_window(
+                &a,
+                &credentials,
+                json!({"items":[raw.clone()],"has_more":true})
+            )
+            .merge_direct(&mut state, &credentials)
+            .unwrap(),
+            Merge {
+                added: 1,
+                updated: 0
+            }
+        );
+        store.save(&state).unwrap();
+        state = store.load().unwrap();
+        let canonical = state
+            .messages(a.id)
+            .iter()
+            .find(|m| m.remote_id.as_deref() == Some("remote-reply"))
+            .unwrap()
+            .clone();
+        let unknown = state
+            .messages(a.id)
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap()
+            .clone();
+        assert_ne!(canonical.id, unknown.id);
+        assert_eq!(outbox_match(&state, a.id, id), None);
+        // Later complete verified GET provides exact correlation, but not
+        // a direct POST ACK or proof of the earlier local row's origin.
+        assert_eq!(
+            read_reply_window(
+                &a,
+                &credentials,
+                json!({"items":[raw.clone()],"has_more":false})
+            )
+            .merge_direct(&mut state, &credentials)
+            .unwrap(),
+            Merge {
+                added: 0,
+                updated: 1
+            }
+        );
+        assert_eq!(state.messages(a.id).len(), 3);
+        assert_eq!(
+            state.messages(a.id).iter().find(|m| m.id == canonical.id),
+            Some(&canonical)
+        );
+        let local = state.messages(a.id).iter().find(|m| m.id == id).unwrap();
+        assert_eq!(local.delivery, Delivery::Unknown);
+        assert!(local.remote_id.is_none());
+        let mut restored = local.clone();
+        restored.dot_reply_send = unknown.dot_reply_send.clone();
+        assert_eq!(restored, unknown);
+        assert_eq!(outbox_match(&state, a.id, id), Some(MatchingRowVisible));
+        let record = state
+            .dot_outbox(a.id, 0, 100, true)
+            .unwrap()
+            .records
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap();
+        assert_eq!(record.state, crate::dot_outbox::OutboxState::Unknown);
+        assert!(record.remote_id.is_none());
+        assert_eq!(
+            crate::workspace_status::summarize(&state, []).attention_records,
+            1
+        );
+        store.save(&state).unwrap();
+        state = store.load().unwrap();
+        assert_eq!(outbox_match(&state, a.id, id), Some(MatchingRowVisible));
+        let saved = serde_json::to_vec(&state).unwrap();
+        assert_eq!(
+            read_reply_window(&a, &credentials, json!({"items":[raw],"has_more":false}))
+                .merge_direct(&mut state, &credentials)
+                .unwrap(),
+            Merge::default()
+        );
+        assert_eq!(serde_json::to_vec(&state).unwrap(), saved);
+        // Later deletion retains historical annotation but not a live match.
+        read_reply_window(&a,&credentials,json!({"items":[{"id":"remote-reply","room_id":"reply-room","deleted_at":"2026-01-01T00:00:05Z"}],"has_more":false})).merge_direct(&mut state,&credentials).unwrap();
+        assert_eq!(
+            outbox_match(&state, a.id, id),
+            Some(HistoricalMatchUnavailable)
+        );
+        assert_eq!(state.messages(a.id).len(), 3);
+        assert_eq!(
+            state
+                .messages(a.id)
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .delivery,
+            Delivery::Unknown
+        );
+        // Tampering with the new local receipt is rejected, not a send authorization.
+        let mut encoded = serde_json::to_value(&state).unwrap();
+        let rows = encoded["conversations"][a.id.to_string()]["messages"]
+            .as_array_mut()
+            .unwrap();
+        let local = rows.iter_mut().find(|m| m["id"] == id.to_string()).unwrap();
+        local["dot_reply_send"]["existing_history_match"]["canonical_local_id"] =
+            json!(Id::new_v4());
+        let tampered: Snapshot = serde_json::from_value(encoded).unwrap();
+        assert!(tampered.validate().is_err());
+    }
+    #[test]
+    fn competing_or_stale_existing_history_match_stays_unannotated() {
+        for mode in [
+            "different-text",
+            "different-relation",
+            "older-revision",
+            "missing-revision",
+            "prior-reviewed",
+            "group-owned",
+            "duplicate-request",
+            "incomplete",
+            "competing-journal",
+            "legacy-merge",
+            "target-deleted",
+            "older-creation",
+            "canonical-attachment",
+        ] {
+            let (_dir, store, mut state, credentials, a, target_id) = fixture();
+            let id = unknown_claim(&store, &mut state, &credentials, &a, target_id);
+            let mut raw = observed_reply(id);
+            // Ordinary incomplete history row is not a proof of send origin.
+            let mut previous = raw.clone();
+            match mode {
+                "different-text" => previous["content"]["text"] = json!("Other text"),
+                "different-relation" => previous["reply_to"]["message_id"] = json!("other-target"),
+                "older-revision" | "missing-revision" => {
+                    previous["updated_at"] = json!("2026-01-01T00:00:06Z")
+                }
+                "older-creation" => previous["created_at"] = json!("2026-01-01T00:00:04Z"),
+                "canonical-attachment" => {
+                    previous["content"]["attachments"] = json!([{"file_id":"file-one"}])
+                }
+                _ => {}
+            }
+            read_reply_window(
+                &a,
+                &credentials,
+                json!({"items":[previous],"has_more":true}),
+            )
+            .merge_direct(&mut state, &credentials)
+            .unwrap();
+            if mode == "older-revision" {
+                raw["updated_at"] = json!("2026-01-01T00:00:05Z");
+            }
+            let mut other = None;
+            if mode == "competing-journal" {
+                read_reply_window(
+                    &a,
+                    &credentials,
+                    json!({"items":[raw.clone()],"has_more":false}),
+                )
+                .merge_direct(&mut state, &credentials)
+                .unwrap();
+                assert!(outbox_match(&state, a.id, id).is_some());
+                let competing = unknown_claim(&store, &mut state, &credentials, &a, target_id);
+                raw["request_id"] = json!(competing.to_string());
+                other = Some(competing);
+            }
+            if mode == "prior-reviewed" {
+                store
+                    .archive_dot_unknown(&mut state, a.id, id, true)
+                    .unwrap();
+            }
+            if mode == "target-deleted" {
+                read_reply_window(&a,&credentials,json!({"items":[{"id":"reply-target","room_id":"reply-room","deleted_at":"2026-01-01T00:00:05Z"}],"has_more":false})).merge_direct(&mut state,&credentials).unwrap();
+            }
+            let mut items = vec![raw.clone()];
+            if mode == "duplicate-request" {
+                let mut duplicate = raw.clone();
+                duplicate["id"] = json!("duplicate-reply");
+                items.push(duplicate);
+            }
+            let body = json!({"items":items,"has_more":mode=="incomplete"});
+            let scan = read_reply_window(&a, &credentials, body.clone());
+            if mode == "group-owned" {
+                state
+                    .create_owned_room("fixture-group", vec![a.id], crate::RoomMode::Manual)
+                    .unwrap();
+                assert!(scan.merge_direct(&mut state, &credentials).is_err());
+                let local = state.messages(a.id).iter().find(|m| m.id == id).unwrap();
+                assert!(
+                    local
+                        .dot_reply_send
+                        .as_ref()
+                        .unwrap()
+                        .existing_history_match_key()
+                        .is_none()
+                );
+                continue;
+            }
+            if mode == "legacy-merge" {
+                let page = parse_page(&a, None, 32, &body).unwrap();
+                state.merge_dot_page(a.id, page).unwrap();
+            } else {
+                scan.merge_direct(&mut state, &credentials).unwrap();
+            }
+            let check = other.unwrap_or(id);
+            assert_eq!(outbox_match(&state, a.id, check), None, "{mode}");
+            assert_eq!(
+                state
+                    .messages(a.id)
+                    .iter()
+                    .find(|m| m.id == check)
+                    .unwrap()
+                    .delivery,
+                Delivery::Unknown,
+                "{mode}"
             );
         }
     }

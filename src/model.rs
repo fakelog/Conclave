@@ -1085,6 +1085,8 @@ impl Snapshot {
 }
 pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Result<()> {
     let mut msg_ids = BTreeSet::new();
+    let mut matched_local_ids = BTreeSet::new();
+    let mut matched_remote_keys = BTreeSet::new();
     for m in messages {
         // Local file-only rows are accepted only through the typed,
         // nonempty validated manifest below. Never fabricate caption text.
@@ -1132,6 +1134,10 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
             })
             || m.dot_reply_send.as_ref().is_some_and(|j| {
                 j.validate().is_err()
+                    || !j.validate_existing_history_match(m)
+                    || j.existing_history_match_key().is_some_and(|(id, remote)| {
+                        !matched_local_ids.insert(id) || !matched_remote_keys.insert(remote)
+                    })
                     || !ids.contains(&j.account)
                     || m.role != Role::User
                     || m.member.is_some()

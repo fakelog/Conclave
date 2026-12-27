@@ -32,6 +32,9 @@ pub struct OutboxRecord {
     pub created_at_ms: u64,
     pub remote_id: Option<String>,
     pub reviewed_at_ms: Option<u64>,
+    /// A separate matching history observation, never a POST receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_reply_history: Option<crate::dot_reply_send::ExistingHistoryMatchDisplay>,
     /// Exact already-approved sanitized image receipt, not image bytes.
     pub image: Option<ImageReceipt>,
     /// Exact approved file batch metadata (names, MIME, bytes, SHA and route).
@@ -117,6 +120,10 @@ impl Snapshot {
                 created_at_ms: m.created_at_ms,
                 remote_id: m.remote_id.clone(),
                 reviewed_at_ms: m.outbox_reviewed_at_ms,
+                existing_reply_history: m
+                    .dot_reply_send
+                    .as_ref()
+                    .and_then(|j| j.existing_history_display(self, a, m)),
                 image: m.image.clone(),
                 files: m.dot_file_upload.clone(),
                 observed_attachments: m.dot_attachments.clone(),
