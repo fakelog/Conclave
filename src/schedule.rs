@@ -8,6 +8,8 @@ use uuid::Uuid;
 pub const MAX_SCHEDULES: usize = 200;
 const HISTORY_LIMIT: usize = 50;
 const MINUTE: u64 = 60_000;
+const DAY: u64 = 24 * 60 * MINUTE;
+const WEEK: u64 = 7 * DAY;
 const MAX_MINUTES: u32 = 525_600;
 const GRACE: u64 = MINUTE;
 fn is_false(v: &bool) -> bool {
@@ -36,6 +38,157 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "is_false")]
     pub manual: bool,
 }
+/// UTC is intentional: no locale/DST assumptions or secret-dependent timezone
+/// lookup. A calendar rule is different from an interval measured from "now".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+impl Weekday {
+    fn index(self) -> u64 {
+        match self {
+            Self::Mon => 0,
+            Self::Tue => 1,
+            Self::Wed => 2,
+            Self::Thu => 3,
+            Self::Fri => 4,
+            Self::Sat => 5,
+            Self::Sun => 6,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mon => "Mon",
+            Self::Tue => "Tue",
+            Self::Wed => "Wed",
+            Self::Thu => "Thu",
+            Self::Fri => "Fri",
+            Self::Sat => "Sat",
+            Self::Sun => "Sun",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CalendarRule {
+    DailyUtc {
+        hour: u8,
+        minute: u8,
+    },
+    WeeklyUtc {
+        weekday: Weekday,
+        hour: u8,
+        minute: u8,
+    },
+}
+impl CalendarRule {
+    /// Explicit format for CLI/GUI: daily@HH:MMZ or weekly@mon@HH:MMZ.
+    /// UTC is mandatory to prevent ambiguous wall-clock scheduling.
+    pub fn parse_utc(raw: &str) -> Result<Self> {
+        let invalid = || Error::Invalid("calendar rule (daily@HH:MMZ or weekly@mon@HH:MMZ)");
+        let (weekday, clock) = if let Some(clock) = raw.strip_prefix("daily@") {
+            (None, clock)
+        } else if let Some(value) = raw.strip_prefix("weekly@") {
+            let (day, clock) = value.split_once('@').ok_or_else(invalid)?;
+            let day = match day {
+                "mon" => Weekday::Mon,
+                "tue" => Weekday::Tue,
+                "wed" => Weekday::Wed,
+                "thu" => Weekday::Thu,
+                "fri" => Weekday::Fri,
+                "sat" => Weekday::Sat,
+                "sun" => Weekday::Sun,
+                _ => return Err(invalid()),
+            };
+            (Some(day), clock)
+        } else {
+            return Err(invalid());
+        };
+        let clock = clock.as_bytes();
+        if clock.len() != 6
+            || clock[2] != b':'
+            || clock[5] != b'Z'
+            || ![clock[0], clock[1], clock[3], clock[4]]
+                .iter()
+                .all(u8::is_ascii_digit)
+        {
+            return Err(invalid());
+        }
+        let hour = (clock[0] - b'0') * 10 + clock[1] - b'0';
+        let minute = (clock[3] - b'0') * 10 + clock[4] - b'0';
+        let rule = match weekday {
+            Some(weekday) => Self::WeeklyUtc {
+                weekday,
+                hour,
+                minute,
+            },
+            None => Self::DailyUtc { hour, minute },
+        };
+        rule.validate()?;
+        Ok(rule)
+    }
+    fn validate(self) -> Result<()> {
+        let (hour, minute) = match self {
+            Self::DailyUtc { hour, minute } | Self::WeeklyUtc { hour, minute, .. } => {
+                (hour, minute)
+            }
+        };
+        if hour >= 24 || minute >= 60 {
+            return Err(Error::Invalid("UTC schedule time"));
+        }
+        Ok(())
+    }
+    /// Period and offset since the Unix epoch (a Thursday), in milliseconds.
+    fn alignment(self) -> (u64, u64) {
+        match self {
+            Self::DailyUtc { hour, minute } => {
+                (DAY, (u64::from(hour) * 60 + u64::from(minute)) * MINUTE)
+            }
+            Self::WeeklyUtc {
+                weekday,
+                hour,
+                minute,
+            } => (
+                WEEK,
+                (weekday.index() + 7 - 3) % 7 * DAY
+                    + (u64::from(hour) * 60 + u64::from(minute)) * MINUTE,
+            ),
+        }
+    }
+    fn aligned(self, slot: u64) -> bool {
+        let (period, offset) = self.alignment();
+        slot % period == offset
+    }
+    /// Never returns the current instant, even at an exact boundary.
+    pub fn next_after(self, now: u64) -> Result<u64> {
+        self.validate()?;
+        let (period, offset) = self.alignment();
+        let rem = now % period;
+        let delta = if offset > rem {
+            offset - rem
+        } else {
+            period - (rem - offset)
+        };
+        now.checked_add(delta).ok_or(Error::Limit)
+    }
+    pub fn label(self) -> String {
+        match self {
+            Self::DailyUtc { hour, minute } => format!("Daily {hour:02}:{minute:02} UTC"),
+            Self::WeeklyUtc {
+                weekday,
+                hour,
+                minute,
+            } => format!("Weekly {} {hour:02}:{minute:02} UTC", weekday.label()),
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
@@ -45,6 +198,8 @@ pub struct Schedule {
     pub target: Account,
     pub prompt: String,
     pub repeat_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<CalendarRule>,
     pub next_at_ms: Option<u64>,
     pub history: Vec<Run>,
 }
@@ -83,14 +238,64 @@ impl Schedule {
             target,
             prompt: prompt.trim().into(),
             repeat_minutes,
+            calendar: None,
             next_at_ms: Some(next_at_ms),
             history: vec![],
         };
         schedule.validate()?;
         Ok(schedule)
     }
+    pub fn new_calendar(
+        target: Account,
+        name: &str,
+        prompt: &str,
+        now: u64,
+        calendar: CalendarRule,
+    ) -> Result<Self> {
+        let schedule = Self {
+            id: Uuid::new_v4(),
+            name: name.trim().into(),
+            target,
+            prompt: prompt.trim().into(),
+            repeat_minutes: None,
+            calendar: Some(calendar),
+            next_at_ms: Some(calendar.next_after(now)?),
+            history: vec![],
+        };
+        schedule.validate()?;
+        Ok(schedule)
+    }
+    pub fn is_recurring(&self) -> bool {
+        self.repeat_minutes.is_some() || self.calendar.is_some()
+    }
+    pub fn recurrence_label(&self) -> String {
+        if let Some(rule) = self.calendar {
+            rule.label()
+        } else if let Some(n) = self.repeat_minutes {
+            format!("Every {n} min")
+        } else {
+            "Once".into()
+        }
+    }
+    fn period_ms(&self) -> Option<u64> {
+        self.calendar
+            .map(|rule| rule.alignment().0)
+            .or_else(|| self.repeat_minutes.map(|n| u64::from(n) * MINUTE))
+    }
     pub fn validate(&self) -> Result<()> {
         self.target.validate()?;
+        if let Some(calendar) = self.calendar {
+            calendar.validate()?;
+            if self.repeat_minutes.is_some()
+                || self.next_at_ms.is_some_and(|slot| !calendar.aligned(slot))
+                || self
+                    .history
+                    .iter()
+                    .any(|run| !run.manual && !calendar.aligned(run.slot_ms))
+            {
+                return Err(Error::Conflict);
+            }
+        }
         if !can_schedule(&self.target)
             || self.name.is_empty()
             || self.name.len() > 120
@@ -141,15 +346,17 @@ impl Schedule {
         if self.next_at_ms.is_some() || self.pending() {
             return Err(Error::Conflict);
         }
-        let repeat = self
-            .repeat_minutes
-            .ok_or(Error::Invalid("one-time schedules cannot be resumed"))?;
         let floor = self.history.last().map_or(now, |r| now.max(r.slot_ms));
-        self.next_at_ms = Some(
+        self.next_at_ms = Some(if let Some(rule) = self.calendar {
+            rule.next_after(floor)?
+        } else {
+            let repeat = self
+                .repeat_minutes
+                .ok_or(Error::Invalid("one-time schedules cannot be resumed"))?;
             floor
                 .checked_add(u64::from(repeat) * MINUTE)
-                .ok_or(Error::Limit)?,
-        );
+                .ok_or(Error::Limit)?
+        });
         Ok(())
     }
     fn consume(&mut self, now: u64, decision: Outcome) -> Result<Run> {
@@ -170,8 +377,7 @@ impl Schedule {
         } else {
             decision
         };
-        self.next_at_ms = if let Some(repeat) = self.repeat_minutes {
-            let period = u64::from(repeat) * MINUTE;
+        self.next_at_ms = if let Some(period) = self.period_ms() {
             let steps = (now - slot) / period + 1;
             steps.checked_mul(period).and_then(|n| slot.checked_add(n))
         } else {
@@ -326,8 +532,7 @@ impl Snapshot {
         if !credential {
             return Err(Error::MissingCredential);
         }
-        let next_after = original.repeat_minutes.and_then(|n| {
-            let period = u64::from(n) * MINUTE;
+        let next_after = original.period_ms().and_then(|period| {
             let horizon = now.saturating_add(GRACE);
             if next > horizon {
                 Some(next)
@@ -427,6 +632,115 @@ mod tests {
             .add_schedule(Schedule::new(a, "job", "prompt", 0, 1, repeat).unwrap())
             .unwrap();
         (s, id, aid)
+    }
+    #[test]
+    fn calendar_strict_utc_and_epoch_alignment() {
+        let daily = CalendarRule::parse_utc("daily@09:30Z").unwrap();
+        let morning = 570 * MINUTE;
+        assert_eq!(daily.next_after(0).unwrap(), morning);
+        assert_eq!(daily.next_after(morning - 1).unwrap(), morning);
+        assert_eq!(daily.next_after(morning).unwrap(), DAY + morning);
+        let monday = CalendarRule::parse_utc("weekly@mon@00:00Z").unwrap();
+        assert_eq!(monday.next_after(0).unwrap(), 4 * DAY);
+        assert_eq!(monday.next_after(4 * DAY).unwrap(), 11 * DAY);
+        let thursday = CalendarRule::parse_utc("weekly@thu@00:00Z").unwrap();
+        assert_eq!(thursday.next_after(0).unwrap(), WEEK);
+        for raw in [
+            "daily@9:30Z",
+            "daily@09:30",
+            "daily@24:00Z",
+            "daily@00:60Z",
+            "weekly@Mon@09:30Z",
+            "weekly@moo@09:30Z",
+            "weekly@mon@09:30+01:00",
+            "daily@٠٩:٣٠Z",
+        ] {
+            assert!(CalendarRule::parse_utc(raw).is_err(), "{raw}");
+        }
+        assert!(daily.next_after(u64::MAX).is_err());
+    }
+    #[test]
+    fn calendar_manual_resume_recovery_and_stale_scope() {
+        let (mut state, _, aid) = state(None);
+        state.schedules.clear();
+        let a = state.account(aid).unwrap().clone();
+        let rule = CalendarRule::parse_utc("daily@00:10Z").unwrap();
+        let job = Schedule::new_calendar(a, "daily", "utc", 0, rule).unwrap();
+        let sid = state.add_schedule(job).unwrap();
+        assert_eq!(state.schedules[0].next_at_ms, Some(10 * MINUTE));
+        let run = state
+            .claim_manual_schedule(sid, 2 * MINUTE, false, true)
+            .unwrap();
+        assert_eq!(state.schedules[0].next_at_ms, Some(10 * MINUTE));
+        state
+            .finish_schedule(
+                sid,
+                run.run,
+                Ok(SendOutcome::Reply("manual".into())),
+                2 * MINUTE + 1,
+            )
+            .unwrap();
+        let run = state
+            .claim_manual_schedule(sid, 9 * MINUTE, false, true)
+            .unwrap();
+        assert_eq!(state.schedules[0].next_at_ms, Some(DAY + 10 * MINUTE));
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let mut recovered = store.load().unwrap();
+        assert_eq!(
+            recovered.schedules[0].history.last().unwrap().outcome,
+            Outcome::Unknown
+        );
+        assert!(
+            recovered
+                .messages(aid)
+                .iter()
+                .any(|m| m.id == run.run && m.delivery == Delivery::Unknown)
+        );
+        assert!(!recovered.schedules[0].due(10 * MINUTE));
+        recovered.schedules[0].pause();
+        recovered.schedules[0].resume(2 * DAY + 5 * MINUTE).unwrap();
+        assert_eq!(
+            recovered.schedules[0].next_at_ms,
+            Some(2 * DAY + 10 * MINUTE)
+        );
+        recovered.account_mut(aid).unwrap().model = "different".into();
+        assert!(
+            recovered
+                .claim_schedule(sid, 2 * DAY + 10 * MINUTE, false, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            recovered.schedules[0].history.last().unwrap().outcome,
+            Outcome::TargetChanged
+        );
+        assert_eq!(recovered.schedules[0].next_at_ms, None);
+    }
+    #[test]
+    fn calendar_schema_rejects_mutually_exclusive_or_unaligned_state() {
+        let (state, _, aid) = state(None);
+        let a = state.account(aid).unwrap().clone();
+        let old = serde_json::to_value(&state.schedules[0]).unwrap();
+        assert!(old.get("calendar").is_none());
+        let decoded: Schedule = serde_json::from_value(old).unwrap();
+        assert_eq!(decoded.calendar, None);
+        let mut new = Schedule::new_calendar(
+            a,
+            "job",
+            "prompt",
+            0,
+            CalendarRule::parse_utc("weekly@fri@04:20Z").unwrap(),
+        )
+        .unwrap();
+        new.repeat_minutes = Some(10);
+        assert!(new.validate().is_err());
+        new.repeat_minutes = None;
+        new.next_at_ms = Some(new.next_at_ms.unwrap() + MINUTE);
+        assert!(new.validate().is_err());
     }
     #[test]
     fn claim_advances_without_duplicate_or_crash_replay() {

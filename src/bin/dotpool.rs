@@ -231,11 +231,12 @@ impl View {
         let schedule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Schedule name"));
         let schedule_delay = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("First delay in minutes")
+                .placeholder("First delay (minutes, intervals only)")
                 .default_value("5")
         });
-        let schedule_repeat =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Repeat minutes (blank = once)"));
+        let schedule_repeat = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Minutes, daily@HH:MMZ or weekly@mon@HH:MMZ")
+        });
         let schedule_prompt = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Exact prompt to send automatically")
         });
@@ -3572,31 +3573,37 @@ impl View {
             let account = self.data.account(aid)?.clone();
             let name = self.schedule_name.read(cx).value().to_string();
             let prompt = self.schedule_prompt.read(cx).value().to_string();
-            let delay = self
-                .schedule_delay
-                .read(cx)
-                .value()
-                .trim()
-                .parse()
-                .map_err(|_| Error::Invalid("delay minutes"))?;
-            let raw = self.schedule_repeat.read(cx).value().to_string();
-            let repeat = if raw.trim().is_empty() {
-                None
+            let raw = self.schedule_repeat.read(cx).value().trim().to_string();
+            let schedule = if raw.contains('@') {
+                dotpool::schedule::Schedule::new_calendar(
+                    account,
+                    &name,
+                    &prompt,
+                    dotpool::now_ms(),
+                    dotpool::schedule::CalendarRule::parse_utc(&raw)?,
+                )?
             } else {
-                Some(
-                    raw.trim()
-                        .parse()
-                        .map_err(|_| Error::Invalid("repeat minutes"))?,
-                )
+                let delay = self
+                    .schedule_delay
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::Invalid("delay minutes"))?;
+                let repeat = if raw.is_empty() {
+                    None
+                } else {
+                    Some(raw.parse().map_err(|_| Error::Invalid("repeat minutes"))?)
+                };
+                dotpool::schedule::Schedule::new(
+                    account,
+                    &name,
+                    &prompt,
+                    dotpool::now_ms(),
+                    delay,
+                    repeat,
+                )?
             };
-            let schedule = dotpool::schedule::Schedule::new(
-                account,
-                &name,
-                &prompt,
-                dotpool::now_ms(),
-                delay,
-                repeat,
-            )?;
             let mut next = self.data.clone();
             next.add_schedule(schedule)?;
             self.store.save(&next)?;
@@ -3642,7 +3649,7 @@ impl View {
         let now = dotpool::now_ms();
         v_flex().size_full().min_h_0().gap_3().p_4()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Prompt schedules"))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while DotPool runs. Missed slots skip; no retries. Native Hermes sessions and rooms not yet supported."))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Explicitly enabled schedules send only the saved prompt to the pinned account while DotPool runs. Missed slots skip; no retries. For daily/weekly UTC rules, enter daily@09:30Z or weekly@mon@09:30Z in repeat; first delay is not used. Native Hermes sessions and rooms not yet supported."))
             .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|dotpool::schedule::can_schedule(a)).map(|a|{
                 let id=a.id;
                 Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);cx.notify();}))
@@ -3656,11 +3663,11 @@ impl View {
                 let enabled=s.next_at_ms.is_some();
                 v_flex().gap_1().p_3().border_1().border_color(rgb(LINE))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} → {}",s.name,s.target.name)))
-                    .child(div().text_xs().child(format!("{} • {}",s.repeat_minutes.map_or("Once".into(),|n|format!("Every {n} min")),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
+                    .child(div().text_xs().child(format!("{} • {}",s.recurrence_label(),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
                     .child(div().text_sm().child(s.prompt.clone()))
                     .child(div().text_xs().child(s.history.last().map_or("No history".into(),|r|format!("Last: {:?} • slot {}",r.outcome,r.slot_ms))))
                     .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.pending()||self.proxy_locked(s.target.id)).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
-                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(s.repeat_minutes.is_none()||s.pending())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
+                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(!s.is_recurring()||s.pending())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
             }))))
     }
     fn navigate(&mut self, selection: Selection, w: &mut Window, cx: &mut Context<Self>) {
