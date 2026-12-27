@@ -5,6 +5,7 @@ pub mod antigravity;
 pub mod attachment;
 pub mod cue;
 pub mod dot;
+pub mod dot_credentials;
 pub mod dot_goal;
 pub mod dsbot;
 pub mod export;

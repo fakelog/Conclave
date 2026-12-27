@@ -124,6 +124,95 @@ pub fn parse_roster(v: &Value) -> Result<Vec<Profile>> {
     }
     Ok(out)
 }
+/// A creation preview is deliberately not Clone or Serialize: the caller must
+/// explicitly review it and move it once into the mutation method. Account,
+/// credential and the observed roster are pinned; no implicit first Dot.
+pub struct ProfileCreateDraft {
+    account: Account,
+    name: String,
+    roster: Vec<Profile>,
+    credential_digest: ring::digest::Digest,
+}
+impl ProfileCreateDraft {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn existing_count(&self) -> usize {
+        self.roster.len()
+    }
+    pub fn additional(&self) -> bool {
+        !self.roster.is_empty()
+    }
+    pub fn matches(&self, account: &Account) -> bool {
+        &self.account == account
+    }
+}
+/// POST acknowledgement only, not activation or proof of completed setup.
+/// A newly-created Dot may still have no messaging room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProfileCreateReceipt {
+    pub id: String,
+    pub observed_name: String,
+    pub room: Option<String>,
+    pub thread: Option<String>,
+    pub requested_additional: bool,
+}
+fn creation_roster(value: &Value) -> Result<Vec<Profile>> {
+    // Unlike ordinary discovery, a creation preview must not ignore deleting
+    // or provisioning rows. The upstream POST changes create_additional based
+    // on actual roster presence; any incomplete listing fails closed.
+    let items = value
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or(Error::Protocol)?;
+    if value
+        .get("has_more")
+        .is_some_and(|v| v.as_bool() != Some(false))
+        || items.len() >= MAX_PROFILES
+    {
+        return Err(Error::Limit);
+    }
+    let mut roster = parse_roster(value)?;
+    if roster.len() != items.len() {
+        return Err(Error::Conflict);
+    }
+    roster.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(roster)
+}
+fn create_profile_receipt(draft: &ProfileCreateDraft, v: &Value) -> Result<ProfileCreateReceipt> {
+    let id = string(v, &["/id"])
+        .filter(|id| valid_id(id))
+        .ok_or(Error::Protocol)?;
+    let name = string(
+        v,
+        &[
+            "/display_name",
+            "/displayName",
+            "/messaging_room_preview/name",
+        ],
+    )
+    .filter(|s| *s == draft.name)
+    .ok_or(Error::Protocol)?;
+    let room = string(v, &["/messaging_room_id", "/messagingRoomId"]).filter(|s| !s.is_empty());
+    let thread =
+        string(v, &["/active_root_thread_id", "/activeRootThreadId"]).filter(|s| !s.is_empty());
+    if room.is_some_and(|s| !valid_id(s))
+        || thread.is_some_and(|s| !valid_id(s))
+        || draft
+            .roster
+            .iter()
+            .any(|p| p.id == id || room == Some(p.room.as_str()))
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(ProfileCreateReceipt {
+        id: id.into(),
+        observed_name: name.into(),
+        room: room.map(str::to_owned),
+        thread: thread.map(str::to_owned),
+        requested_additional: draft.additional(),
+    })
+}
 /// Explicit thread listing scoped to the freshly verified Dot profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DotThread {
@@ -1198,6 +1287,81 @@ impl<'a> DotHttp<'a> {
             None,
         )?)?)
     }
+    fn profile_creation_roster(&self) -> Result<Vec<Profile>> {
+        let mut u = path(&self.root, &["tbo"])?;
+        u.query_pairs_mut().append_pair("limit", "25");
+        creation_roster(&Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            u,
+            reqwest::Method::GET,
+            None,
+        )?)?)
+    }
+    fn preview_create_profile(
+        &self,
+        name: &str,
+        cancel: &AtomicBool,
+    ) -> Result<ProfileCreateDraft> {
+        let name = name.trim();
+        if name.is_empty() || !clean(name, 256) {
+            return Err(Error::Invalid("Dot display name"));
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let credential = Adapter::cred(self.account, self.secret)?;
+        let roster = self.profile_creation_roster()?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Ok(ProfileCreateDraft {
+            account: self.account.clone(),
+            name: name.into(),
+            roster,
+            credential_digest: ring::digest::digest(&ring::digest::SHA256, credential.as_bytes()),
+        })
+    }
+    fn create_profile(
+        &self,
+        draft: ProfileCreateDraft,
+        cancel: &AtomicBool,
+    ) -> Result<ProfileCreateReceipt> {
+        if !draft.matches(self.account) {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let credential = Adapter::cred(self.account, self.secret)?;
+        let credential_digest = ring::digest::digest(&ring::digest::SHA256, credential.as_bytes());
+        if draft.credential_digest.as_ref() != credential_digest.as_ref() {
+            return Err(Error::Conflict);
+        }
+        if self.profile_creation_roster()? != draft.roster {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        // Exact BotArk createDot request (dotClient.ts). There is no retry
+        // or fallback after POST and no implicit profile/room selection.
+        let u = path(&self.root, &["tbo"])?;
+        let body = json!({
+            "display_name": draft.name,
+            "create_thread": true,
+            "create_additional": draft.additional(),
+            "should_initialize": true
+        });
+        let response = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            u,
+            reqwest::Method::POST,
+            Some(body),
+        )?)?;
+        create_profile_receipt(&draft, &response)
+    }
     fn profile(&self, id: &str) -> Result<Profile> {
         if !valid_id(id) {
             return Err(Error::Invalid("Dot profile id"));
@@ -1389,6 +1553,26 @@ impl Adapter {
     pub fn dot_profile(&self, a: &Account, secret: Option<&str>, id: &str) -> Result<Profile> {
         DotHttp::new(self, a, secret)?.profile(id)
     }
+    /// Read-only preview; caller must obtain fresh explicit approval before POST.
+    pub fn dot_preview_create_profile(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        name: &str,
+        cancel: &AtomicBool,
+    ) -> Result<ProfileCreateDraft> {
+        DotHttp::new(self, a, secret)?.preview_create_profile(name, cancel)
+    }
+    /// Consume a reviewed preview. Never retry, auto-select or create on refresh.
+    pub fn dot_create_profile(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        draft: ProfileCreateDraft,
+        cancel: &AtomicBool,
+    ) -> Result<ProfileCreateReceipt> {
+        DotHttp::new(self, a, secret)?.create_profile(draft, cancel)
+    }
     pub fn dot_runtime_status(
         &self,
         a: &Account,
@@ -1563,6 +1747,172 @@ mod tests {
         s.choose_dot(id, &profile("dot-a", "room-a")).unwrap();
         (s, id)
     }
+    #[test]
+    fn profile_creation_fresh_review_and_exact_post() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            thread,
+            time::{Duration, Instant},
+        };
+        let scenarios = [
+            ("first", false, false, false, false),
+            ("additional", true, false, false, false),
+            ("stale", false, true, false, false),
+            ("credential", false, false, true, false),
+            ("ambiguous", true, false, false, true),
+        ];
+        for (label, existing, stale, changed_credential, ambiguous) in scenarios {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let root = url::Url::parse(&format!(
+                "http://{}/backend-api",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let worker = thread::spawn(move || {
+                let expected = if changed_credential {
+                    1
+                } else if stale {
+                    2
+                } else {
+                    3
+                };
+                for step in 0..expected {
+                    let start = Instant::now();
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((s, _)) => break s,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && start.elapsed() < Duration::from_secs(3) =>
+                            {
+                                thread::sleep(Duration::from_millis(10))
+                            }
+                            Err(e) => panic!("fixture {label} step {step}: {e}"),
+                        }
+                    };
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let request = line.trim().to_owned();
+                    let mut authorization = false;
+                    let mut workspace = false;
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        assert!(!line.is_empty());
+                        authorization |=
+                            line.eq_ignore_ascii_case("Authorization: Bearer fixture-token\r\n");
+                        workspace |=
+                            line.eq_ignore_ascii_case("chatgpt-account-id: team-fixture\r\n");
+                        if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = raw.trim().parse().unwrap();
+                        }
+                    }
+                    assert!(authorization && workspace, "{label} step {step}");
+                    let mut bytes = vec![0; length];
+                    reader.read_exact(&mut bytes).unwrap();
+                    let (status, body) = if step < 2 {
+                        assert_eq!(request, "GET /backend-api/tbo?limit=25 HTTP/1.1");
+                        assert!(bytes.is_empty());
+                        let items = if existing || stale && step == 1 {
+                            vec![
+                                json!({"id":"existing","messaging_room_id":"existing-room","display_name":"Existing"}),
+                            ]
+                        } else {
+                            vec![]
+                        };
+                        ("200 OK", json!({"items":items, "has_more":false}))
+                    } else {
+                        assert_eq!(request, "POST /backend-api/tbo HTTP/1.1");
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&bytes).unwrap(),
+                            json!({
+                                "display_name":"New Dot", "create_thread":true,
+                                "create_additional":existing, "should_initialize":true
+                            })
+                        );
+                        if ambiguous {
+                            ("503 Service Unavailable", json!({}))
+                        } else {
+                            (
+                                "200 OK",
+                                json!({"id":"new-profile","display_name":"New Dot","messaging_room_id":"new-room","active_root_thread_id":"new-thread"}),
+                            )
+                        }
+                    };
+                    let body = body.to_string();
+                    write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                }
+                thread::sleep(Duration::from_millis(100));
+                assert!(
+                    listener.accept().is_err(),
+                    "unexpected retry or mutation: {label}"
+                );
+            });
+            let mut a =
+                Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.set_dot_account_id("team-fixture").unwrap();
+            let adapter = Adapter::for_account(&a).unwrap();
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("fixture-token"),
+                root: root.clone(),
+            };
+            let draft = http
+                .preview_create_profile("  New Dot  ", &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(draft.name(), "New Dot");
+            assert_eq!(draft.existing_count(), usize::from(existing));
+            let other = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("other-token"),
+                root,
+            };
+            let result = if changed_credential {
+                other.create_profile(draft, &AtomicBool::new(false))
+            } else {
+                http.create_profile(draft, &AtomicBool::new(false))
+            };
+            if stale || changed_credential {
+                assert!(matches!(result, Err(Error::Conflict)));
+            } else if ambiguous {
+                assert!(matches!(result, Err(Error::Http(503))));
+            } else {
+                let receipt = result.unwrap();
+                assert_eq!(receipt.id, "new-profile");
+                assert_eq!(receipt.room.as_deref(), Some("new-room"));
+                assert_eq!(receipt.requested_additional, existing);
+                assert!(a.remote_profile.is_none() && a.remote_room.is_none());
+            }
+            worker.join().unwrap();
+        }
+    }
+    #[test]
+    fn profile_creation_requires_complete_roster() {
+        for body in [
+            json!({}),
+            json!({"items":[],"has_more":true}),
+            json!({"items":[{"id":"deleting","status":"deleting"}]}),
+            json!({"items":[{"id":"provisioning","display_name":"Pending"}]}),
+            json!({"items":[{"id":"duplicate","messaging_room_id":"room"},{"id":"duplicate","messaging_room_id":"room"}]}),
+        ] {
+            assert!(creation_roster(&body).is_err());
+        }
+        assert!(creation_roster(&json!({"items":[]})).unwrap().is_empty());
+    }
+
     #[test]
     fn real_dot_http_profile_text_image_restart_and_dedup() {
         use std::{

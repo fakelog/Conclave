@@ -87,6 +87,136 @@ fn parse_goal(profile: &str, room: &str, thread: &str, v: &Value) -> Result<Goal
         goal,
     })
 }
+/// Account-level observation, not a guarantee of remaining entitlement.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DotRateLimits {
+    pub plan_type: Option<String>,
+    pub primary: Option<DotRateWindow>,
+    pub secondary: Option<DotRateWindow>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DotRateWindow {
+    pub used_percent: Option<f64>,
+    /// Raw wire timestamp; no unsupported unit conversion or countdown.
+    pub resets_at: Option<u64>,
+}
+/// First page only: BotArk requests includeHidden=true, limit=100, cursor=null.
+/// Listing a model does not prove that a user is entitled to invoke it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DotModelRoster {
+    pub models: Vec<DotCatalogModel>,
+    pub more_available: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DotCatalogModel {
+    pub id: String,
+    pub model: String,
+    pub display_name: String,
+    pub hidden: bool,
+    pub is_default: bool,
+}
+fn observed_text(v: &Value, max: usize) -> Result<String> {
+    let s = v.as_str().ok_or(Error::Protocol)?;
+    if s.is_empty() || s.len() > max || s.chars().any(char::is_control) {
+        return Err(Error::Protocol);
+    }
+    Ok(s.into())
+}
+fn optional_text(v: Option<&Value>, max: usize) -> Result<Option<String>> {
+    v.filter(|x| !x.is_null())
+        .map(|x| observed_text(x, max))
+        .transpose()
+}
+fn observed_window(used: Option<&Value>, reset: Option<&Value>) -> Result<DotRateWindow> {
+    let used_percent = used
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 1_000_000.0)
+                .ok_or(Error::Protocol)
+        })
+        .transpose()?;
+    let resets_at = reset
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_u64().ok_or(Error::Protocol))
+        .transpose()?;
+    Ok(DotRateWindow {
+        used_percent,
+        resets_at,
+    })
+}
+fn parse_rate_limits(v: &Value) -> Result<DotRateLimits> {
+    let root = v.as_object().ok_or(Error::Protocol)?;
+    let r = match root.get("rateLimits") {
+        Some(inner) => inner.as_object().ok_or(Error::Protocol)?,
+        None => root,
+    };
+    let window = |name: &str, used: &str, reset: &str| -> Result<Option<DotRateWindow>> {
+        if let Some(v) = r.get(name) {
+            if v.is_null() {
+                return Ok(None);
+            }
+            let obj = v.as_object().ok_or(Error::Protocol)?;
+            return observed_window(obj.get("usedPercent"), obj.get("resetsAt")).map(Some);
+        }
+        if r.contains_key(used) || r.contains_key(reset) {
+            return observed_window(r.get(used), r.get(reset)).map(Some);
+        }
+        Ok(None)
+    };
+    if ![
+        "planType",
+        "primary",
+        "secondary",
+        "primaryUsedPct",
+        "primaryResetsAt",
+        "secondaryUsedPct",
+        "secondaryResetsAt",
+    ]
+    .iter()
+    .any(|k| r.contains_key(*k))
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(DotRateLimits {
+        plan_type: optional_text(r.get("planType"), 128)?,
+        primary: window("primary", "primaryUsedPct", "primaryResetsAt")?,
+        secondary: window("secondary", "secondaryUsedPct", "secondaryResetsAt")?,
+    })
+}
+fn parse_model_roster(v: &Value) -> Result<DotModelRoster> {
+    let rows = v
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or(Error::Protocol)?;
+    if rows.len() > 100 {
+        return Err(Error::Limit);
+    }
+    let more_available = optional_text(v.get("nextCursor"), 4096)?.is_some();
+    let mut ids = std::collections::HashSet::new();
+    let mut models = Vec::with_capacity(rows.len());
+    for row in rows {
+        let obj = row.as_object().ok_or(Error::Protocol)?;
+        let string = |k| observed_text(obj.get(k).ok_or(Error::Protocol)?, 512);
+        let flag = |k| obj.get(k).and_then(Value::as_bool).ok_or(Error::Protocol);
+        let id = string("id")?;
+        if !ids.insert(id.clone()) {
+            return Err(Error::Conflict);
+        }
+        models.push(DotCatalogModel {
+            id,
+            model: string("model")?,
+            display_name: string("displayName")?,
+            hidden: flag("hidden")?,
+            is_default: flag("isDefault")?,
+        });
+    }
+    Ok(DotModelRoster {
+        models,
+        more_available,
+    })
+}
+
 struct Rpc {
     socket: Socket,
     deadline: Instant,
@@ -150,6 +280,19 @@ impl Rpc {
     fn initialize(&mut self, cancel: &AtomicBool) -> Result<()> {
         let _=self.call(1,"initialize",json!({"clientInfo":{"name":"dotpool","title":"DotPool","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),cancel)?;
         self.send(json!({"jsonrpc":"2.0","method":"initialized"}), cancel)
+    }
+    fn rate_limits(&mut self, cancel: &AtomicBool) -> Result<DotRateLimits> {
+        self.initialize(cancel)?;
+        parse_rate_limits(&self.call(2, "account/rateLimits/read", json!({}), cancel)?)
+    }
+    fn model_roster(&mut self, cancel: &AtomicBool) -> Result<DotModelRoster> {
+        self.initialize(cancel)?;
+        parse_model_roster(&self.call(
+            2,
+            "model/list",
+            json!({"includeHidden":true,"cursor":null,"limit":100}),
+            cancel,
+        )?)
     }
     fn get_goal(
         &mut self,
@@ -219,6 +362,37 @@ impl Drop for Rpc {
     }
 }
 impl Adapter {
+    fn dot_account_read_rpc(a: &Account, secret: Option<&str>, cancel: &AtomicBool) -> Result<Rpc> {
+        if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
+            return Err(Error::Unsupported);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let bearer = Self::cred(a, secret)?;
+        Ok(Rpc::new(Socket::connect(
+            Endpoint::dot_app_server(bearer)?,
+            None,
+        )?))
+    }
+    /// Read rate limits for the authenticated account, never acquire a token.
+    pub fn dot_rate_limits(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<DotRateLimits> {
+        Self::dot_account_read_rpc(a, secret, cancel)?.rate_limits(cancel)
+    }
+    /// Read the first model roster page, including hidden models.
+    pub fn dot_model_roster(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<DotModelRoster> {
+        Self::dot_account_read_rpc(a, secret, cancel)?.model_roster(cancel)
+    }
     /// Re-read exact profile detail; do not infer a thread from a room or
     /// select the first available thread. Workspace-specific WS routing is
     /// not established, so explicit workspace routes fail closed for now.
@@ -433,6 +607,159 @@ mod tests {
         }
     }
     #[test]
+    fn usage_schema_preserves_missing_and_wire_values() {
+        let r = parse_rate_limits(&json!({"rateLimits":{"planType":"example","primary":{"usedPercent":30.5,"resetsAt":1700000000},"secondary":null}})).unwrap();
+        assert_eq!(r.plan_type.as_deref(), Some("example"));
+        assert_eq!(
+            r.primary.unwrap(),
+            DotRateWindow {
+                used_percent: Some(30.5),
+                resets_at: Some(1700000000)
+            }
+        );
+        assert_eq!(r.secondary, None);
+        let r =
+            parse_rate_limits(&json!({"secondaryUsedPct":92,"primaryResetsAt":1700000000000u64}))
+                .unwrap();
+        assert_eq!(r.plan_type, None);
+        assert_eq!(r.primary.unwrap().resets_at, Some(1700000000000));
+        assert_eq!(r.secondary.unwrap().used_percent, Some(92.0));
+        for bad in [
+            json!({}),
+            json!({"rateLimits":null}),
+            json!({"primary":{"usedPercent":-1}}),
+            json!({"secondary":false}),
+            json!({"primaryResetsAt":"today"}),
+        ] {
+            assert!(parse_rate_limits(&bad).is_err());
+        }
+        let row = json!({"id":"fixture-id","model":"fixture-model","displayName":"Fixture","hidden":true,"isDefault":false});
+        assert!(parse_model_roster(&json!({"data":[row.clone(),row.clone()]})).is_err());
+        assert!(matches!(
+            parse_model_roster(&json!({"data":vec![row.clone();101]})),
+            Err(Error::Limit)
+        ));
+        assert!(parse_model_roster(&json!({"data":[{"id":"broken"}]})).is_err());
+        assert!(parse_model_roster(&json!({"data":[],"nextCursor":{} })).is_err());
+    }
+    #[test]
+    fn usage_and_roster_exact_loopback_rpc() {
+        use std::{net::TcpListener, thread};
+        use tungstenite::handshake::server::{Request, Response};
+        for (method, params, result, wrong_id) in [
+            (
+                "account/rateLimits/read",
+                json!({}),
+                json!({"rateLimits":{"primary":{"usedPercent":25}}}),
+                false,
+            ),
+            (
+                "model/list",
+                json!({"includeHidden":true,"cursor":null,"limit":100}),
+                json!({"data":[{"id":"fixture-id","model":"fixture-model","displayName":"Fixture","hidden":true,"isDefault":false}],"nextCursor":"fixture-next"}),
+                false,
+            ),
+            (
+                "account/rateLimits/read",
+                json!({}),
+                json!({"rateLimits":{"primary":null}}),
+                true,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let worker = thread::spawn(move || {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut ws = tungstenite::accept_hdr_with_config(
+                    tcp,
+                    |_: &Request, mut response: Response| {
+                        response.headers_mut().insert(
+                            "sec-websocket-protocol",
+                            "codex-app-server".parse().unwrap(),
+                        );
+                        Ok(response)
+                    },
+                    Some(crate::websocket::config()),
+                )
+                .unwrap();
+                let init: Value =
+                    serde_json::from_str(&ws.read().unwrap().into_text().unwrap()).unwrap();
+                assert_eq!(init["id"], 1);
+                assert_eq!(init["method"], "initialize");
+                ws.send(tungstenite::Message::Text(
+                    json!({"jsonrpc":"2.0","id":1,"result":{}})
+                        .to_string()
+                        .into(),
+                ))
+                .unwrap();
+                let message: Value =
+                    serde_json::from_str(&ws.read().unwrap().into_text().unwrap()).unwrap();
+                assert_eq!(message, json!({"jsonrpc":"2.0","method":"initialized"}));
+                let message: Value =
+                    serde_json::from_str(&ws.read().unwrap().into_text().unwrap()).unwrap();
+                assert_eq!(
+                    message,
+                    json!({"jsonrpc":"2.0","id":2,"method":method,"params":params})
+                );
+                ws.send(tungstenite::Message::Text(
+                    json!({"jsonrpc":"2.0","method":"notice","params":{}})
+                        .to_string()
+                        .into(),
+                ))
+                .unwrap();
+                ws.send(tungstenite::Message::Text(
+                    json!({"jsonrpc":"2.0","id":if wrong_id {3} else {2},"result":result})
+                        .to_string()
+                        .into(),
+                ))
+                .unwrap();
+                assert!(matches!(
+                    ws.read(),
+                    Ok(tungstenite::Message::Close(_)) | Err(_)
+                ));
+            });
+            let socket =
+                Socket::connect(Endpoint::dot_fixture(addr, "fixture-token"), None).unwrap();
+            let mut rpc = Rpc::new(socket);
+            let cancel = AtomicBool::new(false);
+            if method == "model/list" {
+                let roster = rpc.model_roster(&cancel).unwrap();
+                assert_eq!(roster.models[0].id, "fixture-id");
+                assert!(roster.more_available);
+                assert!(roster.models[0].hidden);
+            } else if wrong_id {
+                assert!(matches!(rpc.rate_limits(&cancel), Err(Error::Conflict)));
+            } else {
+                assert_eq!(
+                    rpc.rate_limits(&cancel)
+                        .unwrap()
+                        .primary
+                        .unwrap()
+                        .used_percent,
+                    Some(25.0)
+                );
+            }
+            drop(rpc);
+            worker.join().unwrap();
+        }
+    }
+    #[test]
+    fn account_usage_workspace_and_cancellation_fail_closed() {
+        let mut a =
+            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        assert!(matches!(
+            adapter.dot_rate_limits(&a, Some("fixture"), &AtomicBool::new(true)),
+            Err(Error::Cancelled)
+        ));
+        a.set_dot_account_id("team-fixture").unwrap();
+        assert!(matches!(
+            adapter.dot_model_roster(&a, Some("fixture"), &AtomicBool::new(false)),
+            Err(Error::Unsupported)
+        ));
+    }
+    #[test]
     fn invalid_goal_response_and_workspace_fail_closed() {
         assert!(parse_goal("p", "r", "t", &json!({"threadId":"other","goal":"no"})).is_err());
         assert!(parse_goal("p", "r", "t", &json!({})).is_err());
@@ -456,3 +783,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "dot_goal_audit_tests.rs"]
+mod audit_tests;

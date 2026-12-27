@@ -151,6 +151,8 @@ struct View {
     dot_goal_draft: Entity<TextareaState>,
     dot_goal_change: Option<(Account, dotpool::dot_goal::GoalChange)>,
     dot_library_observed: Option<dotpool::dot::LibraryRoster>,
+    dot_create_name: Entity<InputState>,
+    dot_create_draft: Option<dotpool::dot::ProfileCreateDraft>,
     dot_page_title: Entity<InputState>,
     dot_page_layout: dotpool::dot::PageLayout,
     dot_page_draft: Option<dotpool::dot::PageDraft>,
@@ -276,6 +278,7 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Approved absolute folder"));
         let workspace_file =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
+        let dot_create_name = cx.new(|cx| InputState::new(window, cx).placeholder("New Dot name"));
         let dot_page_title = cx.new(|cx| InputState::new(window, cx).placeholder("New page title"));
         let dot_goal_draft = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("New goal text; review before applying")
@@ -369,6 +372,8 @@ impl View {
             dot_goal_draft,
             dot_goal_change: None,
             dot_library_observed: None,
+            dot_create_name,
+            dot_create_draft: None,
             dot_page_title,
             dot_page_layout: dotpool::dot::PageLayout::Document,
             dot_page_draft: None,
@@ -582,14 +587,54 @@ impl View {
         self.dot_goal_change = None;
         self.dot_library_observed = None;
         self.dot_page_draft = None;
+        self.dot_create_draft = None;
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
+        self.dot_image = None;
+        self.dots.remove(&id);
         let pass = self.secret.read(cx).value().to_string();
         self.status = match self.credentials.set(id, pass) {
             Ok(()) => "Session credential updated".into(),
             Err(e) => e.to_string(),
         };
         self.secret.update(cx, |i, cx| i.set_value("", w, cx));
+        cx.notify();
+    }
+    fn import_dot_credentials(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let raw = zeroize::Zeroizing::new(self.secret.read(cx).value().to_string());
+        self.secret.update(cx, |i, cx| i.set_value("", w, cx));
+        let result = dotpool::dot_credentials::CredentialImport::prepare(&a, raw.as_bytes())
+            .and_then(|draft| draft.install(&a, &mut self.credentials, true));
+        if result.is_ok() {
+            self.dot_watch = None;
+            if let Some((_, flag)) = &self.dot_live {
+                flag.store(true, Ordering::Release);
+            }
+            self.dot_image = None;
+            self.dots.remove(&id);
+            self.dot_threads_observed = None;
+            self.dot_goal_observed = None;
+            self.dot_goal_change = None;
+            self.dot_library_observed = None;
+            self.dot_page_draft = None;
+            self.dot_runtime_status = None;
+            self.dot_runtime_change = None;
+            // No previously scheduled write continues automatically after an
+            // explicit credential identity replacement.
+            for schedule in &mut self.data.schedules {
+                if schedule.target.id == id {
+                    schedule.next_at_ms = None;
+                }
+            }
+            self.save();
+        }
+        self.status=match result{Ok(())=>"Reviewed Dot credential JSON imported into this session only. Schedules paused; review before resuming.".into(),Err(e)=>e.to_string()};
         cx.notify();
     }
     fn vault_action(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -605,8 +650,11 @@ impl View {
         self.dot_goal_change = None;
         self.dot_library_observed = None;
         self.dot_page_draft = None;
+        self.dot_create_draft = None;
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
+        self.dot_image = None;
+        self.dots.clear();
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
         let path = self.store.path().with_file_name("credentials.vault");
@@ -821,6 +869,94 @@ impl View {
             });
         })
         .detach();
+    }
+    fn preview_dot_creation(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let name = self.dot_create_name.read(cx).value().to_string();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.dot_create_draft = None;
+        self.status = "Reading exact account roster…".into();
+        cx.notify();
+        let expected = a.clone();
+        let worker_flag = flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_preview_create_profile(
+                &a,
+                Some(secret.as_str()),
+                &name,
+                &worker_flag,
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire)
+                    || this.selection != Selection::Account(id)
+                    || this.data.account(id).ok() != Some(&expected)
+                {
+                    cx.notify();
+                    return;
+                }
+                this.status = match result {
+                    Ok(draft) => {
+                        this.dot_create_draft = Some(draft);
+                        "Review new Dot. No mutation sent.".into()
+                    }
+                    Err(e) => format!("Could not preview creation: {e}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn apply_dot_creation(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(draft) = self.dot_create_draft.take() else {
+            return;
+        };
+        if !draft.matches(&a) {
+            self.status = "Dot creation target changed; review again".into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        self.dot_create_name
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.dots.remove(&id);
+        self.status = "Rechecking roster then one reviewed creation…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_create_profile(&a, Some(secret.as_str()), draft, &flag)
+        });
+        cx.spawn(async move|weak,cx|{
+            let result=task.await;let _=weak.update(cx,|this,cx|{
+                this.busy.remove(&id);
+                this.status=match result{Ok(r)=>format!("Dot creation acknowledged: {} • {}. Discover profiles then select explicitly.",r.id,r.observed_name),Err(e)=>format!("Creation not confirmed: {e}. Discover profiles before retrying manually; no automatic retry.")};cx.notify();
+            });
+        }).detach();
     }
     fn read_dot_runtime(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
@@ -4443,6 +4579,14 @@ impl View {
                         Button::new("stop")
                             .label("Stop locally")
                             .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
+                    } else if dot_unready {
+                        Button::new("dot-chat-connect")
+                            .label("Connection settings")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dot_pane = DotPane::Settings;
+                                this.inspector = true;
+                                cx.notify();
+                            }))
                     } else {
                         Button::new("ready").label("Ready").disabled(true)
                     }),
@@ -4782,7 +4926,13 @@ impl View {
                                                 this.set_dot(id, d.clone(), cx)
                                             }))
                                     }),
-                                ));
+                                ))
+                                .child(Input::new(&self.dot_create_name))
+                                .child(Button::new("dot-create-preview").label("Review new Dot").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_creation(id,cx))))
+                                .when_some(self.dot_create_draft.as_ref().filter(|d|d.matches(a)),|panel,draft|panel
+                                    .child(div().text_xs().child(format!("Create Dot {:?} in this account, workspace {:?}; {} currently observed profiles. Remote profile/thread initialized; existing selection unchanged.",draft.name(),a.dot_account_id.as_deref().unwrap_or("credential default"),draft.existing_count())))
+                                    .child(Button::new("dot-create-confirm").primary().label("Create reviewed Dot once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.apply_dot_creation(id,w,cx))))
+                                    .child(Button::new("dot-create-cancel").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.dot_create_draft=None;cx.notify();}))));
                         }
                         if self.dot_pane == DotPane::Chat {
                             panel = panel
@@ -4854,6 +5004,9 @@ impl View {
                         }
                         if self.dot_pane == DotPane::Settings {
                             panel = panel
+                                .child(div().text_xs().child("Optional: paste reviewed access-token JSON into masked credential field above. No browser extraction."))
+                                .child(Button::new("dot-json-import").label("Import reviewed JSON (session only)").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.import_dot_credentials(id,w,cx))))
+
                                 .child(div().text_xs().child(format!(
                                     "ChatGPT workspace: {}",
                                     a.dot_account_id.as_deref().unwrap_or("default")

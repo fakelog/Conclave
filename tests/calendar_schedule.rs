@@ -121,3 +121,40 @@ fn calendar_manual_send_preserves_distant_utc_slot_and_reopen_never_replays() {
     assert_eq!(persisted.messages(aid)[0].delivery, Delivery::Accepted);
     assert_eq!(persisted.messages(aid)[1].text, "scheduled reply");
 }
+
+#[test]
+fn dot_calendar_refuses_changed_profile_room_or_workspace_before_dispatch() {
+    for kind in 0..3 {
+        let mut account =
+            Account::new("dot", Provider::Dot, "https://chatgpt.com/backend-api", "").unwrap();
+        account.set_dot_account_id("workspace-one").unwrap();
+        account.remote_profile = Some("dot-one".into());
+        account.remote_room = Some("room-one".into());
+        let aid = account.id;
+        let mut state = Snapshot::default();
+        state.add_account(account.clone()).unwrap();
+        let rule = CalendarRule::parse_utc("daily@00:01Z").unwrap();
+        let sid = state
+            .add_schedule(Schedule::new_calendar(account, "dot", "fixture only", 0, rule).unwrap())
+            .unwrap();
+        assert_eq!(state.schedules[0].next_at_ms, Some(60_000));
+        let current = state.account_mut(aid).unwrap();
+        match kind {
+            0 => current.remote_profile = Some("dot-two".into()),
+            1 => current.remote_room = Some("room-two".into()),
+            _ => current.dot_account_id = Some("workspace-two".into()),
+        }
+        assert!(
+            state
+                .claim_schedule(sid, 60_000, false, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            state.schedules[0].history[0].outcome,
+            Outcome::TargetChanged
+        );
+        assert_eq!(state.schedules[0].next_at_ms, None);
+        assert!(state.messages(aid).is_empty());
+    }
+}

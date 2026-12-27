@@ -130,14 +130,19 @@ def copy(src, dest, mode):
 
 
 def stage(args, appdir):
-    gui, cli = regular(args.gui), regular(args.cli)
+    gui, cli = appdir / "usr/bin/dotpool", appdir / "usr/bin/dotpoolctl"
+    copy(regular(args.gui), gui, 0o755)
+    copy(regular(args.cli), cli, 0o755)
     for path in (gui, cli):
         check_executable(path, args.arch)
+    (appdir / "usr/lib").mkdir()
     bundle = {}
     for name, path, notice in args.bundle:
         if not SONAME.fullmatch(name) or HOST_ONLY.fullmatch(name) or name in bundle:
             raise ValueError(f"invalid, duplicate or host-only SONAME: {name}")
-        path, notice = regular(path), regular(notice)
+        src, notice = regular(path), regular(notice)
+        path = appdir / "usr/lib" / name
+        copy(src, path, 0o644)
         check_elf(path, args.arch)
         dynamic = readelf("-d", path)
         soname = re.search(r"\(SONAME\).*?\[([^\]]+)\]", dynamic)
@@ -148,11 +153,7 @@ def stage(args, appdir):
     if any(not p.is_dir() for p in roots):
         raise ValueError("library roots must be directories")
     host, glibc = closure([gui, cli, *(item[0] for item in bundle.values())], args.arch, bundle, roots)
-    copy(gui, appdir / "usr/bin/dotpool", 0o755)
-    copy(cli, appdir / "usr/bin/dotpoolctl", 0o755)
-    (appdir / "usr/lib").mkdir()
-    for name, (path, notice) in bundle.items():
-        copy(path, appdir / "usr/lib" / name, 0o644)
+    for name, (_, notice) in bundle.items():
         copy(notice, appdir / "usr/share/licenses/dotpool" / (name + ".txt"), 0o644)
     copy(HERE / "AppRun", appdir / "AppRun", 0o755)
     copy(HERE / "dotpool.desktop", appdir / "dotpool.desktop", 0o644)
@@ -194,14 +195,19 @@ def appimage(args):
         appdir.mkdir()
         report = stage(args, appdir)
         temporary_tool = temp / "appimagetool.AppImage"
+        temporary_runtime = temp / "runtime"
         copy(tool, temporary_tool, 0o700)
+        copy(runtime, temporary_runtime, 0o600)
+        # Reverify the exact staged bytes that will be executed/embedded.
+        verified(temporary_tool, args.tool_sha256)
+        verified(temporary_runtime, args.runtime_sha256)
         # Pin runtime explicitly: appimagetool must not retrieve "latest".
         # Disable automatic AppStream checks; no update information/signing.
         artifact = temp / "DotPool.AppImage"
         env = {**os.environ, "APPIMAGE_EXTRACT_AND_RUN": "1", "ARCH": args.arch,
                "VERSION": args.version, "LC_ALL": "C"}
         subprocess.run([str(temporary_tool), "--no-appstream", "--runtime-file",
-                        str(runtime), "--comp", "zstd", "--mksquashfs-opt", "-processors",
+                        str(temporary_runtime), "--comp", "zstd", "--mksquashfs-opt", "-processors",
                         "--mksquashfs-opt", "2", str(appdir), str(artifact)],
                        cwd=temp, env=env, check=True)
         check_elf(artifact, args.arch)
