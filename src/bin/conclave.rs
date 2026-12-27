@@ -374,8 +374,77 @@ struct DotImageDraft {
 struct PickedDotFiles {
     target: Account,
     paths: Vec<std::path::PathBuf>,
+    image: bool,
+}
+enum PickedDotSelection {
+    Generic(PickedDotFiles, String),
+    Image(PickedDotFiles),
 }
 impl PickedDotFiles {
+    fn classify(
+        target: Account,
+        paths: Vec<std::path::PathBuf>,
+    ) -> conclave::Result<PickedDotSelection> {
+        let is_image = |p: &std::path::Path| {
+            let ext = p
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            matches!(
+                ext.as_str(),
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "bmp"
+                    | "tiff"
+                    | "svg"
+                    | "ico"
+                    | "heic"
+                    | "heif"
+                    | "avif"
+            )
+        };
+        if paths.iter().any(|p| is_image(p)) {
+            if paths.len() != 1 {
+                return Err(Error::Invalid(
+                    "choose one PNG/JPEG image separately; do not mix images and other files",
+                ));
+            }
+            let path = &paths[0];
+            let ext = path
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+                return Err(Error::Invalid("only one PNG/JPEG image is supported"));
+            }
+            let text = path.to_str().ok_or(Error::Invalid("UTF-8 image path"))?;
+            if !path.is_absolute()
+                || text.len() > 4096
+                || text.chars().any(char::is_control)
+                || path.file_name().is_none()
+                || path.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
+            {
+                return Err(Error::Invalid("absolute bounded chooser image path"));
+            }
+            return Ok(PickedDotSelection::Image(Self {
+                target,
+                paths,
+                image: true,
+            }));
+        }
+        let (picked, rows) = Self::prepare(target, paths)?;
+        Ok(PickedDotSelection::Generic(picked, rows))
+    }
     fn prepare(
         target: Account,
         paths: Vec<std::path::PathBuf>,
@@ -450,7 +519,14 @@ impl PickedDotFiles {
         if rows.len() > 16 * 1024 {
             return Err(Error::Limit);
         }
-        Ok((Self { target, paths }, rows))
+        Ok((
+            Self {
+                target,
+                paths,
+                image: false,
+            },
+            rows,
+        ))
     }
 }
 /// Session-only reviewed bytes. Only the journal is persisted, never paths or bytes.
@@ -514,7 +590,7 @@ impl DotFilesDraft {
             return Err(Error::Invalid("select 1–8 generic files"));
         }
         let prepared = if let Some(picker) = picker {
-            if picker.target != *account {
+            if picker.target != *account || picker.image {
                 return Err(Error::Conflict);
             }
             conclave::dot_upload::PreparedFiles::open_picker_selection(
@@ -5475,16 +5551,28 @@ impl View {
         {
             picked.paths.clear();
             self.dot_files = None;
+            if picked.image {
+                self.dot_image = None;
+            }
         }
     }
-    fn generic_files_pending(&self, cx: &App) -> bool {
+    fn picked_image(&self) -> Option<&PickedDotFiles> {
+        self.picked_dot_files.as_ref().filter(|p| p.image)
+    }
+    fn nonimage_generic_files_pending(&self, cx: &App) -> bool {
         self.dot_files.is_some()
-            || self.picked_dot_files.is_some()
+            || self.picked_dot_files.as_ref().is_some_and(|p| !p.image)
             || self.dot_picker_request.is_some()
             || !self.dot_files_input.read(cx).value().trim().is_empty()
     }
+    fn generic_files_pending(&self, cx: &App) -> bool {
+        self.nonimage_generic_files_pending(cx) || self.picked_image().is_some()
+    }
     fn discard_dot_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.dot_picker_request = None;
+        if self.picked_image().is_some() {
+            self.dot_image = None;
+        }
         self.picked_dot_files = None;
         self.dot_files = None;
         self.dot_files_input
@@ -5552,11 +5640,15 @@ impl View {
                     return;
                 }
                 this.status=match result {
-                    Ok(Ok(Some(paths)))=>match PickedDotFiles::prepare(account,paths) {
-                        Ok((picked,rows))=>{
+                    Ok(Ok(Some(paths)))=>match PickedDotFiles::classify(account,paths) {
+                        Ok(PickedDotSelection::Generic(picked,rows))=>{
                             this.picked_dot_files=Some(picked);
                             this.dot_files_input.update(cx,|i,cx|i.set_value(rows,w,cx));
                             "Files chosen. Review exact names, MIME and bytes before sending; nothing uploaded.".into()
+                        }
+                        Ok(PickedDotSelection::Image(picked))=>{
+                            this.picked_dot_files=Some(picked);
+                            "Image chosen. Preview the sanitized image explicitly before sending; nothing read or uploaded.".into()
                         }
                         Err(e)=>format!("No files selected: {e}. Use manual entry or the image preview if needed."),
                     },
@@ -5568,6 +5660,11 @@ impl View {
         }).detach();
     }
     fn prepare_dot_files(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.picked_image().is_some() {
+            self.status = "Discard the chosen image before selecting generic files.".into();
+            cx.notify();
+            return;
+        }
         if self.dot_picker_request.is_some() {
             return;
         }
@@ -5659,6 +5756,7 @@ impl View {
             || self.proxy_locked(id)
             || self.data.require_direct_owner(id).is_err()
             || self.dot_image.is_some()
+            || self.picked_image().is_some()
             || self
                 .picked_dot_files
                 .as_ref()
@@ -5757,7 +5855,7 @@ impl View {
             cx.notify();
             return;
         }
-        if self.generic_files_pending(cx) {
+        if self.nonimage_generic_files_pending(cx) {
             self.status = "Discard generic file selection first; images and generic files use separate sends.".into();
             cx.notify();
             return;
@@ -5774,15 +5872,34 @@ impl View {
             return;
         }
         let root = std::path::PathBuf::from(self.workspace_root.read(cx).value().to_string());
-        let file = std::path::PathBuf::from(self.workspace_file.read(cx).value().to_string());
+        let picked = self.picked_image().cloned();
+        let file = if let Some(picked) = &picked {
+            if picked.target != a || picked.paths.len() != 1 {
+                self.status = "Chosen image grant invalidated. Discard and choose again.".into();
+                cx.notify();
+                return;
+            }
+            picked.paths[0].clone()
+        } else {
+            std::path::PathBuf::from(self.workspace_file.read(cx).value().to_string())
+        };
+        let expected_picker = picked.clone();
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         self.dot_image = None;
         self.status = "Preparing local image preview; no upload…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            let scope = conclave::workspace::Scope::new(&[root])?;
-            conclave::attachment::PreparedImage::open(&scope, &file, true)
+            if let Some(picked) = picked {
+                conclave::attachment::PreparedImage::open_picker_selection(
+                    &file,
+                    &picked.paths[0],
+                    true,
+                )
+            } else {
+                let scope = conclave::workspace::Scope::new(&[root])?;
+                conclave::attachment::PreparedImage::open(&scope, &file, true)
+            }
         });
         cx.spawn(async move |weak, cx| {
             let res = task.await;
@@ -5790,7 +5907,16 @@ impl View {
                 this.busy.remove(&id);
                 if flag.load(Ordering::Acquire)
                     || this.selection != Selection::Account(id)
-                    || this.data.account(id).ok() != Some(&a)
+                    || this
+                        .data
+                        .active_account_for(&a, conclave::active_route::RouteUse::Direct)
+                        .is_err()
+                    || expected_picker.as_ref().is_some_and(|p| {
+                        !this.picked_image().is_some_and(|current| {
+                            current.target == p.target && current.paths == p.paths
+                        })
+                    })
+                    || this.nonimage_generic_files_pending(cx)
                 {
                     cx.notify();
                     return;
@@ -5817,7 +5943,7 @@ impl View {
         if !self.restored_draft_send_ok(cx) {
             return;
         }
-        if self.generic_files_pending(cx) {
+        if self.nonimage_generic_files_pending(cx) {
             self.status = "Discard generic file selection before sending an image.".into();
             cx.notify();
             return;
@@ -5830,13 +5956,19 @@ impl View {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
             return;
         }
+        if self.picked_image().is_some_and(|p| p.paths.len() != 1) {
+            return;
+        }
         let Some(d) = self.dot_image.as_ref() else {
             return;
         };
         let Ok(a) = self.data.account(id).cloned() else {
             return;
         };
-        if a != d.target || a.provider != Provider::Dot {
+        if a != d.target
+            || a.provider != Provider::Dot
+            || self.picked_image().is_some_and(|p| p.target != a)
+        {
             self.status = "Image preview belongs to another Dot target; prepare it again".into();
             cx.notify();
             return;
@@ -5866,6 +5998,9 @@ impl View {
             }
         };
         self.dot_image = None;
+        if self.picked_image().is_some() {
+            self.picked_dot_files = None;
+        }
         self.restored_draft = None;
         self.composer.update(cx, |i, cx| i.set_value("", w, cx));
         let history = self.data.messages(id).to_vec();
@@ -10609,7 +10744,7 @@ impl View {
                             .child(Button::new("group-recipient-all").small().label("All").tooltip("Select all members").accessibility_label("Select all members").disabled(busy||group_unready).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,true,cx))))
                             .child(Button::new("group-recipient-clear").small().label("Clear").disabled(busy||count==0).on_click(cx.listener(move|this,_,_,cx|this.choose_group_recipient(id,None,false,cx))))))
                     })
-                    .when(is_dot && self.generic_files_pending(cx),|panel|panel.child(div().text_xs().text_color(rgb(MUTED)).child("Files selected • send or discard in Media")))
+                    .when(is_dot && self.generic_files_pending(cx),|panel|panel.child(div().text_xs().text_color(rgb(MUTED)).child("Attachment selected • preview, send or discard in Media")))
                     .when(is_dot || room || !self.kept_drafts.entries().is_empty(), |panel|panel.child(self.kept_drafts_panel(cx)))
                     .child(
                         h_flex().id("conversation-composer-frame")
@@ -13384,16 +13519,16 @@ impl View {
                                 })
                             )))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("Choose 1–8 local files, or manually set an approved absolute folder and rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Optional exact caption from the chat composer; leave it empty for files only."))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("Choose 1–8 local files or one PNG/JPEG image separately; or manually set an approved absolute folder and rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Optional exact caption from the chat composer; leave it empty for files only."))
                             .child(Button::new("dot-files-choose").label(if self.dot_picker_request.is_some() {"Choosing files…"} else {"Choose files…"})
                                 .disabled(self.proxy_locked(id)||self.generic_files_pending(cx)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some())
                                 .on_click(cx.listener(move|this,_,w,cx|this.choose_dot_files(id,w,cx))))
-                            .when_some(self.picked_dot_files.as_ref(),|p,picked|p.child(div().text_xs().child(if picked.paths.is_empty() {"Native selection invalidated. Discard it and choose again."} else {"Native selection: only the chosen paths can be reviewed. Edit upload name or MIME, not path. Discard to choose again."})))
+                            .when_some(self.picked_dot_files.as_ref().filter(|p|!p.image),|p,picked|p.child(div().text_xs().child(if picked.paths.is_empty() {"Native selection invalidated. Discard it and choose again."} else {"Native selection: only the chosen paths can be reviewed. Edit upload name or MIME, not path. Discard to choose again."})))
                             .child(Input::new(&self.workspace_root))
                             .child(Textarea::new(&self.dot_files_input).h(px(105.)))
                             .child(v_flex().gap_1()
-                                .child(Button::new("dot-files-review").label("Review selected files").disabled(self.dot_picker_request.is_some()||self.picked_dot_files.as_ref().is_some_and(|p|p.paths.is_empty())||self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()).on_click(cx.listener(move|this,_,_,cx|this.prepare_dot_files(id,cx))))
-                                .child(Button::new("dot-files-discard").label("Discard file selection").disabled(self.proxy_locked(id)||!self.generic_files_pending(cx)).on_click(cx.listener(|this,_,w,cx|this.discard_dot_files(w,cx)))))
+                                .child(Button::new("dot-files-review").label("Review selected files").disabled(self.picked_image().is_some()||self.dot_picker_request.is_some()||self.picked_dot_files.as_ref().is_some_and(|p|p.paths.is_empty())||self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()).on_click(cx.listener(move|this,_,_,cx|this.prepare_dot_files(id,cx))))
+                                .child(Button::new("dot-files-discard").label("Discard file selection").disabled(self.proxy_locked(id)||!self.nonimage_generic_files_pending(cx)).on_click(cx.listener(|this,_,w,cx|this.discard_dot_files(w,cx)))))
                             .when_some(self.dot_files.as_ref().filter(|d|d.prepared.target()==a), |panel,d| {
                                 let current=d.matches(a,&self.workspace_root.read(cx).value(),&self.dot_files_input.read(cx).value(),&self.composer.read(cx).value());
                                 panel.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("Review {} files • target {}",d.journal.files.len(),a.name)))
@@ -13416,14 +13551,20 @@ impl View {
                                         display.clone().test_text(display)
                                     }))
                                     .when(!current,|p|p.child(div().text_xs().child("Inputs changed; review again before sending.".test_text("Inputs changed; review again before sending."))))
-                                    .child(Button::new("dot-files-send").label(if d.prompt.is_empty() {"Send files only"} else {"Send files + caption"}).primary().disabled(!current||self.proxy_locked(id)||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx))))
+                                    .child(Button::new("dot-files-send").label(if d.prompt.is_empty() {"Send files only"} else {"Send files + caption"}).primary().disabled(!current||self.proxy_locked(id)||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()||self.picked_image().is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx))))
                             })
-                            .child(div().text_sm().child("Attach a local image (PNG/JPEG), using the approved folder above"))
-                            .child(Input::new(&self.workspace_file))
+                            .child(div().text_sm().child("Attach a single local PNG/JPEG image"))
+                            .when_some(self.picked_image(), |p,picked| {
+                                let label=picked.paths.first().map_or_else(||"Image grant invalidated; discard and choose again.".into(),|path|path.display().to_string());
+                                p.child(v_flex().gap_1()
+                                .child(div().id("dot-picker-image-path").text_xs().child(label.clone().test_text(label)).test_support())
+                                .child(Button::new("dot-picker-image-discard").label("Discard chosen image").disabled(self.proxy_locked(id)).on_click(cx.listener(|this,_,_,cx|{this.dot_image=None;this.picked_dot_files=None;this.status="Chosen image discarded; nothing uploaded.".into();cx.notify();}))))
+                            })
+                            .when(self.picked_image().is_none(),|p|p.child(Input::new(&self.workspace_file)))
                             .child(
                                 Button::new("dot-prepare-image")
                                     .label("Preview image locally")
-                                    .disabled(self.proxy_locked(id) || a.remote_room.is_none() || self.generic_files_pending(cx) || self.data.require_direct_owner(id).is_err())
+                                    .disabled(self.proxy_locked(id) || a.remote_room.is_none() || self.nonimage_generic_files_pending(cx) || self.picked_image().is_some_and(|p|p.paths.len()!=1) || self.data.require_direct_owner(id).is_err())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.prepare_dot_image(id, cx)
                                     })),
@@ -13452,7 +13593,8 @@ impl View {
                                             Button::new("dot-send-image")
                                                 .label("Send reviewed image + composer text")
                                                 .primary()
-                                                .disabled(self.proxy_locked(id))
+                                                .disabled(self.proxy_locked(id)||!self.credentials.contains(id)||self.composer.read(cx).value().trim().is_empty()||self.nonimage_generic_files_pending(cx))
+                                                .tooltip("Add composer text and session credential before sending")
                                                 .on_click(cx.listener(move |this, _, w, cx| {
                                                     this.send_dot_image(id, w, cx)
                                                 })),

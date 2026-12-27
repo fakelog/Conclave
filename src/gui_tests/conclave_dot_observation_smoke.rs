@@ -253,6 +253,22 @@ fn exercise_observation() {
         assert_eq!(view.read(cx).status, status);
         assert!(view.read(cx).busy.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), durable);
+        // A synthetic unsupported observation is a fixed inert label, not
+        // fallback options or a control. Restore the original local view.
+        let saved=view.read(cx).data.clone();
+        view.update(cx,|v,cx|{
+            v.data.conversations.get_mut(&aid).unwrap().messages[0]
+                .dot_observation.as_mut().unwrap().elicitation=Some(conclave::dot_elicitation::PassiveElicitation::Unsupported);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let painted=texts(window);
+        assert!(painted.iter().any(|t|t.text()=="Unsupported interactive request (not rendered; use ChatGPT)."));
+        assert!(!painted.iter().any(|t|t.text()=="Option: First label"));
+        assert!(window.find(button("dot-elicitation",mid)).role().is_none());
+        assert!(view.read(cx).busy.is_empty());
+        view.update(cx,|v,cx|{v.data=saved;cx.notify();});
+        window.render_frame(cx);
 
         window.click(button("room", owner), cx);
         assert!(view.read(cx).selection == Selection::Room(owner));

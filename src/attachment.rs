@@ -6,7 +6,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{io::Cursor, path::Path};
+use std::{
+    io::{Cursor, Read},
+    path::Path,
+};
 
 pub const MAX_INPUT: u64 = 8 * 1024 * 1024;
 pub const MAX_OUTPUT: usize = 4 * 1024 * 1024;
@@ -72,6 +75,29 @@ pub fn supported(p: Provider) -> bool {
 impl PreparedImage {
     pub fn open(scope: &Scope, path: &Path, approved: bool) -> Result<Self> {
         Self::decode(&scope.read_bytes(path, approved, MAX_INPUT)?)
+    }
+    /// Exact file capability from the native chooser, not a directory
+    /// grant. The selected path must match verbatim and open as a pinned
+    /// regular file, with no symlink traversal or fallback.
+    pub fn open_picker_selection(path: &Path, chosen: &Path, approved: bool) -> Result<Self> {
+        if !approved
+            || path != chosen
+            || !path.is_absolute()
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        let file = crate::workspace::read_pinned(path)?;
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        file.take(MAX_INPUT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Local)?;
+        Self::decode(&bytes)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() as u64 > MAX_INPUT {
@@ -181,6 +207,32 @@ mod tests {
             .write_to(&mut out, format)
             .unwrap();
         out.into_inner()
+    }
+    #[test]
+    fn picker_image_exact_path_png_jpeg_no_symlink_or_raw_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("chosen.png");
+        let jpg = dir.path().join("chosen.jpg");
+        let wrong = dir.path().join("not-image.png");
+        std::fs::write(&png, fixture(ImageFormat::Png)).unwrap();
+        std::fs::write(&jpg, fixture(ImageFormat::Jpeg)).unwrap();
+        std::fs::write(&wrong, b"plain text").unwrap();
+        assert!(PreparedImage::open_picker_selection(&png, &jpg, true).is_err());
+        assert!(PreparedImage::open_picker_selection(&png, &png, false).is_err());
+        assert!(PreparedImage::open_picker_selection(&wrong, &wrong, true).is_err());
+        for path in [&png, &jpg] {
+            let image = PreparedImage::open_picker_selection(path, path, true).unwrap();
+            let expected = PreparedImage::decode(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(image.receipt(), expected.receipt());
+            assert_eq!(image.png(), expected.png());
+            assert_eq!(image::guess_format(image.png()).unwrap(), ImageFormat::Png);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let link = dir.path().join("symlink.png");
+            std::os::unix::fs::symlink(&png, &link).unwrap();
+            assert!(PreparedImage::open_picker_selection(&link, &link, true).is_err());
+        }
     }
     #[test]
     fn scoped_decode_and_exact_body() {

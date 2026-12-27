@@ -392,4 +392,167 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
             assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
         })
         .unwrap();
+    let image_path = dir.path().join("chosen-image.png");
+    window
+        .update(cx, |v, w, cx| v.choose_dot_files(other, w, cx))
+        .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![image_path.clone(), second.clone()]));
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            assert!(v.picked_dot_files.is_none());
+            assert!(v.status.contains("do not mix"));
+            v.choose_dot_files(other, w, cx);
+        })
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![image_path.clone()]));
+    cx.run_until_parked();
+    window
+        .update(cx, |v, _, cx| {
+            assert_eq!(v.picked_image().unwrap().paths, vec![image_path.clone()]);
+            assert!(v.dot_image.is_none() && v.busy.is_empty());
+            assert!(v.dot_files_input.read(cx).value().is_empty());
+            assert!(v.generic_files_pending(cx));
+        })
+        .unwrap();
+    // Bytes do not exist until after native chooser selection, proving the
+    // selection itself is metadata-only and needs the same explicit preview.
+    image::RgbImage::from_pixel(3, 2, image::Rgb([50, 100, 150]))
+        .save(&image_path)
+        .unwrap();
+    window
+        .update(cx, |v, _, cx| v.prepare_dot_image(other, cx))
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |v, _, cx| {
+            let receipt = v.dot_image.as_ref().unwrap().image.receipt();
+            assert_eq!((receipt.width, receipt.height), (3, 2));
+            assert!(v.status.contains("No upload"));
+            v.invalidate_picker_grant(Some(other));
+            assert!(v.picked_image().unwrap().paths.is_empty() && v.dot_image.is_none());
+            v.prepare_dot_image(other, cx);
+            assert!(v.busy.is_empty() && v.dot_image.is_none());
+            assert!(v.status.contains("grant invalidated"));
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+        })
+        .unwrap();
+}
+
+#[test]
+fn native_picker_image_preview_offscreen_window() {
+    std::thread::Builder::new()
+        .name("conclave-image-picker-wgpu".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_image_picker_preview)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_image_picker_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chosen-photo.jpeg");
+    image::RgbImage::from_pixel(5, 4, image::Rgb([100, 50, 125]))
+        .save(&path)
+        .unwrap();
+    let expected =
+        conclave::attachment::PreparedImage::decode(&std::fs::read(&path).unwrap()).unwrap();
+    let mut a = Account::new(
+        "Image fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    a.remote_profile = Some("fixture-profile".into());
+    a.remote_room = Some("fixture-room".into());
+    let id = a.id;
+    let mut data = Snapshot::default();
+    data.add_account(a.clone()).unwrap();
+    let store = Store::new(dir.path().join("image-picker.json"))
+        .lock()
+        .unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1400.), px(1600.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let v = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        if w.try_find("dot-pane-Media").is_none() {
+            w.click("workbench-category-Pages", cx);
+        }
+        crate::reveal_inspector_section(w, "dot-pane-Media", cx);
+        crate::open_inspector_section(w, "dot-pane-Media", cx);
+        view.update(cx, |v, cx| {
+            let super::PickedDotSelection::Image(picked) =
+                super::PickedDotFiles::classify(a.clone(), vec![path.clone()]).unwrap()
+            else {
+                panic!("image dispatch")
+            };
+            v.picked_dot_files = Some(picked);
+            assert!(v.workspace_root.read(cx).value().is_empty());
+            assert!(v.workspace_file.read(cx).value().is_empty());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find("dot-picker-image-path").visible());
+        assert_ne!(w.find("dot-prepare-image").disabled(), Some(true));
+        assert!(w.try_find("dot-send-image").is_none());
+        w.click("dot-prepare-image", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        let image = &v.dot_image.as_ref().unwrap().image;
+        assert_eq!(image.receipt(), expected.receipt());
+        assert_eq!(image.png(), expected.png());
+        assert_eq!(w.find("dot-send-image").disabled(), Some(true));
+        assert!(v.credentials.is_empty() && v.data.messages(id).is_empty() && v.busy.is_empty());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        // Source replacement cannot change immutable already rendered PNG.
+        std::fs::write(&path, b"replaced after preview").unwrap();
+        assert_eq!(image.png(), expected.png());
+    })
+    .unwrap();
+    let frame = cx.capture_screenshot(handle).unwrap();
+    assert!(frame.pixels().any(|p| p.0 != frame.get_pixel(0, 0).0));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("dot-picker-image-discard", cx);
+        assert!(view.read(cx).picked_image().is_none() && view.read(cx).dot_image.is_none());
+    })
+    .unwrap();
 }
