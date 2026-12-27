@@ -54,7 +54,16 @@ impl View {
             && !self.ownership_busy_ids().contains(&id)
             && self.data.room_owner(id).is_ok()
     }
-    pub(super) fn open_account_rename(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_account_rename(
+        &mut self,
+        pin: &app_settings::SettingsAccountRowPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_account_row_current(pin, cx) {
+            return;
+        }
+        let id = pin.account_id();
         if self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.install_account_dialog.is_some()

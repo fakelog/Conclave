@@ -56,6 +56,23 @@ pub(super) struct SettingsScopePin {
     generation: Id,
 }
 
+/// Exact ephemeral target shown by one native Settings account row. Never
+/// persist the pin or retain a credential value; generation is sufficient.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct SettingsAccountRowPin {
+    scope: SettingsScopePin,
+    account: Account,
+    owner: RoomOwner,
+    membership: Option<conclave::MemberEpoch>,
+    group_name: Option<String>,
+    credential_generation: Option<Id>,
+}
+impl SettingsAccountRowPin {
+    pub(super) fn account_id(&self) -> Id {
+        self.account.id
+    }
+}
+
 /// Event callback for a Kit setting row. Render closures read the owner
 /// immutably; this update runs only after actual activation.
 pub(super) fn settings_click(
@@ -280,6 +297,55 @@ impl View {
                 }
             })
     }
+    pub(super) fn settings_account_row_pin(
+        &self,
+        id: Id,
+        cx: &App,
+    ) -> Option<SettingsAccountRowPin> {
+        if !self.app_settings_account_visible(id, cx) {
+            return None;
+        }
+        let active = self
+            .data
+            .active_account(id, conclave::active_route::RouteUse::Management)
+            .ok()?;
+        let (membership, group_name) = match active.owner() {
+            RoomOwner::Direct => (None, None),
+            RoomOwner::Group(room) => {
+                let group = self.data.rooms.iter().find(|r| r.id == room)?;
+                (Some(group.member_epoch(id).ok()?), Some(group.name.clone()))
+            }
+        };
+        Some(SettingsAccountRowPin {
+            scope: self.app_settings_scope_pin(cx),
+            account: active.account().clone(),
+            owner: active.owner(),
+            membership,
+            group_name,
+            credential_generation: self.credentials.generation(id),
+        })
+    }
+    pub(super) fn settings_account_row_current(
+        &self,
+        pin: &SettingsAccountRowPin,
+        cx: &App,
+    ) -> bool {
+        !self.vault_busy
+            && !self.adding
+            && !self.room_creating
+            && self.command_palette.is_none()
+            && self.workbench_tool.is_none()
+            && self.saved_document.is_none()
+            && self.rename_dialog.is_none()
+            && self.clear_account_dialog.is_none()
+            && self.install_account_dialog.is_none()
+            && self.metadata_dialog.is_none()
+            && self.group_final_dialog.is_none()
+            && self.room_caps_dialog.is_none()
+            && self.room_rename_dialog.is_none()
+            && self.memory_migration_dialog.is_none()
+            && self.settings_account_row_pin(pin.account_id(), cx).as_ref() == Some(pin)
+    }
     pub(super) fn open_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.stop_dot_watch();
         self.artifact_open = None;
@@ -490,7 +556,12 @@ impl View {
         };
         let info = self.settings_account_info(a);
         let accessible_name = self.settings_account_accessible_name(a);
-        let disabled = info.conflict || self.vault_busy || options.is_disabled();
+        let row_pin = self.settings_account_row_pin(id, app).map(std::rc::Rc::new);
+        let open_pin = row_pin.clone();
+        let settings_pin = row_pin.clone();
+        let rename_pin = row_pin.clone();
+        let disabled =
+            row_pin.is_none() || info.conflict || self.vault_busy || options.is_disabled();
         let information = h_flex()
             .items_center()
             .gap_2()
@@ -542,7 +613,9 @@ impl View {
                     .accessibility_label(format!("{} for {}", info.open_label(), accessible_name))
                     .disabled(disabled)
                     .on_click(settings_click(weak, move |this, w, cx| {
-                        this.app_settings_account_route(id, false, w, cx)
+                        if let Some(pin) = &open_pin {
+                            this.app_settings_account_route(pin, false, w, cx);
+                        }
                     })),
             )
             .child(
@@ -552,7 +625,9 @@ impl View {
                     .accessibility_label(format!("Settings for {}", accessible_name))
                     .disabled(disabled)
                     .on_click(settings_click(weak, move |this, w, cx| {
-                        this.app_settings_account_route(id, true, w, cx)
+                        if let Some(pin) = &settings_pin {
+                            this.app_settings_account_route(pin, true, w, cx);
+                        }
                     })),
             )
             .child(
@@ -561,9 +636,11 @@ impl View {
                     .ghost()
                     .label("Rename locally")
                     .accessibility_label(format!("Rename locally: {}", accessible_name))
-                    .disabled(info.conflict || self.proxy_locked(id) || options.is_disabled())
+                    .disabled(disabled || self.proxy_locked(id))
                     .on_click(settings_click(weak, move |this, w, cx| {
-                        this.open_account_rename(id, w, cx)
+                        if let Some(pin) = &rename_pin {
+                            this.open_account_rename(pin, w, cx);
+                        }
                     })),
             )
             .when(info.clear_visible(a), |p| {
@@ -576,9 +653,11 @@ impl View {
                             "Clear session credential for {}",
                             accessible_name
                         ))
-                        .disabled(!self.clear_account_route_idle(id, app) || options.is_disabled())
+                        .disabled(disabled || !self.clear_account_route_idle(id, app))
                         .on_click(settings_click(weak, move |this, w, cx| {
-                            this.open_account_clear(id, w, cx)
+                            if let Some(pin) = &row_pin {
+                                this.open_account_clear(pin, w, cx);
+                            }
                         })),
                 )
             });

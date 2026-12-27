@@ -34,7 +34,16 @@ impl View {
             && self.data.room_owner(id).is_ok()
     }
 
-    pub(super) fn open_account_clear(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_account_clear(
+        &mut self,
+        pin: &app_settings::SettingsAccountRowPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_account_row_current(pin, cx) {
+            return;
+        }
+        let id = pin.account_id();
         if self.clear_account_dialog.is_some() || !self.clear_account_route_idle(id, cx) {
             self.status =
                 "Stop active work or copy drafts before clearing this session credential.".into();

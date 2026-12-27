@@ -144,6 +144,7 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
     let dimensions = output.dimensions();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
+        let direct_pin = view.read(cx).settings_account_row_pin(direct, cx).unwrap();
         let state = view.read(cx).app_settings_state.clone();
         state.read(cx).focus_handle(cx).focus(w, cx);
         w.input("Local gateway", cx);
@@ -171,7 +172,7 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
             Some("Settings for Alpha grouped")
         );
         view.update(cx, |v, cx| {
-            v.app_settings_account_route(direct, false, w, cx)
+            v.app_settings_account_route(&direct_pin, false, w, cx)
         });
         assert!(view.read(cx).app_settings_open);
         assert!(view.read(cx).selection == Selection::Workspace);
@@ -373,6 +374,7 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
     })
     .unwrap();
     exercise_vault_scope(&mut cx, handle, &view, direct, &baseline);
+    exercise_account_row_scope(&mut cx, handle, &view, direct, member, group, &baseline);
     // Optional actual screenshots of each native Settings page. Keep the
     // interactive fixture and capture together so no mock UI is substituted.
     if let Some(path) = std::env::var_os(screenshot) {
@@ -531,6 +533,133 @@ fn exercise_vault_scope(
         assert!(!v.room_creating && !v.app_settings_open);
         assert!(v.credentials.is_empty() && !v.vault_busy && v.busy.is_empty());
         assert!(!v.store.path().with_file_name("credentials.vault").exists());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+}
+
+/// Invoke the four event handlers with the exact previously displayed row.
+/// Any stale invocation must be a no-op before even opening a review.
+fn assert_stale_row(
+    v: &mut View,
+    pin: &crate::app_settings::SettingsAccountRowPin,
+    w: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::Context<View>,
+) {
+    assert!(!v.settings_account_row_current(pin, cx));
+    let (selection, management) = (v.selection, v.group_management);
+    v.app_settings_account_route(pin, false, w, cx);
+    v.app_settings_account_route(pin, true, w, cx);
+    v.open_account_rename(pin, w, cx);
+    v.open_account_clear(pin, w, cx);
+    assert!(v.app_settings_open && v.selection == selection && v.group_management == management);
+    assert!(v.rename_dialog.is_none() && v.clear_account_dialog.is_none());
+    assert!(v.busy.is_empty() && !v.vault_busy);
+}
+
+fn exercise_account_row_scope(
+    cx: &mut gpui_kit::HeadlessAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<View>,
+    direct: conclave::Id,
+    member: conclave::Id,
+    group: conclave::Id,
+    baseline: &[u8],
+) {
+    cx.update_window(handle, |_, w, app| {
+        w.render_frame(app);
+        w.click("app-settings-open", app);
+        crate::app_settings::click_settings_page(w, "Bot Connections", app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let old_page = cx.update(|app| {
+        view.read(app)
+            .settings_account_row_pin(direct, app)
+            .unwrap()
+    });
+    cx.update_window(handle, |_, w, app| {
+        crate::app_settings::click_settings_page(w, "Password Vault", app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, app| {
+        crate::app_settings::click_settings_page(w, "Bot Connections", app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let old_query = cx
+        .update_window(handle, |_, w, app| {
+            view.update(app, |v, cx| assert_stale_row(v, &old_page, w, cx));
+            let pin = view
+                .read(app)
+                .settings_account_row_pin(direct, app)
+                .unwrap();
+            let state = view.read(app).app_settings_state.clone();
+            state.read(app).focus_handle(app).focus(w, app);
+            w.input("Zulu direct", app);
+            pin
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, app| {
+        assert!(
+            w.find(SharedString::from(format!("app-account-open-{direct}")))
+                .visible()
+        );
+        w.press("escape", app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| {
+            assert_stale_row(v, &old_query, w, cx);
+            let original = v.data.clone();
+            // The label was Open chat. A later group join must not route
+            // this stale action to a different conversation.
+            let direct_pin = v.settings_account_row_pin(direct, cx).unwrap();
+            v.data.add_owned_member(group, direct).unwrap();
+            assert_stale_row(v, &direct_pin, w, cx);
+            v.data = original.clone();
+            // Same group UUID after a leave/rejoin is a different member
+            // epoch; stale Open group/management/review is not authorized.
+            let member_pin = v.settings_account_row_pin(member, cx).unwrap();
+            v.data.remove_owned_member(group, member).unwrap();
+            assert_stale_row(v, &member_pin, w, cx);
+            v.data.add_owned_member(group, member).unwrap();
+            assert_stale_row(v, &member_pin, w, cx);
+            v.data = original.clone();
+            // Exact account labels/config and session generations are also
+            // part of the displayed row, not just the local UUID.
+            let renamed = v.settings_account_row_pin(direct, cx).unwrap();
+            v.data.account_mut(direct).unwrap().name = "Different local label".into();
+            assert_stale_row(v, &renamed, w, cx);
+            v.data = original;
+            v.credentials
+                .set(direct, "fixture-not-real-one".into())
+                .unwrap();
+            let credential = v.settings_account_row_pin(direct, cx).unwrap();
+            v.credentials
+                .set(direct, "fixture-not-real-two".into())
+                .unwrap();
+            let generation = v.credentials.generation(direct);
+            assert_stale_row(v, &credential, w, cx);
+            assert_eq!(v.credentials.generation(direct), generation);
+            v.credentials.remove(direct);
+            cx.notify();
+        });
+        w.render_frame(app);
+        // A newly rendered native row still routes to exactly its direct
+        // account. This is an actual pointer event, not a direct handler call.
+        w.click(
+            SharedString::from(format!("app-account-open-{direct}")),
+            app,
+        );
+        assert!(view.read(app).selection == Selection::Account(direct));
+        assert!(!view.read(app).app_settings_open);
+        w.click("workspace", app);
+        let v = view.read(app);
+        assert!(v.credentials.is_empty() && v.busy.is_empty());
         assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
     })
     .unwrap();

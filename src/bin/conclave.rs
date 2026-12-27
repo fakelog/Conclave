@@ -12645,15 +12645,16 @@ impl View {
     }
     fn app_settings_account_route(
         &mut self,
-        id: Id,
+        pin: &app_settings::SettingsAccountRowPin,
         management: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use conclave::room_ownership::RoomOwner;
-        if !self.app_settings_account_visible(id, cx) || self.vault_busy {
+        if !self.settings_account_row_current(pin, cx) {
             return;
         }
+        let id = pin.account_id();
         let owner = match self.data.room_owner(id) {
             Ok(owner) => owner,
             Err(e) => {
