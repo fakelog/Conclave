@@ -4,6 +4,8 @@ extern crate gpui_kit as gpui;
 mod conclave_markdown;
 #[path = "conclave/native.rs"]
 mod conclave_native;
+#[path = "conclave/prompt_variables.rs"]
+mod prompt_variables;
 use conclave::{
     Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role,
     RoomMode, SendOutcome, Snapshot, Store,
@@ -544,6 +546,15 @@ mod direct_transcript_search_tests {
         assert_eq!(direct_hit_step(&[], None, 1), None);
     }
 }
+/// One explicit, in-memory fill form bound to the exact direct conversation
+/// and template revisions. It never writes values to the prompt library.
+struct PromptFill {
+    account: Account,
+    template: conclave::prompts::PromptTemplate,
+    parsed: prompt_variables::Template,
+    fields: Vec<(String, Entity<InputState>)>,
+    reviewed: Option<prompt_variables::Expanded>,
+}
 struct View {
     store: Store,
     data: Snapshot,
@@ -581,6 +592,7 @@ struct View {
     prompt_category: Entity<InputState>,
     prompt_body: Entity<TextareaState>,
     prompt_edit: Option<Id>,
+    prompt_fill: Option<PromptFill>,
     schedule_name: Entity<InputState>,
     schedule_delay: Entity<InputState>,
     schedule_repeat: Entity<InputState>,
@@ -792,6 +804,13 @@ impl View {
                 .masked(true)
         });
         let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a message…"));
+        cx.observe(&composer, |this, _, cx| {
+            if this.prompt_fill.is_some() && !this.composer.read(cx).value().is_empty() {
+                this.prompt_fill = None;
+                cx.notify();
+            }
+        })
+        .detach();
         let workspace_root =
             cx.new(|cx| InputState::new(window, cx).placeholder("Approved absolute folder"));
         let workspace_file =
@@ -867,6 +886,7 @@ impl View {
             prompt_category,
             prompt_body,
             prompt_edit: None,
+            prompt_fill: None,
             schedule_name,
             schedule_delay,
             schedule_repeat,
@@ -5712,6 +5732,7 @@ impl View {
             }
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.
+            self.prompt_fill = None;
             self.direct_search = None;
             self.direct_search_query
                 .update(cx, |input, cx| input.set_value("", w, cx));
@@ -7212,17 +7233,132 @@ impl View {
         };
         cx.notify();
     }
-    fn prompt_insert(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> conclave::Result<()> {
-            match self.selection {
-                Selection::Account(id) => {
-                    self.data.account(id)?;
-                }
-                Selection::Room(id) if self.data.rooms.iter().any(|r| r.id == id) => {}
-                _ => return Err(Error::Conflict),
-            }
-            if self.dot_image.is_some() || self.generic_files_pending(cx) {
+    fn prompt_fill_target(&self, cx: &Context<Self>) -> conclave::Result<&Account> {
+        let Selection::Account(id) = self.selection else {
+            return Err(Error::Conflict);
+        };
+        if self.group_management
+            || self.dot_image.is_some()
+            || self.generic_files_pending(cx)
+            || self.native.has_draft(cx)
+            || !self.composer.read(cx).value().is_empty()
+        {
+            return Err(Error::Conflict);
+        }
+        self.data.require_direct_owner(id)?;
+        self.data.account(id)
+    }
+    fn current_fill_values(fill: &PromptFill, cx: &Context<Self>) -> BTreeMap<String, String> {
+        fill.fields
+            .iter()
+            .map(|(name, field)| (name.clone(), field.read(cx).value().to_string()))
+            .collect()
+    }
+    fn review_prompt_fill(&mut self, cx: &mut Context<Self>) {
+        let result = (|| -> conclave::Result<prompt_variables::Expanded> {
+            let fill = self.prompt_fill.as_ref().ok_or(Error::Conflict)?;
+            if self.prompt_fill_target(cx)? != &fill.account
+                || self.data.prompts.get(fill.template.id)? != &fill.template
+            {
                 return Err(Error::Conflict);
+            }
+            fill.parsed.expand(&Self::current_fill_values(fill, cx))
+        })();
+        match result {
+            Ok(expanded) => {
+                if let Some(fill) = self.prompt_fill.as_mut() {
+                    fill.reviewed = Some(expanded);
+                }
+                self.status = "Review filled prompt text before inserting. No message sent.".into();
+            }
+            Err(e) => {
+                if let Some(fill) = self.prompt_fill.as_mut() {
+                    fill.reviewed = None;
+                }
+                self.status = format!("Prompt review blocked: {e}");
+            }
+        }
+        cx.notify();
+    }
+    fn confirm_prompt_fill(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| -> conclave::Result<()> {
+            let fill = self.prompt_fill.take().ok_or(Error::Conflict)?;
+            if self.prompt_fill_target(cx)? != &fill.account
+                || self.data.prompts.get(fill.template.id)? != &fill.template
+            {
+                return Err(Error::Conflict);
+            }
+            let expanded = fill.parsed.expand(&Self::current_fill_values(&fill, cx))?;
+            if fill.reviewed.as_ref() != Some(&expanded) {
+                return Err(Error::Conflict);
+            }
+            let mut next = self.data.clone();
+            let literal = next
+                .prompts
+                .copy_into_empty_draft(fill.template.id, &self.composer.read(cx).value())?;
+            if literal != fill.template.draft.body {
+                return Err(Error::Conflict);
+            }
+            self.store.save(&next)?;
+            self.data = next;
+            self.composer.update(cx, |input, cx| {
+                input.set_value(expanded.text, w, cx);
+                input.set_selections(vec![(expanded.cursor..expanded.cursor, false)], cx);
+                input.focus(w, cx);
+            });
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => {
+                "Reviewed prompt inserted into empty local draft. Review again before sending."
+                    .into()
+            }
+            Err(e) => format!("Prompt not inserted: {e}. Open a fresh review."),
+        };
+        cx.notify();
+    }
+    fn prompt_insert(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| -> conclave::Result<bool> {
+            if self.group_management
+                || self.dot_image.is_some()
+                || self.generic_files_pending(cx)
+                || self.native.has_draft(cx)
+                || !self.composer.read(cx).value().is_empty()
+            {
+                return Err(Error::Conflict);
+            }
+            match self.selection {
+                Selection::Account(_) => {
+                    let account = self.prompt_fill_target(cx)?.clone();
+                    let template = self.data.prompts.get(id)?.clone();
+                    let parsed = prompt_variables::Template::parse(&template.draft.body)?;
+                    if parsed.needs_review {
+                        self.prompt_fill = None;
+                        let fields = parsed
+                            .names
+                            .iter()
+                            .map(|name| {
+                                let name = name.clone();
+                                let input = cx.new(|cx| {
+                                    InputState::new(w, cx).placeholder(format!("Value for {name}"))
+                                });
+                                cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                                (name, input)
+                            })
+                            .collect();
+                        self.prompt_fill = Some(PromptFill {
+                            account,
+                            template,
+                            parsed,
+                            fields,
+                            reviewed: None,
+                        });
+                        return Ok(false);
+                    }
+                }
+                // Existing plain-text group draft behavior remains unchanged.
+                Selection::Room(room) if self.data.rooms.iter().any(|r| r.id == room) => {}
+                _ => return Err(Error::Conflict),
             }
             let mut next = self.data.clone();
             let body = next
@@ -7230,11 +7366,13 @@ impl View {
                 .copy_into_empty_draft(id, &self.composer.read(cx).value())?;
             self.store.save(&next)?;
             self.data = next;
+            self.prompt_fill = None;
             self.composer.update(cx, |i, cx| i.set_value(body, w, cx));
-            Ok(())
+            Ok(true)
         })();
         self.status = match result {
-            Ok(()) => "Prompt inserted into current draft. Review before sending.".into(),
+            Ok(true) => "Prompt inserted into current draft. Review before sending.".into(),
+            Ok(false) => "Fill explicit prompt variables, then review the expanded draft.".into(),
             Err(e) => e.to_string(),
         };
         cx.notify();
@@ -7268,7 +7406,7 @@ impl View {
             .unwrap_or_default();
         v_flex().gap_2()
             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("LOCAL PROMPT LIBRARY"))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Shared local plain text; do not store secrets. Insert only into an empty draft and send separately. Placeholder text is literal."))
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Local plain text. Direct chats can fill explicit {{name}} values; groups retain literal templates. No automatic clipboard or context access. Insert only into an empty draft."))
             .child(Input::new(&self.prompt_query))
             .child(div().id("prompt-library-results").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.into_iter().map(|t| {
                 let id=t.id;
@@ -7276,12 +7414,27 @@ impl View {
                 v_flex().gap_1().border_1().border_color(rgb(LINE)).p_1()
                     .child(div().text_sm().child(format!("{}{}",if pin {"★ "}else{""},t.draft.title)))
                     .child(div().text_xs().child(t.draft.body.chars().take(120).collect::<String>()))
-                    .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).label("Copy into draft (no send)").disabled(self.dot_image.is_some() || self.generic_files_pending(cx) || !self.composer.read(cx).value().is_empty()).on_click(cx.listener(move |this,_,w,cx|this.prompt_insert(id,w,cx))))
+                    .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).label(if matches!(self.selection,Selection::Account(_)) && prompt_variables::Template::parse(&t.draft.body).is_ok_and(|p|p.needs_review) {"Fill / review variables"}else{"Copy into draft (no send)"}).disabled(self.group_management || self.dot_image.is_some() || self.generic_files_pending(cx) || self.native.has_draft(cx) || !self.composer.read(cx).value().is_empty() || self.prompt_fill.is_some()).on_click(cx.listener(move |this,_,w,cx|this.prompt_insert(id,w,cx))))
                     .child(h_flex().gap_1()
                         .child(Button::new(SharedString::from(format!("prompt-edit-{id}"))).label("Edit").disabled(self.prompt_edit.is_some()).on_click(cx.listener(move |this,_,w,cx|this.prompt_begin_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("prompt-pin-{id}"))).label(if pin {"Unpin"}else{"Pin"}).on_click(cx.listener(move |this,_,_,cx|this.prompt_pin_delete(id,Some(!pin),cx))))
                         .child(Button::new(SharedString::from(format!("prompt-delete-{id}"))).label("Delete").disabled(self.prompt_edit==Some(id)).on_click(cx.listener(move |this,_,_,cx|this.prompt_pin_delete(id,None,cx)))))
             }))))
+            .when_some(self.prompt_fill.as_ref().filter(|fill|self.prompt_fill_target(cx).is_ok_and(|a|a==&fill.account)),|panel,fill|{
+                let still_reviewed=fill.reviewed.as_ref().is_some_and(|reviewed|fill.parsed.expand(&Self::current_fill_values(fill,cx)).is_ok_and(|expanded|expanded==*reviewed));
+                panel.child(v_flex().id("prompt-variable-form").gap_1().p_2().border_1().border_color(rgb(LINE))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Fill template: {}",fill.template.draft.title)))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("All values are manually typed. date, bot and clipboard are plain explicit fields; no implicit context access."))
+                    .child(div().id("prompt-variable-inputs").max_h(px(240.)).overflow_y_scroll().child(v_flex().gap_1().children(fill.fields.iter().enumerate().map(|(index,(name,field))|v_flex().gap_1()
+                        .child(div().text_xs().child(name.clone())).child(div().id(SharedString::from(format!("prompt-variable-{index}"))).child(Input::new(field)).test_support())))))
+                    .child(Button::new("prompt-variable-review").label("Review expanded text").on_click(cx.listener(|this,_,_,cx|this.review_prompt_fill(cx))))
+                    .when_some(fill.reviewed.as_ref(),|p,reviewed|p
+                        .child(div().text_xs().child(if still_reviewed{"Exact reviewed text (not inserted)"}else{"Values changed. Review again before inserting."}))
+                        .child(div().id("prompt-variable-preview").max_h(px(200.)).overflow_y_scroll().child(div().text_sm().child(reviewed.text.clone())).test_support())
+                        .child(Button::new("prompt-variable-confirm").primary().label("Insert reviewed local draft").disabled(!still_reviewed).on_click(cx.listener(|this,_,w,cx|this.confirm_prompt_fill(w,cx)))))
+                    .child(Button::new("prompt-variable-cancel").label("Discard values").on_click(cx.listener(|this,_,_,cx|{this.prompt_fill=None;cx.notify();})))
+                    .test_support())
+            })
             .child(Input::new(&self.prompt_title))
             .child(Input::new(&self.prompt_alias))
             .child(Input::new(&self.prompt_category))
@@ -8517,6 +8670,12 @@ impl View {
 }
 impl Render for View {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.prompt_fill.as_ref().is_some_and(|fill| {
+            self.prompt_fill_target(cx).ok() != Some(&fill.account)
+                || self.data.prompts.get(fill.template.id).ok() != Some(&fill.template)
+        }) {
+            self.prompt_fill = None;
+        }
         let center = if self.adding {
             self.add_form(cx).into_any_element()
         } else if self.room_creating {

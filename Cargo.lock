@@ -1678,6 +1678,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "markdown",
+ "regex",
  "reqwest",
  "ring",
  "rustix",
