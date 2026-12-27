@@ -1,0 +1,105 @@
+//! Scriptable smoke/administration entry point. No secrets in command arguments.
+use dotpool::{Account, Adapter, Delivery, Message, Provider, Role, SendOutcome, Store};
+use std::{env, process::ExitCode, sync::atomic::AtomicBool};
+use uuid::Uuid;
+fn usage() {
+    println!(
+        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
+    );
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+fn run() -> dotpool::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let store = env::var_os("DOTPOOL_DATA_PATH")
+        .map_or_else(Store::default_path, |p| Ok(Store::new(p.into())))?;
+    let mut data = store.load()?;
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["status"] => println!(
+            "{}",
+            serde_json::json!({"accounts":data.accounts.len(),"rooms":data.rooms.len(),"messages":data.conversations.values().map(|c|c.messages.len()).sum::<usize>()})
+        ),
+        ["providers"] => {
+            for p in Provider::ALL {
+                println!(
+                    "{}\t{}\t{}",
+                    serde_json::to_value(p).unwrap().as_str().unwrap(),
+                    p.label(),
+                    if p.supported() {
+                        "available"
+                    } else {
+                        "planned"
+                    }
+                );
+            }
+        }
+        ["add", p, name, url, model] => {
+            let p: Provider = serde_json::from_value(serde_json::Value::String((*p).into()))
+                .map_err(|_| dotpool::Error::Invalid("provider"))?;
+            if !p.supported() {
+                return Err(dotpool::Error::Unsupported);
+            }
+            let a = Account::new(name, p, url, model)?;
+            let id = a.id;
+            data.add_account(a)?;
+            store.save(&data)?;
+            println!("{id}");
+        }
+        ["send", id, text] => {
+            let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;
+            let a = data.account(id)?.clone();
+            let msg = Message::new(Role::User, (*text).into(), None, Delivery::Pending)?;
+            let mid = data.append(id, msg)?;
+            data.transition(id, mid, Delivery::Sending)?;
+            store.save(&data)?;
+            let secret = env::var("DOTPOOL_API_KEY")
+                .ok()
+                .map(zeroize::Zeroizing::new);
+            match Adapter::new()?.send(
+                &a,
+                secret.as_ref().map(|s| s.as_str()),
+                data.messages(id),
+                mid,
+                &AtomicBool::new(false),
+            ) {
+                Ok(SendOutcome::Reply(text)) => {
+                    data.transition(id, mid, Delivery::Accepted)?;
+                    data.append(
+                        id,
+                        Message::new(Role::Assistant, text.clone(), Some(id), Delivery::Accepted)?,
+                    )?;
+                    store.save(&data)?;
+                    println!("{text}");
+                }
+                Ok(SendOutcome::Accepted { remote_id }) => {
+                    data.transition(id, mid, Delivery::Accepted)?;
+                    store.save(&data)?;
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"accepted","remote_id":remote_id})
+                    );
+                }
+                Err(e) => {
+                    data.transition(id, mid, Delivery::Unknown)?;
+                    store.save(&data)?;
+                    return Err(e);
+                }
+            }
+        }
+        [] | ["--help"] | ["help"] => usage(),
+        _ => return Err(dotpool::Error::Invalid("arguments; use --help")),
+    }
+    Ok(())
+}

@@ -1,0 +1,357 @@
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub const SCHEMA: u32 = 1;
+pub const MAX_TEXT: usize = 256 * 1024;
+pub type Id = Uuid;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Dot,
+    Hermes,
+    GeminiApi,
+    OpenAiCompatible,
+    GrokApi,
+    Antigravity,
+    GeminiWeb,
+    MetaMuse,
+    Hark,
+    Cue,
+    Doubao,
+    Qwen,
+    Orca,
+    DsBot,
+}
+impl Provider {
+    pub const ALL: [Self; 14] = [
+        Self::Dot,
+        Self::Hermes,
+        Self::GeminiApi,
+        Self::OpenAiCompatible,
+        Self::GrokApi,
+        Self::Antigravity,
+        Self::GeminiWeb,
+        Self::MetaMuse,
+        Self::Hark,
+        Self::Cue,
+        Self::Doubao,
+        Self::Qwen,
+        Self::Orca,
+        Self::DsBot,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dot => "ChatGPT Dot",
+            Self::Hermes => "Hermes",
+            Self::GeminiApi => "Gemini API",
+            Self::OpenAiCompatible => "OpenAI-compatible",
+            Self::GrokApi => "Grok API",
+            Self::Antigravity => "Antigravity",
+            Self::GeminiWeb => "Gemini Web",
+            Self::MetaMuse => "Meta Muse",
+            Self::Hark => "Hark",
+            Self::Cue => "Cue",
+            Self::Doubao => "Doubao",
+            Self::Qwen => "Qwen",
+            Self::Orca => "Orca",
+            Self::DsBot => "DS Bot",
+        }
+    }
+    pub fn supported(self) -> bool {
+        matches!(
+            self,
+            Self::Dot | Self::Hermes | Self::GeminiApi | Self::OpenAiCompatible | Self::GrokApi
+        )
+    }
+    pub fn default_url(self) -> &'static str {
+        match self {
+            Self::Dot => "https://chatgpt.com/backend-api",
+            Self::Hermes => "http://127.0.0.1:8642",
+            Self::GeminiApi => "https://generativelanguage.googleapis.com/v1beta",
+            Self::OpenAiCompatible => "https://api.openai.com/v1",
+            Self::GrokApi => "https://api.x.ai/v1",
+            _ => "",
+        }
+    }
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Hermes => "hermes",
+            Self::GeminiApi => "gemini-2.5-flash",
+            Self::OpenAiCompatible => "gpt-4.1-mini",
+            Self::GrokApi => "grok-4",
+            _ => "",
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Account {
+    pub id: Id,
+    pub name: String,
+    pub provider: Provider,
+    pub base_url: String,
+    pub model: String,
+    /// Dot's exact messaging room. No implicit default profile when pinned.
+    #[serde(default)]
+    pub remote_room: Option<String>,
+    #[serde(default)]
+    pub remote_profile: Option<String>,
+}
+impl Account {
+    pub fn new(name: &str, provider: Provider, base_url: &str, model: &str) -> Result<Self> {
+        let account = Self {
+            id: Id::new_v4(),
+            name: name.trim().into(),
+            provider,
+            base_url: base_url.trim().into(),
+            model: model.trim().into(),
+            remote_room: None,
+            remote_profile: None,
+        };
+        account.validate()?;
+        Ok(account)
+    }
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty() || self.name.len() > 100 || self.name.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid("account name"));
+        }
+        if self.provider.supported() {
+            crate::provider::validate_endpoint(self.provider, &self.base_url)?;
+        }
+        if self.provider.supported()
+            && self.provider != Provider::Dot
+            && (self.model.is_empty()
+                || self.model.len() > 160
+                || self.model.chars().any(char::is_control))
+        {
+            return Err(Error::Invalid("model"));
+        }
+        if let Some(room) = &self.remote_room {
+            if room.is_empty() || room.len() > 256 || room.chars().any(char::is_control) {
+                return Err(Error::Invalid("room id"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Deliberately not Serialize or Debug. Session credentials never enter snapshots.
+#[derive(Default)]
+pub struct Credentials(BTreeMap<Id, Zeroizing<String>>);
+impl Credentials {
+    pub fn set(&mut self, id: Id, value: String) -> Result<()> {
+        if value.len() > 16384 || value.chars().any(char::is_control) {
+            return Err(Error::Invalid("credential"));
+        }
+        if value.trim().is_empty() {
+            self.0.remove(&id);
+        } else {
+            self.0.insert(id, Zeroizing::new(value.trim().to_owned()));
+        }
+        Ok(())
+    }
+    pub fn get(&self, id: Id) -> Option<Zeroizing<String>> {
+        self.0.get(&id).cloned()
+    }
+    pub fn contains(&self, id: Id) -> bool {
+        self.0.contains_key(&id)
+    }
+    pub fn remove(&mut self, id: Id) {
+        self.0.remove(&id);
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+    System,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    Pending,
+    Sending,
+    Accepted,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Message {
+    pub id: Id,
+    pub role: Role,
+    pub text: String,
+    pub created_at_ms: u64,
+    pub delivery: Delivery,
+    #[serde(default)]
+    pub member: Option<Id>,
+    #[serde(default)]
+    pub remote_id: Option<String>,
+    #[serde(default)]
+    pub final_deliverable: bool,
+}
+impl Message {
+    pub fn new(role: Role, text: String, member: Option<Id>, delivery: Delivery) -> Result<Self> {
+        if text.trim().is_empty() || text.len() > MAX_TEXT {
+            return Err(Error::Invalid("message"));
+        }
+        Ok(Self {
+            id: Id::new_v4(),
+            role,
+            final_deliverable: role == Role::Assistant && text.trim_start().starts_with("[FINAL]"),
+            text,
+            created_at_ms: now_ms(),
+            delivery,
+            member,
+            remote_id: None,
+        })
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Conversation {
+    pub account: Id,
+    pub messages: Vec<Message>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub schema: u32,
+    pub accounts: Vec<Account>,
+    pub conversations: BTreeMap<Id, Conversation>,
+    pub rooms: Vec<crate::room::Room>,
+}
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            schema: SCHEMA,
+            accounts: vec![],
+            conversations: BTreeMap::new(),
+            rooms: vec![],
+        }
+    }
+}
+impl Snapshot {
+    pub fn validate(&self) -> Result<()> {
+        if self.schema != SCHEMA
+            || self.accounts.len() > 512
+            || self.rooms.len() > 512
+            || self.conversations.len() > 512
+        {
+            return Err(Error::Limit);
+        }
+        let mut ids = BTreeSet::new();
+        for a in &self.accounts {
+            a.validate()?;
+            if !ids.insert(a.id) {
+                return Err(Error::Conflict);
+            }
+        }
+        for (id, c) in &self.conversations {
+            if id != &c.account || !ids.contains(id) || c.messages.len() > 10000 {
+                return Err(Error::Conflict);
+            }
+            validate_messages(&c.messages, &ids)?;
+        }
+        let mut room_ids = BTreeSet::new();
+        for room in &self.rooms {
+            room.validate(&ids)?;
+            if !room_ids.insert(room.id) {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
+    }
+    pub fn add_account(&mut self, a: Account) -> Result<()> {
+        a.validate()?;
+        if self.accounts.len() >= 512 || self.accounts.iter().any(|x| x.id == a.id) {
+            return Err(Error::Conflict);
+        }
+        self.accounts.push(a);
+        Ok(())
+    }
+    pub fn account(&self, id: Id) -> Result<&Account> {
+        self.accounts
+            .iter()
+            .find(|a| a.id == id)
+            .ok_or(Error::NotFound)
+    }
+    pub fn account_mut(&mut self, id: Id) -> Result<&mut Account> {
+        self.accounts
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(Error::NotFound)
+    }
+    pub fn messages(&self, id: Id) -> &[Message] {
+        self.conversations.get(&id).map_or(&[], |c| &c.messages)
+    }
+    pub fn append(&mut self, id: Id, m: Message) -> Result<Id> {
+        self.account(id)?;
+        let c = self
+            .conversations
+            .entry(id)
+            .or_insert_with(|| Conversation {
+                account: id,
+                messages: vec![],
+            });
+        if c.messages.len() >= 10000 || c.messages.iter().any(|n| n.id == m.id) {
+            return Err(Error::Limit);
+        }
+        let mid = m.id;
+        c.messages.push(m);
+        Ok(mid)
+    }
+    pub fn transition(&mut self, account: Id, message: Id, next: Delivery) -> Result<()> {
+        let m = self
+            .conversations
+            .get_mut(&account)
+            .and_then(|c| c.messages.iter_mut().find(|m| m.id == message))
+            .ok_or(Error::NotFound)?;
+        if m.role != Role::User
+            || !matches!(
+                (m.delivery, next),
+                (Delivery::Pending, Delivery::Sending | Delivery::Cancelled)
+                    | (
+                        Delivery::Sending,
+                        Delivery::Accepted
+                            | Delivery::Failed
+                            | Delivery::Unknown
+                            | Delivery::Cancelled
+                    )
+            )
+        {
+            return Err(Error::Conflict);
+        }
+        m.delivery = next;
+        Ok(())
+    }
+}
+pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Result<()> {
+    let mut msg_ids = BTreeSet::new();
+    for m in messages {
+        if m.text.is_empty()
+            || m.text.len() > MAX_TEXT
+            || !msg_ids.insert(m.id)
+            || m.member.is_some_and(|id| !ids.contains(&id))
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
+}

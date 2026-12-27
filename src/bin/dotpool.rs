@@ -1,0 +1,1185 @@
+extern crate gpui_kit as gpui;
+use dotpool::{
+    Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role, Room,
+    RoomMode, SendOutcome, Snapshot, Store,
+};
+use gpui_kit::{
+    component::{
+        Sizable, Theme, ThemeMode,
+        button::Button,
+        h_flex,
+        input::{Input, InputState},
+        v_flex,
+    },
+    *,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const SAND: u32 = 0xf3eee5;
+const INK: u32 = 0x292b28;
+const MUTED: u32 = 0x77746d;
+const LINE: u32 = 0xe0d9ce;
+const ACCENT: u32 = 0x315c51;
+const WHITE: u32 = 0xfffdf9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Workspace,
+    Account(Id),
+    Room(Id),
+}
+struct View {
+    store: Store,
+    data: Snapshot,
+    credentials: Credentials,
+    selection: Selection,
+    adding: bool,
+    new_provider: Provider,
+    name: Entity<InputState>,
+    endpoint: Entity<InputState>,
+    model: Entity<InputState>,
+    secret: Entity<InputState>,
+    composer: Entity<InputState>,
+    room_name: Entity<InputState>,
+    room_members: BTreeSet<Id>,
+    room_mode: RoomMode,
+    room_creating: bool,
+    status: String,
+    busy: BTreeMap<Id, Arc<AtomicBool>>,
+    dots: BTreeMap<Id, Vec<RemoteDot>>,
+    dark: bool,
+    inspector: bool,
+}
+impl View {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = std::env::var_os("DOTPOOL_DATA_PATH")
+            .map_or_else(Store::default_path, |p| Ok(Store::new(p.into())))
+            .expect("data path unavailable");
+        let (data, status) = match store.load() {
+            Ok(s) => (s, "Local workspace • ready".into()),
+            Err(e) => (
+                Snapshot::default(),
+                format!(
+                    "Cannot read workspace: {e}. Existing data is not overwritten until explicitly saved."
+                ),
+            ),
+        };
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Account name"));
+        let endpoint = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("HTTPS endpoint")
+                .default_value(Provider::Dot.default_url())
+        });
+        let model = cx.new(|cx| InputState::new(window, cx).placeholder("Model"));
+        let secret = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Session credential")
+                .masked(true)
+        });
+        let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Write a message…"));
+        let room_name = cx.new(|cx| InputState::new(window, cx).placeholder("Room name"));
+        Self {
+            store,
+            data,
+            credentials: Credentials::default(),
+            selection: Selection::Workspace,
+            adding: false,
+            new_provider: Provider::Dot,
+            name,
+            endpoint,
+            model,
+            secret,
+            composer,
+            room_name,
+            room_members: BTreeSet::new(),
+            room_mode: RoomMode::Manual,
+            room_creating: false,
+            status,
+            busy: BTreeMap::new(),
+            dots: BTreeMap::new(),
+            dark: false,
+            inspector: true,
+        }
+    }
+    fn save(&mut self) {
+        if let Err(e) = self.store.save(&self.data) {
+            self.status = format!("Not saved: {e}");
+        }
+    }
+    fn choose_provider(&mut self, p: Provider, w: &mut Window, cx: &mut Context<Self>) {
+        self.new_provider = p;
+        self.endpoint
+            .update(cx, |i, cx| i.set_value(p.default_url(), w, cx));
+        self.model
+            .update(cx, |i, cx| i.set_value(p.default_model(), w, cx));
+        self.secret.update(cx, |i, cx| i.set_value("", w, cx));
+        cx.notify();
+    }
+    fn add_account(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let n = self.name.read(cx).value().to_string();
+        let e = self.endpoint.read(cx).value().to_string();
+        let m = self.model.read(cx).value().to_string();
+        match Account::new(&n, self.new_provider, &e, &m).and_then(|a| {
+            let id = a.id;
+            self.credentials
+                .set(id, self.secret.read(cx).value().to_string())?;
+            self.data.add_account(a)?;
+            Ok(id)
+        }) {
+            Ok(id) => {
+                self.selection = Selection::Account(id);
+                self.adding = false;
+                self.status = "Account added. Credentials are kept only for this session.".into();
+                self.save();
+                self.name.update(cx, |i, cx| i.set_value("", w, cx));
+                self.secret.update(cx, |i, cx| i.set_value("", w, cx));
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+        cx.notify();
+    }
+    fn unlock(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let pass = self.secret.read(cx).value().to_string();
+        self.status = match self.credentials.set(id, pass) {
+            Ok(()) => "Session credential updated".into(),
+            Err(e) => e.to_string(),
+        };
+        self.secret.update(cx, |i, cx| i.set_value("", w, cx));
+        cx.notify();
+    }
+    fn refresh_dots(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Loading available Dot profiles…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::new().and_then(|c| c.dots(&a, secret.as_ref().map(|s| s.as_str())))
+        });
+        cx.spawn(async move |weak, cx| {
+            let res = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if flag.load(Ordering::Acquire) {
+                    this.status = "Profile refresh stopped".into();
+                } else {
+                    match res {
+                        Ok(d) => {
+                            this.status =
+                                format!("{} Dot profiles. Select an exact room.", d.len());
+                            this.dots.insert(id, d);
+                        }
+                        Err(e) => this.status = e.to_string(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn set_dot(&mut self, id: Id, d: RemoteDot, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        if let Ok(a) = self.data.account_mut(id) {
+            if a.remote_room.as_ref() != Some(&d.room) {
+                self.data.conversations.remove(&id);
+            }
+            if let Ok(a) = self.data.account_mut(id) {
+                a.remote_profile = Some(d.id);
+                a.remote_room = Some(d.room);
+                self.status = format!("Selected {}", d.name);
+                self.save();
+            }
+        }
+        cx.notify();
+    }
+    fn refresh_history(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = "Refreshing remote room history…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::new().and_then(|c| c.dot_history(&a, secret.as_ref().map(|s| s.as_str())))
+        });
+        cx.spawn(async move |weak, cx| {
+            let res = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if !flag.load(Ordering::Acquire) {
+                    match res {
+                        Ok(messages) => {
+                            let mut known: BTreeSet<String> = this
+                                .data
+                                .messages(id)
+                                .iter()
+                                .filter_map(|m| m.remote_id.clone())
+                                .collect();
+                            let mut count = 0;
+                            for m in messages {
+                                if m.remote_id
+                                    .as_ref()
+                                    .is_some_and(|r| known.insert(r.clone()))
+                                    && this.data.append(id, m).is_ok()
+                                {
+                                    count += 1;
+                                }
+                            }
+                            this.status = format!("History refreshed • {count} new messages");
+                            this.save();
+                        }
+                        Err(e) => this.status = e.to_string(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn send_account(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let text = self.composer.read(cx).value().to_string();
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        if !a.provider.supported() {
+            self.status = "Adapter not implemented".into();
+            cx.notify();
+            return;
+        }
+        if a.provider == Provider::Dot && a.remote_room.is_none() {
+            self.status = "Select a Dot profile before sending.".into();
+            cx.notify();
+            return;
+        }
+        let secret = self.credentials.get(id);
+        let mid = match Message::new(Role::User, text, None, Delivery::Pending)
+            .and_then(|m| self.data.append(id, m))
+        {
+            Ok(m) => m,
+            Err(e) => {
+                self.status = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        if self.data.transition(id, mid, Delivery::Sending).is_err() {
+            return;
+        }
+        if let Err(e) = self.store.save(&self.data) {
+            let _ = self.data.transition(id, mid, Delivery::Failed);
+            self.status = format!("Send blocked: {e}");
+            cx.notify();
+            return;
+        }
+        let history = self.data.messages(id).to_vec();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.composer
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.status = "Sending • no automatic retries".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::new().and_then(|c| {
+                c.send(
+                    &a,
+                    secret.as_ref().map(|s| s.as_str()),
+                    &history,
+                    mid,
+                    &flag,
+                )
+            })
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                match result {
+                    Ok(SendOutcome::Reply(text)) => {
+                        let _ = this.data.transition(id, mid, Delivery::Accepted);
+                        if let Ok(m) =
+                            Message::new(Role::Assistant, text, Some(id), Delivery::Accepted)
+                        {
+                            let _ = this.data.append(id, m);
+                        }
+                        this.status = "Reply received".into();
+                    }
+                    Ok(SendOutcome::Accepted { remote_id }) => {
+                        let _ = this.data.transition(id, mid, Delivery::Accepted);
+                        if let Some(m) = this
+                            .data
+                            .conversations
+                            .get_mut(&id)
+                            .and_then(|c| c.messages.iter_mut().find(|m| m.id == mid))
+                        {
+                            m.remote_id = remote_id;
+                        }
+                        this.status = "Accepted by Dot. Refresh history for replies.".into();
+                    }
+                    Err(e) => {
+                        let ambiguous = matches!(
+                            e,
+                            Error::Transport | Error::Cancelled | Error::Protocol | Error::Limit
+                        );
+                        let _ = this.data.transition(
+                            id,
+                            mid,
+                            if ambiguous {
+                                Delivery::Unknown
+                            } else {
+                                Delivery::Failed
+                            },
+                        );
+                        this.status = e.to_string();
+                    }
+                }
+                this.save();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn create_room(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let name = self.room_name.read(cx).value().to_string();
+        let ids = self.room_members.iter().copied().collect();
+        match Room::new(&name, ids, self.room_mode) {
+            Ok(room) => {
+                let id = room.id;
+                self.data.rooms.push(room);
+                self.selection = Selection::Room(id);
+                self.room_creating = false;
+                self.room_members.clear();
+                self.room_name.update(cx, |i, cx| i.set_value("", w, cx));
+                self.status = "Room created".into();
+                self.save();
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+        cx.notify();
+    }
+    fn send_room(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let text = self.composer.read(cx).value().to_string();
+        let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) else {
+            return;
+        };
+        let names: BTreeMap<String, Id> = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| room.members.contains(&a.id))
+            .map(|a| (a.name.replace(' ', "_"), a.id))
+            .collect();
+        let mut targets = dotpool::mentions(&text, &names);
+        if targets.is_empty() {
+            targets = room.members.first().copied().into_iter().collect();
+        }
+        if let Err(e) = room.submit(text, &targets) {
+            self.status = e.to_string();
+            cx.notify();
+            return;
+        }
+        self.composer.update(cx, |i, cx| i.set_value("", w, cx));
+        self.save();
+        self.drive_room(id, cx);
+    }
+    fn drive_room(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.busy.contains_key(&id) {
+            return;
+        }
+        let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) else {
+            return;
+        };
+        let turn = match room.next() {
+            Ok(Some(t)) => t,
+            _ => {
+                self.save();
+                cx.notify();
+                return;
+            }
+        };
+        let account = match self.data.account(turn.member).cloned() {
+            Ok(a) => a,
+            Err(e) => {
+                self.status = e.to_string();
+                return;
+            }
+        };
+        // Native Dot delivery is asynchronous; never pretend an accepted POST is a
+        // reply or autonomously relay an uncorrelated message.
+        if account.provider == Provider::Dot || !account.provider.supported() {
+            if let Some(r) = self.data.rooms.iter_mut().find(|r| r.id == id) {
+                let _ = r.fail(turn.id, false);
+            }
+            self.status = "This adapter does not yet support correlated room replies.".into();
+            self.save();
+            cx.notify();
+            return;
+        }
+        let secret = self.credentials.get(account.id);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status = format!("Room • {} working", account.name);
+        self.save();
+        cx.notify();
+        let member = turn.member;
+        let tid = turn.id;
+        let model_prompt = turn.prompt;
+        let task = cx.background_executor().spawn(async move {
+            let message = Message::new(Role::User, model_prompt, None, Delivery::Pending)?;
+            Adapter::new()?.send(
+                &account,
+                secret.as_ref().map(|s| s.as_str()),
+                &[message],
+                tid,
+                &flag,
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                let Some(room) = this.data.rooms.iter_mut().find(|r| r.id == id) else {
+                    return;
+                };
+                if room.active.as_ref().is_none_or(|t| t.id != tid) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(SendOutcome::Reply(text)) => {
+                        let names: BTreeMap<String, Id> = this
+                            .data
+                            .accounts
+                            .iter()
+                            .filter(|a| room.members.contains(&a.id))
+                            .map(|a| (a.name.replace(' ', "_"), a.id))
+                            .collect();
+                        let targets = dotpool::mentions(&text, &names);
+                        if room.finish(tid, text, &targets).is_err() {
+                            let _ = room.fail(tid, false);
+                        }
+                        this.status = format!(
+                            "Room • {} completed",
+                            this.data
+                                .accounts
+                                .iter()
+                                .find(|a| a.id == member)
+                                .map(|a| a.name.as_str())
+                                .unwrap_or("agent")
+                        );
+                    }
+                    Ok(SendOutcome::Accepted { .. }) => {
+                        let _ = room.fail(tid, true);
+                        this.status = "Remote accepted; correlated reply unavailable".into();
+                    }
+                    Err(e) => {
+                        let _ = room.fail(tid, matches!(e, Error::Transport | Error::Cancelled));
+                        this.status = e.to_string();
+                    }
+                }
+                this.save();
+                cx.notify();
+                this.drive_room(id, cx);
+            });
+        })
+        .detach();
+    }
+    fn stop(&mut self, id: Id, cx: &mut Context<Self>) {
+        if let Some(flag) = self.busy.get(&id) {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(room) = self.data.rooms.iter_mut().find(|r| r.id == id) {
+            room.stop();
+            self.save();
+        }
+        self.status =
+            "Stopped locally. A previously submitted remote request may still finish.".into();
+        cx.notify();
+    }
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let accounts = self.data.accounts.clone();
+        let rooms = self.data.rooms.clone();
+        v_flex()
+            .w(px(252.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(if self.dark { 0x252725 } else { SAND }))
+            .border_r_1()
+            .border_color(rgb(if self.dark { 0x3d403a } else { LINE }))
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("◈ DotPool"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("NATIVE AGENT WORKSPACE"),
+                            ),
+                    )
+                    .child(Button::new("add").label("+").small().on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.adding = true;
+                            this.room_creating = false;
+                            cx.notify()
+                        },
+                    ))),
+            )
+            .child(
+                Button::new("workspace")
+                    .label("Workspace")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.selection = Selection::Workspace;
+                        this.adding = false;
+                        this.room_creating = false;
+                        cx.notify()
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("ACCOUNTS"),
+            )
+            .child(v_flex().gap_1().children(accounts.into_iter().map(|a| {
+                let id = a.id;
+                let selected = self.selection == Selection::Account(id);
+                let text = format!(
+                    "{}  {}",
+                    if self.credentials.contains(id) {
+                        "●"
+                    } else {
+                        "○"
+                    },
+                    a.name
+                );
+                Button::new(("account", id.to_string()))
+                    .label(text)
+                    .when(selected, |b| b.primary())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selection = Selection::Account(id);
+                        this.adding = false;
+                        this.room_creating = false;
+                        cx.notify()
+                    }))
+            })))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("COLLABORATION ROOMS"),
+                    )
+                    .child(
+                        Button::new("new-room")
+                            .label("+")
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.room_creating = true;
+                                this.adding = false;
+                                cx.notify()
+                            })),
+                    ),
+            )
+            .child(v_flex().gap_1().children(rooms.into_iter().map(|r| {
+                let id = r.id;
+                let selected = self.selection == Selection::Room(id);
+                Button::new(("room", id.to_string()))
+                    .label(format!("# {}", r.name))
+                    .when(selected, |b| b.primary())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selection = Selection::Room(id);
+                        this.adding = false;
+                        this.room_creating = false;
+                        cx.notify()
+                    }))
+            })))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("LOCAL ONLY  •  NO TELEMETRY"),
+            )
+    }
+    fn add_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_4()
+            .p_8()
+            .size_full()
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Connect an account"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("Choose a native adapter. Unported providers remain clearly marked."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(Provider::ALL.into_iter().map(|p| {
+                        Button::new(p.label())
+                            .label(if p.supported() {
+                                p.label().to_owned()
+                            } else {
+                                format!("{} · planned", p.label())
+                            })
+                            .disabled(!p.supported())
+                            .when(self.new_provider == p, |b| b.primary())
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.choose_provider(p, w, cx)),
+                            )
+                    })),
+            )
+            .child(div().text_sm().child("Account label"))
+            .child(Input::new(&self.name))
+            .child(div().text_sm().child("Endpoint"))
+            .child(Input::new(&self.endpoint))
+            .child(div().text_sm().child("Model (not applicable for Dot)"))
+            .child(Input::new(&self.model))
+            .child(div().text_sm().child("Credential • masked, session-only"))
+            .child(Input::new(&self.secret))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("save-account")
+                            .primary()
+                            .label("Connect account")
+                            .on_click(cx.listener(|this, _, w, cx| this.add_account(w, cx))),
+                    )
+                    .child(
+                        Button::new("cancel-add")
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adding = false;
+                                cx.notify()
+                            })),
+                    ),
+            )
+    }
+    fn room_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .p_8()
+            .gap_4()
+            .size_full()
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child("New collaboration room"),
+            )
+            .child(Input::new(&self.room_name))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("manual")
+                            .label("Manual @mentions")
+                            .when(self.room_mode == RoomMode::Manual, |b| b.primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.room_mode = RoomMode::Manual;
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        Button::new("auto")
+                            .label("Bounded autonomous")
+                            .when(self.room_mode == RoomMode::Autonomous, |b| b.primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.room_mode = RoomMode::Autonomous;
+                                cx.notify()
+                            })),
+                    ),
+            )
+            .child(div().text_sm().child("Select room participants"))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .children(self.data.accounts.iter().map(|a| {
+                        let id = a.id;
+                        let selected = self.room_members.contains(&id);
+                        Button::new(("pick-room", id.to_string()))
+                            .label(format!(
+                                "{} {} (@{})",
+                                if selected { "✓" } else { "+" },
+                                a.name,
+                                a.name.replace(' ', "_")
+                            ))
+                            .disabled(a.provider == Provider::Dot || !a.provider.supported())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.room_members.remove(&id) {
+                                    this.room_members.insert(id);
+                                }
+                                cx.notify()
+                            }))
+                    })),
+            )
+            .child(
+                Button::new("create-room")
+                    .primary()
+                    .label("Create room")
+                    .on_click(cx.listener(|this, _, w, cx| this.create_room(w, cx))),
+            )
+    }
+    fn dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pending = self
+            .data
+            .conversations
+            .values()
+            .flat_map(|c| &c.messages)
+            .filter(|m| matches!(m.delivery, Delivery::Failed | Delivery::Unknown))
+            .count();
+        let finals: Vec<_> = self
+            .data
+            .rooms
+            .iter()
+            .flat_map(|r| {
+                r.messages
+                    .iter()
+                    .filter(|m| m.final_deliverable)
+                    .map(move |m| (r.name.clone(), m.text.clone()))
+            })
+            .collect();
+        v_flex()
+            .size_full()
+            .p_8()
+            .gap_5()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Workspace"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("One place for your agents, conversations, and deliverables."),
+            )
+            .child(
+                h_flex().gap_3().children(
+                    [
+                        ("ACCOUNTS", self.data.accounts.len()),
+                        ("ROOMS", self.data.rooms.len()),
+                        ("WORKING NOW", self.busy.len()),
+                        ("NEEDS YOU", pending),
+                    ]
+                    .into_iter()
+                    .map(|(label, n)| {
+                        v_flex()
+                            .flex_1()
+                            .p_4()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(n.to_string()),
+                            )
+                    }),
+                ),
+            )
+            .child(
+                Button::new("dashboard-add")
+                    .primary()
+                    .label("Connect a provider")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.adding = true;
+                        cx.notify()
+                    })),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Final deliverables"),
+            )
+            .child(v_flex().gap_2().children(finals.into_iter().map(|(r, t)| {
+                v_flex()
+                    .p_3()
+                    .border_1()
+                    .rounded_md()
+                    .border_color(rgb(LINE))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(r))
+                    .child(div().text_sm().child(t))
+            })))
+    }
+    fn chat(
+        &self,
+        title: String,
+        id: Id,
+        messages: &[Message],
+        room: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let busy = self.busy.contains_key(&id);
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .gap_2()
+            .child(
+                h_flex()
+                    .h(px(56.))
+                    .px_5()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(if room {
+                                "COLLABORATION ROOM"
+                            } else {
+                                "DIRECT CHAT"
+                            })),
+                    )
+                    .child(if busy {
+                        Button::new("stop")
+                            .label("Stop locally")
+                            .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
+                    } else {
+                        Button::new("ready").label("Ready").disabled(true)
+                    }),
+            )
+            .child(
+                div()
+                    .id("messages")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .child(v_flex().gap_4().children(messages.iter().map(|m| {
+                        let author = match m.role {
+                            Role::User => "You".into(),
+                            Role::System => "System".into(),
+                            Role::Assistant => m
+                                .member
+                                .and_then(|id| {
+                                    self.data
+                                        .accounts
+                                        .iter()
+                                        .find(|a| a.id == id)
+                                        .map(|a| a.name.clone())
+                                })
+                                .unwrap_or_else(|| "Agent".into()),
+                        };
+                        v_flex()
+                            .p_4()
+                            .max_w(px(800.))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(if m.final_deliverable { ACCENT } else { LINE }))
+                            .bg(rgb(if self.dark {
+                                0x30332e
+                            } else if m.role == Role::User {
+                                0xece7dd
+                            } else {
+                                WHITE
+                            }))
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(author),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(format!("{:?}", m.delivery)),
+                                    ),
+                            )
+                            .child(div().text_sm().child(m.text.clone()))
+                    }))),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(Input::new(&self.composer))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(if room {
+                                "@Name_with_underscores to direct a turn"
+                            } else {
+                                "Text chat • explicit send"
+                            }))
+                            .child(
+                                Button::new("send")
+                                    .primary()
+                                    .label("Send")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        if room {
+                                            this.send_room(id, w, cx)
+                                        } else {
+                                            this.send_account(id, w, cx)
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+    }
+    fn inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut panel = v_flex()
+            .w(px(286.))
+            .flex_shrink_0()
+            .h_full()
+            .p_4()
+            .gap_3()
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(if self.dark { 0x252725 } else { 0xf7f3eb }))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Workbench"));
+        match self.selection {
+            Selection::Account(id) => {
+                if let Ok(a) = self.data.account(id) {
+                    panel = panel
+                        .child(div().text_sm().child(a.provider.label()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(a.base_url.clone()),
+                        )
+                        .child(div().text_sm().child(if self.credentials.contains(id) {
+                            "Session credential present"
+                        } else {
+                            "No session credential"
+                        }))
+                        .child(Input::new(&self.secret))
+                        .child(
+                            Button::new("unlock")
+                                .label("Set session credential")
+                                .on_click(
+                                    cx.listener(move |this, _, w, cx| this.unlock(id, w, cx)),
+                                ),
+                        );
+                    if a.provider == Provider::Dot {
+                        panel =
+                            panel
+                                .child(
+                                    Button::new("list-dots")
+                                        .label("Discover Dot profiles")
+                                        .disabled(self.busy.contains_key(&id))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.refresh_dots(id, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("refresh-room")
+                                        .label("Refresh room history")
+                                        .disabled(
+                                            self.busy.contains_key(&id) || a.remote_room.is_none(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.refresh_history(id, cx)
+                                        })),
+                                )
+                                .child(v_flex().gap_2().children(
+                                    self.dots.get(&id).into_iter().flatten().cloned().map(|d| {
+                                        let label = d.name.clone();
+                                        let elem = d.id.clone();
+                                        Button::new(("dot", elem)).label(label).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_dot(id, d.clone(), cx)
+                                            }),
+                                        )
+                                    }),
+                                ));
+                    }
+                }
+            }
+            Selection::Room(id) => {
+                if let Some(r) = self.data.rooms.iter().find(|r| r.id == id) {
+                    panel = panel
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("{:?} • {} turns", r.mode, r.turns)),
+                        )
+                        .child(div().text_sm().child(format!(
+                            "{} queued • {} members",
+                            r.queue.len(),
+                            r.members.len()
+                        )))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                            "Relay cap {} • revisits {} • max turns {}",
+                            r.caps.max_hops, r.caps.max_revisits, r.caps.max_turns
+                        )))
+                        .child(div().text_sm().child(format!("Pause: {:?}", r.paused)));
+                }
+            }
+            Selection::Workspace => {
+                panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
+            }
+        }
+        panel.child(div().flex_1()).child(
+            Button::new("toggle-theme")
+                .label(if self.dark {
+                    "Light appearance"
+                } else {
+                    "Dark appearance"
+                })
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.dark = !this.dark;
+                    Theme::change(
+                        if this.dark {
+                            ThemeMode::Dark
+                        } else {
+                            ThemeMode::Light
+                        },
+                        Some(w),
+                        cx,
+                    );
+                    cx.notify()
+                })),
+        )
+    }
+}
+impl Render for View {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let center = if self.adding {
+            self.add_form(cx).into_any_element()
+        } else if self.room_creating {
+            self.room_form(cx).into_any_element()
+        } else {
+            match self.selection {
+                Selection::Workspace => self.dashboard(cx).into_any_element(),
+                Selection::Account(id) => match self.data.account(id) {
+                    Ok(a) => self
+                        .chat(a.name.clone(), id, self.data.messages(id), false, cx)
+                        .into_any_element(),
+                    Err(_) => self.dashboard(cx).into_any_element(),
+                },
+                Selection::Room(id) => match self.data.rooms.iter().find(|r| r.id == id) {
+                    Some(r) => self
+                        .chat(r.name.clone(), id, &r.messages, true, cx)
+                        .into_any_element(),
+                    None => self.dashboard(cx).into_any_element(),
+                },
+            }
+        };
+        v_flex()
+            .size_full()
+            .bg(rgb(if self.dark { 0x20221f } else { WHITE }))
+            .text_color(rgb(if self.dark { 0xe9e5db } else { INK }))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.sidebar(cx))
+                    .child(div().flex_1().min_w_0().h_full().child(center))
+                    .when(self.inspector, |d| d.child(self.inspector_panel(cx))),
+            )
+            .child(
+                h_flex()
+                    .h(px(30.))
+                    .px_4()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(self.status.clone()),
+                    )
+                    .child(
+                        Button::new("toggle-inspector")
+                            .small()
+                            .label(if self.inspector {
+                                "Hide workbench"
+                            } else {
+                                "Show workbench"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector = !this.inspector;
+                                cx.notify()
+                            })),
+                    ),
+            )
+    }
+}
+fn main() {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, size(px(1260.), px(820.)), cx)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("DotPool".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(opts, cx, |window, cx| cx.new(|cx| View::new(window, cx)))
+                .detach_and_log_err(cx);
+        });
+}

@@ -1,0 +1,42 @@
+[package]
+name = "dotpool"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Native multi-agent AI workspace"
+license = "MIT"
+repository = "https://github.com/fakelog/DotPool"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui-kit"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+url = "2"
+thiserror = "2"
+zeroize = "1"
+directories = "6"
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "dotpool"
+path = "src/bin/dotpool.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "dotpoolctl"
+path = "src/bin/dotpoolctl.rs"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

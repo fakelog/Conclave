@@ -1,0 +1,41 @@
+//! Native DotPool workspace. Portions of the designs and protocols are adapted
+//! from BotArk (MIT, Copyright (c) 2026 BotHub contributors).
+#![forbid(unsafe_code)]
+pub mod model;
+pub mod provider;
+pub mod room;
+pub mod sse;
+pub mod store;
+pub mod workspace;
+pub use model::*;
+pub use provider::*;
+pub use room::*;
+pub use store::*;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("invalid input: {0}")]
+    Invalid(&'static str),
+    #[error("operation not supported by this adapter")]
+    Unsupported,
+    #[error("credential is missing; enter it for this session")]
+    MissingCredential,
+    #[error("provider returned HTTP {0}")]
+    Http(u16),
+    #[error("transport failed or timed out; delivery may be ambiguous")]
+    Transport,
+    #[error("provider response has an unsupported structure")]
+    Protocol,
+    #[error("bounded input or response exceeded its limit")]
+    Limit,
+    #[error("operation cancelled")]
+    Cancelled,
+    #[error("the requested record no longer exists")]
+    NotFound,
+    #[error("operation would violate workspace state")]
+    Conflict,
+    #[error("local data could not be read or written")]
+    Local,
+}
+pub type Result<T> = std::result::Result<T, Error>;

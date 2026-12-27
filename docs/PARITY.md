@@ -1,0 +1,29 @@
+# BotArk migration matrix • baseline bb0d6f5
+
+Statuses: **implemented** = code path exists; **locally verified** = actual local test; **planned** = not implemented. No claim of production parity.
+
+| Area | Status / boundary |
+|---|---|
+| Rust project, gpui-kit + gpui-fast native shell | Implemented; Linux GUI build/runtime pending |
+| Account list, direct conversation, workspace canvas, workbench | Implemented initial UI; migration ongoing |
+| Atomic local metadata and transcript persistence | Locally verified; no encrypted transcript migration yet |
+| Credential isolation | Session-only, local metadata contains no credential; OS keychain/encrypted vault planned |
+| Dot profile discovery, exact room selection, messages POST/history | Implemented experimental; no live credential testing, rich media/realtime/refresh/profiles/goal management planned |
+| Hermes | OpenAI-compatible text chat implemented; native sessions, SSE tool/approval/stop endpoints, jobs and skills planned |
+| Gemini API | Text request implemented; model discovery, streaming, multimodal and usage planned |
+| Grok API | API-compatible text request implemented; native Grok Bot multi-bot protocol planned |
+| Antigravity, Gemini Web, Meta Muse, Hark | Planned; never pretend a backend exists |
+| Cue, Doubao, Qwen, Orca, DS Bot | Planned |
+| OpenAI-compatible API | Real local HTTP integration test passed |
+| Manual rooms and capped auto @relay | Initial implementation; tests cover hop and final conditions; no unbounded relay |
+| Workspace file scope | Read-only approval primitive, no GUI context upload or adversarial concurrent directory replacement guarantee |
+| MCP Hub, tool approval, local scoped MCP | Planned |
+| Slack Socket Mode | Planned |
+| Room goals/task strip, artifact gallery | Basic status and finals only |
+| Outbox states, no auto retry on ambiguous POST | Core locally verified |
+| SSE parser | Locally verified incremental parser; no streaming UI yet |
+| Login browsers, token/JSON migration, isolated persistent credentials | Planned; session mask only |
+| Native media, rich canvas, PDF and markdown, search, command palette | Planned |
+| Schedules, mobile sync, encrypted bundles, peer sync | Planned |
+| Native MSI/DMG/Windows package and Linux distribution | Planned; CI configured |
+| Full OS-native app behavior on macOS / Windows / Linux | Runtime acceptance pending |

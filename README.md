@@ -1,0 +1,38 @@
+# DotPool
+
+DotPool is a Rust-native rewrite of [BotArk](https://github.com/qybaihe/botark) for a unified desktop agent workspace. It uses **GPUI Kit 1.1.0 / GPUI Fast 0.1.24**, not Electron or a browser wrapper. Baseline upstream: `bb0d6f532abedaf8362d4b4e9c1eaf165643b58c` (MIT).
+
+This repository is under active migration. Commits may precede CI; see [migration matrix](docs/PARITY.md) for implemented, unverified and planned capabilities.
+
+## First vertical slice
+
+- Multi-account roster, local conversations, agent workbench and workspace dashboard.
+- Explicit API credentials held in memory for the session only (never in workspace JSON).
+- HTTP adapters: ChatGPT Dot (experimental native room API), Hermes OpenAI-compatible chat, Gemini API, Grok API and OpenAI-compatible API. Native Grok Bot protocol and other proprietary adapters are not yet ported.
+- Manual and bounded autonomous collaboration rooms with exact @aliases, hop/revisit/turn limits, local stop, and final deliverables.
+- Atomic local snapshot, delivery states, no ambiguous-write retries, bounded HTTP result and incremental SSE parser.
+- Separate, approval-gated read-only local folder context primitive (not yet exposed in UI).
+
+## Build
+
+Rust 1.100.1, C toolchain and platform GUI SDKs. On Linux (Debian/Ubuntu):
+
+```sh
+sudo apt-get install build-essential pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libudev-dev libgl1-mesa-dev
+cargo run --locked --bin dotpool
+```
+
+On macOS install Xcode Command Line Tools; on Windows use the MSVC Rust toolchain and Visual Studio C++ Build Tools. Native platform runtime and live account acceptance are pending.
+
+Headless core:
+
+```sh
+cargo test --locked --no-default-features
+cargo run --locked --no-default-features --bin dotpoolctl -- providers
+```
+
+## Privacy and acceptance
+
+Account metadata and transcripts are local plaintext JSON in the user's application-data directory; secret strings are session-only. No telemetry. The native providers have separate exact origin or explicit HTTPS/loopback endpoint validation. No auto-login, session-cookie capture, proxy rotation, or automated CAPTCHA. No live production account was tested. Upstream product features not listed as implemented are not silently simulated.
+
+The MIT notice from BotArk is preserved in [LICENSE](LICENSE). See [attribution](docs/ATTRIBUTION.md).
