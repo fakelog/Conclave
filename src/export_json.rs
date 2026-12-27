@@ -117,7 +117,8 @@ impl JsonExportReview {
         let mut rows = Vec::with_capacity(messages.len());
         let mut size = title.len();
         for message in messages {
-            let row = row(state, message, direct_sender.as_deref())?;
+            let message = crate::export::current_transcript_row(state, target, message);
+            let row = row(state, &message, direct_sender.as_deref())?;
             // Bound retained allocations before final serialization; the
             // bounded writer below also accounts for escaping and punctuation.
             size = size

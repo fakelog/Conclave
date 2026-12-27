@@ -6412,16 +6412,28 @@ impl View {
             .map(|a| (a.id, a.name.clone()))
             .collect();
         let result = match scope {
-            TranscriptExportScope::Direct(account) => {
-                conclave::export::markdown(&account.name, self.data.messages(account.id), &names)
-            }
+            TranscriptExportScope::Direct(account) => conclave::export::markdown_current(
+                &self.data,
+                scope.html_target(),
+                &account.name,
+                self.data.messages(account.id),
+                &names,
+            ),
             TranscriptExportScope::Group { id, .. } => self
                 .data
                 .rooms
                 .iter()
                 .find(|r| r.id == *id)
                 .ok_or(Error::NotFound)
-                .and_then(|r| conclave::export::markdown(&r.name, &r.messages, &names)),
+                .and_then(|r| {
+                    conclave::export::markdown_current(
+                        &self.data,
+                        scope.html_target(),
+                        &r.name,
+                        &r.messages,
+                        &names,
+                    )
+                }),
         };
         match result {
             Ok(markdown) => {

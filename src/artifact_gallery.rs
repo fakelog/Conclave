@@ -98,6 +98,13 @@ fn route(data: &Snapshot, source: Source) -> Option<(&str, &[Message], [u8; 32])
         }
     }
 }
+fn remote_deleted(data: &Snapshot, source: Source, m: &Message) -> bool {
+    let target = match source {
+        Source::Direct(id) => crate::export_html::TranscriptTarget::DirectAccount(id),
+        Source::Group(id) => crate::export_html::TranscriptTarget::Group(id),
+    };
+    crate::export::is_remote_deleted(data, target, m)
+}
 /// Exact current owner, active session/route, member epochs and message bytes.
 /// A stale artifact cannot silently resolve a same UUID in another scope.
 pub fn resolve<'a>(data: &'a Snapshot, key: &Key) -> Option<&'a Message> {
@@ -106,7 +113,7 @@ pub fn resolve<'a>(data: &'a Snapshot, key: &Key) -> Option<&'a Message> {
         return None;
     }
     let m = messages.iter().find(|m| m.id == key.message)?;
-    (sha(m)? == key.message_sha).then_some(m)
+    (!remote_deleted(data, key.source, m) && sha(m)? == key.message_sha).then_some(m)
 }
 
 /// A group transcript owns its own reply actions. Capture its exact route
@@ -165,7 +172,11 @@ impl GroupReplyPin {
         }
         let mut rows = messages.iter().filter(|m| m.id == self.message);
         let m = rows.next()?;
-        if rows.next().is_some() || !accepted_group_reply(m) || sha(m)? != self.message_sha {
+        if rows.next().is_some()
+            || !accepted_group_reply(m)
+            || remote_deleted(data, Source::Group(self.scope.group), m)
+            || sha(m)? != self.message_sha
+        {
             return None;
         }
         Some(m)
@@ -353,6 +364,9 @@ pub fn collect(data: &Snapshot) -> Gallery {
             if bytes > MAX_SCAN_BYTES || messages_count > MAX_SCAN_MESSAGES {
                 partial = true;
                 break 'routes;
+            }
+            if remote_deleted(data, source, m) {
+                continue;
             }
             let parts = artifact_parts(m);
             if parts.is_empty() {

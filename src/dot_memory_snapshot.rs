@@ -37,6 +37,7 @@ pub struct FastMemoryPlan {
     captured_at_ms: u64,
     history_total: usize,
     history: Vec<HistoryRow>,
+    history_deletion_pin: Vec<(String, Option<u64>)>,
 }
 
 impl FastMemoryPlan {
@@ -57,17 +58,30 @@ impl FastMemoryPlan {
         let messages = state.messages(id);
         let mut history = Vec::new();
         let mut total = 0usize;
+        let mut history_deletion_pin = Vec::new();
         for m in messages.iter().rev().take(MAX_HISTORY_ROWS) {
-            total = total.checked_add(m.text.len()).ok_or(Error::Limit)?;
+            let marker = m
+                .remote_id
+                .as_deref()
+                .and_then(|remote| state.dot_message_deleted_at(id, remote));
+            let text = if marker.is_some() {
+                crate::export::REMOTE_DELETED_NOTICE
+            } else {
+                &m.text
+            };
+            total = total.checked_add(text.len()).ok_or(Error::Limit)?;
             if total > MAX_HISTORY_BYTES {
                 break;
+            }
+            if let Some(remote) = &m.remote_id {
+                history_deletion_pin.push((remote.clone(), marker));
             }
             history.push(HistoryRow {
                 role: m.role,
                 delivery: m.delivery,
                 created_at_ms: m.created_at_ms,
                 has_remote_id: m.remote_id.is_some(),
-                text: Zeroizing::new(m.text.clone()),
+                text: Zeroizing::new(text.to_owned()),
             });
         }
         history.reverse();
@@ -76,12 +90,18 @@ impl FastMemoryPlan {
             captured_at_ms: now_ms(),
             history_total: messages.len(),
             history,
+            history_deletion_pin,
         })
     }
     /// GUI callers should discard a completed result if the current selected
     /// account no longer exactly matches the one explicitly approved.
     pub fn matches(&self, state: &Snapshot, selected: Id) -> bool {
-        selected == self.account.id && state.account(selected).ok() == Some(&self.account)
+        selected == self.account.id
+            && state.account(selected).ok() == Some(&self.account)
+            && self
+                .history_deletion_pin
+                .iter()
+                .all(|(remote, marker)| state.dot_message_deleted_at(selected, remote) == *marker)
     }
     /// Root goal transport has no established explicit-workspace/proxy
     /// routing; do not try that operation or fall back to a default account.
@@ -109,6 +129,9 @@ impl FastMemoryPlan {
     ) -> Result<FastMemoryDocument> {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
+        }
+        if !self.matches(state, self.account.id) {
+            return Err(Error::Conflict);
         }
         let adapter =
             state.adapter_for_active(&self.account, crate::active_route::RouteUse::Management)?;

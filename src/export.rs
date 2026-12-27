@@ -56,9 +56,72 @@ impl PinnedOutput {
         crate::export_html::write_exclusive_bytes(&self.parent, &self.path, bytes, max)
     }
 }
+/// Current transcript output never exposes text/attachment metadata for an
+/// explicitly remote-deleted row. The local stored original remains untouched.
+pub const REMOTE_DELETED_NOTICE: &str = "[Remote message deleted; retained local content omitted]";
+pub fn is_remote_deleted(
+    state: &crate::Snapshot,
+    target: crate::export_html::TranscriptTarget,
+    message: &Message,
+) -> bool {
+    match target {
+        crate::export_html::TranscriptTarget::DirectAccount(id) => message
+            .remote_id
+            .as_deref()
+            .is_some_and(|remote| state.dot_message_deleted_at(id, remote).is_some()),
+        crate::export_html::TranscriptTarget::Group(id) => {
+            state.dot_group_message_deleted_at(id, message.id).is_some()
+        }
+    }
+}
+pub fn current_transcript_row<'a>(
+    state: &crate::Snapshot,
+    target: crate::export_html::TranscriptTarget,
+    message: &'a Message,
+) -> std::borrow::Cow<'a, Message> {
+    if !is_remote_deleted(state, target, message) {
+        return std::borrow::Cow::Borrowed(message);
+    }
+    let mut redacted = message.clone();
+    redacted.text = REMOTE_DELETED_NOTICE.into();
+    redacted.dot_attachments.clear();
+    redacted.image = None;
+    redacted.dot_file_upload = None;
+    redacted.dot_observation = None;
+    redacted.final_deliverable = false;
+    std::borrow::Cow::Owned(redacted)
+}
+/// Markdown export/copy uses the same current-route redaction policy as HTML
+/// and JSON. The caller still owns explicit target and destination review.
+pub fn markdown_current(
+    state: &crate::Snapshot,
+    target: crate::export_html::TranscriptTarget,
+    title: &str,
+    messages: &[Message],
+    names: &BTreeMap<crate::Id, String>,
+) -> Result<String> {
+    markdown_rows(
+        title,
+        messages
+            .iter()
+            .map(|m| current_transcript_row(state, target, m)),
+        names,
+    )
+}
 pub fn markdown(
     title: &str,
     messages: &[Message],
+    names: &BTreeMap<crate::Id, String>,
+) -> Result<String> {
+    markdown_rows(
+        title,
+        messages.iter().map(std::borrow::Cow::Borrowed),
+        names,
+    )
+}
+fn markdown_rows<'a>(
+    title: &str,
+    messages: impl Iterator<Item = std::borrow::Cow<'a, Message>>,
     names: &BTreeMap<crate::Id, String>,
 ) -> Result<String> {
     let title = title.replace(['\r', '\n'], " ");
@@ -105,6 +168,78 @@ pub fn write_new(path: &Path, content: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::Delivery;
+    #[test]
+    fn remote_deletion_redacts_current_exports_and_invalidates_approvals() {
+        use crate::{
+            Account, Provider, Snapshot,
+            export_html::{HtmlExportReview, TranscriptTarget},
+            export_json::JsonExportReview,
+        };
+        let mut a =
+            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some("fixture-profile".into());
+        a.remote_room = Some("fixture-room".into());
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let mut m = Message::new(
+            Role::Assistant,
+            "[FINAL] retained old private content".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        m.remote_id = Some("fixture-row".into());
+        state.append(a.id, m.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let html_path = dir.path().join("fixture.html");
+        let json_path = dir.path().join("fixture.json");
+        let target = TranscriptTarget::DirectAccount(a.id);
+        let old_html = HtmlExportReview::prepare(&state, target, &html_path).unwrap();
+        let old_json = JsonExportReview::prepare_at(&state, target, &json_path, 1).unwrap();
+        assert!(old_html.html().contains("retained old private content"));
+        assert!(old_json.json().contains("retained old private content"));
+        let gallery = crate::artifact_gallery::collect(&state);
+        let key = gallery.items.first().unwrap().key.clone();
+        assert!(crate::artifact_gallery::resolve(&state, &key).is_some());
+        let old_memory = crate::dot_memory_snapshot::FastMemoryPlan::new(&state, a.id).unwrap();
+        assert!(old_memory.matches(&state, a.id));
+        let row = crate::dot_tombstone::RemoteTombstone::from_wire(&a, &serde_json::json!({"id":"fixture-row","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:05Z"})).unwrap().unwrap();
+        state.dot_tombstones.insert(&a, row).unwrap();
+        assert_eq!(state.messages(a.id), &[m]);
+        assert!(!old_memory.matches(&state, a.id));
+        assert!(
+            crate::dot_memory_snapshot::FastMemoryPlan::new(&state, a.id)
+                .unwrap()
+                .matches(&state, a.id)
+        );
+        assert!(
+            old_html
+                .save(&state, &old_html.summary().approval_sha256)
+                .is_err()
+        );
+        assert!(
+            old_json
+                .save(&state, &old_json.summary().approval_sha256)
+                .is_err()
+        );
+        assert!(!html_path.exists() && !json_path.exists());
+        let html = HtmlExportReview::prepare(&state, target, &html_path).unwrap();
+        let json = JsonExportReview::prepare_at(&state, target, &json_path, 1).unwrap();
+        let markdown = markdown_current(
+            &state,
+            target,
+            "fixture",
+            state.messages(a.id),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for text in [html.html(), json.json(), &markdown] {
+            assert!(text.contains(REMOTE_DELETED_NOTICE));
+            assert!(!text.contains("retained old private content"));
+        }
+        assert!(crate::artifact_gallery::resolve(&state, &key).is_none());
+        assert!(crate::artifact_gallery::collect(&state).items.is_empty());
+    }
     #[test]
     fn export_is_readable_never_overwrites() {
         let m = Message::new(

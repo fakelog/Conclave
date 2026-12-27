@@ -103,7 +103,7 @@ impl HtmlExportReview {
             .iter()
             .map(|a| (a.id, a.name.as_str()))
             .collect();
-        let html = render(&title, messages, direct_name, &names)?;
+        let html = render(&title, messages, direct_name, &names, state, target)?;
         let ids = serde_json::to_vec(&messages.iter().map(|m| m.id).collect::<Vec<_>>())
             .map_err(|_| Error::Local)?;
         let target_bytes = serde_json::to_vec(&target).map_err(|_| Error::Local)?;
@@ -205,6 +205,8 @@ fn render(
     messages: &[Message],
     direct_name: Option<&str>,
     names: &BTreeMap<Id, &str>,
+    state: &Snapshot,
+    target: TranscriptTarget,
 ) -> Result<String> {
     if messages.len() > 10_000 {
         return Err(Error::Limit);
@@ -227,6 +229,7 @@ fn render(
         ),
     )?;
     for m in messages {
+        let m = crate::export::current_transcript_row(state, target, m);
         let (class, sender) = match m.role {
             Role::User => ("user", "You"),
             Role::System => ("system", "System"),
