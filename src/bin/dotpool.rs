@@ -2014,6 +2014,81 @@ impl View {
         };
         cx.notify();
     }
+    fn download_dot_library_file(
+        &mut self,
+        id: Id,
+        node: String,
+        file: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let Some(roster) = self.dot_library_observed.as_ref() else {
+            return;
+        };
+        let target = match roster.download_target(&a, &node, &file) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        let raw = self.dot_download_path.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            self.status = "Enter the exact new output file path".into();
+            cx.notify();
+            return;
+        }
+        let path = std::path::PathBuf::from(raw.trim());
+        if !matches!(path.try_exists(), Ok(false)) {
+            self.status = "Output exists or cannot be checked; choose a new path".into();
+            cx.notify();
+            return;
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status =
+            "Rechecking selected account-library file, then saving only that file…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let downloaded = Adapter::for_account(&a)?.dot_download(
+                &a,
+                Some(secret.as_str()),
+                &target,
+                &flag,
+            )?;
+            if flag.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            downloaded.save_new(&path)?;
+            Ok::<_, Error>((
+                downloaded.receipt().bytes,
+                downloaded.receipt().sha256.clone(),
+            ))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                this.status = match result {
+                    Ok((n, sha)) => format!("Saved new library file: {n} bytes • SHA-256 {sha}"),
+                    Err(e) => format!("Library download not confirmed: {e}. Refresh the list."),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn download_dot_file(&mut self, id: Id, message: String, file: String, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
             return;
@@ -4434,6 +4509,13 @@ impl View {
                             .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
                                 .child(div().text_xs().child(format!("{} nodes • more: {}",roster.items.len(),roster.has_more)))
                                 .child(div().id("dot-library-nodes").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().map(|node|div().text_xs().child(format!("{} • {} • {}",node.title,node.kind.as_deref().unwrap_or("unknown"),node.id)))))))
+                            .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
+                                .child(div().text_xs().child("To download from library, enter new output path and choose exact file:"))
+                                .child(Input::new(&self.dot_download_path))
+                                .child(div().id("dot-library-file-buttons").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().filter_map(|node|node.file_id.as_ref().map(|file|(node,file))).enumerate().map(|(n,(node,file))|{
+                                    let node_id=node.id.clone();let file_id=file.clone();
+                                    Button::new(SharedString::from(format!("lib-download-{n}"))).label(format!("Save {} ({})",node.title,file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_library_file(id,node_id.clone(),file_id.clone(),cx)))
+                                })))))
                             .child(Input::new(&self.dot_page_title))
                             .child(h_flex().gap_1()
                                 .child(Button::new("dot-page-doc").label(if self.dot_page_layout==dotpool::dot::PageLayout::Document{"✓ Document"}else{"Document"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=dotpool::dot::PageLayout::Document;this.dot_page_draft=None;cx.notify();})))

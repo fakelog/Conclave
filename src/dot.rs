@@ -482,7 +482,8 @@ fn image_form(
 #[derive(Debug, Clone)]
 pub struct DownloadTarget {
     account: Account,
-    message_id: String,
+    message_id: Option<String>,
+    library_node_id: Option<String>,
     file_id: String,
 }
 impl Snapshot {
@@ -510,7 +511,8 @@ impl Snapshot {
         }
         Ok(DownloadTarget {
             account: a.clone(),
-            message_id: message.into(),
+            message_id: Some(message.into()),
+            library_node_id: None,
             file_id: file.into(),
         })
     }
@@ -556,7 +558,10 @@ fn download_url(raw: &str) -> Result<DownloadUrl> {
 }
 #[derive(Debug, Serialize)]
 pub struct DownloadReceipt {
-    pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_node_id: Option<String>,
     pub file_id: String,
     pub bytes: usize,
     pub sha256: String,
@@ -640,6 +645,7 @@ fn fetch_file(
         .collect();
     let receipt = DownloadReceipt {
         message_id: target.message_id.clone(),
+        library_node_id: target.library_node_id.clone(),
         file_id: target.file_id.clone(),
         bytes: bytes.len(),
         sha256,
@@ -793,6 +799,33 @@ pub struct LibraryRoster {
 impl LibraryRoster {
     pub fn matches(&self, a: &Account) -> bool {
         &self.account == a
+    }
+}
+impl LibraryRoster {
+    /// Account-wide library selection is exact stable node and file IDs.
+    /// No URL capability can be fabricated from a title or a library page.
+    pub fn download_target(&self, a: &Account, node: &str, file: &str) -> Result<DownloadTarget> {
+        if !self.matches(a)
+            || !valid_id(node)
+            || !valid_id(file)
+            || !(file.starts_with("file_") || file.starts_with("file-"))
+        {
+            return Err(Error::Conflict);
+        }
+        let row = self
+            .items
+            .iter()
+            .find(|n| n.id == node)
+            .ok_or(Error::NotFound)?;
+        if row.file_id.as_deref() != Some(file) {
+            return Err(Error::Conflict);
+        }
+        Ok(DownloadTarget {
+            account: a.clone(),
+            message_id: None,
+            library_node_id: Some(node.into()),
+            file_id: file.into(),
+        })
     }
 }
 fn parse_library(a: &Account, limit: usize, v: &Value) -> Result<LibraryRoster> {
@@ -1077,6 +1110,14 @@ impl<'a> DotHttp<'a> {
         }
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
+        }
+        if let Some(node) = &target.library_node_id {
+            // Explicitly re-read the current bounded roster to ensure the
+            // node still names exactly the same file in this account.
+            let fresh = self.library(25)?;
+            fresh.download_target(self.account, node, &target.file_id)?;
+        } else if target.message_id.is_none() {
+            return Err(Error::Conflict);
         }
         let url = path(&self.root, &["files", "download", &target.file_id])?;
         let v = Adapter::json(self.adapter.request(
@@ -2056,6 +2097,113 @@ mod tests {
         ] {
             assert!(accepted_message(&v, "room", id).is_err());
         }
+    }
+    #[test]
+    fn real_library_http_list_create_and_stale_download_fence() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            thread,
+            time::{Duration, Instant},
+        };
+        let (s, id) = fixture();
+        let a = s.account(id).unwrap().clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let root = url::Url::parse(&format!(
+            "http://{}/backend-api",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            for step in 0..3 {
+                let start = Instant::now();
+                let mut tcp = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(8) =>
+                        {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut tcp);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req = line.trim().to_string();
+                let (mut auth, mut len) = (false, 0usize);
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    auth |= line.eq_ignore_ascii_case("authorization: Bearer fixture-token\r\n");
+                    if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = raw.trim().parse().unwrap();
+                    }
+                }
+                assert!(auth);
+                let mut bytes = vec![0; len];
+                reader.read_exact(&mut bytes).unwrap();
+                let resp = match step {
+                    0 => {
+                        assert_eq!(
+                            req,
+                            "GET /backend-api/files/library/nodes?limit=25&include_pages=true HTTP/1.1"
+                        );
+                        json!({"items":[{"node_id":"libfile_1","file_id":"file-1","title":"Report","node_type":"file"}]})
+                    }
+                    1 => {
+                        assert_eq!(req, "POST /backend-api/pages HTTP/1.1");
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&bytes).unwrap(),
+                            json!({"title":"Review notes","layout":"document"})
+                        );
+                        json!({"id":"page-1","title":"Review notes","layout":"document"})
+                    }
+                    2 => {
+                        assert_eq!(
+                            req,
+                            "GET /backend-api/files/library/nodes?limit=25&include_pages=true HTTP/1.1"
+                        );
+                        json!({"items":[{"node_id":"libfile_1","file_id":"file-2","title":"Changed"}]})
+                    }
+                    _ => unreachable!(),
+                };
+                let out = resp.to_string();
+                write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",out.len(),out).unwrap();
+            }
+            assert!(listener.accept().is_err());
+        });
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("fixture-token"),
+            root,
+        };
+        let roster = http.library(25).unwrap();
+        assert!(roster.download_target(&a, "libfile_1", "file-2").is_err());
+        let t = roster.download_target(&a, "libfile_1", "file-1").unwrap();
+        assert_eq!(t.library_node_id.as_deref(), Some("libfile_1"));
+        let p = http
+            .create_page(
+                PageDraft::new(&a, "Review notes", PageLayout::Document).unwrap(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(p.id, "page-1");
+        assert!(matches!(
+            http.download(&t, &AtomicBool::new(false)),
+            Err(Error::Conflict)
+        ));
+        worker.join().unwrap();
     }
     #[test]
     fn library_scope_and_page_explicit_receipt() {
