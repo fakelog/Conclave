@@ -28,7 +28,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Transcript search | Native local search across account, room and archived sessions; bounded results, Unicode snippets, exact-message read-only preview and CLI. Verification pending |
 | Command palette | Native filterable navigation to accounts, rooms and workspace panels; Ctrl/Cmd+Shift+P and search shortcut. Runtime acceptance pending |
 | Native media, rich canvas, PDF and markdown | Planned |
-| Schedules | Native one-time/interval direct-account prompts while app runs, exact target pin, atomic claim and run history, missed/blocked skip, pause/resume recurring. CLI add/pause/resume and scoped tick permit headless use; real fixture verification pending. Daily/weekly/cron, rooms, manual Run now and background service planned |
+| Schedules | Native one-time/interval direct-account prompts while app runs, exact target pin, atomic claim and run history, missed/blocked skip, pause/resume recurring. CLI add/pause/resume/scoped tick and explicit Run now; real loopback HTTP test verifies durable once-only claim and reply. Daily/weekly/cron, rooms and background service planned |
 | Mobile sync, encrypted bundles, peer sync | Planned |
 | Native MSI/DMG/Windows package and Linux distribution | Planned; CI configured |
 | Full OS-native app behavior on macOS / Windows / Linux | Runtime acceptance pending |

@@ -10,6 +10,9 @@ const HISTORY_LIMIT: usize = 50;
 const MINUTE: u64 = 60_000;
 const MAX_MINUTES: u32 = 525_600;
 const GRACE: u64 = MINUTE;
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +33,8 @@ pub struct Run {
     pub slot_ms: u64,
     pub finished_ms: Option<u64>,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manual: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,6 +182,7 @@ impl Schedule {
                 Some(now)
             },
             outcome,
+            manual: false,
         };
         if self.history.len() == HISTORY_LIMIT {
             let i = self
@@ -288,6 +294,59 @@ impl Snapshot {
         }
         self.schedules[index].finish(run, outcome, now)?;
         Ok(outcome)
+    }
+    /// Explicit manual trigger of an enabled schedule. A near pending slot is
+    /// consumed with the manual request; a distant recurring slot is preserved.
+    /// Unlike timed ticks, a blocked manual request does not consume any slot.
+    pub fn claim_manual_schedule(
+        &mut self,
+        id: Id,
+        now: u64,
+        busy: bool,
+        credential: bool,
+    ) -> Result<Dispatch> {
+        let index = self
+            .schedules
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(Error::NotFound)?;
+        let original = self.schedules[index].clone();
+        let next = original.next_at_ms.ok_or(Error::Conflict)?;
+        if busy
+            || original.pending()
+            || original.history.last().is_some_and(|r| r.slot_ms >= now)
+            || self.account(original.target.id)? != &original.target
+        {
+            return Err(Error::Conflict);
+        }
+        if !credential {
+            return Err(Error::MissingCredential);
+        }
+        let next_after = original.repeat_minutes.and_then(|n| {
+            let period = u64::from(n) * MINUTE;
+            let horizon = now.saturating_add(GRACE);
+            if next > horizon {
+                Some(next)
+            } else {
+                let count = (horizon - next) / period + 1;
+                count.checked_mul(period).and_then(|v| next.checked_add(v))
+            }
+        });
+        // Work on a scratch state so a failure cannot mutate the caller.
+        let mut prepared = self.clone();
+        prepared.schedules[index].next_at_ms = Some(now);
+        let dispatch = prepared
+            .claim_schedule(id, now, false, true)?
+            .ok_or(Error::Conflict)?;
+        prepared.schedules[index].next_at_ms = next_after;
+        prepared.schedules[index]
+            .history
+            .last_mut()
+            .ok_or(Error::Conflict)?
+            .manual = true;
+        prepared.validate()?;
+        *self = prepared;
+        Ok(dispatch)
     }
     pub fn add_schedule(&mut self, schedule: Schedule) -> Result<Id> {
         schedule.validate()?;
@@ -437,5 +496,40 @@ mod tests {
                 .is_err()
         );
         assert_eq!(s.schedules[0].next_at_ms, None);
+    }
+    #[test]
+    fn manual_run_preserves_distant_slot_but_consumes_imminent_slot() {
+        let (mut s, id, _) = state(Some(5));
+        s.schedules[0].next_at_ms = Some(10 * MINUTE);
+        let first = s.claim_manual_schedule(id, MINUTE, false, true).unwrap();
+        assert!(s.schedules[0].history[0].manual);
+        assert_eq!(s.schedules[0].next_at_ms, Some(10 * MINUTE));
+        assert!(
+            s.claim_manual_schedule(id, 2 * MINUTE, false, true)
+                .is_err()
+        );
+        s.finish_schedule(
+            id,
+            first.run,
+            Ok(SendOutcome::Reply("one".into())),
+            MINUTE + 1,
+        )
+        .unwrap();
+        assert!(s.claim_manual_schedule(id, 9 * MINUTE, true, true).is_err());
+        let second = s
+            .claim_manual_schedule(id, 9 * MINUTE, false, true)
+            .unwrap();
+        assert_eq!(s.schedules[0].next_at_ms, Some(15 * MINUTE));
+        s.finish_schedule(
+            id,
+            second.run,
+            Ok(SendOutcome::Reply("two".into())),
+            9 * MINUTE + 1,
+        )
+        .unwrap();
+        assert!(s.claim_schedule(id, 10 * MINUTE, false, true).is_err());
+        let (mut once, oid, _) = state(None);
+        once.claim_manual_schedule(oid, 10, false, true).unwrap();
+        assert!(once.schedules[0].next_at_ms.is_none());
     }
 }

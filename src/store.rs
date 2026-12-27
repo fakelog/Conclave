@@ -131,6 +131,20 @@ impl Store {
         *state = next;
         Ok(dispatch)
     }
+    pub fn claim_manual(
+        &self,
+        state: &mut Snapshot,
+        id: crate::Id,
+        now: u64,
+        busy: bool,
+        credential: bool,
+    ) -> Result<crate::schedule::Dispatch> {
+        let mut next = state.clone();
+        let dispatch = next.claim_manual_schedule(id, now, busy, credential)?;
+        self.save(&next)?;
+        *state = next;
+        Ok(dispatch)
+    }
     pub fn save(&self, s: &Snapshot) -> Result<()> {
         self.require_lock()?;
         s.validate()?;

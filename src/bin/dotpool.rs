@@ -1460,39 +1460,69 @@ impl View {
                 cx.notify();
                 continue;
             };
-            let secret = self.credentials.get(aid);
-            let flag = Arc::new(AtomicBool::new(false));
-            self.busy.insert(aid, flag.clone());
-            self.status = "Scheduled prompt dispatched • no automatic retry".into();
-            cx.notify();
-            let run = d.run;
-            let task = cx.background_executor().spawn(async move {
-                Adapter::for_account(&d.account)?.send(
-                    &d.account,
-                    secret.as_ref().map(|s| s.as_str()),
-                    &[d.message],
-                    run,
-                    &flag,
-                )
-            });
-            cx.spawn(async move |weak, cx| {
-                let result = task.await;
-                let _ = weak.update(cx, |this, cx| {
-                    this.busy.remove(&aid);
-                    this.status =
-                        match this
-                            .data
-                            .finish_schedule(sid, run, result, dotpool::now_ms())
-                        {
-                            Ok(outcome) => format!("Scheduled run: {outcome:?}"),
-                            Err(e) => format!("Scheduled result not correlated: {e}"),
-                        };
-                    this.save();
-                    cx.notify();
-                });
-            })
-            .detach();
+            self.dispatch_schedule(d, cx);
         }
+    }
+    fn manual_schedule(&mut self, sid: Id, cx: &mut Context<Self>) {
+        let Some(aid) = self
+            .data
+            .schedules
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.target.id)
+        else {
+            return;
+        };
+        let busy = self.proxy_locked(aid);
+        let available = self.credentials.contains(aid)
+            || self.data.account(aid).is_ok_and(|a| {
+                a.provider == Provider::Hermes && a.base_url.starts_with("http://127.0.0.1:")
+            });
+        match self
+            .store
+            .claim_manual(&mut self.data, sid, dotpool::now_ms(), busy, available)
+        {
+            Ok(d) => self.dispatch_schedule(d, cx),
+            Err(e) => {
+                self.status = format!("Manual schedule blocked: {e}");
+                cx.notify();
+            }
+        }
+    }
+    fn dispatch_schedule(&mut self, d: dotpool::schedule::Dispatch, cx: &mut Context<Self>) {
+        let sid = d.schedule;
+        let aid = d.account.id;
+        let secret = self.credentials.get(aid);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(aid, flag.clone());
+        self.status = "Scheduled prompt dispatched • no automatic retry".into();
+        cx.notify();
+        let run = d.run;
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&d.account)?.send(
+                &d.account,
+                secret.as_ref().map(|s| s.as_str()),
+                &[d.message],
+                run,
+                &flag,
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&aid);
+                this.status = match this
+                    .data
+                    .finish_schedule(sid, run, result, dotpool::now_ms())
+                {
+                    Ok(outcome) => format!("Scheduled run: {outcome:?}"),
+                    Err(e) => format!("Scheduled result not correlated: {e}"),
+                };
+                this.save();
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn create_schedule(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let result = (|| -> dotpool::Result<()> {
@@ -1589,6 +1619,7 @@ impl View {
                     .child(div().text_xs().child(format!("{} • {}",s.repeat_minutes.map_or("Once".into(),|n|format!("Every {n} min")),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
                     .child(div().text_sm().child(s.prompt.clone()))
                     .child(div().text_xs().child(s.history.last().map_or("No history".into(),|r|format!("Last: {:?} • slot {}",r.outcome,r.slot_ms))))
+                    .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.pending()||self.proxy_locked(s.target.id)).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
                     .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else{"Resume recurring"}).disabled(!enabled&&(s.repeat_minutes.is_none()||s.pending())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
             }))))
     }
