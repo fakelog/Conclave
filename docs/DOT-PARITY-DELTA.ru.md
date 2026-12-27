@@ -38,3 +38,37 @@
 Не считать локальные доказательства полной 1:1 совместимостью. Приоритет:
 Native GUI, точная локальная история, медиаконтролы, явная ручная передача
 между членами группы, дальнейшая проверка AppImage.
+
+## Stage 92 — следующая проверенная функциональная дельта
+
+- Native AppServer: отдельный режим GPUI/CLI, явный существующий поток и
+  создание/возобновление после review, модель/effort по наблюдаемой записи
+  каталога, долговечная общая запись запроса и каждого события до следующего
+  события. Реальный loopback WS (4 сценария + отдельный scope guard);
+  ACK, результат, прерывание ACK/terminal и crash Unknown различаются.
+  Timeline локально по выбранному native thread, карточки observed tools,
+  фильтры, pagination и локальное удаление терминальной записи по review.
+- Group: один owner, членство/credentials по durable epoch, prior/legacy
+  projection immutable. Ручной выбор точного получателя (кнопки
+  one/multiple/all и строгие explicit @), review и forward явно выбранного
+  текста, не старой приватной истории. Uncorrelated Calpico response не
+  запускает каузальную автоматическую передачу; это известная граница.
+- Outbox: локальный журнал прямой доставки, queued/sending/Unknown/Accepted
+  отдельно от assistant; local review Unknown не подтверждает доставку,
+  не удаляет evidence, не повторяет отправку. Реальный UI smoke.
+- Media: точные имя/MIME/size/SHA файлов и prompt в native UI; real offscreen
+  fixture. Скачанное изображение PNG/JPEG preview строится из immutable
+  saved bytes (с отдельным bounded normalized preview), не из повторного
+  чтения пути. Исходный файл сохранён побайтово.
+- Direct transcript search: Unicode case folding, exact message UUID,
+  next/previous, filter, actual GPUI scroll/focus; local-only.
+- AppServer model roster содержит optional metadata по публичной схеме;
+  отсутствие поля не является подтверждённым default. GPUI actual pointer
+  regression выявила collapsed scroll viewport и проверила исправление.
+- Реальные подключения запрещены пользователем и не выполнялись.
+  Свежий AppImage stage81 остаётся последним упакованным проверенным
+  артефактом; перед новой сборкой проверяем текущий этап.
+
+Подробные исходные доказательства и fixture counts указываются отдельно
+в журнале разработки. Не выводить процент полной совместимости из числа
+тестов или LOC.

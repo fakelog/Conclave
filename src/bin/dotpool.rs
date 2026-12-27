@@ -2833,10 +2833,8 @@ impl View {
                 match result {
                     Ok(s) => {
                         if !flag.load(Ordering::Acquire) {
-                            if create {
-                                if let Some(session) = s.first() {
-                                    this.select_hermes(id, session.clone(), cx);
-                                }
+                            if create && let Some(session) = s.first() {
+                                this.select_hermes(id, session.clone(), cx);
                             }
                             this.hermes_sessions.insert(id, s);
                             this.status = "Hermes sessions updated".into();
@@ -2950,10 +2948,8 @@ impl View {
                 match result {
                     Ok(projects) => {
                         if !flag.load(Ordering::Acquire) {
-                            if create {
-                                if let Some(project) = projects.first() {
-                                    this.select_hark(id, project.clone(), cx);
-                                }
+                            if create && let Some(project) = projects.first() {
+                                this.select_hark(id, project.clone(), cx);
                             }
                             this.hark_projects.insert(id, projects);
                             this.status = "Hark projects updated".into();
@@ -7045,7 +7041,7 @@ impl View {
             return panel;
         }
         panel=panel.child(div().text_xs().child("Local records only. Accepted user message is not a reply. Unknown is never automatically retried."))
-            .child(Button::new("outbox-archived-toggle").label(if self.dot_outbox_archived{"Hide locally reviewed Unknown"}else{"Show locally reviewed Unknown"}).on_click(cx.listener(|this,_,_,cx|{this.dot_outbox_archived=!this.dot_outbox_archived;this.dot_outbox_offset=0;this.dot_outbox_review=None;cx.notify();})));
+            .child(Button::new("outbox-archived-toggle").label(if self.dot_outbox_archived{"Hide locally reviewed Unknown"}else{"Show locally reviewed Unknown"}).on_click(cx.listener(|this,_,_,cx|{this.dot_outbox_archived = !this.dot_outbox_archived;this.dot_outbox_offset=0;this.dot_outbox_review=None;cx.notify();})));
         let Ok(view) =
             self.data
                 .dot_outbox(id, self.dot_outbox_offset, 20, self.dot_outbox_archived)
