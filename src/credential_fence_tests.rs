@@ -406,3 +406,143 @@ fn grouped_credential_replacement_cannot_bypass_active_or_queued_work() {
         "fixture-old"
     );
 }
+
+fn dot_clear_fixture() -> (Snapshot, Account, Account, Credentials) {
+    let mut state = Snapshot::default();
+    let mut accounts = Vec::new();
+    let mut credentials = Credentials::default();
+    for label in ["alpha", "beta"] {
+        let mut account =
+            Account::new(label, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some(format!("profile-{label}"));
+        account.remote_room = Some(format!("room-{label}"));
+        state.add_account(account.clone()).unwrap();
+        credentials
+            .set(account.id, format!("synthetic-{label}"))
+            .unwrap();
+        accounts.push(account);
+    }
+    (state, accounts.remove(0), accounts.remove(0), credentials)
+}
+
+#[test]
+fn explicit_single_dot_clear_preserves_other_generation_and_journal() {
+    let (mut s, a, b, mut current) = dot_clear_fixture();
+    for account in [&a, &b] {
+        s.add_schedule(
+            Schedule::new(
+                account.clone(),
+                "future",
+                "local prompt",
+                crate::now_ms(),
+                60,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let message = crate::Message::new(
+        crate::Role::Assistant,
+        "retained local fixture".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    s.append(a.id, message.clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &s);
+    let before_b = current.generation(b.id);
+    let review = ClearSessionReview::prepare(&s, &current, a.id).unwrap();
+    let next = review.candidate(&s, &current).unwrap();
+    let report = store
+        .replace_credentials_fenced(
+            &mut s,
+            &mut current,
+            next,
+            std::slice::from_ref(&a),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(report.changed_accounts, BTreeSet::from([a.id]));
+    assert_eq!(report.paused_schedules, 1);
+    assert!(!current.contains(a.id));
+    assert_eq!(current.generation(b.id), before_b);
+    assert_eq!(current.get(b.id).unwrap().as_str(), "synthetic-beta");
+    assert_eq!(s.messages(a.id), &[message]);
+    assert_eq!(s.account(a.id).unwrap(), &a);
+    assert!(
+        s.schedules
+            .iter()
+            .find(|j| j.target.id == a.id)
+            .unwrap()
+            .next_at_ms
+            .is_none()
+    );
+    assert!(
+        s.schedules
+            .iter()
+            .find(|j| j.target.id == b.id)
+            .unwrap()
+            .next_at_ms
+            .is_some()
+    );
+    assert_eq!(
+        serde_json::to_vec(&store.load().unwrap().schedules).unwrap(),
+        serde_json::to_vec(&s.schedules).unwrap()
+    );
+    assert!(review.candidate(&s, &current).is_err());
+}
+
+#[test]
+fn explicit_clear_review_rejects_replacement_and_rejoined_owner() {
+    let (mut s, a, b, mut current) = dot_clear_fixture();
+    let review = ClearSessionReview::prepare(&s, &current, a.id).unwrap();
+    current.set(a.id, "different".into()).unwrap();
+    current.set(a.id, "synthetic-alpha".into()).unwrap();
+    assert!(!review.matches(&s, &current));
+    assert!(review.candidate(&s, &current).is_err());
+    let owner = s
+        .create_owned_room("team", vec![a.id, b.id], crate::RoomMode::Manual)
+        .unwrap();
+    let review = ClearSessionReview::prepare(&s, &current, a.id).unwrap();
+    assert_eq!(
+        review.owner(),
+        crate::room_ownership::RoomOwner::Group(owner)
+    );
+    s.remove_owned_member(owner, a.id).unwrap();
+    s.add_owned_member(owner, a.id).unwrap();
+    assert!(review.candidate(&s, &current).is_err());
+    let review = ClearSessionReview::prepare(&s, &current, a.id).unwrap();
+    let b_epoch = s.rooms[0].member_epoch(b.id).unwrap();
+    let a_epoch = s.rooms[0].member_epoch(a.id).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &s);
+    let next = review.candidate(&s, &current).unwrap();
+    assert!(
+        store
+            .replace_credentials_fenced(
+                &mut s,
+                &mut current,
+                next.clone(),
+                std::slice::from_ref(&a),
+                &BTreeSet::from([a.id])
+            )
+            .is_err()
+    );
+    assert!(current.contains(a.id));
+    assert_eq!(s.rooms[0].member_epoch(a.id).unwrap(), a_epoch);
+    store
+        .replace_credentials_fenced(
+            &mut s,
+            &mut current,
+            next,
+            std::slice::from_ref(&a),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(s.rooms[0].member_epoch(b.id).unwrap(), b_epoch);
+    assert_ne!(s.rooms[0].member_epoch(a.id).unwrap(), a_epoch);
+    assert!(s.rooms[0].members.contains(&a.id));
+    assert!(current.contains(b.id));
+}

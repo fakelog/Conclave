@@ -1066,6 +1066,9 @@ impl FastMemoryDocument {
 }
 
 #[cfg(test)]
+pub(crate) use tests::authorized_restore_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Message;
@@ -1976,6 +1979,3 @@ mod tests {
         assert!(f.state.messages(f.destination_id).is_empty());
     }
 }
-
-#[cfg(test)]
-pub(crate) use tests::authorized_restore_fixture;

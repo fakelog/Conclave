@@ -25,6 +25,74 @@ impl Credentials {
     }
 }
 
+/// One explicit, local-only account credential removal review. Pin the
+/// account, credential generation and continuous ownership epoch, not the
+/// credential value. This is not a provider sign-out or vault deletion.
+#[derive(Clone)]
+pub struct ClearSessionReview {
+    account: Account,
+    generation: Id,
+    owner: crate::room_ownership::RoomOwner,
+    membership: Option<crate::MemberEpoch>,
+}
+
+impl ClearSessionReview {
+    pub fn prepare(state: &Snapshot, credentials: &Credentials, id: Id) -> Result<Self> {
+        use crate::room_ownership::RoomOwner;
+        let account = state.account(id)?.clone();
+        if account.provider != crate::Provider::Dot {
+            return Err(Error::Conflict);
+        }
+        let generation = credentials.generation(id).ok_or(Error::MissingCredential)?;
+        let owner = state.room_owner(id)?;
+        let membership = match owner {
+            RoomOwner::Direct => None,
+            RoomOwner::Group(room) => Some(
+                state
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == room)
+                    .ok_or(Error::Conflict)?
+                    .member_epoch(id)?,
+            ),
+        };
+        Ok(Self {
+            account,
+            generation,
+            owner,
+            membership,
+        })
+    }
+
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+
+    pub fn owner(&self) -> crate::room_ownership::RoomOwner {
+        self.owner
+    }
+
+    pub fn matches(&self, state: &Snapshot, credentials: &Credentials) -> bool {
+        Self::prepare(state, credentials, self.account.id).is_ok_and(|fresh| {
+            fresh.account == self.account
+                && fresh.generation == self.generation
+                && fresh.owner == self.owner
+                && fresh.membership == self.membership
+        })
+    }
+
+    /// Prepare the exact successor map only after approval. The caller must
+    /// publish via replace_credentials_fenced, never assign the map directly.
+    pub fn candidate(&self, state: &Snapshot, credentials: &Credentials) -> Result<Credentials> {
+        if !self.matches(state, credentials) {
+            return Err(Error::Conflict);
+        }
+        let mut next = credentials.clone();
+        next.remove(self.account.id);
+        Ok(next)
+    }
+}
+
 impl Store {
     /// Commit schedule pauses before publishing a prepared full credential map.
     ///

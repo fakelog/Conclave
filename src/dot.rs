@@ -142,6 +142,11 @@ pub struct ProfileCreateDraft {
     credential_digest: ring::digest::Digest,
 }
 impl ProfileCreateDraft {
+    /// Local account identity for invalidating cached observations after a
+    /// credential change, even when the remote route has since changed.
+    pub fn account_id(&self) -> Id {
+        self.account.id
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -1007,6 +1012,11 @@ pub struct RuntimeChange {
     desired_paused: bool,
 }
 impl RuntimeChange {
+    /// Local account identity for invalidating cached observations after a
+    /// credential change, even when the remote route has since changed.
+    pub fn account_id(&self) -> Id {
+        self.account.id
+    }
     pub fn new(a: &Account, before: RuntimeObservation, desired_paused: bool) -> Result<Self> {
         let (profile, room) = target(a)?;
         if before.profile != profile || before.room != room || before.paused == desired_paused {
@@ -1046,6 +1056,11 @@ pub struct LibraryRoster {
     pub has_more: bool,
 }
 impl LibraryRoster {
+    /// Local account identity for invalidating cached observations after a
+    /// credential change, even when the remote route has since changed.
+    pub fn account_id(&self) -> Id {
+        self.account.id
+    }
     pub fn matches(&self, a: &Account) -> bool {
         &self.account == a
     }
@@ -1159,6 +1174,11 @@ pub struct PageDraft {
     layout: PageLayout,
 }
 impl PageDraft {
+    /// Local account identity for invalidating cached observations after a
+    /// credential change, even when the remote route has since changed.
+    pub fn account_id(&self) -> Id {
+        self.account.id
+    }
     pub fn new(a: &Account, title: &str, layout: PageLayout) -> Result<Self> {
         base(a)?;
         let title = title.trim();
@@ -1224,6 +1244,11 @@ pub struct DeleteDraft {
     credential_digest: ring::digest::Digest,
 }
 impl DeleteDraft {
+    /// Local account identity for invalidating cached observations after a
+    /// credential change, even when the remote route has since changed.
+    pub fn account_id(&self) -> Id {
+        self.account.id
+    }
     pub fn matches(&self, a: &Account) -> bool {
         &self.account == a
     }

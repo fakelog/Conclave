@@ -1,5 +1,8 @@
 extern crate gpui_kit as gpui;
 
+#[path = "conclave/account_clear.rs"]
+mod account_clear;
+
 #[path = "conclave/account_rename.rs"]
 mod account_rename;
 
@@ -916,6 +919,7 @@ struct View {
     app_settings_page: AppSettingsPage,
     app_settings_query: Entity<InputState>,
     rename_dialog: Option<account_rename::RenameDialog>,
+    clear_account_dialog: Option<account_clear::ClearAccountDialog>,
 }
 fn appearance_dark(preference: AppearancePreference, actual: WindowAppearance) -> bool {
     preference.is_dark(ThemeMode::from(actual).is_dark())
@@ -1388,6 +1392,7 @@ impl View {
             app_settings_page: AppSettingsPage::Overview,
             app_settings_query,
             rename_dialog: None,
+            clear_account_dialog: None,
         }
     }
     /// Match application surfaces and the GPUI component theme to the same
@@ -1458,6 +1463,7 @@ impl View {
             || self.command_palette.is_some()
             || self.saved_document.is_some()
             || self.rename_dialog.is_some()
+            || self.clear_account_dialog.is_some()
             || self.vault_busy
         {
             return;
@@ -7302,6 +7308,7 @@ impl View {
         // Do not bury a modal decision or discard any pending chat draft.
         if self.command_palette.is_some()
             || self.rename_dialog.is_some()
+            || self.clear_account_dialog.is_some()
             || self.adding
             || self.room_creating
             || self.workbench_tool.is_some()
@@ -8241,6 +8248,7 @@ impl View {
             && self.command_palette.is_none()
             && self.saved_document.is_none()
             && self.rename_dialog.is_none()
+            && self.clear_account_dialog.is_none()
             && self.saved_document.is_none()
     }
     fn dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -10721,7 +10729,7 @@ impl View {
     // These local-only surfaces keep their existing reviewed operation handlers.
     fn open_workbench_tool(&mut self, page: WorkbenchPage, w: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
-        if self.rename_dialog.is_some() {
+        if self.rename_dialog.is_some() || self.clear_account_dialog.is_some() {
             return;
         }
         if self.saved_document.is_some() {
@@ -11295,7 +11303,13 @@ impl View {
                                                 .small().ghost().label("Rename locally")
                                                 .disabled(conflict || self.proxy_locked(id))
                                                 .on_click(cx.listener(move |this, _, w, cx| this.open_account_rename(id,w,cx))),
-                                        ),
+                                        )
+                                        .when(a.provider == Provider::Dot && self.credentials.contains(id), |p| p.child(
+                                            Button::new(SharedString::from(format!("app-account-clear-{id}")))
+                                                .small().ghost().label("Clear session credential")
+                                                .disabled(!self.clear_account_route_idle(id, cx))
+                                                .on_click(cx.listener(move |this, _, w, cx| this.open_account_clear(id,w,cx))),
+                                        )),
                                 )
                                 .test_support())
                                 .when_some(self.quarantine_settings_panel(id,cx), |p, panel|p.child(panel))
@@ -13342,6 +13356,9 @@ mod desktop_layout_smoke;
 #[path = "../gui_tests/conclave_chat_layout_smoke.rs"]
 mod desktop_chat_layout_smoke;
 
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_account_clear_smoke.rs"]
+mod desktop_account_clear_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_settings_accounts_layout_smoke.rs"]
 mod desktop_settings_accounts_layout_smoke;

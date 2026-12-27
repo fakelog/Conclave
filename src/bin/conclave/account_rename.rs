@@ -55,7 +55,10 @@ impl View {
             && self.data.room_owner(id).is_ok()
     }
     pub(super) fn open_account_rename(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.rename_dialog.is_some() || !self.rename_route_idle(id, cx) {
+        if self.rename_dialog.is_some()
+            || self.clear_account_dialog.is_some()
+            || !self.rename_route_idle(id, cx)
+        {
             self.status =
                 "Finish active work or copy drafts before renaming a local account.".into();
             cx.notify();
