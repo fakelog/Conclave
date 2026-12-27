@@ -24,6 +24,7 @@ const IO: Duration = Duration::from_secs(10);
 pub struct Endpoint {
     url: Url,
     origin: Option<&'static str>,
+    protocols: Option<Zeroizing<String>>,
 }
 impl Endpoint {
     /// Slack-issued Socket Mode URL. Caller must obtain it through the
@@ -56,6 +57,7 @@ impl Endpoint {
         Ok(Self {
             url: u,
             origin: None,
+            protocols: None,
         })
     }
     /// Explicit, manually supplied authorized Muse lease/token values.
@@ -97,7 +99,52 @@ impl Endpoint {
         Ok(Self {
             url: u,
             origin: Some("https://muse.ai"),
+            protocols: None,
         })
+    }
+    /// Fixed Dot/Codex application protocol. The bearer is supplied explicitly
+    /// by the caller; no login, refresh, browser cookie or hidden key lookup.
+    pub(crate) fn dot_app_server(token: &str) -> Result<Self> {
+        if token.is_empty()
+            || token.len() > 16384
+            || !token.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+        {
+            return Err(Error::Invalid("Dot WebSocket bearer"));
+        }
+        Ok(Self {
+            url: Url::parse("wss://codex-cloud-backend.chatgpt.com/")
+                .map_err(|_| Error::Protocol)?,
+            origin: Some("https://chatgpt.com"),
+            protocols: Some(Zeroizing::new(format!(
+                "codex-app-server, codex-client.browser, openai-bearer.{token}"
+            ))),
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn dot_fixture(addr: std::net::SocketAddr, token: &str) -> Self {
+        assert!(addr.ip().is_loopback());
+        let mut e = Self::dot_app_server(token).unwrap();
+        e.url = Url::parse(&format!("ws://{addr}/fixture")).unwrap();
+        e
     }
     #[cfg(test)]
     pub(crate) fn loopback(addr: std::net::SocketAddr) -> Self {
@@ -105,6 +152,7 @@ impl Endpoint {
         Self {
             url: Url::parse(&format!("ws://{addr}/fixture")).unwrap(),
             origin: None,
+            protocols: None,
         }
     }
 }
@@ -179,10 +227,28 @@ impl Socket {
             "User-Agent",
             "DotPool".parse().map_err(|_| Error::Protocol)?,
         );
+        if let Some(protocols) = &endpoint.protocols {
+            let mut header =
+                tungstenite::http::HeaderValue::from_str(protocols).map_err(|_| Error::Protocol)?;
+            header.set_sensitive(true);
+            request
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", header);
+        }
         // client_tls_with_config performs exactly this one upgrade, without
         // following a redirect. Rustls validates the real server's TLS name.
-        let (inner, _) = tungstenite::client_tls_with_config(request, stream, Some(config()), None)
-            .map_err(|_| Error::Transport)?;
+        let (inner, response) =
+            tungstenite::client_tls_with_config(request, stream, Some(config()), None)
+                .map_err(|_| Error::Transport)?;
+        if endpoint.protocols.is_some()
+            && !response
+                .headers()
+                .get("Sec-WebSocket-Protocol")
+                .and_then(|h| h.to_str().ok())
+                .is_some_and(|p| matches!(p, "codex-app-server" | "codex-client.browser"))
+        {
+            return Err(Error::Protocol);
+        }
         Ok(Self {
             inner,
             closed: false,
