@@ -1015,6 +1015,7 @@ mod tests {
                 let request = line.trim().to_owned();
                 let mut length = 0;
                 let mut authorization = false;
+                let mut workspace = false;
                 let mut multipart = false;
                 loop {
                     line.clear();
@@ -1029,6 +1030,9 @@ mod tests {
                     if line.eq_ignore_ascii_case("Authorization: Bearer fixture-token\r\n") {
                         authorization = true;
                     }
+                    if line.eq_ignore_ascii_case("chatgpt-account-id: team-fixture\r\n") {
+                        workspace = true;
+                    }
                     if line
                         .to_ascii_lowercase()
                         .starts_with("content-type: multipart/form-data; boundary=")
@@ -1036,7 +1040,7 @@ mod tests {
                         multipart = true;
                     }
                 }
-                assert!(authorization);
+                assert!(authorization && workspace);
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
                 let res = match step {
@@ -1120,7 +1124,9 @@ mod tests {
             assert!(listener.accept().is_err());
         });
         let mut s = Snapshot::default();
-        let a = Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let mut a =
+            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.set_dot_account_id("team-fixture").unwrap();
         let aid = a.id;
         s.add_account(a.clone()).unwrap();
         let ad = Adapter::for_account(&a).unwrap();
@@ -1210,6 +1216,90 @@ mod tests {
                 .contains("fixture-token")
         );
         worker.join().unwrap();
+    }
+    #[test]
+    fn actual_storage_download_no_bearer_exact_bytes_new_file() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+            time::{Duration, Instant},
+        };
+        let (mut s, id) = fixture();
+        let a = s.account(id).unwrap().clone();
+        let page=parse_page(&a,None,32,&json!({"items":[{"id":"msg","role":"assistant","content":{"attachments":[{"file_id":"file-1"}]}}]})).unwrap();
+        s.merge_dot_page(id, page).unwrap();
+        let target = s.dot_download_target(id, "msg", "file-1").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = url::Url::parse(&format!(
+            "http://{}/file?signature=fixture",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            let start = Instant::now();
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(8) =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut r = BufReader::new(&mut socket);
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "GET /file?signature=fixture HTTP/1.1");
+            loop {
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+                let lower = line.to_ascii_lowercase();
+                assert!(
+                    !lower.starts_with("authorization:")
+                        && !lower.starts_with("chatgpt-account-id:")
+                );
+            }
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nfixture").unwrap();
+        });
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp::new(&adapter, &a, Some("must-not-forward")).unwrap();
+        // Private test-only URL capability; production cannot construct this
+        // HTTP destination because download_url demands approved HTTPS.
+        let item = fetch_file(
+            &http,
+            &target,
+            DownloadUrl {
+                url,
+                send_bearer: false,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("explicit-output");
+        item.save_new(&path).unwrap();
+        assert!(item.save_new(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"fixture");
+        assert_eq!(item.receipt().bytes, 7);
+        assert_eq!(item.receipt().mime_type.as_deref(), Some("text/plain"));
+        assert!(
+            !serde_json::to_string(item.receipt())
+                .unwrap()
+                .contains("signature")
+        );
     }
     #[test]
     fn download_exact_observed_scope_and_no_arbitrary_hosts() {

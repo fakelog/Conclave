@@ -50,3 +50,6 @@ The primary target is now the native ChatGPT Dot client on Linux. Other provider
 CI on push/PR now checks Linux core and desktop only. macOS/Windows are still available through manual workflow dispatch with `include_deferred_platforms`; no OS support is claimed without native acceptance.
 
 Dot image dispatch uses the selected room’s native multipart file registration, then a single JSON message POST with the resulting file ID. The approved normalized PNG digest must match; original path and metadata are never uploaded. A failed or cancelled operation is not retried, and a registered file may remain if the message was not sent. Live account validation is pending.
+
+
+Dot optional ChatGPT workspace ID can be set before selecting a profile (GUI or \`dotpoolctl dot-workspace ACCOUNT WORKSPACE\`). A selected profile/room cannot be reassigned to another workspace; create a separate local account. For an observed room file, choose an explicit new path in the Dot inspector or use \`dotpoolctl dot-download ACCOUNT REMOTE_MESSAGE_ID FILE_ID NEW_PATH\`. Only file IDs observed in the selected transcript are accepted. Fixed \`/files/download/{id}\` metadata resolution, narrow HTTPS file host allowlist, no redirects or bearer on storage, 16 MiB maximum, no overwriting or automatic opening. URLs and raw bytes are not stored in the transcript.

@@ -98,6 +98,8 @@ struct View {
     composer: Entity<TextareaState>,
     workspace_root: Entity<InputState>,
     workspace_file: Entity<InputState>,
+    dot_workspace_id: Entity<InputState>,
+    dot_download_path: Entity<InputState>,
     export_path: Entity<InputState>,
     room_name: Entity<InputState>,
     mcp_name: Entity<InputState>,
@@ -237,6 +239,10 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Approved absolute folder"));
         let workspace_file =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
+        let dot_workspace_id =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional ChatGPT workspace ID"));
+        let dot_download_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Explicit new output file path"));
         let export_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("New absolute .md export path"));
         let room_name = cx.new(|cx| InputState::new(window, cx).placeholder("Room name"));
@@ -292,6 +298,8 @@ impl View {
             composer,
             workspace_root,
             workspace_file,
+            dot_workspace_id,
+            dot_download_path,
             export_path,
             room_name,
             mcp_name,
@@ -1551,6 +1559,96 @@ impl View {
             Err(e) => e.to_string(),
         };
         cx.notify();
+    }
+    fn save_dot_workspace(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let input = self.dot_workspace_id.read(cx).value().to_string();
+        let r = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            next.account_mut(id)?.set_dot_account_id(&input)?;
+            self.store.save(&next)?;
+            self.data = next;
+            self.dots.remove(&id);
+            self.dot_watch = None;
+            self.dot_image = None;
+            Ok(())
+        })();
+        self.status = match r {
+            Ok(()) => {
+                self.dot_workspace_id
+                    .update(cx, |i, cx| i.set_value("", w, cx));
+                "Exact ChatGPT workspace route saved".into()
+            }
+            Err(e) => format!(
+                "Workspace unchanged: {e}. Create a separate account for a different workspace."
+            ),
+        };
+        cx.notify();
+    }
+    fn download_dot_file(&mut self, id: Id, message: String, file: String, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let target = match self.data.dot_download_target(id, &message, &file) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        let raw = self.dot_download_path.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            self.status = "Enter the exact new output file path".into();
+            cx.notify();
+            return;
+        }
+        let path = std::path::PathBuf::from(raw.trim());
+        if !matches!(path.try_exists(), Ok(false)) {
+            self.status = "Output exists or cannot be checked; choose a new path".into();
+            cx.notify();
+            return;
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status =
+            "Downloading selected observed Dot file; never opening it automatically…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let result = Adapter::for_account(&a)?.dot_download(
+                &a,
+                Some(secret.as_str()),
+                &target,
+                &flag,
+            )?;
+            if flag.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            result.save_new(&path)?;
+            Ok::<_, Error>((result.receipt().bytes, result.receipt().sha256.clone()))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                this.status = match result {
+                    Ok((bytes, sha)) => format!("Saved new file: {bytes} bytes • SHA-256 {sha}"),
+                    Err(e) => format!("Download not confirmed: {e}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn prepare_dot_image(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) {
@@ -3889,6 +3987,19 @@ impl View {
                                     )
                                 },
                             )
+                            .child(div().text_xs().child(format!("ChatGPT workspace: {}",a.dot_account_id.as_deref().unwrap_or("default"))))
+                            .when(a.remote_profile.is_none()&&a.remote_room.is_none(),|panel|panel
+                                .child(Input::new(&self.dot_workspace_id))
+                                .child(Button::new("dot-workspace-save").label("Save workspace route before profile selection").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.save_dot_workspace(id,w,cx)))))
+                            .child(div().text_sm().child("Download observed room attachments"))
+                            .child(Input::new(&self.dot_download_path))
+                            .child(div().text_xs().child("Choose an exact new output filename, then click the observed file below. No overwrite or auto-open."))
+                            .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
+                                self.data.messages(id).iter().rev().filter_map(|m|m.remote_id.as_ref().map(|remote|(remote,m))).flat_map(|(remote,m)|m.dot_attachments.iter().filter_map(move|att|att.file_id.as_ref().filter(|file|file.starts_with("file_")||file.starts_with("file-")).map(|file|(remote,file,att)))).take(32).enumerate().map(|(n,(remote,file,att))|{
+                                    let remote=remote.clone();let file=file.clone();
+                                    Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx)))
+                                })
+                            )))
                             .child(div().text_sm().child("Attach a local image (PNG/JPEG)"))
                             .child(Input::new(&self.workspace_root))
                             .child(Input::new(&self.workspace_file))
