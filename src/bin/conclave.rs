@@ -366,6 +366,91 @@ struct DotImageDraft {
     image: Arc<conclave::attachment::PreparedImage>,
     preview: Arc<Image>,
 }
+/// Session-only exact paths returned by the native picker, never a parent
+/// folder grant. The editable row text may change name/MIME, not path.
+#[derive(Clone)]
+struct PickedDotFiles {
+    target: Account,
+    paths: Vec<std::path::PathBuf>,
+}
+impl PickedDotFiles {
+    fn prepare(
+        target: Account,
+        paths: Vec<std::path::PathBuf>,
+    ) -> conclave::Result<(Self, String)> {
+        if paths.is_empty() || paths.len() > conclave::dot_upload::MAX_FILES {
+            return Err(Error::Limit);
+        }
+        let mut unique_paths = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeSet::new();
+        let mut rows = Vec::new();
+        for path in &paths {
+            let text = path.to_str().ok_or(Error::Invalid("UTF-8 file path"))?;
+            if !path.is_absolute()
+                || text.trim() != text
+                || text.contains('|')
+                || text.chars().any(char::is_control)
+                || path.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
+                || !unique_paths.insert(path)
+            {
+                return Err(Error::Invalid("absolute unique chooser file paths"));
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(Error::Invalid("upload filename"))?;
+            let extension = path
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mime = match extension.as_str() {
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "svg" | "ico" => {
+                    return Err(Error::Invalid("use the separate image preview for images"));
+                }
+                "txt" | "log" => "text/plain",
+                "md" | "markdown" => "text/markdown",
+                "csv" => "text/csv",
+                "tsv" => "text/tab-separated-values",
+                "json" => "application/json",
+                "xml" => "application/xml",
+                "html" | "htm" => "text/html",
+                "pdf" => "application/pdf",
+                "zip" => "application/zip",
+                "gz" => "application/gzip",
+                "tar" => "application/x-tar",
+                "7z" => "application/x-7z-compressed",
+                "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "pptx" => {
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                }
+                "odt" => "application/vnd.oasis.opendocument.text",
+                "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+                "mp3" => "audio/mpeg",
+                "wav" => "audio/wav",
+                "mp4" => "video/mp4",
+                "webm" => "video/webm",
+                _ => "application/octet-stream",
+            };
+            conclave::dot_upload::validate_selection_metadata(name, mime)?;
+            if !names.insert(name) {
+                return Err(Error::Conflict);
+            }
+            rows.push(format!("{text} | {name} | {mime}"));
+        }
+        let rows = rows.join("\n");
+        if rows.len() > 16 * 1024 {
+            return Err(Error::Limit);
+        }
+        Ok((Self { target, paths }, rows))
+    }
+}
 /// Session-only reviewed bytes. Only the journal is persisted, never paths or bytes.
 struct DotFilesDraft {
     root: String,
@@ -375,17 +460,27 @@ struct DotFilesDraft {
     journal: conclave::DotFileJournal,
 }
 impl DotFilesDraft {
+    #[cfg(test)]
     fn open(
         account: &Account,
         root: String,
         selection: String,
         prompt: String,
     ) -> conclave::Result<Self> {
+        Self::open_mode(account, root, selection, prompt, None)
+    }
+    fn open_mode(
+        account: &Account,
+        root: String,
+        selection: String,
+        prompt: String,
+        picker: Option<PickedDotFiles>,
+    ) -> conclave::Result<Self> {
         if prompt.len() > conclave::MAX_TEXT {
             return Err(Error::Invalid("bounded optional file caption"));
         }
-        if !std::path::Path::new(&root).is_absolute()
-            || root.chars().any(char::is_control)
+        if (picker.is_none()
+            && (!std::path::Path::new(&root).is_absolute() || root.chars().any(char::is_control)))
             || selection.len() > 16 * 1024
         {
             return Err(Error::Invalid(
@@ -416,8 +511,20 @@ impl DotFilesDraft {
         if selected.is_empty() {
             return Err(Error::Invalid("select 1–8 generic files"));
         }
-        let scope = conclave::workspace::Scope::new(&[std::path::PathBuf::from(&root)])?;
-        let prepared = conclave::dot_upload::PreparedFiles::open(&scope, account, &selected, true)?;
+        let prepared = if let Some(picker) = picker {
+            if picker.target != *account {
+                return Err(Error::Conflict);
+            }
+            conclave::dot_upload::PreparedFiles::open_picker_selection(
+                account,
+                &selected,
+                &picker.paths,
+                true,
+            )?
+        } else {
+            let scope = conclave::workspace::Scope::new(&[std::path::PathBuf::from(&root)])?;
+            conclave::dot_upload::PreparedFiles::open(&scope, account, &selected, true)?
+        };
         let journal = conclave::DotFileJournal::new(account, &prompt, prepared.receipts())?;
         Ok(Self {
             root,
@@ -453,6 +560,50 @@ mod dot_file_gui_tests {
         a.remote_profile = Some("profile-fixture".into());
         a.remote_room = Some("room-fixture".into());
         a
+    }
+    #[test]
+    fn native_picker_row_metadata_and_exact_paths() {
+        let a = target();
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        let p = one.path().join("document.pdf");
+        let q = two.path().join("table.csv");
+        let paths = vec![p.clone(), q.clone()];
+        // Choosing paths does not read bytes or require the file to exist.
+        let (picked, rows) = super::PickedDotFiles::prepare(a.clone(), paths).unwrap();
+        assert!(rows.contains("document.pdf | application/pdf"));
+        assert!(rows.contains("table.csv | text/csv"));
+        std::fs::write(&p, b"synthetic pdf-like generic bytes").unwrap();
+        std::fs::write(&q, b"a,b\n1,2").unwrap();
+        let renamed = rows.replace(" | document.pdf | ", " | reviewed.pdf | ");
+        let review = DotFilesDraft::open_mode(
+            &a,
+            "".into(),
+            renamed.clone(),
+            "".into(),
+            Some(picked.clone()),
+        )
+        .unwrap();
+        assert_eq!(review.journal.files[0].name, "reviewed.pdf");
+        let changed = renamed.replace(q.to_str().unwrap(), p.to_str().unwrap());
+        assert!(
+            DotFilesDraft::open_mode(&a, "/".into(), changed, "".into(), Some(picked.clone()))
+                .is_err()
+        );
+        let mut different = a.clone();
+        different.remote_room = Some("other-room".into());
+        assert!(
+            DotFilesDraft::open_mode(&different, "".into(), renamed, "".into(), Some(picked))
+                .is_err()
+        );
+        for file in ["picture.png", "bad|name.txt", "relative.txt"] {
+            let path = if file == "relative.txt" {
+                std::path::PathBuf::from(file)
+            } else {
+                one.path().join(file)
+            };
+            assert!(super::PickedDotFiles::prepare(a.clone(), vec![path]).is_err());
+        }
     }
     #[test]
     fn reviewed_batch_pins_prompt_target_names_and_metadata_only() {
@@ -1115,6 +1266,8 @@ struct View {
     dot_primary_pending: Option<(Account, Id, Arc<AtomicBool>)>,
     dot_image: Option<DotImageDraft>,
     dot_files: Option<DotFilesDraft>,
+    picked_dot_files: Option<PickedDotFiles>,
+    dot_picker_request: Option<Id>,
     dot_saved_preview: Option<DotSavedPreview>,
     saved_document: Option<saved_document::SavedDocumentDialog>,
     dot_watch: Option<DirectWatch>,
@@ -1601,6 +1754,8 @@ impl View {
             dot_primary_pending: None,
             dot_image: None,
             dot_files: None,
+            picked_dot_files: None,
+            dot_picker_request: None,
             dot_saved_preview: None,
             saved_document: None,
             dot_watch: None,
@@ -1976,6 +2131,7 @@ impl View {
         self.status = match result {
             Ok(()) => {
                 self.dot_saved_preview = None;
+                self.invalidate_picker_grant(Some(id));
                 self.native.invalidate_accounts(&BTreeSet::from([id]));
                 self.group_forward = None;
                 self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
@@ -2009,6 +2165,9 @@ impl View {
         )?;
         self.reconcile_local_drafts();
         self.native.invalidate_accounts(&report.changed_accounts);
+        for id in &report.changed_accounts {
+            self.invalidate_picker_grant(Some(*id));
+        }
         if self.group_forward.as_ref().is_some_and(|d| {
             report.changed_accounts.contains(&d.author().id)
                 || report.changed_accounts.contains(&d.target().id)
@@ -2053,6 +2212,7 @@ impl View {
                 self.dot_runtime_status = None;
                 self.dot_runtime_change = None;
                 self.dot_image = None;
+                self.invalidate_picker_grant(None);
                 self.dot_files = None;
                 self.dot_saved_preview = None;
                 format!(
@@ -2107,6 +2267,7 @@ impl View {
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
         self.dot_image = None;
+        self.invalidate_picker_grant(Some(id));
         self.dot_files = None;
         self.dot_saved_preview = None;
         self.dots.remove(&id);
@@ -2153,6 +2314,7 @@ impl View {
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
         self.dot_image = None;
+        self.invalidate_picker_grant(None);
         self.dot_files = None;
         self.dot_saved_preview = None;
         self.dots.clear();
@@ -2471,6 +2633,7 @@ impl View {
                     this.reconcile_local_drafts();
                     this.native.invalidate_accounts(&BTreeSet::from([id]));
                     this.dot_image = None;
+                    this.invalidate_picker_grant(Some(id));
                     this.dot_files = None;
                     this.dot_saved_preview = None;
                     this.stop_dot_watch();
@@ -5054,6 +5217,7 @@ impl View {
             self.dots.remove(&id);
             self.stop_dot_watch();
             self.dot_image = None;
+            self.invalidate_picker_grant(Some(id));
             self.dot_files = None;
             self.dot_saved_preview = None;
             Ok(())
@@ -5277,17 +5441,122 @@ impl View {
         })
         .detach();
     }
+    // An invalidated picker keeps only an empty-path marker until Discard
+    // clears its rows. Never fall back to manual-root mode for those rows.
+    fn invalidate_picker_grant(&mut self, account: Option<Id>) {
+        if account.is_none() || account.is_some_and(|id| self.selection == Selection::Account(id)) {
+            self.dot_picker_request = None;
+        }
+        if let Some(picked) = self.picked_dot_files.as_mut()
+            && account.is_none_or(|id| picked.target.id == id)
+        {
+            picked.paths.clear();
+            self.dot_files = None;
+        }
+    }
     fn generic_files_pending(&self, cx: &App) -> bool {
-        self.dot_files.is_some() || !self.dot_files_input.read(cx).value().trim().is_empty()
+        self.dot_files.is_some()
+            || self.picked_dot_files.is_some()
+            || self.dot_picker_request.is_some()
+            || !self.dot_files_input.read(cx).value().trim().is_empty()
     }
     fn discard_dot_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.dot_picker_request = None;
+        self.picked_dot_files = None;
         self.dot_files = None;
         self.dot_files_input
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.status = "Generic file selection discarded. Nothing uploaded.".into();
         cx.notify();
     }
+    fn choose_dot_files(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.group_management
+            || self.app_settings_open
+            || self.install_account_dialog.is_some()
+            || self.clear_account_dialog.is_some()
+            || self.rename_dialog.is_some()
+            || self.workbench_tool.is_some()
+            || self
+                .data
+                .active_account(id, conclave::active_route::RouteUse::Direct)
+                .is_err()
+            || self.proxy_locked(id)
+            || self.generic_files_pending(cx)
+            || self.dot_image.is_some()
+        {
+            return;
+        }
+        let Ok(account) = self.data.account(id).cloned() else {
+            return;
+        };
+        if account.provider != Provider::Dot
+            || account.remote_profile.is_none()
+            || account.remote_room.is_none()
+        {
+            return;
+        }
+        // Use the established pane transition: stop direct observers,
+        // clear Primary observation, and respect Native draft guards.
+        if !self.open_inspector_pane(id, DotPane::Media, cx) {
+            return;
+        }
+        self.inspector = true;
+        let token = Id::new_v4();
+        self.dot_picker_request = Some(token);
+        let response = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Choose files".into()),
+        });
+        self.status = "Choose local files. No file content is read or uploaded yet.".into();
+        cx.notify();
+        cx.spawn_in(w,async move |weak,cx| {
+            let result=response.await;
+            let _=weak.update_in(cx, |this,w,cx| {
+                if this.dot_picker_request!=Some(token) {return;}
+                this.dot_picker_request=None;
+                if this.selection!=Selection::Account(id) || this.group_management || this.app_settings_open
+                    || this.dot_pane!=DotPane::Media || !this.inspector
+                    || this.install_account_dialog.is_some() || this.clear_account_dialog.is_some() || this.rename_dialog.is_some()
+                    || this.workbench_tool.is_some()
+                    || this.data.active_account_for(&account,conclave::active_route::RouteUse::Direct).is_err()
+                    || this.proxy_locked(id) || this.generic_files_pending(cx) || this.dot_image.is_some()
+                {
+                    this.status="File chooser result discarded because the target or selection changed.".into();
+                    cx.notify();
+                    return;
+                }
+                this.status=match result {
+                    Ok(Ok(Some(paths)))=>match PickedDotFiles::prepare(account,paths) {
+                        Ok((picked,rows))=>{
+                            this.picked_dot_files=Some(picked);
+                            this.dot_files_input.update(cx,|i,cx|i.set_value(rows,w,cx));
+                            "Files chosen. Review exact names, MIME and bytes before sending; nothing uploaded.".into()
+                        }
+                        Err(e)=>format!("No files selected: {e}. Use manual entry or the image preview if needed."),
+                    },
+                    Ok(Ok(None))=>"File chooser cancelled. Nothing selected.".into(),
+                    _=>"Native file chooser unavailable. Use manual approved folder and file rows.".into(),
+                };
+                cx.notify();
+            });
+        }).detach();
+    }
     fn prepare_dot_files(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.dot_picker_request.is_some() {
+            return;
+        }
+        if self
+            .picked_dot_files
+            .as_ref()
+            .is_some_and(|p| p.paths.is_empty())
+        {
+            self.status = "Native file selection invalidated; discard it and choose again.".into();
+            cx.notify();
+            return;
+        }
         if self.selection != Selection::Account(id)
             || self.proxy_locked(id)
             || self.data.require_direct_owner(id).is_err()
@@ -5313,6 +5582,7 @@ impl View {
         let selection = self.dot_files_input.read(cx).value().to_string();
         let prompt = self.composer.read(cx).value().to_string();
         let expected = a.clone();
+        let picked = self.picked_dot_files.clone();
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         self.dot_files = None;
@@ -5320,7 +5590,7 @@ impl View {
         cx.notify();
         let task = cx
             .background_executor()
-            .spawn(async move { DotFilesDraft::open(&a, root, selection, prompt) });
+            .spawn(async move { DotFilesDraft::open_mode(&a, root, selection, prompt, picked) });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
@@ -5330,6 +5600,10 @@ impl View {
                     || this.data.require_direct_owner(id).is_err()
                     || this.data.account(id).ok() != Some(&expected)
                     || this.dot_image.is_some()
+                    || this
+                        .picked_dot_files
+                        .as_ref()
+                        .is_some_and(|p| p.paths.is_empty())
                 {
                     cx.notify();
                     return;
@@ -5362,6 +5636,10 @@ impl View {
             || self.proxy_locked(id)
             || self.data.require_direct_owner(id).is_err()
             || self.dot_image.is_some()
+            || self
+                .picked_dot_files
+                .as_ref()
+                .is_some_and(|p| p.paths.is_empty())
         {
             self.status =
                 "Generic file send blocked: only a direct idle Dot chat is supported.".into();
@@ -5409,6 +5687,8 @@ impl View {
                 return;
             }
         };
+        self.picked_dot_files = None;
+        self.dot_picker_request = None;
         self.dot_files_input
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.restored_draft = None;
@@ -7897,6 +8177,8 @@ impl View {
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.session_name.update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_image = None;
+            self.picked_dot_files = None;
+            self.dot_picker_request = None;
             self.dot_files = None;
             self.dot_files_input
                 .update(cx, |i, cx| i.set_value("", w, cx));
@@ -10313,11 +10595,12 @@ impl View {
                                     Button::new("chat-attach-image")
                                         .icon(IconName::Plus).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Attach files").accessibility_label("Attach files")
                                         .disabled(dot_unready || busy)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dot_pane = DotPane::Media;
-                                            this.workbench_page = WorkbenchPage::Chat;
-                                            this.inspector = true;
-                                            cx.notify();
+                                        .on_click(cx.listener(move|this, _, w, cx| {
+                                            if this.open_inspector_pane(id,DotPane::Media,cx) {
+                                                this.inspector=true;
+                                                this.choose_dot_files(id,w,cx);
+                                                cx.notify();
+                                            }
                                         })),
                                 )
                             })
@@ -12074,6 +12357,7 @@ impl View {
             self.stop_dot_watch();
         }
         if self.dot_pane != pane {
+            self.dot_picker_request = None;
             self.clear_primary_observation();
             self.dot_delete_draft = None;
             self.dot_saved_preview = None;
@@ -13071,11 +13355,15 @@ impl View {
                                 })
                             )))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("Set approved absolute folder and 1–8 rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Optional exact caption from the chat composer; leave it empty for files only."))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("Choose 1–8 local files, or manually set an approved absolute folder and rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Optional exact caption from the chat composer; leave it empty for files only."))
+                            .child(Button::new("dot-files-choose").label(if self.dot_picker_request.is_some() {"Choosing files…"} else {"Choose files…"})
+                                .disabled(self.proxy_locked(id)||self.generic_files_pending(cx)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some())
+                                .on_click(cx.listener(move|this,_,w,cx|this.choose_dot_files(id,w,cx))))
+                            .when_some(self.picked_dot_files.as_ref(),|p,picked|p.child(div().text_xs().child(if picked.paths.is_empty() {"Native selection invalidated. Discard it and choose again."} else {"Native selection: only the chosen paths can be reviewed. Edit upload name or MIME, not path. Discard to choose again."})))
                             .child(Input::new(&self.workspace_root))
                             .child(Textarea::new(&self.dot_files_input).h(px(105.)))
                             .child(v_flex().gap_1()
-                                .child(Button::new("dot-files-review").label("Review selected files").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()).on_click(cx.listener(move|this,_,_,cx|this.prepare_dot_files(id,cx))))
+                                .child(Button::new("dot-files-review").label("Review selected files").disabled(self.dot_picker_request.is_some()||self.picked_dot_files.as_ref().is_some_and(|p|p.paths.is_empty())||self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()).on_click(cx.listener(move|this,_,_,cx|this.prepare_dot_files(id,cx))))
                                 .child(Button::new("dot-files-discard").label("Discard file selection").disabled(self.proxy_locked(id)||!self.generic_files_pending(cx)).on_click(cx.listener(|this,_,w,cx|this.discard_dot_files(w,cx)))))
                             .when_some(self.dot_files.as_ref().filter(|d|d.prepared.target()==a), |panel,d| {
                                 let current=d.matches(a,&self.workspace_root.read(cx).value(),&self.dot_files_input.read(cx).value(),&self.composer.read(cx).value());

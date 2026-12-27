@@ -288,3 +288,108 @@ fn exercise_multifile(prompt: &'static str) {
         "Native multi-file Media: actual review click, two visible SHA/name/MIME/size rows, pinned prompt and approval digest, edited input invalidation, offline Send disabled, target switch clears; physical {dimensions:?}; no credentials/network/storage mutation."
     );
 }
+
+#[test]
+fn native_path_picker_multiple_selection_cancel_and_stale_route() {
+    // View is large in debug builds. Use the same explicit 64 MiB test
+    // stack as the offscreen UI fixtures, without a global RUST_MIN_STACK.
+    std::thread::Builder::new()
+        .name("native-picker-context".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let dispatcher = gpui_kit::TestDispatcher::new(0);
+            let mut cx = gpui_kit::TestAppContext::build(dispatcher, Some("native-picker-context"));
+            exercise_native_picker_context(&mut cx);
+            cx.run_until_parked();
+            cx.quit();
+            cx.run_until_parked();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("picker.json")).lock().unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for suffix in ["one", "two"] {
+        let mut a = Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("profile-{suffix}"));
+        a.remote_room = Some(format!("room-{suffix}"));
+        ids.push(a.id);
+        data.add_account(a).unwrap();
+    }
+    store.save(&data).unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+    let path = dir.path().join("chosen.txt");
+    let second = dir.path().join("table.csv");
+    let selected = vec![path.clone(), second.clone()];
+    let id = ids[0];
+    let other = ids[1];
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(move |w, cx| View::new(store, data, w, cx));
+    window
+        .update(cx, |v, w, cx| {
+            v.navigate(Selection::Account(id), w, cx);
+            v.choose_dot_files(id, w, cx);
+        })
+        .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && options.multiple);
+        None
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            assert!(v.picked_dot_files.is_none() && v.dot_picker_request.is_none());
+            v.choose_dot_files(id, w, cx);
+        })
+        .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.multiple);
+        Some(selected.clone())
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            // No files yet exist, so the successful picker handoff proves
+            // metadata-only selection: no read, journal or upload occurred.
+            assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, selected);
+            assert!(v.dot_files.is_none() && v.busy.is_empty());
+            assert!(
+                v.dot_files_input
+                    .read(cx)
+                    .value()
+                    .contains("chosen.txt | text/plain")
+            );
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            // Revoking a picker grant must not reinterpret the existing
+            // rows as manual paths, even if a broad root were typed.
+            v.invalidate_picker_grant(Some(id));
+            assert!(v.picked_dot_files.as_ref().unwrap().paths.is_empty());
+            assert!(!v.dot_files_input.read(cx).value().is_empty());
+            v.workspace_root.update(cx, |i, cx| i.set_value("/", w, cx));
+            v.prepare_dot_files(id, cx);
+            assert!(v.busy.is_empty() && v.dot_files.is_none());
+            assert!(v.status.contains("selection invalidated"));
+            v.discard_dot_files(w, cx);
+            v.choose_dot_files(id, w, cx);
+            v.navigate(Selection::Account(other), w, cx);
+        })
+        .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![path]));
+    cx.run_until_parked();
+    window
+        .update(cx, |v, _, cx| {
+            assert!(v.selection == Selection::Account(other));
+            assert!(v.dot_picker_request.is_none() && v.picked_dot_files.is_none());
+            assert!(v.dot_files_input.read(cx).value().is_empty());
+            assert!(v.data.messages(id).is_empty() && v.data.messages(other).is_empty());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+        })
+        .unwrap();
+}

@@ -84,6 +84,13 @@ fn valid_name(s: &str) -> bool {
                 )
         })
 }
+/// Validate the proposed upload metadata before local file reading.
+pub fn validate_selection_metadata(name: &str, mime: &str) -> Result<()> {
+    if !valid_name(name) || !valid_mime(mime) {
+        return Err(Error::Invalid("Dot file selection"));
+    }
+    Ok(())
+}
 fn valid_mime(s: &str) -> bool {
     let Some((kind, subtype)) = s.split_once('/') else {
         return false;
@@ -136,6 +143,52 @@ impl PreparedFiles {
         selected: &[FileSelection<'_>],
         explicit_read_approval: bool,
     ) -> Result<Self> {
+        Self::open_with_reader(account, selected, explicit_read_approval, |path, limit| {
+            scope.read_bytes(path, true, limit)
+        })
+    }
+    /// Only exact paths returned from an explicit native chooser. No broad
+    /// parent directory is approved, and no symlink/regular-file fallback.
+    /// The caller retains and compares its chosen path list before this read.
+    pub fn open_picker_selection(
+        account: &Account,
+        selected: &[FileSelection<'_>],
+        chosen_paths: &[std::path::PathBuf],
+        explicit_read_approval: bool,
+    ) -> Result<Self> {
+        if selected.len() != chosen_paths.len()
+            || chosen_paths.iter().collect::<BTreeSet<_>>().len() != chosen_paths.len()
+            || selected.iter().zip(chosen_paths).any(|(s, p)| {
+                s.path != p
+                    || !p.is_absolute()
+                    || p.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir | std::path::Component::CurDir
+                        )
+                    })
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        Self::open_with_reader(account, selected, explicit_read_approval, |path, limit| {
+            let file = crate::workspace::read_pinned(path)?;
+            let mut bytes = Vec::new();
+            file.take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| Error::Local)?;
+            if bytes.len() as u64 > limit {
+                return Err(Error::Limit);
+            }
+            Ok(bytes)
+        })
+    }
+    fn open_with_reader(
+        account: &Account,
+        selected: &[FileSelection<'_>],
+        explicit_read_approval: bool,
+        mut read: impl FnMut(&Path, u64) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
         target(account)?;
         if !explicit_read_approval {
             return Err(Error::Conflict);
@@ -159,11 +212,7 @@ impl PreparedFiles {
         };
         let mut remaining = MAX_BATCH_BYTES;
         for selection in selected {
-            let bytes = Zeroizing::new(scope.read_bytes(
-                selection.path,
-                true,
-                MAX_FILE_BYTES.min(remaining),
-            )?);
+            let bytes = Zeroizing::new(read(selection.path, MAX_FILE_BYTES.min(remaining))?);
             if bytes.is_empty() {
                 return Err(Error::Invalid("empty Dot file"));
             }

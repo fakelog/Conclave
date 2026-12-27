@@ -219,6 +219,7 @@ impl View {
             self.other_profile_runtime_generation = None;
         }
         invalidate!(dot_image, |d| d.target.id == id);
+        self.invalidate_picker_grant(Some(id));
         invalidate!(dot_files, |d| d.prepared.target().id == id);
         invalidate!(dot_saved_preview, |d| d.target.id == id);
         invalidate!(group_recipients, |d| d.roster.contains_key(&id));

@@ -337,6 +337,74 @@ fn room_fixture(
     (root, worker)
 }
 #[test]
+fn picker_exact_paths_multiple_folders_no_scope_widening() {
+    let a = account();
+    let one = tempfile::tempdir().unwrap();
+    let two = tempfile::tempdir().unwrap();
+    let p = one.path().join("a.txt");
+    let q = two.path().join("b.csv");
+    let hidden = two.path().join("not-selected.txt");
+    std::fs::write(&p, b"one").unwrap();
+    std::fs::write(&q, b"two").unwrap();
+    std::fs::write(&hidden, b"private elsewhere").unwrap();
+    let paths = vec![p.clone(), q.clone()];
+    let selection = [
+        FileSelection {
+            path: &p,
+            name: "chosen-a.txt",
+            mime_type: "text/plain",
+        },
+        FileSelection {
+            path: &q,
+            name: "chosen-b.csv",
+            mime_type: "text/csv",
+        },
+    ];
+    assert!(PreparedFiles::open_picker_selection(&a, &selection, &paths, false).is_err());
+    let reviewed = PreparedFiles::open_picker_selection(&a, &selection, &paths, true).unwrap();
+    assert_eq!(reviewed.receipts().len(), 2);
+    assert_eq!(reviewed.receipts()[0].sha256, hash(b"one"));
+    assert_eq!(reviewed.receipts()[1].sha256, hash(b"two"));
+    let swapped = [
+        FileSelection {
+            path: &q,
+            name: "changed-b.csv",
+            mime_type: "text/csv",
+        },
+        FileSelection {
+            path: &p,
+            name: "changed-a.txt",
+            mime_type: "text/plain",
+        },
+    ];
+    assert!(PreparedFiles::open_picker_selection(&a, &swapped, &paths, true).is_err());
+    let changed = [
+        FileSelection {
+            path: &p,
+            name: "changed-a.txt",
+            mime_type: "text/plain",
+        },
+        FileSelection {
+            path: &hidden,
+            name: "changed-hidden.txt",
+            mime_type: "text/plain",
+        },
+    ];
+    assert!(PreparedFiles::open_picker_selection(&a, &changed, &paths, true).is_err());
+    #[cfg(target_os = "linux")]
+    {
+        let link = one.path().join("link.txt");
+        std::os::unix::fs::symlink(&hidden, &link).unwrap();
+        let chosen = [link.clone()];
+        let link_selection = [FileSelection {
+            path: &link,
+            name: "link.txt",
+            mime_type: "text/plain",
+        }];
+        assert!(PreparedFiles::open_picker_selection(&a, &link_selection, &chosen, true).is_err());
+    }
+}
+#[test]
 fn room_multipart_exact_reviewed_bytes_and_one_message() {
     for caption in ["review this", "", " \t\n"] {
         let a = account();
