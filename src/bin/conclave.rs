@@ -9563,70 +9563,104 @@ impl View {
         } else {
             vec![InspectorCategory::Overview]
         };
-        let cat_tabs: Vec<Button> = categories
-            .into_iter()
-            .map(|cat| {
-                let caption = if room.is_some() && cat == InspectorCategory::Overview {
+        // The native kit tab list owns roving focus, keyboard activation,
+        // selected styling and the segmented indicator. The application owns
+        // the exact category mapping and guarded route transition.
+        use gpui_kit::component::tab::{Tab, TabBar};
+        let selected_index = categories
+            .iter()
+            .position(|cat| *cat == category)
+            .unwrap_or(0);
+        let selected_target = self.selection;
+        let selected_management = self.group_management;
+        let dot_id = dot_account.map(|a| a.id);
+        let is_room = room.is_some();
+        let bar = TabBar::new("workbench-tabs")
+            .segmented()
+            .small()
+            .w_full()
+            .selected_index(selected_index)
+            .children(categories.iter().map(|cat| {
+                let caption = if is_room && *cat == InspectorCategory::Overview {
                     "Coordination"
                 } else {
                     cat.label()
                 };
-                let b = Button::new(SharedString::from(format!(
-                    "workbench-category-{}",
-                    cat.label()
-                )))
-                .small()
-                .compact()
-                .flex_1()
-                .min_w_0()
-                .label(caption)
-                .aria_selected(cat == category);
-                let b = if cat == category {
-                    b.secondary()
-                } else {
-                    b.ghost()
+                // This kit version assigns native Tab IDs by position. Keep
+                // application identity on the painted label, with the native
+                // Tab itself exposing its readable accessible name.
+                Tab::new().flex_1().min_w_0().aria_label(caption).child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "workbench-category-{}",
+                            cat.label()
+                        )))
+                        .text_sm()
+                        .child(caption)
+                        .test_support(),
+                )
+            }))
+            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                if this.selection != selected_target
+                    || this.group_management != selected_management
+                    || this.adding
+                    || this.room_creating
+                    || this.app_settings_open
+                    || this.workbench_tool.is_some()
+                {
+                    return;
+                }
+                let Some(cat) = categories.get(*index).copied() else {
+                    return;
                 };
-                let dot_id = dot_account.map(|a| a.id);
-                b.on_click(cx.listener(move |this, _, _, cx| {
-                    if cat == category {
+                let current = if is_room && this.workbench_page == WorkbenchPage::Context {
+                    InspectorCategory::Workspace
+                } else if dot_id.is_some() {
+                    InspectorCategory::for_dot(this.dot_pane)
+                } else {
+                    InspectorCategory::Overview
+                };
+                if cat == current {
+                    return;
+                }
+                if cat == InspectorCategory::Workspace {
+                    if !matches!(this.selection, Selection::Room(_)) {
                         return;
                     }
-                    if cat == InspectorCategory::Workspace {
-                        this.workbench_page = WorkbenchPage::Context;
-                        this.workbench_section_closed = None;
-                        cx.notify();
+                    this.workbench_page = WorkbenchPage::Context;
+                    this.workbench_section_closed = None;
+                    cx.notify();
+                    return;
+                }
+                if let Some(id) = dot_id {
+                    if this.selection != Selection::Account(id)
+                        || !this
+                            .data
+                            .account(id)
+                            .is_ok_and(|a| a.provider == Provider::Dot)
+                    {
                         return;
                     }
-                    if let Some(id) = dot_id {
-                        let pane = match cat {
-                            InspectorCategory::Overview => {
-                                if this.group_management {
-                                    DotPane::Settings
-                                } else {
-                                    DotPane::Chat
-                                }
+                    let pane = match cat {
+                        InspectorCategory::Overview => {
+                            if this.group_management {
+                                DotPane::Settings
+                            } else {
+                                DotPane::Chat
                             }
-                            InspectorCategory::Memory => DotPane::Goals,
-                            InspectorCategory::Pages => DotPane::Library,
-                            InspectorCategory::Workspace => return,
-                        };
-                        this.open_inspector_pane(id, pane, cx);
-                    } else {
-                        this.workbench_page = WorkbenchPage::Chat;
-                        this.workbench_section_closed = None;
-                        cx.notify();
-                    }
-                }))
-            })
-            .collect();
-        panel = panel.child(
-            h_flex()
-                .w_full()
-                .p_1()
-                .rounded_lg()
-                .bg(rgb(if self.dark { 0x30332e } else { SAND }))
-                .children(cat_tabs),
-        );
+                        }
+                        InspectorCategory::Memory => DotPane::Goals,
+                        InspectorCategory::Pages => DotPane::Library,
+                        InspectorCategory::Workspace => return,
+                    };
+                    this.open_inspector_pane(id, pane, cx);
+                } else if cat == InspectorCategory::Overview {
+                    this.workbench_page = WorkbenchPage::Chat;
+                    this.workbench_section_closed = None;
+                    cx.notify();
+                }
+            }));
+        panel = panel.child(bar);
         let mut scroll = v_flex()
             .id("workbench-scroll")
             .flex_1()

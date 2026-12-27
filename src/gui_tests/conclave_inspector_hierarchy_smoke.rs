@@ -138,6 +138,50 @@ fn exercise(width: f32, height: f32) {
         assert!(w.try_find("workbench-category-Advanced").is_none());
         assert!(w.try_find("workbench-category-Workspace").is_none());
         assert!(w.find("dot-pane-Chat").visible());
+        // The native GPUI TabBar owns roving focus. Pointer focus on the
+        // stable label reaches the native Tab; Right moves focus without
+        // changing the controlled page; Enter commits through owner callback.
+        w.click("workbench-category-Overview", cx);
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).role(),
+            Some(gpui_kit::Role::Tab)
+        );
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).selected(),
+            Some(true)
+        );
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).focused(),
+            Some(true)
+        );
+        w.press("right", cx);
+        assert_eq!(
+            w.within("workbench-tabs").find(1usize).focused(),
+            Some(true)
+        );
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).selected(),
+            Some(true)
+        );
+        assert!(view.read(cx).dot_pane == DotPane::Chat);
+        w.press("enter", cx);
+        assert!(view.read(cx).dot_pane == DotPane::Goals);
+        assert_eq!(
+            w.within("workbench-tabs").find(1usize).selected(),
+            Some(true)
+        );
+        w.press("left", cx);
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).focused(),
+            Some(true)
+        );
+        assert!(view.read(cx).dot_pane == DotPane::Goals);
+        w.press("enter", cx);
+        assert!(view.read(cx).dot_pane == DotPane::Chat);
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).selected(),
+            Some(true)
+        );
         // The open body sits between its own section heading and the next.
         let head = w.find("dot-pane-Chat").bounds();
         let body = w.find("dot-watch").bounds();
@@ -176,6 +220,36 @@ fn exercise(width: f32, height: f32) {
         assert!(w.find("workbench-category-Overview").visible());
         assert!(w.find("workbench-category-Workspace").visible());
         assert!(w.try_find("workbench-category-Memory").is_none());
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).label(),
+            Some("Coordination")
+        );
+        assert_eq!(
+            w.within("workbench-tabs").find(1usize).label(),
+            Some("Workspace")
+        );
+        w.click("workbench-category-Overview", cx);
+        w.press("right", cx);
+        assert_eq!(
+            w.within("workbench-tabs").find(1usize).focused(),
+            Some(true)
+        );
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).selected(),
+            Some(true)
+        );
+        w.press("enter", cx);
+        assert_eq!(
+            w.within("workbench-tabs").find(1usize).selected(),
+            Some(true)
+        );
+        assert!(w.find("workbench-context").visible());
+        w.press("left", cx);
+        w.press("enter", cx);
+        assert_eq!(
+            w.within("workbench-tabs").find(0usize).selected(),
+            Some(true)
+        );
         assert!(w.find("observe-group").visible());
         let dispatch = w.find("room-dispatch-section").bounds();
         let body = w.find("observe-group").bounds();

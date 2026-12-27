@@ -3034,6 +3034,32 @@ mod tests {
                 .save(folder.join(format!("native-{}x{}.png", width as u32, height as u32)))
                 .unwrap();
         }
+        // A real unsent Native draft is already present in this fixture.
+        // Both pointer and native roving keyboard activation must ask the
+        // exact route owner, which refuses leaving until the draft is cleared.
+        cx.update_window(handle, |_, w, cx| {
+            w.click("workbench-category-Memory", cx);
+            assert_eq!(
+                w.within("workbench-tabs").find(0usize).selected(),
+                Some(true)
+            );
+            assert!(w.find("native-layout-header").visible());
+            assert!(w.try_find("dot-memory-count").is_none());
+            w.click("workbench-category-Overview", cx);
+            w.press("right", cx);
+            assert_eq!(
+                w.within("workbench-tabs").find(1usize).focused(),
+                Some(true)
+            );
+            w.press("enter", cx);
+            assert_eq!(
+                w.within("workbench-tabs").find(0usize).selected(),
+                Some(true)
+            );
+            assert!(w.find("native-layout-composer").visible());
+            assert!(w.try_find("dot-memory-count").is_none());
+        })
+        .unwrap();
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     #[test]
