@@ -9260,5 +9260,230 @@ mod reply_send_tests {
             state.append(a.id, duplicate).unwrap();
             assert!(OlderHistoryScope::capture(&state, &credentials, a.id).is_err());
         }
+        const BEFORE_OPAQUE: &str = "GET /backend-api/messaging/rooms/reply-room/messages?limit=32&before=opaque%2B%2F%3D%3F+space HTTP/1.1";
+        const BEFORE_TWO: &str = "GET /backend-api/messaging/rooms/reply-room/messages?limit=32&before=opaque-two HTTP/1.1";
+        const BEFORE_THREE: &str = "GET /backend-api/messaging/rooms/reply-room/messages?limit=32&before=opaque-three HTTP/1.1";
+        fn equal_row() -> Value {
+            let mut row = older_row();
+            row["id"] = json!("same-time");
+            row["created_at"] = json!(ANCHOR_DATE);
+            row
+        }
+        #[test]
+        fn older_progress_consumes_observed_opaque_prev_only_on_click_and_bounds_empty_pages() {
+            use crate::dot_history_older::{MAX_OLDER_PAGES, OlderHistoryStop};
+            let (_dir, store, mut state, credentials, a, anchor_id) = fixture();
+            date_anchor(&mut state, &a, anchor_id);
+            let (scope, _) = OlderHistoryScope::capture(&state, &credentials, a.id).unwrap();
+            let request_id = Id::new_v4();
+            let pending = scope.pending_progress(request_id);
+            assert!(pending.matches(&state, &credentials, a.id));
+            assert_eq!(pending.pending_id(), Some(request_id));
+            assert!(!pending.can_continue());
+            assert_eq!(
+                pending.stop_reason(),
+                Some(OlderHistoryStop::ReadInterrupted)
+            );
+            assert!(pending.claim(&state, &credentials).is_err());
+            let (r, progress) = read_window(
+                &a,
+                scope,
+                &credentials,
+                BEFORE_ANCHOR,
+                json!({"items":[equal_row()],"prev_cursor":"opaque+/=? space","has_more":false}),
+            )
+            .unwrap()
+            .merge_direct_with_progress(&mut state, &credentials)
+            .unwrap();
+            assert_eq!(r.pages_read, 1);
+            assert_eq!(r.merged.added, 1);
+            assert!(!r.oldest_anchor_advanced);
+            assert_eq!(
+                oldest_direct_history_anchor(&state, a.id).unwrap(),
+                anchor_id
+            );
+            assert_eq!(r.stop, None);
+            assert!(progress.can_continue());
+            // No fallback to the same anchor; explicitly follow the encoded
+            // server token after a fresh profile + room proof.
+            let (scope, _) = progress.claim(&state, &credentials).unwrap();
+            let (r, progress) = read_window(
+                &a,
+                scope,
+                &credentials,
+                BEFORE_OPAQUE,
+                json!({"items":[],"prev_cursor":"opaque-two"}),
+            )
+            .unwrap()
+            .merge_direct_with_progress(&mut state, &credentials)
+            .unwrap();
+            assert_eq!(r.pages_read, 2);
+            assert_eq!(r.returned_rows, 0);
+            assert!(!r.oldest_anchor_advanced);
+            assert!(progress.can_continue());
+            let (scope, _) = progress.claim(&state, &credentials).unwrap();
+            let (r, progress) = read_window(
+                &a,
+                scope,
+                &credentials,
+                BEFORE_TWO,
+                json!({"items":[older_row()],"prev_cursor":"opaque-three"}),
+            )
+            .unwrap()
+            .merge_direct_with_progress(&mut state, &credentials)
+            .unwrap();
+            assert_eq!(r.pages_read, 3);
+            assert!(r.oldest_anchor_advanced);
+            assert!(progress.can_continue());
+            let older_id = state
+                .messages(a.id)
+                .iter()
+                .find(|m| m.remote_id.as_deref() == Some("older-row"))
+                .unwrap()
+                .id;
+            assert_eq!(
+                oldest_direct_history_anchor(&state, a.id).unwrap(),
+                older_id
+            );
+            // Even when the local anchor advanced, continuation is the prior
+            // server-observed token, not a newly guessed message ID.
+            let (scope, _) = progress.claim(&state, &credentials).unwrap();
+            let (r, progress) = read_window(
+                &a,
+                scope,
+                &credentials,
+                BEFORE_THREE,
+                json!({"items":[],"prev_cursor":"NEVER_PERSIST_NEXT"}),
+            )
+            .unwrap()
+            .merge_direct_with_progress(&mut state, &credentials)
+            .unwrap();
+            assert_eq!(r.pages_read, MAX_OLDER_PAGES);
+            assert_eq!(r.stop, Some(OlderHistoryStop::PageLimit));
+            assert!(!progress.can_continue());
+            assert!(progress.claim(&state, &credentials).is_err());
+            store.save(&state).unwrap();
+            let durable = String::from_utf8(std::fs::read(store.path()).unwrap()).unwrap();
+            let report = serde_json::to_string(&r).unwrap();
+            for token in [
+                "opaque+/=? space",
+                "opaque-two",
+                "opaque-three",
+                "NEVER_PERSIST_NEXT",
+            ] {
+                assert!(!durable.contains(token) && !report.contains(token));
+            }
+        }
+        #[test]
+        fn older_progress_stops_repeated_cursor_page_or_missing_prev_without_fallback() {
+            use crate::dot_history_older::OlderHistoryStop;
+            for mode in [
+                "same-initial",
+                "same-cursor",
+                "repeated-page",
+                "missing-prev",
+            ] {
+                let (_dir, _store, mut state, credentials, a, anchor_id) = fixture();
+                date_anchor(&mut state, &a, anchor_id);
+                let (scope, _) = OlderHistoryScope::capture(&state, &credentials, a.id).unwrap();
+                let body = match mode {
+                    "same-initial" => json!({"items":[],"prev_cursor":"reply-target"}),
+                    "missing-prev" => json!({"items":[],"has_more":true}),
+                    "repeated-page" => json!({"items":[equal_row()],"prev_cursor":"opaque-two"}),
+                    _ => json!({"items":[],"prev_cursor":"opaque-two"}),
+                };
+                let (r, progress) = read_window(&a, scope, &credentials, BEFORE_ANCHOR, body)
+                    .unwrap()
+                    .merge_direct_with_progress(&mut state, &credentials)
+                    .unwrap();
+                let (r, progress) = if matches!(mode, "same-cursor" | "repeated-page") {
+                    assert!(progress.can_continue());
+                    let (scope, _) = progress.claim(&state, &credentials).unwrap();
+                    let second = if mode == "repeated-page" {
+                        json!({"items":[equal_row()],"prev_cursor":"opaque-three"})
+                    } else {
+                        json!({"items":[],"prev_cursor":"opaque-two"})
+                    };
+                    read_window(&a, scope, &credentials, BEFORE_TWO, second)
+                        .unwrap()
+                        .merge_direct_with_progress(&mut state, &credentials)
+                        .unwrap()
+                } else {
+                    (r, progress)
+                };
+                let expected = match mode {
+                    "missing-prev" => OlderHistoryStop::NoPreviousCursor,
+                    "repeated-page" => OlderHistoryStop::RepeatedPage,
+                    _ => OlderHistoryStop::RepeatedCursor,
+                };
+                assert_eq!(r.stop, Some(expected), "{mode}");
+                assert_eq!(progress.stop_reason(), Some(expected));
+                assert!(!progress.can_continue());
+                assert!(progress.claim(&state, &credentials).is_err());
+            }
+        }
+        #[test]
+        fn older_progress_refuses_stale_account_credential_anchor_owner_without_network() {
+            for mode in [
+                "credential",
+                "route",
+                "anchor",
+                "new-oldest",
+                "group",
+                "tombstone",
+            ] {
+                let (_dir, _store, mut state, mut credentials, a, anchor_id) = fixture();
+                date_anchor(&mut state, &a, anchor_id);
+                let (scope, _) = OlderHistoryScope::capture(&state, &credentials, a.id).unwrap();
+                let (_, progress) = read_window(
+                    &a,
+                    scope,
+                    &credentials,
+                    BEFORE_ANCHOR,
+                    json!({"items":[],"prev_cursor":"opaque-two"}),
+                )
+                .unwrap()
+                .merge_direct_with_progress(&mut state, &credentials)
+                .unwrap();
+                assert!(progress.matches(&state, &credentials, a.id));
+                match mode {
+                    "credential" => {
+                        credentials.remove(a.id);
+                        credentials.set(a.id, "fixture-reply-token".into()).unwrap();
+                    }
+                    "route" => state.account_mut(a.id).unwrap().name = "Renamed route".into(),
+                    "anchor" => {
+                        state.conversations.get_mut(&a.id).unwrap().messages[0].text =
+                            "Changed anchor".into()
+                    }
+                    "new-oldest" => {
+                        let mut m = Message::new(
+                            Role::Assistant,
+                            "Earlier observed local row".into(),
+                            None,
+                            Delivery::Accepted,
+                        )
+                        .unwrap();
+                        m.remote_id = Some("local-prior".into());
+                        m.created_at_ms = ms(OLDER_DATE);
+                        state.append(a.id, m).unwrap();
+                    }
+                    "group" => {
+                        state
+                            .create_owned_room("Group", vec![a.id], crate::RoomMode::Manual)
+                            .unwrap();
+                    }
+                    "tombstone" => {
+                        let page=parse_page(&a,None,32,&json!({"items":[{"id":"reply-target","room_id":"reply-room","deleted_at":LATER_DATE}]})).unwrap();
+                        state.merge_dot_page(a.id, page).unwrap();
+                    }
+                    _ => {}
+                }
+                let durable = serde_json::to_vec(&state).unwrap();
+                assert!(!progress.matches(&state, &credentials, a.id), "{mode}");
+                assert!(progress.claim(&state, &credentials).is_err(), "{mode}");
+                assert_eq!(serde_json::to_vec(&state).unwrap(), durable);
+            }
+        }
     }
 }

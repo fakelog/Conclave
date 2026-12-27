@@ -1400,6 +1400,7 @@ struct View {
     dot_saved_preview: Option<DotSavedPreview>,
     saved_document: Option<saved_document::SavedDocumentDialog>,
     dot_watch: Option<DirectWatch>,
+    older_history_progress: Option<conclave::dot_history_older::OlderHistoryProgress>,
     dot_watch_leases: BTreeMap<Id, Arc<AtomicBool>>,
     group_watch: Option<(Id, u64, usize, Id)>,
     group_observation_leases: BTreeMap<Id, GroupObservationLease>,
@@ -1950,6 +1951,7 @@ impl View {
             dot_saved_preview: None,
             saved_document: None,
             dot_watch: None,
+            older_history_progress: None,
             dot_watch_leases: BTreeMap::new(),
             group_watch: None,
             group_observation_leases: BTreeMap::new(),
@@ -4584,6 +4586,8 @@ impl View {
         let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             return;
         };
+        // An explicit fresh history read ends the older cursor session.
+        self.older_history_progress = None;
         // Explicit verified mode is independent of the legacy watcher. Do
         // not run a heuristic read alongside this exact participant read.
         self.stop_dot_watch();
@@ -4683,6 +4687,7 @@ impl View {
             self.dot_watch_leases.insert(id, flag.clone());
         }
         if !auto {
+            self.older_history_progress = None;
             self.status =
                 "Reading selected Dot room (verified participants, bounded catch-up)…".into();
         }
@@ -8685,6 +8690,7 @@ impl View {
                 return;
             }
             self.close_install_review(w, cx);
+            self.older_history_progress = None;
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.
             self.clear_primary_observation();
@@ -13559,8 +13565,8 @@ impl View {
                                 .child(Button::new("dot-verified-history").small().label("Verify room & read recent history")
                                     .disabled(!self.verified_dot_read_allowed(id))
                                     .on_click(cx.listener(move|this,_,_,cx|this.read_verified_dot_history(id,cx))))
-                                .child(Button::new("dot-older-history").small().label("Read older history (one page)")
-                                    .tooltip("Read before the oldest live, dated local Dot message. No guessed cursor or automatic continuation.")
+                                .child(Button::new("dot-older-history").small().label(self.older_history_label(id))
+                                    .tooltip("Read one page from the oldest live dated message, then only an observed previous cursor. Refresh history to start a new session.")
                                     .disabled(!self.older_history_allowed(id))
                                     .on_click(cx.listener(move|this,_,_,cx|this.read_older_dot_history(id,cx))))
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Refresh, watch and live require verified participants. Celsius accepts only acknowledged topics."))

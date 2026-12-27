@@ -270,6 +270,11 @@ impl PageCursors {
     pub(crate) fn has_previous(&self) -> bool {
         self.previous.is_some()
     }
+    /// Raw previous cursor is crate-private; only the explicit older
+    /// history session may mint a typed continuation from it.
+    pub(crate) fn previous(&self) -> Option<&str> {
+        self.previous.as_deref()
+    }
     pub(crate) fn attach_request(&mut self, token: &ForwardToken) {
         self.request = Some(token.stamp());
     }

@@ -2,7 +2,8 @@
 //! Beeper chatgpt-dots a0b5a40f client.go MessagesBefore/messagesPage and
 //! connector/backfill.go fetchHistoryPage use an observed message anchor
 //! with the fixed before query. BotArk MIT currently reads recent/after.
-//! No arbitrary cursor, automatic continuation, reconciliation or group projection.
+//! Only explicitly requested, server-observed previous cursors may continue.
+//! No arbitrary cursor, auto fetch, reconciliation or group projection.
 use crate::{
     Account, Credentials, Delivery, Error, Id, Message, Provider, Result, Role, Snapshot,
     active_route::RouteUse,
@@ -11,6 +12,28 @@ use crate::{
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
+use zeroize::Zeroizing;
+
+pub const MAX_OLDER_PAGES: usize = 4;
+type ObservationKey = [u8; 32];
+fn key(domain: &[u8], value: &str) -> ObservationKey {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(domain);
+    digest.update(value.as_bytes());
+    digest.finish().as_ref().try_into().expect("SHA256")
+}
+fn cursor_key(value: &str) -> ObservationKey {
+    key(b"conclave.older-cursor.v1\0", value)
+}
+fn row_key(value: &str) -> ObservationKey {
+    key(b"conclave.older-row.v1\0", value)
+}
+#[derive(Clone, Default)]
+struct OlderChain {
+    pages: usize,
+    requested: BTreeSet<ObservationKey>,
+    observed: BTreeSet<ObservationKey>,
+}
 
 /// Oldest known live accepted direct row, without fabricating a timestamp
 /// or guessing precedence among undated observations. Local ordering is
@@ -60,6 +83,93 @@ pub struct OlderHistoryScope {
     account: Account,
     generation: Id,
     anchor: Message,
+    request: Zeroizing<String>,
+    chain: OlderChain,
+}
+
+/// A terminal session is not a claim of complete server history.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OlderHistoryStop {
+    NoPreviousCursor,
+    RepeatedCursor,
+    RepeatedPage,
+    PageLimit,
+    ReadInterrupted,
+}
+impl OlderHistoryStop {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoPreviousCursor => "No previous cursor observed.",
+            Self::RepeatedCursor => "Repeated previous cursor; stopped.",
+            Self::RepeatedPage => "Repeated page; stopped.",
+            Self::PageLimit => "Explicit older page budget reached.",
+            Self::ReadInterrupted => "Older read interrupted or failed.",
+        }
+    }
+}
+
+/// Session-only previous cursor from one successfully merged verified page.
+/// Never serializable, printable, or constructible from a caller string.
+pub struct OlderHistoryProgress {
+    account: Account,
+    generation: Id,
+    anchor: Message,
+    chain: OlderChain,
+    next: Option<Zeroizing<String>>,
+    stop: Option<OlderHistoryStop>,
+    pending: Option<Id>,
+}
+impl OlderHistoryProgress {
+    pub fn matches(&self, state: &Snapshot, credentials: &Credentials, account: Id) -> bool {
+        account == self.account.id
+            && state
+                .active_account_for(&self.account, RouteUse::Direct)
+                .is_ok()
+            && credentials.generation(account) == Some(self.generation)
+            && oldest_anchor(state, account).is_ok_and(|anchor| anchor == &self.anchor)
+    }
+    pub fn can_continue(&self) -> bool {
+        self.stop.is_none() && self.pending.is_none() && self.next.is_some()
+    }
+    pub fn stop_reason(&self) -> Option<OlderHistoryStop> {
+        self.stop
+    }
+    pub fn pending_id(&self) -> Option<Id> {
+        self.pending
+    }
+    /// Consume exactly one observed continuation for the same current route.
+    pub fn claim(
+        mut self,
+        state: &Snapshot,
+        credentials: &Credentials,
+    ) -> Result<(OlderHistoryScope, HistoryCredential)> {
+        if !self.matches(state, credentials, self.account.id)
+            || !self.can_continue()
+            || self.chain.pages >= MAX_OLDER_PAGES
+        {
+            return Err(Error::Conflict);
+        }
+        let request = self.next.take().ok_or(Error::Conflict)?;
+        if !self.chain.requested.insert(cursor_key(request.as_str())) {
+            return Err(Error::Conflict);
+        }
+        let credential = HistoryCredential::capture(credentials, self.account.id)?;
+        let (_, generation) = credential.for_account(&self.account)?;
+        if generation != self.generation {
+            return Err(Error::Conflict);
+        }
+        Ok((
+            OlderHistoryScope {
+                account: self.account,
+                generation,
+                anchor: self.anchor,
+                request,
+                chain: self.chain,
+            },
+            credential,
+        ))
+    }
 }
 impl OlderHistoryScope {
     pub fn capture(
@@ -74,11 +184,16 @@ impl OlderHistoryScope {
         let anchor = oldest_anchor(state, account)?.clone();
         let credential = HistoryCredential::capture(credentials, account)?;
         let (_, generation) = credential.for_account(&a)?;
+        let request = Zeroizing::new(anchor.remote_id.clone().ok_or(Error::Conflict)?);
+        let mut chain = OlderChain::default();
+        chain.requested.insert(cursor_key(request.as_str()));
         Ok((
             Self {
                 account: a,
                 generation,
                 anchor,
+                request,
+                chain,
             },
             credential,
         ))
@@ -90,11 +205,22 @@ impl OlderHistoryScope {
         if a != &self.account || generation != self.generation || generation.is_nil() {
             return Err(Error::Conflict);
         }
-        self.anchor
-            .remote_id
-            .as_deref()
-            .filter(|value| valid_id(value))
-            .ok_or(Error::Conflict)
+        // Initial request is the known live message ID; continuations are
+        // bounded opaque strings exclusively from PageCursors::previous.
+        Ok(self.request.as_str())
+    }
+    /// A one-shot pending marker for the actual UI lease. If the worker
+    /// fails, this marker remains terminal instead of permitting a retry.
+    pub fn pending_progress(&self, request_id: Id) -> OlderHistoryProgress {
+        OlderHistoryProgress {
+            account: self.account.clone(),
+            generation: self.generation,
+            anchor: self.anchor.clone(),
+            chain: self.chain.clone(),
+            next: None,
+            stop: Some(OlderHistoryStop::ReadInterrupted),
+            pending: Some(request_id),
+        }
     }
     fn validate_current(&self, state: &Snapshot, credentials: &Credentials) -> Result<()> {
         state.active_account_for(&self.account, RouteUse::Direct)?;
@@ -106,7 +232,12 @@ impl OlderHistoryScope {
         Ok(())
     }
     fn validate_page(&self, page: &HistoryPage) -> Result<()> {
-        let before = self.before(&self.account, self.generation)?;
+        let anchor_id = self
+            .anchor
+            .remote_id
+            .as_deref()
+            .filter(|id| valid_id(id))
+            .ok_or(Error::Conflict)?;
         if !page.matches_account(&self.account) || page.after().is_some() {
             return Err(Error::Conflict);
         }
@@ -119,7 +250,7 @@ impl OlderHistoryScope {
             if row.created_at_ms == 0 {
                 return Err(Error::Protocol);
             }
-            if row.remote_id.as_deref() == Some(before)
+            if row.remote_id.as_deref() == Some(anchor_id)
                 || row.created_at_ms > self.anchor.created_at_ms
             {
                 return Err(Error::Conflict);
@@ -128,15 +259,15 @@ impl OlderHistoryScope {
         // A tombstone for the anchor invalidates the one-page boundary.
         // Other exact-room tombstones are monotonic deletion observations;
         // they do not supply message creation times.
-        if page.tombstones().iter().any(|t| t.remote_id() == before) {
+        if page.tombstones().iter().any(|t| t.remote_id() == anchor_id) {
             return Err(Error::Conflict);
         }
         Ok(())
     }
 }
 
-/// One verified read only. No continuation token is persisted or returned
-/// as a usable cursor; an explicit future read must capture its exact anchor.
+/// One verified read only. A usable continuation can arise only after
+/// an atomic merge into the same current direct route and anchor.
 pub struct OlderHistoryPage {
     scope: OlderHistoryScope,
     page: HistoryPage,
@@ -147,6 +278,8 @@ pub struct OlderHistoryReport {
     pub returned_rows: usize,
     pub previous_cursor_present: bool,
     pub oldest_anchor_advanced: bool,
+    pub pages_read: usize,
+    pub stop: Option<OlderHistoryStop>,
 }
 impl OlderHistoryPage {
     pub(crate) fn from_verified(scope: OlderHistoryScope, page: HistoryPage) -> Result<Self> {
@@ -161,11 +294,56 @@ impl OlderHistoryPage {
         state: &mut Snapshot,
         credentials: &Credentials,
     ) -> Result<OlderHistoryReport> {
+        self.merge_direct_with_progress(state, credentials)
+            .map(|(report, _)| report)
+    }
+    pub fn merge_direct_with_progress(
+        self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+    ) -> Result<(OlderHistoryReport, OlderHistoryProgress)> {
         self.scope.validate_current(state, credentials)?;
         self.scope.validate_page(&self.page)?;
         let id = self.scope.account.id;
-        let previous_cursor_present = self.page.has_previous_cursor();
+        let previous = self
+            .page
+            .cursors()
+            .previous()
+            .map(|value| Zeroizing::new(value.to_owned()));
+        let previous_cursor_present = previous.is_some();
         let returned_rows = self.page.messages().len() + self.page.tombstones().len();
+        let observed: BTreeSet<_> = self
+            .page
+            .messages()
+            .iter()
+            .filter_map(|row| row.remote_id.as_deref())
+            .map(row_key)
+            .chain(
+                self.page
+                    .tombstones()
+                    .iter()
+                    .map(|t| row_key(t.remote_id())),
+            )
+            .collect();
+        let mut chain = self.scope.chain;
+        let repeated_page =
+            !observed.is_empty() && observed.iter().all(|key| chain.observed.contains(key));
+        chain.observed.extend(observed);
+        chain.pages += 1;
+        let stop = if repeated_page {
+            Some(OlderHistoryStop::RepeatedPage)
+        } else if let Some(cursor) = previous.as_ref() {
+            if chain.requested.contains(&cursor_key(cursor.as_str())) {
+                Some(OlderHistoryStop::RepeatedCursor)
+            } else if chain.pages >= MAX_OLDER_PAGES {
+                Some(OlderHistoryStop::PageLimit)
+            } else {
+                None
+            }
+        } else {
+            Some(OlderHistoryStop::NoPreviousCursor)
+        };
+        let pages_read = chain.pages;
         // An already known later row returned in the older page would
         // contradict this local boundary even if the new payload gives an
         // earlier timestamp. Never reorder that row by guessed chronology.
@@ -180,14 +358,28 @@ impl OlderHistoryPage {
         }
         let mut next = state.clone();
         let merged = next.merge_dot_page(id, self.page)?;
-        let oldest_anchor_advanced = oldest_anchor(&next, id)
-            .is_ok_and(|anchor| anchor.created_at_ms < self.scope.anchor.created_at_ms);
+        let anchor = oldest_anchor(&next, id)?.clone();
+        let oldest_anchor_advanced = anchor.created_at_ms < self.scope.anchor.created_at_ms;
+        let progress = OlderHistoryProgress {
+            account: self.scope.account,
+            generation: self.scope.generation,
+            anchor,
+            chain,
+            next: if stop.is_none() { previous } else { None },
+            stop,
+            pending: None,
+        };
         *state = next;
-        Ok(OlderHistoryReport {
-            merged,
-            returned_rows,
-            previous_cursor_present,
-            oldest_anchor_advanced,
-        })
+        Ok((
+            OlderHistoryReport {
+                merged,
+                returned_rows,
+                previous_cursor_present,
+                oldest_anchor_advanced,
+                pages_read,
+                stop,
+            },
+            progress,
+        ))
     }
 }
