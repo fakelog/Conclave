@@ -46,3 +46,5 @@ For stateless compatible text APIs, use the account panel to create/select an em
 ### Linux / Dot priority
 
 The primary target is now the native ChatGPT Dot client on Linux. Other providers remain available as experimental modules; Slack and Windows/macOS parity are deferred. For explicit authorized Dot credentials, `dotpoolctl dots ACCOUNT` lists profiles; `dotpoolctl dot-select ACCOUNT PROFILE` re-reads exact profile details before binding the room. `dotpoolctl dot-history ACCOUNT [AFTER_MESSAGE_ID]` uses the selected room and persists scoped observations; `has_more` is reported without assuming a pagination direction. No automatic profile creation or credential acquisition.
+
+CI on push/PR now checks Linux core and desktop only. macOS/Windows are still available through manual workflow dispatch with `include_deferred_platforms`; no OS support is claimed without native acceptance.

@@ -475,6 +475,9 @@ impl View {
         cx.notify();
     }
     fn unlock(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
         let pass = self.secret.read(cx).value().to_string();
         self.status = match self.credentials.set(id, pass) {
             Ok(()) => "Session credential updated".into(),
@@ -484,7 +487,7 @@ impl View {
         cx.notify();
     }
     fn vault_action(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.vault_busy {
+        if self.vault_busy || !self.busy.is_empty() {
             return;
         }
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
@@ -1466,7 +1469,7 @@ impl View {
             cx.notify();
             return;
         }
-        if a.provider == Provider::Dot && a.remote_room.is_none() {
+        if a.provider == Provider::Dot && (a.remote_room.is_none() || a.remote_profile.is_none()) {
             self.status = "Select a Dot profile before sending.".into();
             cx.notify();
             return;
@@ -1626,7 +1629,11 @@ impl View {
                     Err(e) => {
                         let ambiguous = matches!(
                             e,
-                            Error::Transport | Error::Cancelled | Error::Protocol | Error::Limit
+                            Error::Transport
+                                | Error::Cancelled
+                                | Error::Protocol
+                                | Error::Limit
+                                | Error::Http(500..=599)
                         );
                         let _ = this.data.transition(
                             id,

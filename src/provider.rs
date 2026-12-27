@@ -437,20 +437,7 @@ impl Adapter {
         }
         let base = validate_endpoint(a.provider, &a.base_url)?;
         if a.provider == Provider::Dot {
-            let room = a
-                .remote_room
-                .as_deref()
-                .ok_or(Error::Invalid("select a Dot room first"))?;
-            let u = path(&base, &["messaging", "rooms", room, "messages"])?;
-            let rid = request_id.to_string();
-            let v=Self::json(self.request(a,secret,u,reqwest::Method::POST,Some(json!({"content":{"text":latest.text,"attachments":[]},"request_id":rid,"idempotency_token":rid})))?)?;
-            return Ok(SendOutcome::Accepted {
-                remote_id: v
-                    .get("id")
-                    .or_else(|| v.get("message_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            });
+            return self.dot_send_text(a, secret, latest, request_id, cancel);
         }
         let bounded = bounded_history(history)?;
         let (u, body) = match a.provider {

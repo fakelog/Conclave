@@ -7,8 +7,9 @@ use crate::{
     Account, Adapter, Delivery, Error, Id, MAX_TEXT, Message, Provider, Result, Role, Snapshot,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const MAX_PAGE: usize = 32;
@@ -245,7 +246,63 @@ fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Resu
         skipped,
     })
 }
+fn accepted_message(v: &Value, room: &str, request: Id) -> Result<String> {
+    if v.get("room_id").is_some_and(|r| r.as_str() != Some(room)) {
+        return Err(Error::Conflict);
+    }
+    let rid = request.to_string();
+    for key in ["request_id", "idempotency_token"] {
+        if v.get(key).is_some_and(|r| r.as_str() != Some(rid.as_str())) {
+            return Err(Error::Conflict);
+        }
+    }
+    if string(v, &["/role"]).is_some_and(|s| s != "user")
+        || string(v, &["/account_user_id"]).is_some_and(|s| s.starts_with("calpico-member-"))
+        || string(v, &["/author"]).is_some_and(|s| matches!(s, "bot" | "assistant" | "aeon"))
+    {
+        return Err(Error::Conflict);
+    }
+    message_id(v).ok_or(Error::Protocol)
+}
+fn send_body(text: &str, id: Id, attachments: Vec<Value>) -> Result<Value> {
+    if text.trim().is_empty() || text.len() > MAX_TEXT || attachments.len() > 1 {
+        return Err(Error::Invalid("Dot message"));
+    }
+    let rid = id.to_string();
+    Ok(
+        json!({"content":{"text":text,"attachments":attachments},"request_id":rid,"idempotency_token":rid}),
+    )
+}
 impl Adapter {
+    pub(crate) fn dot_send_text(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        latest: &Message,
+        request: Id,
+        cancel: &AtomicBool,
+    ) -> Result<crate::SendOutcome> {
+        if latest.id != request
+            || latest.role != Role::User
+            || latest.delivery != Delivery::Sending
+            || latest.image.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let (_, room) = target(a)?;
+        let body = send_body(&latest.text, request, vec![])?;
+        let url = path(&base(a)?, &["messaging", "rooms", room, "messages"])?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let v = Self::json(self.request(a, secret, url, reqwest::Method::POST, Some(body))?)?;
+        // A successful HTTP response without an exact remote ID is ambiguous,
+        // not a delivered message. No retry, even if the response is malformed.
+        let remote_id = accepted_message(&v, room, request).map_err(|_| Error::Protocol)?;
+        Ok(crate::SendOutcome::Accepted {
+            remote_id: Some(remote_id),
+        })
+    }
     pub fn dot_profiles(&self, a: &Account, secret: Option<&str>) -> Result<Vec<Profile>> {
         let mut u = path(&base(a)?, &["tbo"])?;
         u.query_pairs_mut().append_pair("limit", "25");
@@ -420,6 +477,32 @@ mod tests {
         s.add_account(a).unwrap();
         s.choose_dot(id, &profile("dot-a", "room-a")).unwrap();
         (s, id)
+    }
+    #[test]
+    fn exact_send_receipt_no_fabricated_acceptance() {
+        let id = Id::new_v4();
+        let body = send_body("hello", id, vec![]).unwrap();
+        assert_eq!(body["request_id"], id.to_string());
+        assert_eq!(body["idempotency_token"], id.to_string());
+        assert_eq!(body["content"]["text"], "hello");
+        assert_eq!(
+            accepted_message(
+                &json!({"id":"sent","room_id":"room","role":"user"}),
+                "room",
+                id
+            )
+            .unwrap(),
+            "sent"
+        );
+        for v in [
+            json!({}),
+            json!({"id":"x","room_id":"other"}),
+            json!({"id":"x","role":"assistant"}),
+            json!({"id":"x","request_id":"wrong"}),
+            json!({"id":"x","account_user_id":"calpico-member-other"}),
+        ] {
+            assert!(accepted_message(&v, "room", id).is_err());
+        }
     }
     #[test]
     fn profiles_exact_scope_and_no_implicit_selection() {

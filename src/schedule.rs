@@ -51,7 +51,7 @@ pub struct Schedule {
 pub fn can_schedule(a: &Account) -> bool {
     match a.provider {
         Provider::Hermes => a.hermes_session.is_none(),
-        Provider::Dot => a.remote_room.is_some(),
+        Provider::Dot => a.remote_room.is_some() && a.remote_profile.is_some(),
         Provider::Hark => a.hark_project.is_some(),
         Provider::GrokBot => a.grok_agent.is_some(),
         Provider::GeminiApi
