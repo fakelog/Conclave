@@ -56,7 +56,7 @@ impl Scope {
     }
 }
 #[cfg(target_os = "linux")]
-fn read_pinned(path: &Path) -> Result<fs::File> {
+pub(crate) fn read_pinned(path: &Path) -> Result<fs::File> {
     use rustix::fs::{Mode, OFlags, open, openat};
     use std::path::Component;
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -89,7 +89,7 @@ fn read_pinned(path: &Path) -> Result<fs::File> {
     Err(Error::Invalid("not a file"))
 }
 #[cfg(not(target_os = "linux"))]
-fn read_pinned(path: &Path) -> Result<fs::File> {
+pub(crate) fn read_pinned(path: &Path) -> Result<fs::File> {
     // User-controlled roots only on this portable profile. Do not claim
     // protection from adversarial concurrent ancestor replacement.
     if !fs::symlink_metadata(path)

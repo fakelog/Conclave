@@ -244,3 +244,453 @@ impl PromptLibrary {
         Ok(body)
     }
 }
+
+// BotArk v1 JSON export/import, adapted from MIT promptStore.ts
+// exportPromptTemplatesJson / parseImportedPromptTemplates and
+// promptTemplateStore.ts importMany. No provider/clipboard/context access.
+mod transfer {
+    use super::*;
+    use crate::{Snapshot, Store, export::PinnedOutput};
+    use serde::{Deserialize, Serialize};
+    use std::{
+        io::Read,
+        path::{Component, Path, PathBuf},
+        sync::OnceLock,
+    };
+
+    pub const MAX_PROMPT_JSON_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_JS_INTEGER: u64 = (1 << 53) - 1;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct IncomingDocument {
+        version: u8,
+        templates: Vec<IncomingTemplate>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct IncomingTemplate {
+        id: Option<String>,
+        title: String,
+        body: Option<String>,
+        content: Option<String>,
+        description: Option<String>,
+        trigger: Option<String>,
+        category: Option<String>,
+        // Accepted source metadata for BotArk compatibility. This is not
+        // restored: upstream importMany creates new local, unpinned drafts.
+        pinned: Option<bool>,
+        usage_count: Option<u64>,
+        built_in: Option<bool>,
+        created_at: Option<u64>,
+        updated_at: Option<u64>,
+    }
+    #[derive(Serialize)]
+    struct OutgoingDocument<'a> {
+        version: u8,
+        templates: Vec<OutgoingTemplate<'a>>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OutgoingTemplate<'a> {
+        id: Id,
+        title: &'a str,
+        body: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trigger: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        category: Option<&'a str>,
+        pinned: bool,
+        usage_count: u64,
+        created_at: u64,
+        updated_at: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct PromptImportSummary {
+        pub source: PathBuf,
+        pub bytes: usize,
+        pub source_sha256: String,
+        pub library_sha256: String,
+        pub approval_sha256: String,
+        pub additions: usize,
+        /// Strict all-or-nothing policy never silently skips conflicts.
+        pub skipped: usize,
+        pub existing_count: usize,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct PromptExportSummary {
+        pub destination: PathBuf,
+        pub bytes: usize,
+        pub template_count: usize,
+        pub library_sha256: String,
+        pub export_sha256: String,
+        pub approval_sha256: String,
+    }
+    /// Exact local import draft, not a restore. Source IDs, usages, pins and
+    /// timestamps are not installed; explicit confirmation adds fresh drafts.
+    /// Non-clone, private contents and no Debug output.
+    pub struct PromptImportReview {
+        summary: PromptImportSummary,
+        base: PromptLibrary,
+        drafts: Vec<PromptDraft>,
+    }
+    /// Exact reviewed export bytes and an exclusive pinned output parent.
+    /// Non-clone and no Debug output containing private template bodies.
+    pub struct PromptExportReview {
+        summary: PromptExportSummary,
+        base: PromptLibrary,
+        bytes: Vec<u8>,
+        output: PinnedOutput,
+    }
+
+    fn json_path(path: &Path) -> Result<&str> {
+        let raw = path
+            .to_str()
+            .ok_or(Error::Invalid("UTF-8 prompt JSON path"))?;
+        if !path.is_absolute()
+            || path.extension().and_then(|s| s.to_str()) != Some("json")
+            || raw.len() > 4096
+            || raw.chars().any(char::is_control)
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::CurDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(Error::Invalid("absolute prompt JSON path"));
+        }
+        Ok(raw)
+    }
+    fn read_json(path: &Path) -> Result<Vec<u8>> {
+        json_path(path)?;
+        // Descriptor-walk/no symlinks/nonblocking/regular-file check on Linux,
+        // same existing pinned local file primitive as workspace context.
+        let file = crate::workspace::read_pinned(path)?;
+        if file.metadata().map_err(|_| Error::Local)?.len() > MAX_PROMPT_JSON_BYTES as u64 {
+            return Err(Error::Limit);
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_PROMPT_JSON_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Local)?;
+        if bytes.len() > MAX_PROMPT_JSON_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(bytes)
+    }
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    fn sha256(bytes: &[u8]) -> String {
+        hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+    }
+    fn approval(
+        domain: &[u8],
+        path: &Path,
+        content_sha: &str,
+        library_sha: &str,
+    ) -> Result<String> {
+        let path = json_path(path)?;
+        let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+        for part in [
+            domain,
+            path.as_bytes(),
+            content_sha.as_bytes(),
+            library_sha.as_bytes(),
+        ] {
+            context.update(&(part.len() as u64).to_be_bytes());
+            context.update(part);
+        }
+        Ok(hex(context.finish().as_ref()))
+    }
+    fn library_sha256(library: &PromptLibrary) -> Result<String> {
+        library.validate()?;
+        Ok(sha256(
+            &serde_json::to_vec(library).map_err(|_| Error::Local)?,
+        ))
+    }
+
+    // Upstream token scanner semantics for the import boundary: escaped,
+    // nested and malformed candidates are literal, reserved context/cursor
+    // names do not count toward the 20 user-variable limit. The desktop
+    // manual fill form may additionally limit explicitly entered contexts.
+    fn check_variables(body: &str) -> Result<()> {
+        static NAMES: OnceLock<regex::Regex> = OnceLock::new();
+        let pattern = NAMES.get_or_init(|| {
+            regex::Regex::new(r"\A[\p{L}\p{M}\p{N}_][\p{L}\p{M}\p{N}_ .-]*\z")
+                .expect("constant BotArk variable regex")
+        });
+        let mut seen = BTreeSet::new();
+        let mut pos = 0;
+        while let Some(relative) = body[pos..].find("{{") {
+            let open = pos + relative;
+            if open > pos && body.as_bytes()[open - 1] == b'\\' {
+                pos = open + 2;
+                continue;
+            }
+            let Some(relative_close) = body[open + 2..].find("}}") else {
+                break;
+            };
+            let close = open + 2 + relative_close;
+            let raw = &body[open + 2..close];
+            if raw.contains("{{") {
+                pos = open + 2;
+                continue;
+            }
+            let name = raw.trim();
+            if name.chars().count() <= 64
+                && pattern.is_match(name)
+                && !matches!(name, "date" | "bot" | "clipboard" | "cursor")
+                && seen.insert(name)
+                && seen.len() > 20
+            {
+                return Err(Error::Limit);
+            }
+            pos = close + 2;
+        }
+        Ok(())
+    }
+    fn valid_source_id(id: &str) -> bool {
+        !id.is_empty()
+            && id == id.trim()
+            && id.encode_utf16().count() <= 128
+            && !id.chars().any(super::unsafe_label)
+    }
+    fn parse_additions(bytes: &[u8], base: &PromptLibrary) -> Result<Vec<PromptDraft>> {
+        if bytes.len() > MAX_PROMPT_JSON_BYTES {
+            return Err(Error::Limit);
+        }
+        // The canonical export is v1; BotArk also accepts a legacy JSON
+        // array and the content field alias. Typed deserialization rejects
+        // duplicate JSON keys, ambiguous body/content, unknown field names,
+        // invalid UTF-8, malformed values and trailing documents.
+        let rows = if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+            serde_json::from_slice::<Vec<IncomingTemplate>>(bytes)
+                .map_err(|_| Error::Invalid("prompt JSON"))?
+        } else {
+            let doc: IncomingDocument =
+                serde_json::from_slice(bytes).map_err(|_| Error::Invalid("prompt JSON"))?;
+            if doc.version != 1 {
+                return Err(Error::Invalid("prompt JSON version"));
+            }
+            doc.templates
+        };
+        if rows.is_empty() {
+            return Err(Error::Invalid("empty prompt import"));
+        }
+        if rows.len() > MAX_TEMPLATES
+            || rows.len().saturating_add(base.templates.len()) > MAX_TEMPLATES
+        {
+            return Err(Error::Limit);
+        }
+        let mut source_ids = BTreeSet::new();
+        let mut source_uuid_ids = BTreeSet::new();
+        let existing_ids: BTreeSet<_> = base.templates.iter().map(|t| t.id).collect();
+        let mut titles: BTreeSet<_> = base
+            .templates
+            .iter()
+            .map(|t| t.draft.title.to_lowercase())
+            .collect();
+        let mut triggers: BTreeSet<_> = base
+            .templates
+            .iter()
+            .filter_map(|t| t.draft.trigger.clone())
+            .collect();
+        let mut drafts = Vec::with_capacity(rows.len());
+        for row in rows {
+            let IncomingTemplate {
+                id,
+                title,
+                body,
+                content,
+                description,
+                trigger,
+                category,
+                pinned: _pinned,
+                usage_count,
+                built_in: _built_in,
+                created_at,
+                updated_at,
+            } = row;
+            if [usage_count, created_at, updated_at]
+                .into_iter()
+                .flatten()
+                .any(|n| n > MAX_JS_INTEGER)
+            {
+                return Err(Error::Invalid("prompt JSON metadata"));
+            }
+            if let Some(id) = id {
+                if !valid_source_id(&id) {
+                    return Err(Error::Invalid("prompt source id"));
+                }
+                if !source_ids.insert(id.clone())
+                    || Id::parse_str(&id).is_ok_and(|uuid| {
+                        uuid.is_nil()
+                            || existing_ids.contains(&uuid)
+                            || !source_uuid_ids.insert(uuid)
+                    })
+                {
+                    return Err(Error::Conflict);
+                }
+            }
+            let body = match (body, content) {
+                (Some(body), None) | (None, Some(body)) => body,
+                _ => return Err(Error::Invalid("prompt body/content")),
+            };
+            let draft = PromptDraft::new(&title, &body, description, category, trigger)?;
+            check_variables(&draft.body)?;
+            if !titles.insert(draft.title.to_lowercase())
+                || draft
+                    .trigger
+                    .as_ref()
+                    .is_some_and(|s| !triggers.insert(s.clone()))
+            {
+                return Err(Error::Conflict);
+            }
+            drafts.push(draft);
+        }
+        Ok(drafts)
+    }
+    impl PromptImportReview {
+        /// Read only the explicit absolute JSON input. Never mutates the
+        /// library, creates templates or contacts a provider.
+        pub fn prepare(library: &PromptLibrary, path: &Path) -> Result<Self> {
+            let library_sha256 = library_sha256(library)?;
+            let bytes = read_json(path)?;
+            let drafts = parse_additions(&bytes, library)?;
+            let source_sha256 = sha256(&bytes);
+            let approval_sha256 = approval(
+                b"conclave.prompt-json-import.v1",
+                path,
+                &source_sha256,
+                &library_sha256,
+            )?;
+            Ok(Self {
+                summary: PromptImportSummary {
+                    source: path.to_owned(),
+                    bytes: bytes.len(),
+                    source_sha256,
+                    library_sha256,
+                    approval_sha256,
+                    additions: drafts.len(),
+                    skipped: 0,
+                    existing_count: library.templates.len(),
+                },
+                base: library.clone(),
+                drafts,
+            })
+        }
+        pub fn summary(&self) -> &PromptImportSummary {
+            &self.summary
+        }
+        pub fn drafts(&self) -> &[PromptDraft] {
+            &self.drafts
+        }
+
+        /// Consume the reviewed import after explicit confirmation. Recheck
+        /// source bytes, current library and digest before any mutation. The
+        /// locked Store save commits the cloned snapshot; a failure leaves
+        /// the live in-memory library untouched.
+        pub fn confirm(
+            self,
+            store: &Store,
+            state: &mut Snapshot,
+            approved_sha256: &str,
+            now: u64,
+        ) -> Result<usize> {
+            if approved_sha256 != self.summary.approval_sha256 || state.prompts != self.base {
+                return Err(Error::Conflict);
+            }
+            if sha256(&read_json(&self.summary.source)?) != self.summary.source_sha256 {
+                return Err(Error::Conflict);
+            }
+            let mut next = state.clone();
+            let count = self.drafts.len();
+            for draft in self.drafts {
+                next.prompts.create(draft, now)?;
+            }
+            next.prompts.validate()?;
+            store.save(&next)?;
+            *state = next;
+            Ok(count)
+        }
+    }
+    impl PromptExportReview {
+        /// Produce the exact BotArk v1 JSON envelope, keeping all supported
+        /// local fields. No output is opened for writing during review.
+        pub fn prepare(library: &PromptLibrary, path: &Path) -> Result<Self> {
+            json_path(path)?;
+            let library_sha256 = library_sha256(library)?;
+            let output = PinnedOutput::prepare(path)?;
+            let mut templates = Vec::with_capacity(library.templates.len());
+            for t in &library.templates {
+                check_variables(&t.draft.body)?;
+                if [t.usage_count, t.created_at_ms, t.updated_at_ms]
+                    .into_iter()
+                    .any(|n| n > MAX_JS_INTEGER)
+                {
+                    return Err(Error::Invalid("prompt JSON metadata"));
+                }
+                templates.push(OutgoingTemplate {
+                    id: t.id,
+                    title: &t.draft.title,
+                    body: &t.draft.body,
+                    description: t.draft.description.as_deref(),
+                    trigger: t.draft.trigger.as_deref(),
+                    category: t.draft.category.as_deref(),
+                    pinned: t.pinned,
+                    usage_count: t.usage_count,
+                    created_at: t.created_at_ms,
+                    updated_at: t.updated_at_ms,
+                });
+            }
+            let bytes = serde_json::to_vec_pretty(&OutgoingDocument {
+                version: 1,
+                templates,
+            })
+            .map_err(|_| Error::Local)?;
+            if bytes.len() > MAX_PROMPT_JSON_BYTES {
+                return Err(Error::Limit);
+            }
+            let export_sha256 = sha256(&bytes);
+            let approval_sha256 = approval(
+                b"conclave.prompt-json-export.v1",
+                path,
+                &export_sha256,
+                &library_sha256,
+            )?;
+            Ok(Self {
+                summary: PromptExportSummary {
+                    destination: path.to_owned(),
+                    bytes: bytes.len(),
+                    template_count: library.templates.len(),
+                    library_sha256,
+                    export_sha256,
+                    approval_sha256,
+                },
+                base: library.clone(),
+                bytes,
+                output,
+            })
+        }
+        pub fn summary(&self) -> &PromptExportSummary {
+            &self.summary
+        }
+        /// Only the reviewed bytes are written, exclusively, to the original
+        /// approved path and directory identity. Never overwrite existing files.
+        pub fn confirm(self, current: &PromptLibrary, approved_sha256: &str) -> Result<()> {
+            if approved_sha256 != self.summary.approval_sha256 || current != &self.base {
+                return Err(Error::Conflict);
+            }
+            self.output.write(&self.bytes, MAX_PROMPT_JSON_BYTES)
+        }
+    }
+}
+pub use transfer::{
+    MAX_PROMPT_JSON_BYTES, PromptExportReview, PromptExportSummary, PromptImportReview,
+    PromptImportSummary,
+};

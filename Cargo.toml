@@ -10,7 +10,7 @@ repository = "https://github.com/fakelog/Conclave"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui-kit", "dep:async-channel", "dep:markdown", "dep:regex"]
+desktop = ["dep:gpui-kit", "dep:async-channel", "dep:markdown"]
 desktop-smoke = ["desktop", "gpui-kit/test-support"]
 
 [dependencies]
@@ -33,7 +33,7 @@ base64 = "0.22"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 async-channel = { version = "2", optional = true }
 markdown = { version = "=1.0.0", optional = true }
-regex = { version = "=1.13.2", optional = true }
+regex = "=1.13.2"
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
