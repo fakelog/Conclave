@@ -4,7 +4,7 @@ use std::{env, process::ExitCode, sync::atomic::AtomicBool};
 use uuid::Uuid;
 fn usage() {
     println!(
-        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
+        "dotpoolctl status\ndotpoolctl providers\ndotpoolctl add <provider> <name> <endpoint> <model>\ndotpoolctl search <query>\ndotpoolctl proxy <account-id> <proxy-url-or-direct>\ndotpoolctl send <account-id> <message>    (DOTPOOL_API_KEY environment)\nDOTPOOL_DATA_PATH overrides the local metadata path. No automatic retry."
     );
 }
 fn main() -> ExitCode {
@@ -56,6 +56,13 @@ fn run() -> dotpool::Result<()> {
             data.add_account(a)?;
             store.save(&data)?;
             println!("{id}");
+        }
+        ["search", query] => {
+            let result = dotpool::search::search(&data, query, 100)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|_| dotpool::Error::Local)?
+            );
         }
         ["proxy", id, route] => {
             let id = Uuid::parse_str(id).map_err(|_| dotpool::Error::Invalid("account id"))?;

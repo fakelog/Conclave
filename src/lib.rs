@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod model;
 pub mod provider;
 pub mod room;
+pub mod search;
 pub mod sse;
 pub mod store;
 pub mod vault;

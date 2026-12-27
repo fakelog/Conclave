@@ -40,6 +40,7 @@ enum Selection {
     Account(Id),
     Room(Id),
     Mcp,
+    Search,
 }
 struct View {
     store: Store,
@@ -53,6 +54,10 @@ struct View {
     model: Entity<InputState>,
     new_proxy: Entity<InputState>,
     edit_proxy: Entity<InputState>,
+    search_query: Entity<InputState>,
+    search_results: dotpool::search::Results,
+    search_open: Option<(dotpool::search::Source, Id)>,
+    search_busy: bool,
     secret: Entity<InputState>,
     vault_pass: Entity<InputState>,
     vault_busy: bool,
@@ -110,6 +115,8 @@ impl View {
         let new_proxy = cx.new(|cx| InputState::new(window, cx).placeholder("Optional proxy URL"));
         let edit_proxy =
             cx.new(|cx| InputState::new(window, cx).placeholder("New proxy URL (blank = direct)"));
+        let search_query = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Find text, sender or conversation"));
         let secret = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Session credential")
@@ -148,6 +155,10 @@ impl View {
             model,
             new_proxy,
             edit_proxy,
+            search_query,
+            search_results: Default::default(),
+            search_open: None,
+            search_busy: false,
             secret,
             vault_pass,
             vault_busy: false,
@@ -1323,6 +1334,161 @@ impl View {
         }
         cx.notify();
     }
+    fn start_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_busy {
+            return;
+        }
+        let query = self.search_query.read(cx).value().to_string();
+        let snapshot = self.data.clone();
+        self.search_busy = true;
+        self.search_open = None;
+        self.search_results = Default::default();
+        self.status = "Searching local transcripts…".into();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { dotpool::search::search(&snapshot, &query, 100) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.search_busy = false;
+                match result {
+                    Ok(results) => {
+                        this.status = format!(
+                            "{} local matches • {} shown{}",
+                            results.total,
+                            results.hits.len(),
+                            if results.scan_limited {
+                                " • scan limit reached"
+                            } else {
+                                ""
+                            }
+                        );
+                        this.search_results = results;
+                    }
+                    Err(e) => this.status = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn search_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut view = v_flex()
+            .size_full()
+            .min_h_0()
+            .p_5()
+            .gap_3()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Search local transcripts"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Direct chats, rooms and archived sessions • never contacts a provider"),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.search_query)))
+                    .child(
+                        Button::new("run-search")
+                            .label("Search")
+                            .disabled(self.search_busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_search(cx))),
+                    ),
+            )
+            .child(div().text_sm().child(format!(
+                "{} matches, {} shown{}",
+                self.search_results.total,
+                self.search_results.hits.len(),
+                if self.search_results.scan_limited {
+                    " • partial scan"
+                } else {
+                    ""
+                }
+            )));
+        if let Some((source, id)) = &self.search_open {
+            let message = dotpool::search::resolve(&self.data, source, *id);
+            view = view.child(
+                v_flex()
+                    .gap_2()
+                    .p_3()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Exact message • read-only"),
+                            )
+                            .child(Button::new("close-search-hit").label("Close").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.search_open = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("search-exact")
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .child(message.map(|m| m.text.clone()).unwrap_or_else(|| {
+                                "Message moved or no longer exists. Search again.".into()
+                            })),
+                    ),
+            );
+        }
+        view.child(
+            div()
+                .id("search-results")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .children(self.search_results.hits.iter().enumerate().map(
+                            |(index, hit)| {
+                                let source = hit.source.clone();
+                                let id = hit.message;
+                                v_flex()
+                                    .gap_1()
+                                    .p_3()
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("{} • {}", hit.title, hit.sender)),
+                                    )
+                                    .child(div().text_sm().child(hit.snippet.clone()))
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "search-hit-{index}"
+                                        )))
+                                        .label("Read exact message")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.search_open = Some((source.clone(), id));
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                            },
+                        )),
+                ),
+        )
+    }
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accounts = self.data.accounts.clone();
         let rooms = self.data.rooms.clone();
@@ -1370,6 +1536,16 @@ impl View {
                         this.adding = false;
                         this.room_creating = false;
                         cx.notify()
+                    })),
+            )
+            .child(
+                Button::new("local-search")
+                    .label("Search transcripts")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.selection = Selection::Search;
+                        this.adding = false;
+                        this.room_creating = false;
+                        cx.notify();
                     })),
             )
             .child(
@@ -2135,7 +2311,7 @@ impl View {
                         .child(div().text_sm().child(format!("Pause: {:?}", r.paused)));
                 }
             }
-            Selection::Workspace | Selection::Mcp => {
+            Selection::Workspace | Selection::Mcp | Selection::Search => {
                 panel=panel.child(div().text_sm().child("Security boundary")).child(div().text_xs().text_color(rgb(MUTED)).child("No automatic login or credential scraping. No hidden background dispatch. Unsupported adapters fail closed. Credentials are session-only."));
             }
         }
@@ -2243,6 +2419,7 @@ impl Render for View {
             match self.selection {
                 Selection::Workspace => self.dashboard(cx).into_any_element(),
                 Selection::Mcp => self.mcp_view(cx).into_any_element(),
+                Selection::Search => self.search_view(cx).into_any_element(),
                 Selection::Account(id) => match self.data.account(id) {
                     Ok(a) => self
                         .chat(a.name.clone(), id, self.data.messages(id), false, cx)

@@ -25,7 +25,8 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Outbox states, no auto retry on ambiguous POST | Core locally verified |
 | SSE parser | Locally verified incremental parser; native live preview and bounded provider stream path implemented; hosted/native GUI verification pending |
 | Login browsers, token/JSON migration, isolated persistent credentials | Planned; session mask only |
-| Native media, rich canvas, PDF and markdown, search, command palette | Planned |
+| Transcript search | Native local search across account, room and archived sessions; bounded results, Unicode snippets, exact-message read-only preview and CLI. Verification pending |
+| Native media, rich canvas, PDF and markdown, command palette | Planned |
 | Schedules, mobile sync, encrypted bundles, peer sync | Planned |
 | Native MSI/DMG/Windows package and Linux distribution | Planned; CI configured |
 | Full OS-native app behavior on macOS / Windows / Linux | Runtime acceptance pending |
