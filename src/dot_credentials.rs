@@ -1,9 +1,11 @@
 //! Explicit, local import of a single manually supplied Dot credential record.
 //! Access-token and workspace field names are adapted from BotArk's MIT-licensed
 //! `src/main/dot/dotAuth.ts` (`DotStoredAccount` and `pickRecord`). Unlike that
-//! importer, this intentionally accepts only an unambiguous minimal record. It
-//! does not look up browser data, decode JWT claims, use refresh credentials,
-//! infer a workspace/proxy, make network requests, or save secrets to snapshots.
+//! importer, the minimal record stays strict. A separate pasted-session parser
+//! supports only an explicit workspace, discards unrelated metadata, and
+//! checks token identity hints for conflicts without using them as proof.
+//! Neither parser looks up browser data, uses refresh credentials, infers a
+//! workspace/proxy, makes network requests, or saves secrets to snapshots.
 //! The caller owns the UI approval and must fence active/live account operations
 //! before applying the import.
 use crate::{Account, Credentials, Error, Provider, Result};
@@ -60,6 +62,269 @@ struct ManualRecord {
     workspace_id: Option<String>,
 }
 
+// Session record metadata is never placed in a serde_json::Value or a
+// retained user/account model. A bounded visitor discards scalar values and
+// nested metadata while rejecting duplicate keys and credential/routing
+// aliases. Hash keys only for local duplicate detection; never export them.
+const MAX_METADATA_FIELDS: usize = 128;
+const MAX_METADATA_DEPTH: usize = 8;
+type KeySet = std::collections::BTreeSet<[u8; 32]>;
+
+fn unique_key<E: de::Error>(seen: &mut KeySet, key: &str) -> std::result::Result<(), E> {
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || seen.len() >= MAX_METADATA_FIELDS
+    {
+        return Err(E::custom("invalid session metadata key"));
+    }
+    let hash: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, key.as_bytes())
+        .as_ref()
+        .try_into()
+        .map_err(|_| E::custom("invalid metadata key"))?;
+    if !seen.insert(hash) {
+        return Err(E::custom("duplicate session metadata key"));
+    }
+    Ok(())
+}
+
+fn normalized_key(key: &str) -> String {
+    key.bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
+}
+fn metadata_key<E: de::Error>(key: &str) -> std::result::Result<(), E> {
+    let normalized = Zeroizing::new(normalized_key(key));
+    if [
+        "token",
+        "credential",
+        "secret",
+        "password",
+        "cookie",
+        "authorization",
+        "apikey",
+        "bearer",
+    ]
+    .iter()
+    .any(|name| normalized.contains(*name))
+        || matches!(
+            normalized.as_str(),
+            "account"
+                | "accounts"
+                | "accountid"
+                | "chatgptaccountid"
+                | "workspace"
+                | "workspaces"
+                | "workspaceid"
+                | "proxy"
+                | "proxyurl"
+                | "session"
+                | "sessions"
+        )
+    {
+        return Err(E::custom("unsupported session metadata key"));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct DiscardedObject;
+#[derive(Default)]
+struct DiscardedString;
+#[derive(Default)]
+struct DiscardedBool;
+
+impl<'de> Deserialize<'de> for DiscardedString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct StringVisitor;
+        impl<'de> de::Visitor<'de> for StringVisitor {
+            type Value = DiscardedString;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("session metadata string")
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(DiscardedString)
+            }
+            fn visit_string<E: de::Error>(
+                self,
+                value: String,
+            ) -> std::result::Result<Self::Value, E> {
+                drop(Zeroizing::new(value));
+                Ok(DiscardedString)
+            }
+        }
+        deserializer.deserialize_str(StringVisitor)
+    }
+}
+impl<'de> Deserialize<'de> for DiscardedBool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        bool::deserialize(deserializer).map(|_| DiscardedBool)
+    }
+}
+struct DiscardedValue {
+    depth: usize,
+}
+impl<'de> de::DeserializeSeed<'de> for DiscardedValue {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        if self.depth > MAX_METADATA_DEPTH {
+            return Err(de::Error::custom("session metadata depth"));
+        }
+        deserializer.deserialize_any(self)
+    }
+}
+impl<'de> de::Visitor<'de> for DiscardedValue {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("bounded session metadata")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_string<E: de::Error>(self, value: String) -> std::result::Result<(), E> {
+        drop(Zeroizing::new(value));
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        let mut count = 0usize;
+        while seq
+            .next_element_seed(DiscardedValue {
+                depth: self.depth + 1,
+            })?
+            .is_some()
+        {
+            count += 1;
+            if count > MAX_METADATA_FIELDS {
+                return Err(de::Error::custom("session metadata list limit"));
+            }
+        }
+        Ok(())
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        discard_metadata_map(map, self.depth)
+    }
+}
+fn discard_metadata_map<'de, A: de::MapAccess<'de>>(
+    mut map: A,
+    depth: usize,
+) -> std::result::Result<(), A::Error> {
+    let mut seen = KeySet::new();
+    while let Some(key) = map.next_key::<String>()? {
+        let key = Zeroizing::new(key);
+        unique_key(&mut seen, &key)?;
+        metadata_key(&key)?;
+        map.next_value_seed(DiscardedValue { depth: depth + 1 })?;
+    }
+    Ok(())
+}
+impl<'de> Deserialize<'de> for DiscardedObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ObjectVisitor;
+        impl<'de> de::Visitor<'de> for ObjectVisitor {
+            type Value = DiscardedObject;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("session user object")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                discard_metadata_map(map, 0)?;
+                Ok(DiscardedObject)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
+struct SessionAccount {
+    id: Secret,
+}
+impl<'de> Deserialize<'de> for SessionAccount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct AccountVisitor;
+        impl<'de> de::Visitor<'de> for AccountVisitor {
+            type Value = SessionAccount;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("single session account object")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut id = None;
+                let mut seen = KeySet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let key = Zeroizing::new(key);
+                    unique_key(&mut seen, &key)?;
+                    match key.as_str() {
+                        "id" => id = Some(map.next_value::<Secret>()?),
+                        "planType" => {
+                            map.next_value::<DiscardedString>()?;
+                        }
+                        _ => {
+                            if normalized_key(&key) == "id" || normalized_key(&key) == "plantype" {
+                                return Err(de::Error::custom("ambiguous session account field"));
+                            }
+                            metadata_key(&key)?;
+                            map.next_value_seed(DiscardedValue { depth: 1 })?;
+                        }
+                    }
+                }
+                Ok(SessionAccount {
+                    id: id.ok_or_else(|| de::Error::custom("session account id required"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(AccountVisitor)
+    }
+}
+
+/// The public session shape consumed by BotArk's importDotCredentialsFromRaw
+/// and trySyncFromElectronPartition. Only accessToken, account.id survive
+/// decoding. Other known harmless top-level metadata is discarded. All other
+/// top-level keys, including renewable tokens, account aliases and collections,
+/// are rejected instead of guessing a record.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PastedSessionRecord {
+    #[serde(rename = "accessToken")]
+    access_token: Secret,
+    account: SessionAccount,
+    #[serde(default, rename = "user")]
+    _user: DiscardedObject,
+    #[serde(default, rename = "expires")]
+    _expires: DiscardedString,
+    #[serde(default, rename = "authProvider")]
+    _auth_provider: DiscardedString,
+    #[serde(default, rename = "isNewUser")]
+    _is_new_user: DiscardedBool,
+}
+
 /// A non-cloneable, one-use import preview, pinned to an exact local account.
 /// Nothing about it proves an access token is current or valid on the server.
 pub struct CredentialImport {
@@ -84,6 +349,9 @@ impl CredentialImport {
         if json.len() > MAX_DOT_CREDENTIAL_JSON {
             return Err(Error::Limit);
         }
+        if json.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+            return Err(Error::Invalid("Dot credential JSON"));
+        }
         let record: ManualRecord =
             serde_json::from_slice(json).map_err(|_| Error::Invalid("Dot credential JSON"))?;
         let Secret(access_token) = record.access_token;
@@ -101,6 +369,41 @@ impl CredentialImport {
             return Err(Error::Conflict);
         }
 
+        Ok(Self {
+            account: account.clone(),
+            access_token,
+        })
+    }
+
+    /// Separate, explicitly pasted ChatGPT session JSON. No reader/file
+    /// convenience or automatic probing. The workspace must already be
+    /// configured and match the single account.id exactly. User and account
+    /// metadata, expiry strings and plans never enter this preview.
+    pub fn prepare_session_record(account: &Account, json: &[u8]) -> Result<Self> {
+        validate_account(account)?;
+        let configured = account.dot_account_id.as_deref().ok_or(Error::Invalid(
+            "select matching workspace before session JSON import",
+        ))?;
+        if json.len() > MAX_DOT_CREDENTIAL_JSON {
+            return Err(Error::Limit);
+        }
+        if json.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+            return Err(Error::Invalid("Dot session JSON"));
+        }
+        let record: PastedSessionRecord =
+            serde_json::from_slice(json).map_err(|_| Error::Invalid("Dot session JSON"))?;
+        let Secret(access_token) = record.access_token;
+        let Secret(workspace) = record.account.id;
+        validate_access_token(&access_token)?;
+        if !workspace.is_ascii() || !crate::dot::valid_id(&workspace) {
+            return Err(Error::Invalid("Dot credential workspace ID"));
+        }
+        if configured != workspace.as_str() {
+            return Err(Error::Conflict);
+        }
+        // Unverified JWT hints may reject a known conflict, never establish
+        // identity or select a route. Opaque/absent hints remain unknown.
+        crate::dot_room_proof::check_account_hint(account, &access_token)?;
         Ok(Self {
             account: account.clone(),
             access_token,
@@ -479,6 +782,185 @@ mod tests {
         assert!(
             CredentialImport::prepare_file(&account, &dir_link.join("credential.json"), true)
                 .is_err()
+        );
+    }
+    #[test]
+    fn pasted_session_only_exact_workspace_and_discarded_metadata() {
+        let mut account = dot();
+        account.set_dot_account_id("workspace-fixture").unwrap();
+        let raw=br#"{
+          "accessToken":"opaque-fixture-access",
+          "user":{"id":"unrelated-user","email":"synthetic@example.invalid","name":"PRIVATE_METADATA","extra":{"record":true,"list":[1,null,{"label":"other"}]}},
+          "account":{"id":"workspace-fixture","planType":"PRIVATE_PLAN","hasPaidSubscription":true},
+          "expires":"2099-01-01T00:00:00Z","authProvider":"fixture","isNewUser":false
+        }"#;
+        assert!(CredentialImport::prepare(&account, raw).is_err());
+        assert!(CredentialImport::prepare_reader(&account, Cursor::new(raw)).is_err());
+        let preview = CredentialImport::prepare_session_record(&account, raw).unwrap();
+        assert_eq!(preview.target(), &account);
+        let debug = format!("{preview:?}");
+        for marker in [
+            "opaque-fixture-access",
+            "PRIVATE_METADATA",
+            "PRIVATE_PLAN",
+            "synthetic@example.invalid",
+            "workspace-fixture",
+        ] {
+            assert!(!debug.contains(marker));
+        }
+        let mut current = Credentials::default();
+        current.set(account.id, "existing-fixture".into()).unwrap();
+        assert!(preview.install(&account, &mut current, false).is_err());
+        assert_eq!(
+            current.get(account.id).unwrap().as_str(),
+            "existing-fixture"
+        );
+        CredentialImport::prepare_session_record(&account, raw)
+            .unwrap()
+            .install(&account, &mut current, true)
+            .unwrap();
+        assert_eq!(
+            current.get(account.id).unwrap().as_str(),
+            "opaque-fixture-access"
+        );
+        assert!(current.generation(account.id).is_some());
+        let err = CredentialImport::prepare_session_record(&dot(), raw).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Invalid("select matching workspace before session JSON import")
+        ));
+        let mut other = dot();
+        other.set_dot_account_id("other-workspace").unwrap();
+        assert!(matches!(
+            CredentialImport::prepare_session_record(&other, raw),
+            Err(Error::Conflict)
+        ));
+        // Minimal manual import remains separate, including the default route.
+        assert!(
+            CredentialImport::prepare(&dot(), br#"{"accessToken":"opaque-fixture-access"}"#)
+                .is_ok()
+        );
+        assert!(
+            CredentialImport::prepare(
+                &account,
+                br#"["opaque-fixture-access","workspace-fixture"]"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pasted_session_rejects_ambiguous_schema_and_secrets_recursively() {
+        let mut account = dot();
+        account.set_dot_account_id("workspace-fixture").unwrap();
+        let bad:&[&[u8]]=&[
+            br#"["opaque-fixture",{"id":"workspace-fixture"}]"#,
+            br#"[{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"}}]"#,
+            br#"{"access_token":"opaque-fixture","account":{"id":"workspace-fixture"}}"#,
+            br#"{"accessToken":"opaque-fixture","access_token":"other","account":{"id":"workspace-fixture"}}"#,
+            br#"{"accessToken":"opaque-fixture","accessToken":"other","account":{"id":"workspace-fixture"}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"account":{"id":"workspace-fixture"}}"#,
+            br#"{"accessToken":"opaque-fixture","account":[{"id":"workspace-fixture"}]}"#,
+            br#"{"accessToken":"opaque-fixture","accounts":[{"id":"workspace-fixture"}]}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture","id":"workspace-fixture"}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture","ID":"workspace-fixture"}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"chatgptAccountId":"workspace-fixture"}"#,
+            br#"{"accessToken":"opaque-fixture","user":{"id":"workspace-fixture"}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":123}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture","planType":123}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":[]}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":null}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"name":"x","name":"y"}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"details":{"x":1,"x":1}}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"list":[{"name":"x","name":"x"}]}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"refreshToken":"PRIVATE_SECRET"}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"sessionToken":null}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture","refresh_token":"PRIVATE_SECRET"}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"extra":{"Refresh-Token":"PRIVATE_SECRET"}}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"extra":{"accounts":[]}}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"other":{"accountId":"other"}}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"user":{"other":{"proxy_url":"PRIVATE_SECRET"}}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"expires":123}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"},"unknown":"PRIVATE_SECRET"}"#,
+            br#"{"accessToken":"rt_PRIVATE_SECRET","account":{"id":"workspace-fixture"}}"#,
+            br#"{"accessToken":"opaque-fixture","account":{"id":"workspace-fixture"}} true"#,
+        ];
+        for (index, raw) in bad.iter().enumerate() {
+            let error = CredentialImport::prepare_session_record(&account, raw)
+                .expect_err(&format!("bad fixture {index}"));
+            let text = format!("{error} {error:?}");
+            assert!(
+                !text.contains("PRIVATE_SECRET")
+                    && !text.contains("opaque-fixture")
+                    && !text.contains("workspace-fixture")
+            );
+        }
+        assert!(matches!(
+            CredentialImport::prepare_session_record(
+                &account,
+                &vec![b' '; MAX_DOT_CREDENTIAL_JSON + 1]
+            ),
+            Err(Error::Limit)
+        ));
+        let too_deep = format!(
+            r#"{{"accessToken":"opaque-fixture","account":{{"id":"workspace-fixture"}},"user":{{"nested":{}0{}}}}}"#,
+            "[".repeat(MAX_METADATA_DEPTH + 1),
+            "]".repeat(MAX_METADATA_DEPTH + 1)
+        );
+        assert!(CredentialImport::prepare_session_record(&account, too_deep.as_bytes()).is_err());
+        let too_many = (0..=MAX_METADATA_FIELDS)
+            .map(|i| format!(r#""field{i}":0"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let many = format!(
+            r#"{{"accessToken":"opaque-fixture","account":{{"id":"workspace-fixture"}},"user":{{{too_many}}}}}"#
+        );
+        assert!(CredentialImport::prepare_session_record(&account, many.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn session_workspace_claim_conflict_only_never_selects_or_authenticates() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut account = dot();
+        account.set_dot_account_id("workspace-fixture").unwrap();
+        let token = |payload: &str| {
+            format!(
+                "{}.{}.",
+                URL_SAFE_NO_PAD.encode("{}"),
+                URL_SAFE_NO_PAD.encode(payload)
+            )
+        };
+        let record = |token: &str| {
+            serde_json::to_vec(
+                &serde_json::json!({"accessToken":token,"account":{"id":"workspace-fixture"}}),
+            )
+            .unwrap()
+        };
+        for raw in [
+            token(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"workspace-fixture"}}"#),
+            token("{}"),
+            "opaque-fixture".into(),
+        ] {
+            assert!(CredentialImport::prepare_session_record(&account, &record(&raw)).is_ok());
+        }
+        let mismatch =
+            token(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"different"}}"#);
+        assert!(matches!(
+            CredentialImport::prepare_session_record(&account, &record(&mismatch)),
+            Err(Error::Conflict)
+        ));
+        let duplicate = token(
+            r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"workspace-fixture","chatgpt_account_id":"different"}}"#,
+        );
+        assert!(CredentialImport::prepare_session_record(&account, &record(&duplicate)).is_err());
+        assert!(
+            CredentialImport::prepare_session_record(
+                &dot(),
+                &record(&token(
+                    r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"workspace-fixture"}}"#
+                ))
+            )
+            .is_err()
         );
     }
 }

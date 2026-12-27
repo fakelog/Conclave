@@ -13277,6 +13277,9 @@ impl View {
                             panel = panel
                                 .child(div().text_xs().child("Optional: paste a single access-token JSON record into the masked credential field above. Review the destination before installing; no browser extraction."))
                                 .child(Button::new("dot-json-import").label("Review JSON import").disabled(self.secret.read(cx).value().trim().is_empty() || !self.install_account_route_idle(id,cx)).on_click(cx.listener(move|this,_,w,cx|this.import_dot_credentials(id,w,cx))))
+                                .child(div().text_xs().child("Session JSON requires the already configured matching workspace. Only accessToken is retained; other credentials are not supported."))
+                                .child(Button::new("dot-session-json-import").label("Review pasted session JSON").disabled(self.secret.read(cx).value().trim().is_empty() || !self.install_account_route_idle(id,cx)).on_click(cx.listener(move|this,_,w,cx|this.open_account_session_record(id,w,cx))))
+
 
                                 .child(div().text_xs().child(format!(
                                     "ChatGPT workspace: {}",

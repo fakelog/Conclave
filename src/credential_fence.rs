@@ -134,6 +134,34 @@ impl InstallSessionReview {
         raw: &[u8],
         json: bool,
     ) -> Result<Self> {
+        Self::prepare_with(state, credentials, id, |a| {
+            if json {
+                crate::dot_credentials::CredentialImport::prepare(a, raw)
+            } else {
+                crate::dot_credentials::CredentialImport::prepare_access_token(a, raw)
+            }
+        })
+    }
+
+    /// Explicitly distinguish pasted session JSON from the minimal record and
+    /// raw token flows; only this branch accepts the session-shaped metadata.
+    pub fn prepare_session_record(
+        state: &Snapshot,
+        credentials: &Credentials,
+        id: Id,
+        raw: &[u8],
+    ) -> Result<Self> {
+        Self::prepare_with(state, credentials, id, |a| {
+            crate::dot_credentials::CredentialImport::prepare_session_record(a, raw)
+        })
+    }
+
+    fn prepare_with(
+        state: &Snapshot,
+        credentials: &Credentials,
+        id: Id,
+        parse: impl FnOnce(&Account) -> Result<crate::dot_credentials::CredentialImport>,
+    ) -> Result<Self> {
         let active = state.active_account(id, crate::active_route::RouteUse::Management)?;
         let a = active.account();
         let generation = credentials.generation(id);
@@ -141,11 +169,7 @@ impl InstallSessionReview {
             return Err(Error::Conflict);
         }
         let (owner, membership) = Self::ownership(state, id)?;
-        let import = if json {
-            crate::dot_credentials::CredentialImport::prepare(a, raw)?
-        } else {
-            crate::dot_credentials::CredentialImport::prepare_access_token(a, raw)?
-        };
+        let import = parse(a)?;
         Ok(Self {
             import,
             generation,

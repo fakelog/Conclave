@@ -668,3 +668,34 @@ fn reviewed_initial_install_and_identical_import_have_correct_generation() {
             .unwrap();
     assert_eq!(identical.generation(a.id), Some(generation));
 }
+
+#[test]
+fn pasted_session_review_pins_exact_generation_and_approval() {
+    let mut s = Snapshot::default();
+    let mut a = Account::new(
+        "session fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    a.set_dot_account_id("workspace-fixture").unwrap();
+    s.add_account(a.clone()).unwrap();
+    let mut current = Credentials::default();
+    current.set(a.id, "old-fixture".into()).unwrap();
+    let raw=br#"{"accessToken":"new-session-fixture","account":{"id":"workspace-fixture","planType":"discarded"},"user":{"name":"discarded"}}"#;
+    assert!(InstallSessionReview::prepare(&s, &current, a.id, raw, true).is_err());
+    assert!(
+        InstallSessionReview::prepare_session_record(&s, &current, a.id, raw)
+            .unwrap()
+            .candidate(&s, &current, false)
+            .is_err()
+    );
+    let review = InstallSessionReview::prepare_session_record(&s, &current, a.id, raw).unwrap();
+    current.set(a.id, "replacement-fixture".into()).unwrap();
+    assert!(review.candidate(&s, &current, true).is_err());
+    let review = InstallSessionReview::prepare_session_record(&s, &current, a.id, raw).unwrap();
+    let next = review.candidate(&s, &current, true).unwrap();
+    assert_eq!(next.get(a.id).unwrap().as_str(), "new-session-fixture");
+    assert_eq!(current.get(a.id).unwrap().as_str(), "replacement-fixture");
+}

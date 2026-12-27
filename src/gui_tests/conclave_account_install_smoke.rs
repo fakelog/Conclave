@@ -175,5 +175,34 @@ fn exercise() {
         assert!(v.status.contains("Remote authentication not checked"));
     })
     .unwrap();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle,|_,w,cx|{
+        w.render_frame(cx);
+        set_input(w,cx,r#"{"accessToken":"synthetic-session-A","account":{"id":"fixture-workspace","planType":"private-plan"},"user":{"name":"PRIVATE_METADATA"}}"#);
+        super::reveal_inspector_section(w,"dot-session-json-import",cx);
+        w.click("dot-session-json-import",cx);
+        w.render_frame(cx);
+        assert!(w.find("account-install-confirm").visible());
+        assert!(view.read(cx).secret.read(cx).value().is_empty());
+        assert_eq!(view.read(cx).credentials.get(a).unwrap().as_str(),"synthetic-json-A");
+    }).unwrap();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_ne!(w.find("account-install-confirm").disabled(), Some(true));
+        w.click("account-install-confirm", cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(
+            v.credentials.get(a).unwrap().as_str(),
+            "synthetic-session-A"
+        );
+        assert_eq!(v.credentials.generation(b), b_generation);
+        assert!(v.busy.is_empty() && v.dot_watch.is_none() && v.dot_live.is_none());
+        assert!(!v.status.contains("PRIVATE_METADATA"));
+    })
+    .unwrap();
     assert_eq!(std::fs::read(path).unwrap(), baseline);
 }

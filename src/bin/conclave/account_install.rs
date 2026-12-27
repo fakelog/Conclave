@@ -3,6 +3,13 @@ use super::*;
 use conclave::{credential_fence::InstallSessionReview, room_ownership::RoomOwner};
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
 
+#[derive(Clone, Copy)]
+enum CredentialInput {
+    Raw,
+    MinimalJson,
+    SessionJson,
+}
+
 pub(super) struct InstallAccountDialog {
     handle: DialogId,
     review: InstallSessionReview,
@@ -49,6 +56,32 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_account_install_kind(
+            id,
+            if json {
+                CredentialInput::MinimalJson
+            } else {
+                CredentialInput::Raw
+            },
+            w,
+            cx,
+        );
+    }
+    pub(super) fn open_account_session_record(
+        &mut self,
+        id: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_account_install_kind(id, CredentialInput::SessionJson, w, cx);
+    }
+    fn open_account_install_kind(
+        &mut self,
+        id: Id,
+        kind: CredentialInput,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.install_account_dialog.is_some() || !self.install_account_route_idle(id, cx) {
             self.status = "Finish active work or copy drafts before reviewing a credential.".into();
             cx.notify();
@@ -56,7 +89,28 @@ impl View {
         }
         let draft = {
             let raw = self.secret.read(cx).value();
-            InstallSessionReview::prepare(&self.data, &self.credentials, id, raw.as_bytes(), json)
+            match kind {
+                CredentialInput::Raw => InstallSessionReview::prepare(
+                    &self.data,
+                    &self.credentials,
+                    id,
+                    raw.as_bytes(),
+                    false,
+                ),
+                CredentialInput::MinimalJson => InstallSessionReview::prepare(
+                    &self.data,
+                    &self.credentials,
+                    id,
+                    raw.as_bytes(),
+                    true,
+                ),
+                CredentialInput::SessionJson => InstallSessionReview::prepare_session_record(
+                    &self.data,
+                    &self.credentials,
+                    id,
+                    raw.as_bytes(),
+                ),
+            }
         };
         // The masked input is not the retained approval. Never display the new
         // token or reuse edited input on confirmation, and drop on cancellation.
@@ -95,10 +149,11 @@ impl View {
                 .dot_account_id
                 .as_deref()
                 .unwrap_or("default / not selected"),
-            if json {
-                "Reviewed single JSON record"
-            } else {
-                "Reviewed raw access-token syntax"
+            match kind {
+                CredentialInput::Raw => "Reviewed raw access-token syntax",
+                CredentialInput::MinimalJson => "Reviewed single JSON record",
+                CredentialInput::SessionJson =>
+                    "Reviewed pasted session JSON; only access token retained, other metadata discarded",
             }
         );
         let weak = cx.weak_entity();
