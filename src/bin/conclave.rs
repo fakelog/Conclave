@@ -5429,17 +5429,19 @@ impl View {
         cx.notify();
         let task = cx
             .background_executor()
-            .spawn(async move { approved.send(&a, &msg, Some(secret.as_str()), &flag) });
+            .spawn(async move { approved.send_report(&a, &msg, Some(secret.as_str()), &flag) });
         cx.spawn(async move |weak,cx|{
-            let result=task.await;
+            let report=task.await;
             let _=weak.update(cx,|this,cx|{
                 this.busy.remove(&id);
-                let outcome=this.store.finish_dot_file_message(&mut this.data,id,&expected,result);
+                let outcome=this.store.finish_dot_file_report(&mut this.data,id,&expected,report);
                 this.status=match outcome {
                     Ok(SendOutcome::Accepted { remote_id: Some(_) }) => "Dot accepted the reviewed file message. Refresh history for replies.".into(),
                     Ok(_) => "File delivery unconfirmed. Do not retry automatically.".into(),
                     Err(e) if this.data.messages(id).iter().any(|m|m.id==expected.id&&m.delivery==Delivery::Unknown) =>
-                        format!("File delivery unconfirmed: {e}. No retry; uploaded or registered orphans may remain."),
+                        this.data.messages(id).iter().find(|m|m.id==expected.id)
+                            .and_then(|m|m.dot_file_upload.as_ref()).and_then(|j|j.last_failure.as_ref())
+                            .map_or_else(||format!("File delivery unconfirmed: {e}. No retry; uploaded or registered orphans may remain."),|d|d.label()),
                     Err(e) => format!("Final file receipt could not be saved: {e}. Do not resend."),
                 };
                 cx.notify();
@@ -10444,7 +10446,8 @@ impl View {
                 .child(div().text_xs().child(snippet))
                 .when_some(row.remote_id.as_ref(),|p,remote|p.child(div().text_xs().child(format!("Observed remote user ID: {remote}"))))
                 .when_some(row.image.as_ref(),|p,image|p.child(div().text_xs().child(format!("Image receipt: {} bytes • {}",image.bytes,image.sha256))))
-                .when_some(row.files.as_ref(),|p,files|p.children(files.files.iter().map(|f|div().text_xs().child(format!("{} · {} bytes · {}",f.name,f.bytes,f.sha256)))))
+                .when_some(row.files.as_ref(),|p,files|p.children(files.files.iter().map(|f|div().text_xs().child(format!("{} · {} bytes · {}",f.name,f.bytes,f.sha256))))
+                    .when_some(files.last_failure.as_ref(), |panel,d|panel.child(div().id(SharedString::from(format!("outbox-file-failure-{message}"))).text_xs().child(format!("Last local attempt: {}",d.label())).test_support())))
                 .when(unknown&&!reviewed,|p|p.child(Button::new(SharedString::from(format!("review-outbox-{message}"))).small().label("Review Unknown locally").on_click(cx.listener(move|this,_,_,cx|{if let Ok(a)=this.data.account(id).cloned(){this.dot_outbox_review=Some((a,message));cx.notify();}}))))
                 .when(unknown&&reviewed,|p|p.child(div().text_xs().child("Keep original Unknown; hide it only from the local unreviewed list.")).child(Button::new(SharedString::from(format!("confirm-outbox-{message}"))).small().label("Confirm local review only").on_click(cx.listener(move|this,_,_,cx|this.confirm_outbox_review(id,cx)))))
         }))).test_support())

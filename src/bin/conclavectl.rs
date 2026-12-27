@@ -1266,10 +1266,29 @@ fn run() -> conclave::Result<()> {
             let msg = Message::new_dot_file(&a, (*prompt).into(), journal.clone())?;
             let approved = prepared.approve(&a, &msg, &journal.files, true)?;
             store.claim_dot_file_message(&mut data, id, msg.clone())?;
-            let result = data.active_account_for(&a, RouteUse::Direct).and_then(|_| {
-                approved.send(&a, &msg, Some(secret.as_str()), &AtomicBool::new(false))
-            });
-            match store.finish_dot_file_message(&mut data, id, &msg, result)? {
+            let result = match data.active_account_for(&a, RouteUse::Direct) {
+                Ok(_) => {
+                    let report = approved.send_report(
+                        &a,
+                        &msg,
+                        Some(secret.as_str()),
+                        &AtomicBool::new(false),
+                    );
+                    store.finish_dot_file_report(&mut data, id, &msg, report)
+                }
+                Err(e) => store.finish_dot_file_message(&mut data, id, &msg, Err(e)),
+            };
+            if result.is_err()
+                && let Some(diagnostic) = data
+                    .messages(id)
+                    .iter()
+                    .find(|m| m.id == msg.id)
+                    .and_then(|m| m.dot_file_upload.as_ref())
+                    .and_then(|j| j.last_failure.as_ref())
+            {
+                eprintln!("{}", diagnostic.label());
+            }
+            match result? {
                 SendOutcome::Accepted {
                     remote_id: Some(remote_id),
                 } => println!(

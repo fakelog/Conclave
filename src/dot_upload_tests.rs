@@ -149,6 +149,7 @@ enum RoomFixture {
     SecondHttp,
     SecondForeignRoom,
     SecondDuplicate,
+    FinalHttp,
     MissingFileId,
     MissingRequestEcho,
     WrongRequestEcho,
@@ -300,6 +301,11 @@ fn room_fixture(
                     sent,
                     json!({"content":{"text":caption,"attachments":[{"type":"file","file_id":"file-1"},{"type":"file","file_id":"file-2"}]},"request_id":rid,"idempotency_token":rid})
                 );
+                if matches!(mode, RoomFixture::FinalHttp) {
+                    response(&mut socket, "503 Service Unavailable", None);
+                    observed.push(req);
+                    continue;
+                }
                 let mut ack = json!({"id":"room-message","room_id":"room-fixture","role":"user","request_id":rid,"account_user_id":"fixture-human"});
                 if matches!(mode, RoomFixture::ForeignActor) {
                     ack["account_user_id"] = json!("foreign-human");
@@ -391,6 +397,7 @@ fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
         (RoomFixture::SecondHttp, 4),
         (RoomFixture::SecondForeignRoom, 4),
         (RoomFixture::SecondDuplicate, 4),
+        (RoomFixture::FinalHttp, 5),
         (RoomFixture::MissingRequestEcho, 5),
         (RoomFixture::WrongRequestEcho, 5),
         (RoomFixture::ForeignActor, 5),
@@ -412,24 +419,85 @@ fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
             .unwrap();
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let (root, worker) = room_fixture(mode, cancel.clone(), "review this");
-        let result = p.approve(&a, &m, &receipts, true).unwrap().send_room_inner(
-            &a,
-            &m,
-            Some("fixture-room-token"),
-            &cancel,
-            root,
+        let report = p
+            .approve(&a, &m, &receipts, true)
+            .unwrap()
+            .send_room_inner_report(&a, &m, Some("fixture-room-token"), &cancel, root);
+        let diagnostic = *report.diagnostic().unwrap();
+        let (phase, confirmed) = match mode {
+            RoomFixture::StaleProfile | RoomFixture::ForeignRoom => (FileSendPhase::Preflight, 0),
+            RoomFixture::FirstHttp | RoomFixture::MissingFileId => (FileSendPhase::Multipart, 0),
+            RoomFixture::CancelAfterFirst
+            | RoomFixture::SecondHttp
+            | RoomFixture::SecondForeignRoom
+            | RoomFixture::SecondDuplicate => (FileSendPhase::Multipart, 1),
+            RoomFixture::FinalHttp => (FileSendPhase::MessagePost, 2),
+            _ => (FileSendPhase::MessageReceipt, 2),
+        };
+        assert_eq!(
+            (
+                diagnostic.phase,
+                diagnostic.confirmed_uploads,
+                diagnostic.total_files
+            ),
+            (phase, confirmed, 2)
         );
-        assert!(result.is_err());
+        assert_eq!(diagnostic.message_may_have_been_attempted(), count == 5);
         if matches!(mode, RoomFixture::CancelAfterFirst) {
-            assert!(matches!(result, Err(Error::Cancelled)));
+            assert_eq!(diagnostic.cause, FileFailureCause::Cancelled);
+        }
+        if matches!(mode, RoomFixture::FinalHttp) {
+            assert_eq!(diagnostic.cause, FileFailureCause::Http(503));
+        }
+        let text = format!(
+            "{} {}",
+            diagnostic.label(),
+            serde_json::to_string(&diagnostic).unwrap()
+        );
+        for forbidden in [
+            "fixture-room-token",
+            "workspace-fixture",
+            "profile-fixture",
+            "room-fixture",
+            "reviewed.txt",
+            "review this",
+            "private-original",
+            "https://",
+            "file-1",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden} was exposed");
         }
         assert!(
             store
-                .finish_dot_file_message(&mut state, a.id, &m, result)
+                .finish_dot_file_report(&mut state, a.id, &m, report)
                 .is_err()
         );
-        assert_eq!(state.messages(a.id)[0].delivery, Delivery::Unknown);
-        assert!(state.messages(a.id)[0].remote_id.is_none());
+        let restored = store.load().unwrap();
+        let row = &restored.messages(a.id)[0];
+        assert_eq!(row.delivery, Delivery::Unknown);
+        assert!(row.remote_id.is_none());
+        assert_eq!(
+            row.dot_file_upload.as_ref().unwrap().last_failure,
+            Some(diagnostic)
+        );
+        assert_eq!(
+            restored.dot_outbox(a.id, 0, 10, false).unwrap().records[0]
+                .files
+                .as_ref()
+                .unwrap()
+                .last_failure,
+            Some(diagnostic)
+        );
+        let mut invalid = restored;
+        invalid.conversations.get_mut(&a.id).unwrap().messages[0]
+            .dot_file_upload
+            .as_mut()
+            .unwrap()
+            .last_failure
+            .as_mut()
+            .unwrap()
+            .total_files = 3;
+        assert!(invalid.validate().is_err());
         assert_eq!(worker.join().unwrap().len(), count);
     }
 }
@@ -760,4 +828,55 @@ fn strict_signed_storage_destinations() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn file_diagnostic_is_bound_to_exact_claim_and_legacy_unknown_remains_unspecified() {
+    let a = account();
+    let dir = tempfile::tempdir().unwrap();
+    let p = draft(&a, &dir);
+    let files = p.receipts().to_vec();
+    let journal = crate::DotFileJournal::new(&a, "same caption", &files).unwrap();
+    let first = Message::new_dot_file(&a, "same caption".into(), journal.clone()).unwrap();
+    let second = Message::new_dot_file(&a, "same caption".into(), journal.clone()).unwrap();
+    assert_ne!(first.id, second.id);
+    let mut state = crate::Snapshot::default();
+    state.add_account(a.clone()).unwrap();
+    let store = crate::Store::new(dir.path().join("state.json"))
+        .lock()
+        .unwrap();
+    store
+        .claim_dot_file_message(&mut state, a.id, second.clone())
+        .unwrap();
+    let report = p.approve(&a, &first, &files, true).unwrap().send_report(
+        &a,
+        &first,
+        None,
+        &AtomicBool::new(false),
+    );
+    assert_eq!(
+        report.diagnostic().unwrap().cause,
+        FileFailureCause::MissingCredential
+    );
+    assert!(matches!(
+        store.finish_dot_file_report(&mut state, a.id, &second, report),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(state.messages(a.id), std::slice::from_ref(&second));
+    // Legacy callers and interrupted recovery carry NO fabricated phase.
+    assert!(
+        store
+            .finish_dot_file_message(&mut state, a.id, &second, Err(Error::Transport))
+            .is_err()
+    );
+    let loaded = store.load().unwrap();
+    let row = &loaded.messages(a.id)[0];
+    assert_eq!(row.delivery, Delivery::Unknown);
+    assert!(row.dot_file_upload.as_ref().unwrap().last_failure.is_none());
+    assert!(
+        serde_json::to_value(row.dot_file_upload.as_ref().unwrap())
+            .unwrap()
+            .get("last_failure")
+            .is_none()
+    );
 }

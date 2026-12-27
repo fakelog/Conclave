@@ -3063,7 +3063,7 @@ fn exercise_verified_history_guards(width: f32, height: f32) {
         assert!(painted.iter().any(|text|text.text().contains("Observed primary: Other Primary")));
         assert!(painted.iter().any(|text|text.text().contains("Thread: observed-thread (selection only; not echoed)")));
         assert!(painted.iter().all(|text|!text.text().contains("synthetic-primary-token")));
-        assert!(view.read(cx).dots.get(&id).is_none());
+        assert!(!view.read(cx).dots.contains_key(&id));
         assert_eq!(view.read(cx).data.account(id).unwrap().remote_profile.as_deref(),Some("fixture-aeon"));
         view.update(cx,|v,cx|{
             v.credentials.set(id,"synthetic-replacement-token".into()).unwrap();

@@ -403,6 +403,10 @@ pub struct DotFileJournal {
     pub workspace: Option<String>,
     pub files: Vec<crate::dot_upload::FileReceipt>,
     pub approval_sha256: String,
+    /// Last observed attempt only; absent for legacy Unknown and interrupted
+    /// workers. Not authorization to retry or proof of delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<crate::dot_upload::FileSendDiagnostic>,
 }
 impl DotFileJournal {
     /// The review digest binds the exact selected account (including route),
@@ -442,6 +446,7 @@ impl DotFileJournal {
             workspace: a.dot_account_id.clone(),
             files: files.to_vec(),
             approval_sha256,
+            last_failure: None,
         })
     }
     fn validate_files(files: &[crate::dot_upload::FileReceipt]) -> Result<()> {
@@ -464,6 +469,9 @@ impl DotFileJournal {
     }
     pub fn validate(&self) -> Result<()> {
         Self::validate_files(&self.files)?;
+        if let Some(diagnostic) = &self.last_failure {
+            diagnostic.validate(self.files.len())?;
+        }
         if !crate::dot::valid_id(&self.profile)
             || !crate::dot::valid_id(&self.room)
             || self
@@ -963,6 +971,7 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
             })
             || m.dot_file_upload.as_ref().is_some_and(|j| {
                 j.validate().is_err()
+                    || (j.last_failure.is_some() && m.delivery == Delivery::Sending)
                     || !ids.contains(&j.account)
                     || m.role != Role::User
                     || m.member.is_some()
@@ -1030,6 +1039,29 @@ impl crate::Store {
         expected: &Message,
         result: Result<crate::SendOutcome>,
     ) -> Result<crate::SendOutcome> {
+        self.finish_dot_file_message_inner(state, id, expected, result, None)
+    }
+    pub fn finish_dot_file_report(
+        &self,
+        state: &mut Snapshot,
+        id: Id,
+        expected: &Message,
+        report: crate::dot_upload::FileSendReport,
+    ) -> Result<crate::SendOutcome> {
+        if !report.matches(expected) {
+            return Err(Error::Conflict);
+        }
+        let (result, diagnostic) = report.split();
+        self.finish_dot_file_message_inner(state, id, expected, result, diagnostic)
+    }
+    fn finish_dot_file_message_inner(
+        &self,
+        state: &mut Snapshot,
+        id: Id,
+        expected: &Message,
+        result: Result<crate::SendOutcome>,
+        diagnostic: Option<crate::dot_upload::FileSendDiagnostic>,
+    ) -> Result<crate::SendOutcome> {
         if expected.delivery != Delivery::Sending
             || expected.dot_file_upload.is_none()
             || !state.messages(id).iter().any(|m| m == expected)
@@ -1078,6 +1110,19 @@ impl crate::Store {
                 .and_then(|c| c.messages.iter_mut().find(|m| m.id == expected.id))
                 .ok_or(Error::Conflict)?
                 .remote_id = remote_id.clone();
+        }
+        if let Some(diagnostic) = diagnostic {
+            if result.is_ok() {
+                return Err(Error::Conflict);
+            }
+            let journal = next
+                .conversations
+                .get_mut(&id)
+                .and_then(|c| c.messages.iter_mut().find(|m| m.id == expected.id))
+                .and_then(|m| m.dot_file_upload.as_mut())
+                .ok_or(Error::Conflict)?;
+            diagnostic.validate(journal.files.len())?;
+            journal.last_failure = Some(diagnostic);
         }
         self.save(&next)?;
         *state = next;

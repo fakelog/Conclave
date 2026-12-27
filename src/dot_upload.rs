@@ -222,6 +222,187 @@ impl PreparedFiles {
         })
     }
 }
+/// Only bounded counts and closed categories; no filenames, request bodies,
+/// provider diagnostic strings, remote identifiers, URLs or credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSendPhase {
+    Preflight,
+    Multipart,
+    BeforeMessage,
+    MessagePost,
+    MessageReceipt,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileFailureCause {
+    Http(u16),
+    Challenge,
+    Transport,
+    Protocol,
+    Cancelled,
+    Invalid,
+    Conflict,
+    Limit,
+    Local,
+    MissingCredential,
+    Unsupported,
+}
+impl FileFailureCause {
+    fn from_error(e: &Error) -> Self {
+        match e {
+            Error::Http(code) if (100..=599).contains(code) => Self::Http(*code),
+            Error::Http(_) => Self::Protocol,
+            Error::DotChallenge => Self::Challenge,
+            Error::Transport => Self::Transport,
+            Error::Protocol => Self::Protocol,
+            Error::Cancelled => Self::Cancelled,
+            Error::Invalid(_) => Self::Invalid,
+            Error::Conflict | Error::NotFound | Error::WorkspaceLocked => Self::Conflict,
+            Error::Limit => Self::Limit,
+            Error::Local => Self::Local,
+            Error::MissingCredential => Self::MissingCredential,
+            Error::Unsupported => Self::Unsupported,
+        }
+    }
+    fn label(self) -> String {
+        match self {
+            Self::Http(code) => format!("HTTP {code}"),
+            Self::Challenge => "provider challenge (HTTP 403)".into(),
+            Self::Transport => "transport or timeout".into(),
+            Self::Protocol => "unrecognized or unmatched receipt".into(),
+            Self::Cancelled => "cancelled".into(),
+            Self::Invalid => "invalid local input".into(),
+            Self::Conflict => "target or state changed".into(),
+            Self::Limit => "bounded input or response limit".into(),
+            Self::Local => "local I/O error".into(),
+            Self::MissingCredential => "credential unavailable".into(),
+            Self::Unsupported => "unsupported operation".into(),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileSendDiagnostic {
+    pub phase: FileSendPhase,
+    pub confirmed_uploads: usize,
+    pub total_files: usize,
+    pub cause: FileFailureCause,
+}
+impl FileSendDiagnostic {
+    pub fn validate(&self, total: usize) -> Result<()> {
+        if total != self.total_files
+            || !(1..=MAX_FILES).contains(&total)
+            || self.confirmed_uploads > total
+            || matches!(self.cause, FileFailureCause::Http(code) if !(100..=599).contains(&code))
+        {
+            return Err(Error::Conflict);
+        }
+        let count_ok = match self.phase {
+            FileSendPhase::Preflight => self.confirmed_uploads == 0,
+            FileSendPhase::Multipart => self.confirmed_uploads < total,
+            FileSendPhase::BeforeMessage
+            | FileSendPhase::MessagePost
+            | FileSendPhase::MessageReceipt => self.confirmed_uploads == total,
+        };
+        if !count_ok {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub fn message_may_have_been_attempted(&self) -> bool {
+        matches!(
+            self.phase,
+            FileSendPhase::MessagePost | FileSendPhase::MessageReceipt
+        )
+    }
+    pub fn label(&self) -> String {
+        let phase = match self.phase {
+            FileSendPhase::Preflight => "Room verification/preflight".into(),
+            FileSendPhase::Multipart => format!(
+                "Multipart upload {}/{}",
+                self.confirmed_uploads + 1,
+                self.total_files
+            ),
+            FileSendPhase::BeforeMessage => "Before final message POST".into(),
+            FileSendPhase::MessagePost => "Final message POST".into(),
+            FileSendPhase::MessageReceipt => "Final message receipt".into(),
+        };
+        let delivery = if self.message_may_have_been_attempted() {
+            "Final message delivery unconfirmed."
+        } else {
+            "Final message POST was not attempted by this client."
+        };
+        format!(
+            "{phase}: {}. {}/{} uploads confirmed. {delivery} No automatic retry; uploaded files may remain.",
+            self.cause.label(),
+            self.confirmed_uploads,
+            self.total_files
+        )
+    }
+}
+/// Opaque completion of precisely one approved attempt. The Store consumes
+/// this to persist a last-attempt diagnostic alongside the original Unknown.
+pub struct FileSendReport {
+    result: Result<SendOutcome>,
+    diagnostic: Option<FileSendDiagnostic>,
+    expected: crate::Id,
+    approval_sha256: String,
+}
+impl FileSendReport {
+    pub fn diagnostic(&self) -> Option<&FileSendDiagnostic> {
+        self.diagnostic.as_ref()
+    }
+    pub fn into_result(self) -> Result<SendOutcome> {
+        self.result
+    }
+    pub(crate) fn matches(&self, expected: &Message) -> bool {
+        self.expected == expected.id
+            && expected
+                .dot_file_upload
+                .as_ref()
+                .is_some_and(|j| j.approval_sha256 == self.approval_sha256)
+    }
+    pub(crate) fn split(self) -> (Result<SendOutcome>, Option<FileSendDiagnostic>) {
+        (self.result, self.diagnostic)
+    }
+}
+struct FileProgress {
+    phase: FileSendPhase,
+    confirmed_uploads: usize,
+    total_files: usize,
+    expected: crate::Id,
+    approval_sha256: String,
+}
+impl FileProgress {
+    fn new(total_files: usize, message: &Message) -> Self {
+        Self {
+            phase: FileSendPhase::Preflight,
+            confirmed_uploads: 0,
+            total_files,
+            expected: message.id,
+            approval_sha256: message
+                .dot_file_upload
+                .as_ref()
+                .map(|j| j.approval_sha256.clone())
+                .unwrap_or_default(),
+        }
+    }
+    fn finish(self, result: Result<SendOutcome>) -> FileSendReport {
+        let diagnostic = result.as_ref().err().map(|e| FileSendDiagnostic {
+            phase: self.phase,
+            confirmed_uploads: self.confirmed_uploads,
+            total_files: self.total_files,
+            cause: FileFailureCause::from_error(e),
+        });
+        FileSendReport {
+            result,
+            diagnostic,
+            expected: self.expected,
+            approval_sha256: self.approval_sha256,
+        }
+    }
+}
 impl ApprovedFiles {
     pub fn send(
         self,
@@ -230,13 +411,27 @@ impl ApprovedFiles {
         secret: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<SendOutcome> {
-        let root = validate_endpoint(account.provider, &account.base_url)?;
-        self.send_room_inner(account, latest, secret, cancel, root)
+        self.send_report(account, latest, secret, cancel)
+            .into_result()
+    }
+    pub fn send_report(
+        self,
+        account: &Account,
+        latest: &Message,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> FileSendReport {
+        let mut progress = FileProgress::new(self.prepared.receipts.len(), &self.message);
+        let result = validate_endpoint(account.provider, &account.base_url).and_then(|root| {
+            self.send_room_inner_tracked(account, latest, secret, cancel, root, &mut progress)
+        });
+        progress.finish(result)
     }
     /// One reviewed room multipart upload per selected file, then one POST
     /// containing all returned IDs. A partial batch, invalid upload receipt,
     /// cancellation or transport failure never sends text-only/partial data.
     /// Uploaded or registered files may remain remotely; no delete/retry.
+    #[cfg(test)]
     fn send_room_inner(
         self,
         account: &Account,
@@ -244,6 +439,32 @@ impl ApprovedFiles {
         secret: Option<&str>,
         cancel: &AtomicBool,
         root: Url,
+    ) -> Result<SendOutcome> {
+        self.send_room_inner_report(account, latest, secret, cancel, root)
+            .into_result()
+    }
+    #[cfg(test)]
+    fn send_room_inner_report(
+        self,
+        account: &Account,
+        latest: &Message,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+        root: Url,
+    ) -> FileSendReport {
+        let mut progress = FileProgress::new(self.prepared.receipts.len(), &self.message);
+        let result =
+            self.send_room_inner_tracked(account, latest, secret, cancel, root, &mut progress);
+        progress.finish(result)
+    }
+    fn send_room_inner_tracked(
+        self,
+        account: &Account,
+        latest: &Message,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+        root: Url,
+        progress: &mut FileProgress,
     ) -> Result<SendOutcome> {
         target(account)?;
         if account != &self.prepared.account || latest != &self.message {
@@ -275,6 +496,7 @@ impl ApprovedFiles {
             .into_iter()
             .zip(self.prepared.contents)
         {
+            progress.phase = FileSendPhase::Multipart;
             cancelled(cancel)?;
             let part = Part::reader_with_length(Cursor::new(bytes), receipt.bytes)
                 .file_name(receipt.name)
@@ -289,17 +511,19 @@ impl ApprovedFiles {
                 return Err(Error::Protocol);
             }
             attachments.push(json!({"type":"file","file_id":id}));
+            progress.confirmed_uploads += 1;
         }
+        progress.phase = FileSendPhase::BeforeMessage;
         cancelled(cancel)?;
         let rid = latest.id.to_string();
-        let result = post(
-            &client,
-            account,
-            key,
-            send,
-            json!({"content":{"text":latest.text,"attachments":attachments},
+        let request = authenticated_post(&client, account, key, send).json(
+            &json!({"content":{"text":latest.text,"attachments":attachments},
                 "request_id":rid,"idempotency_token":rid}),
-        )?;
+        );
+        progress.phase = FileSendPhase::MessagePost;
+        let response = crate::Adapter::checked_dot(request.send())?;
+        progress.phase = FileSendPhase::MessageReceipt;
+        let result = read_response(response)?;
         let remote = crate::dot::accepted_verified_message(&result, &proof, latest.id)?;
         Ok(SendOutcome::Accepted {
             remote_id: Some(remote),
@@ -471,6 +695,7 @@ fn authenticated_post(
         account,
     )
 }
+#[cfg(test)]
 fn post(client: &Client, account: &Account, secret: &str, url: Url, body: Value) -> Result<Value> {
     read_response(crate::Adapter::checked_dot(
         authenticated_post(client, account, secret, url)
