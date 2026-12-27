@@ -1631,7 +1631,7 @@ impl View {
             .child(h_flex().id("native-layout-header").h(px(52.)).flex_shrink_0().min_w_0().gap_1().px_4().items_center()
                 .child(div().flex_1().min_w_0())
                 .child(h_flex().id("native-details-toggle").cursor_pointer().h(px(40.)).max_w(relative(0.50)).min_w_0().gap_2().items_center().rounded_full().border_1().border_color(rgb(LINE)).px_3()
-                    .on_click(cx.listener(|this,_,_,cx|{this.native.details_open=!this.native.details_open;cx.notify();}))
+                    .on_click(cx.listener(|this,_,_,cx|{this.native.details_open = !this.native.details_open;cx.notify();}))
                     .child(div().size(px(24.)).flex_shrink_0().rounded_full().bg(rgb(ACCENT)).flex().items_center().justify_center().text_xs().text_color(rgb(WHITE)).child("N"))
                     .child(v_flex().min_w_0().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(a.name.clone()))
                         .child(div().text_xs().text_color(rgb(MUTED)).child("Native App-Server")))

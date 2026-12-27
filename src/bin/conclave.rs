@@ -6805,7 +6805,7 @@ impl View {
                     .child(Button::new("sidebar-prompts-open").ghost().with_size(px(34.)).rounded(px(17.)).icon(IconName::BookOpen)
                         .accessibility_label("Prompt library").tooltip("Prompt library")
                         .on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
-                    .child(Button::new("advanced-navigation").ghost().with_size(px(34.)).rounded(px(17.)).label(if self.advanced_navigation{"▴"}else{"▾"}).accessibility_label("Additional navigation").tooltip("Workspace, commands, schedules and tools").on_click(cx.listener(|this,_,_,cx|{this.advanced_navigation=!this.advanced_navigation;cx.notify();})))))
+                    .child(Button::new("advanced-navigation").ghost().with_size(px(34.)).rounded(px(17.)).label(if self.advanced_navigation{"▴"}else{"▾"}).accessibility_label("Additional navigation").tooltip("Workspace, commands, schedules and tools").on_click(cx.listener(|this,_,_,cx|{this.advanced_navigation = !this.advanced_navigation;cx.notify();})))))
             .into_any_element()
     }
     fn add_form(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7891,7 +7891,7 @@ impl View {
                                 .when(assistant && room,|column|column.child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).mb_1().child(author.clone())))
                                 .child(v_flex()
                                 .id(SharedString::from(format!("chat-message-{}",m.id)))
-                                .min_w_0().max_w(relative(if m.final_deliverable {1.0} else if room && !user {1.0} else if room {0.76} else {0.78}))
+                                .min_w_0().max_w(relative(if m.final_deliverable || (room && !user) {1.0} else if room {0.76} else {0.78}))
                                 .when(m.final_deliverable,|bubble|bubble.w_full())
                                 .px(px(if room {16.} else {14.})).py(px(if room && assistant {12.} else {8.}))
                                 .rounded(px(if room && user {20.} else {18.}))
