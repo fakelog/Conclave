@@ -1089,21 +1089,10 @@ impl View {
             Ok(id)
         }) {
             Ok(id) => {
-                self.dot_files = None;
-                self.dot_files_input
-                    .update(cx, |i, cx| i.set_value("", w, cx));
-                self.native.reset(w, cx);
-                self.selection = Selection::Account(id);
-                self.group_management = false;
-                self.room_history_member = None;
-                self.room_history_limits.clear();
-                self.group_recipients = None;
-                self.dot_pane = if self.credentials.contains(id) {
-                    DotPane::Profiles
-                } else {
-                    DotPane::Settings
-                };
-                self.adding = false;
+                // Use the same target-change fence as sidebar navigation;
+                // no prior account review, route observation or tab survives.
+                self.navigate_inner(Selection::Account(id), false, w, cx);
+                self.inspector = true;
                 self.status = "Account added. Credentials are kept only for this session.".into();
                 self.save();
                 self.name.update(cx, |i, cx| i.set_value("", w, cx));
@@ -4331,7 +4320,7 @@ impl View {
         if self.vault_busy {
             return;
         }
-        if !self.composer.read(cx).value().trim().is_empty() {
+        if !self.composer.read(cx).value().trim().is_empty() || self.native.has_draft(cx) {
             self.status = "Finish or copy the current chat draft before creating a group.".into();
             cx.notify();
             return;
@@ -5826,6 +5815,7 @@ impl View {
             // for another account, room, or non-chat view.
             self.prompt_fill = None;
             self.workbench_page = WorkbenchPage::Chat;
+            self.dot_pane = DotPane::Chat;
             self.direct_search = None;
             self.direct_search_query
                 .update(cx, |input, cx| input.set_value("", w, cx));
@@ -5904,6 +5894,9 @@ impl View {
             self.dot_pane = DotPane::Settings;
             self.workbench_page = WorkbenchPage::Chat;
             self.inspector = true;
+        }
+        if self.adding {
+            self.secret.update(cx, |i, cx| i.set_value("", w, cx));
         }
         self.adding = false;
         self.room_creating = false;
@@ -6194,9 +6187,9 @@ impl View {
                     .child(Button::new("add").small().icon(IconName::Plus)
                         .accessibility_label("Add account").tooltip("Add account")
                         .on_click(cx.listener(|this,_,w,cx|{
-                            if !this.composer.read(cx).value().trim().is_empty(){this.status="Finish or copy the current draft before adding an account.".into();cx.notify();return;}
+                            if !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx){this.status="Finish or copy the current draft before adding an account.".into();cx.notify();return;}
                             this.secret.update(cx,|i,cx|i.set_value("",w,cx));
-                            this.adding=true;this.room_creating=false;cx.notify();
+                            this.app_settings_open=false;this.adding=true;this.room_creating=false;cx.notify();
                         })))))
             .child(v_flex().gap_2().flex_1().min_h_0()
                 .child(v_flex().gap_1().min_h_0()
@@ -6229,7 +6222,13 @@ impl View {
                             .child(div().text_xs().text_color(rgb(MUTED)).child(group_count.to_string())))
                         .child(Button::new("new-room").small().icon(IconName::Plus)
                             .accessibility_label("New group").tooltip("New group")
-                            .on_click(cx.listener(|this,_,_,cx|{this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();}))))
+                            .on_click(cx.listener(|this,_,w,cx|{
+                                if !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx) {
+                                    this.status="Finish or copy the current draft before creating a group.".into();cx.notify();return;
+                                }
+                                if this.adding {this.secret.update(cx,|i,cx|i.set_value("",w,cx));}
+                                this.app_settings_open=false;this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
+                            }))))
                     .when(group_count==0,|s|s.child(div().text_xs().text_color(rgb(MUTED)).child("No group chats")))
                     .when(group_count>0,|s|s.child(v_flex().id("sidebar-group-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_1()
                         .children(rooms.into_iter().map(|r|{
@@ -6385,7 +6384,8 @@ impl View {
                     .child(
                         Button::new("cancel-add")
                             .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.secret.update(cx, |i, cx| i.set_value("", w, cx));
                                 this.adding = false;
                                 cx.notify()
                             })),
@@ -9286,7 +9286,10 @@ impl Render for View {
                     .child(self.sidebar(cx))
                     .child(div().flex_1().min_w_0().h_full().child(center))
                     .when(
-                        !self.app_settings_open && (self.inspector || self.group_management),
+                        !self.app_settings_open
+                            && !self.adding
+                            && !self.room_creating
+                            && (self.inspector || self.group_management),
                         |d| d.child(self.inspector_panel(workbench_narrow, cx)),
                     ),
             )
@@ -9304,18 +9307,26 @@ impl Render for View {
                             .text_color(rgb(MUTED))
                             .child(self.status.clone()),
                     )
-                    .child(
-                        Button::new("toggle-inspector")
-                            .small()
-                            .label(if self.inspector {
-                                "Hide workbench"
-                            } else {
-                                "Show workbench"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.inspector = !this.inspector;
-                                cx.notify()
-                            })),
+                    .when(
+                        !self.app_settings_open
+                            && !self.adding
+                            && !self.room_creating
+                            && !self.group_management,
+                        |footer| {
+                            footer.child(
+                                Button::new("toggle-inspector")
+                                    .small()
+                                    .label(if self.inspector {
+                                        "Hide workbench"
+                                    } else {
+                                        "Show workbench"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inspector = !this.inspector;
+                                        cx.notify()
+                                    })),
+                            )
+                        },
                     ),
             )
     }

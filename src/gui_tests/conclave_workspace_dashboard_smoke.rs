@@ -228,6 +228,9 @@ fn exercise_dashboard() {
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Room(owner));
         assert!(!view.read(cx).group_management);
+        if w.try_find("workspace").is_none() {
+            w.click("advanced-navigation", cx);
+        }
         w.click("workspace", cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Workspace);
@@ -235,6 +238,9 @@ fn exercise_dashboard() {
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Account(native));
         assert!(!view.read(cx).group_management);
+        if w.try_find("workspace").is_none() {
+            w.click("advanced-navigation", cx);
+        }
         w.click("workspace", cx);
         w.render_frame(cx);
         w.click(

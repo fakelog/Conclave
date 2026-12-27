@@ -39,6 +39,15 @@ fn exercise(width: f32, height: f32) {
         ids.push(a.id);
         data.add_account(a).unwrap();
     }
+    let local = Account::new(
+        "Deferred provider",
+        Provider::Hermes,
+        Provider::Hermes.default_url(),
+        Provider::Hermes.default_model(),
+    )
+    .unwrap();
+    let local_id = local.id;
+    data.add_account(local).unwrap();
     let direct = ids[0];
     let room = data
         .create_owned_room("Release planning", vec![ids[1], ids[2]], RoomMode::Manual)
@@ -184,4 +193,70 @@ fn exercise(width: f32, height: f32) {
     })
     .unwrap();
     capture_frame(&mut cx, "group");
+    // Visibility-only regressions. No action here contacts any provider.
+    cx.update_window(handle, |_, w, cx| {
+        w.click(SharedString::from(format!("account-{direct}")), cx);
+        // Simulate the already-open Native surface to check the target
+        // transition independently from advanced category navigation.
+        view.update(cx, |v, cx| {
+            v.dot_pane = DotPane::Native;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{local_id}")), cx);
+        assert!(view.read(cx).dot_pane == DotPane::Chat);
+        assert!(view.read(cx).selection == Selection::Account(local_id));
+        assert_eq!(view.read(cx).workbench_page, WorkbenchPage::Chat);
+        w.click("app-settings-open", cx);
+        w.click("add", cx);
+        assert!(!view.read(cx).app_settings_open && view.read(cx).adding);
+        assert!(w.find("cancel-add").visible());
+        assert!(
+            w.try_find("unlock").is_none(),
+            "previous credential target hidden"
+        );
+        view.update(cx, |v, cx| {
+            v.secret.update(cx, |i, cx| {
+                i.set_value("synthetic new-account draft", w, cx)
+            })
+        });
+        w.click("cancel-add", cx);
+        assert!(view.read(cx).secret.read(cx).value().is_empty());
+        // A same-selection sidebar click also cancels and sanitizes the form.
+        w.click("add", cx);
+        view.update(cx, |v, cx| {
+            v.secret
+                .update(cx, |i, cx| i.set_value("synthetic draft two", w, cx))
+        });
+        w.click(SharedString::from(format!("account-{local_id}")), cx);
+        assert!(!view.read(cx).adding);
+        assert!(view.read(cx).secret.read(cx).value().is_empty());
+        w.click("app-settings-open", cx);
+        w.click("new-room", cx);
+        assert!(!view.read(cx).app_settings_open && view.read(cx).room_creating);
+        assert!(w.find("create-room").visible());
+        assert!(w.try_find("unlock").is_none());
+        w.click(SharedString::from(format!("account-{local_id}")), cx);
+        assert!(!view.read(cx).room_creating);
+        // Add with old auxiliary page and hidden inspector: new account must
+        // get its own default connection pane and visible workbench.
+        view.update(cx, |v, cx| {
+            v.workbench_page = WorkbenchPage::Export;
+            v.inspector = false;
+            cx.notify();
+        });
+        w.click("add", cx);
+        view.update(cx, |v, cx| {
+            v.choose_provider(Provider::Dot, w, cx);
+            v.name
+                .update(cx, |i, cx| i.set_value("Local only new account", w, cx));
+        });
+        w.click("save-account", cx);
+        assert!(!view.read(cx).adding && view.read(cx).inspector);
+        assert_eq!(view.read(cx).workbench_page, WorkbenchPage::Chat);
+        assert!(view.read(cx).dot_pane == DotPane::Settings);
+        assert!(view.read(cx).busy.is_empty());
+        assert!(view.read(cx).secret.read(cx).value().is_empty());
+    })
+    .unwrap();
 }
