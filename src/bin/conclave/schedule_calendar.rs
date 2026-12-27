@@ -1,0 +1,626 @@
+//! Local calendar-rule authoring helper adapted from BotArk's frequency,
+//! weekday, HH:MM and explicit timezone controls. This never schedules,
+//! enables, sends or reads the host timezone; only the existing recurrence
+//! field is replaced by an explicit, reviewed preview.
+use super::*;
+use gpui_kit::component::{
+    ActiveTheme as _,
+    form::{Field, Form},
+    group_box::{GroupBox, GroupBoxVariants},
+    select::{Select, SelectState},
+    time_field::{HourCycle, TimeField, TimeFieldState, TimePrecision},
+};
+
+const FREQUENCIES: [&str; 3] = ["Daily", "Weekdays (Mon–Fri)", "Weekly"];
+const DAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+const DAY_CODES: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+fn calendar_rule(
+    frequency: Option<&str>,
+    weekday: Option<&str>,
+    hour: i8,
+    minute: i8,
+    zone: &str,
+) -> conclave::Result<String> {
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+        return Err(Error::Invalid("calendar clock (24-hour HH:MM)"));
+    }
+    let kind = match frequency {
+        Some("Daily") => "daily".to_owned(),
+        Some("Weekdays (Mon–Fri)") => "weekdays".to_owned(),
+        Some("Weekly") => {
+            let day = weekday
+                .and_then(|day| DAYS.iter().position(|name| *name == day))
+                .ok_or(Error::Invalid("choose a weekday"))?;
+            format!("weekly@{}", DAY_CODES[day])
+        }
+        _ => return Err(Error::Invalid("choose a frequency")),
+    };
+    if zone.is_empty() || zone.len() > 64 || zone.trim() != zone {
+        return Err(Error::Invalid("enter UTC or an exact IANA timezone"));
+    }
+    let prefix = format!("{kind}@{hour:02}:{minute:02}");
+    if zone == "UTC" {
+        let text = format!("{prefix}Z");
+        conclave::schedule::CalendarRule::parse_utc(&text)?;
+        Ok(text)
+    } else {
+        let parsed =
+            conclave::schedule_zone::ZonedCalendarRule::parse(&format!("{prefix}[{zone}]"))?;
+        // The scheduler pins the canonical bundled zone. Show/copy that
+        // precise grammar, not a case/alias which will change on review.
+        Ok(format!("{prefix}[{}]", parsed.timezone()))
+    }
+}
+
+pub(super) struct CalendarHelper {
+    id: Id,
+    target: Option<(Account, Option<Id>)>,
+    original_repeat: String,
+    frequency: Entity<SelectState<Vec<&'static str>>>,
+    weekday: Entity<SelectState<Vec<&'static str>>>,
+    clock: Entity<TimeFieldState>,
+    zone: Entity<InputState>,
+}
+impl CalendarHelper {
+    fn new(view: &View, w: &mut Window, cx: &mut Context<View>) -> conclave::Result<Self> {
+        let target = view
+            .schedule_target
+            .map(|id| {
+                let account = view
+                    .data
+                    .active_account(id, conclave::active_route::RouteUse::Direct)?
+                    .account();
+                if !conclave::schedule::can_schedule(account) {
+                    return Err(Error::Conflict);
+                }
+                Ok((account.clone(), view.credentials.generation(id)))
+            })
+            .transpose()?;
+        let repeat = view.schedule_repeat.read(cx).value();
+        if repeat.len() > 1024 {
+            return Err(Error::Limit);
+        }
+        let frequency = cx.new(|cx| SelectState::new(FREQUENCIES.to_vec(), None, w, cx));
+        let weekday = cx.new(|cx| SelectState::new(DAYS.to_vec(), None, w, cx));
+        let clock = cx.new(|cx| {
+            TimeFieldState::new(w, cx)
+                .precision(TimePrecision::Minute)
+                .hour_cycle(HourCycle::H23)
+        });
+        let zone = cx.new(|cx| InputState::new(w, cx).placeholder("UTC or Area/Place"));
+        cx.observe(&frequency, |_, _, cx| cx.notify()).detach();
+        cx.observe(&weekday, |_, _, cx| cx.notify()).detach();
+        cx.observe(&clock, |_, _, cx| cx.notify()).detach();
+        cx.observe(&zone, |_, _, cx| cx.notify()).detach();
+        Ok(Self {
+            id: Id::new_v4(),
+            target,
+            original_repeat: repeat.to_string(),
+            frequency,
+            weekday,
+            clock,
+            zone,
+        })
+    }
+    pub(super) fn route_matches(&self, view: &View) -> bool {
+        if !view.schedule_helper_route_ok() {
+            return false;
+        }
+        match &self.target {
+            None => view.schedule_target.is_none(),
+            Some((account, generation)) => {
+                view.schedule_target == Some(account.id)
+                    && view
+                        .data
+                        .active_account_for(account, conclave::active_route::RouteUse::Direct)
+                        .is_ok()
+                    && view.credentials.generation(account.id) == *generation
+            }
+        }
+    }
+    fn original_matches(&self, view: &View, cx: &App) -> bool {
+        self.route_matches(view)
+            && self.original_repeat == view.schedule_repeat.read(cx).value().as_ref()
+    }
+    fn frequency(&self, cx: &App) -> Option<&'static str> {
+        self.frequency.read(cx).selected_value().copied()
+    }
+    fn rule(&self, cx: &App) -> conclave::Result<String> {
+        let time = self.clock.read(cx).time();
+        calendar_rule(
+            self.frequency(cx),
+            self.weekday.read(cx).selected_value().copied(),
+            time.hour(),
+            time.minute(),
+            &self.zone.read(cx).value(),
+        )
+    }
+}
+
+impl View {
+    fn schedule_helper_route_ok(&self) -> bool {
+        self.selection == Selection::Schedules
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && !self.group_management
+            && !self.vault_busy
+            && self.schedule_edit.is_none()
+            && self.workbench_tool.is_none()
+            && self.command_palette.is_none()
+            && self.install_account_dialog.is_none()
+            && self.clear_account_dialog.is_none()
+            && self.rename_dialog.is_none()
+            && self.metadata_dialog.is_none()
+    }
+    pub(super) fn open_schedule_calendar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        if !self.schedule_helper_route_ok()
+            || self.schedule_calendar.is_some()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+        {
+            return;
+        }
+        match CalendarHelper::new(self, w, cx) {
+            Ok(helper) => {
+                // Editing the recurrence is an explicit new authoring step.
+                // Review must be recreated after any helper session.
+                self.schedule_create_review = None;
+                self.schedule_calendar = Some(helper);
+                self.status = "Build a calendar rule locally. Nothing is enabled.".into();
+            }
+            Err(e) => self.status = format!("Calendar helper not opened: {e}"),
+        }
+        cx.notify();
+    }
+    pub(super) fn apply_schedule_calendar(
+        &mut self,
+        session: Id,
+        expected: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        let result = (|| -> conclave::Result<String> {
+            let helper = self.schedule_calendar.as_ref().ok_or(Error::Conflict)?;
+            if helper.id != session
+                || !helper.original_matches(self, cx)
+                || w.has_active_dialog(cx)
+                || w.has_active_sheet(cx)
+            {
+                return Err(Error::Conflict);
+            }
+            let fresh = helper.rule(cx)?;
+            if fresh != expected {
+                return Err(Error::Conflict);
+            }
+            Ok(fresh)
+        })();
+        self.status = match result {
+            Ok(rule) => {
+                self.schedule_calendar = None;
+                self.schedule_create_review = None;
+                self.schedule_repeat
+                    .update(cx, |input, cx| input.set_value(rule, w, cx));
+                "Calendar rule copied into recurrence text. Review exact target, prompt and next UTC slot separately.".into()
+            }
+            Err(e) => format!("Rule not copied: {e}. Cancel or review the current helper again."),
+        };
+        cx.notify();
+    }
+    fn cancel_schedule_calendar(&mut self, session: Id, cx: &mut Context<Self>) {
+        if self
+            .schedule_calendar
+            .as_ref()
+            .is_some_and(|helper| helper.id == session)
+        {
+            self.schedule_calendar = None;
+            self.status = "Calendar helper closed; recurrence text unchanged.".into();
+            cx.notify();
+        }
+    }
+    pub(super) fn schedule_calendar_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(helper) = self.schedule_calendar.as_ref() else {
+            return h_flex()
+                .child(
+                    Button::new("schedule-calendar-open")
+                        .small()
+                        .ghost()
+                        .label("Calendar rule helper")
+                        .disabled(!self.schedule_helper_route_ok())
+                        .on_click(cx.listener(|this, _, w, cx| this.open_schedule_calendar(w, cx))),
+                )
+                .into_any_element();
+        };
+        let session = helper.id;
+        let matches = helper.original_matches(self, cx);
+        let rule = helper.rule(cx);
+        let expected = rule.as_ref().cloned().unwrap_or_default();
+        let error = rule.as_ref().err().map(ToString::to_string);
+        let muted = cx.theme().muted_foreground;
+        GroupBox::new().outline().flex_shrink_0().title("Calendar recurrence").child(
+            v_flex().id("schedule-calendar-helper").gap_2()
+                .child(div().text_xs().text_color(muted).child("Choose an explicit clock and zone. The helper changes only the recurrence field; it does not enable a schedule."))
+                .child(Form::new().columns(if helper.frequency(cx)==Some("Weekly"){3}else{2})
+                    .child(Field::new().label("Frequency").required(true)
+                        .child(Select::new(&helper.frequency).id("schedule-calendar-frequency").placeholder("Choose frequency")
+                            .accessibility_label("Calendar frequency").accessibility_id("conclave.schedule.calendar.frequency").w_full()))
+                    .when(helper.frequency(cx)==Some("Weekly"),|form|form.child(Field::new().label("Day of week").required(true)
+                        .child(Select::new(&helper.weekday).id("schedule-calendar-weekday").placeholder("Choose day")
+                            .accessibility_label("Day of week").accessibility_id("conclave.schedule.calendar.weekday").w_full())))
+                    .child(Field::new().label("Time (24-hour)").required(true).child(
+                        div().id("schedule-calendar-clock").child(TimeField::new(&helper.clock)).test_support())))
+                .child(Form::new().child(Field::new().label("Timezone").required(true).child(
+                    div().id("schedule-calendar-zone").child(Input::new(&helper.zone)
+                        .aria_label("Explicit UTC or IANA zone").accessibility_id("conclave.schedule.calendar.zone")).test_support())))
+                .child(div().text_xs().text_color(muted).child("UTC uses Z; an IANA zone uses the bundled timezone database. No system timezone is inferred."))
+                .when_some(rule.ok(),|p,rule|p.child(v_flex().id("schedule-calendar-preview").gap_1()
+                    .child(div().text_xs().text_color(muted).child("Exact recurrence to copy"))
+                    .child(div().text_sm().child(rule.clone().test_text(rule))).test_support()))
+                .when_some(error,|p,error|p.child(div().text_xs().child(format!("Calendar rule not ready: {error}"))))
+                .when(!matches,|p|p.child(div().text_xs().child("The original recurrence or target changed. Cancel and reopen; nothing will be overwritten.")))
+                .child(h_flex().gap_2().child(Button::new("schedule-calendar-apply")
+                    .label(if helper.original_repeat.is_empty(){"Use calendar rule"}else{"Replace recurrence field"})
+                    .disabled(expected.is_empty()||!matches)
+                    .on_click(cx.listener(move|this,_,w,cx|this.apply_schedule_calendar(session,&expected,w,cx))))
+                    .child(Button::new("schedule-calendar-cancel").label("Cancel").on_click(cx.listener(move|this,_,_,cx|this.cancel_schedule_calendar(session,cx)))))
+                .test_support()
+        ).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn exact_rules_and_explicit_zone() {
+        assert_eq!(
+            calendar_rule(Some("Daily"), None, 9, 30, "UTC").unwrap(),
+            "daily@09:30Z"
+        );
+        assert_eq!(
+            calendar_rule(Some("Weekdays (Mon–Fri)"), None, 0, 5, "Europe/Berlin").unwrap(),
+            "weekdays@00:05[Europe/Berlin]"
+        );
+        assert_eq!(
+            calendar_rule(Some("Weekly"), Some("Friday"), 23, 59, "america/new_york").unwrap(),
+            "weekly@fri@23:59[America/New_York]"
+        );
+        for zone in [
+            "",
+            "Local",
+            " UTC",
+            "../../etc/passwd",
+            "25:00",
+            "Europe/Berlin]",
+        ] {
+            assert!(
+                calendar_rule(Some("Daily"), None, 9, 30, zone).is_err(),
+                "{zone}"
+            );
+        }
+        assert!(calendar_rule(None, None, 9, 30, "UTC").is_err());
+        assert!(calendar_rule(Some("Weekly"), None, 9, 30, "UTC").is_err());
+        assert!(calendar_rule(Some("Daily"), None, 24, 0, "UTC").is_err());
+    }
+
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[::core::prelude::v1::test]
+    fn native_calendar_helper_review_and_no_overwrite() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                for (width, height) in [(1440., 900.), (1024., 768.)] {
+                    exercise_native_helper(width, height);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_native_helper(width: f32, height: f32) {
+        use gpui_kit::{base::test_support::texts, component::IndexPath, test::TestWindowExt};
+        use std::{cell::RefCell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("schedule-helper.json"))
+            .lock()
+            .unwrap();
+        let mut data = Snapshot::default();
+        let mut ids = Vec::new();
+        for suffix in ["one", "two"] {
+            let mut a =
+                Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("helper-profile-{suffix}"));
+            a.remote_room = Some(format!("helper-room-{suffix}"));
+            ids.push(a.id);
+            data.add_account(a).unwrap();
+        }
+        let first = ids[0];
+        let second = ids[1];
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(store.path()).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let cron = "cron@0 9 * * MON-FRI[Europe/Berlin]";
+        let choose = |w: &mut Window, id: &'static str, row: usize, cx: &mut App| {
+            w.click(id, cx);
+            w.render_frame(cx);
+            w.click(
+                SharedString::from(format!("list-item-{}", IndexPath::new(row))),
+                cx,
+            );
+            w.render_frame(cx);
+        };
+        let clock = |w: &mut Window, cx: &mut App| {
+            w.click("hour", cx);
+            w.press("0", cx);
+            w.press("9", cx);
+            w.click("minute", cx);
+            w.press("3", cx);
+            w.press("0", cx);
+            w.render_frame(cx);
+        };
+        let zone = |w: &mut Window, value: &str, cx: &mut App| {
+            w.click("schedule-calendar-zone", cx);
+            w.press("ctrl-a", cx);
+            w.input(value, cx);
+            w.render_frame(cx);
+        };
+        let preview = |w: &Window, exact: &str| {
+            assert!(w.find("schedule-calendar-preview").visible());
+            assert!(
+                texts(w).iter().any(|t| t.visible() && t.text() == exact),
+                "missing {exact}"
+            );
+        };
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Schedules, w, cx);
+                v.schedule_name
+                    .update(cx, |i, cx| i.set_value("Fixture calendar", w, cx));
+                v.schedule_prompt
+                    .update(cx, |i, cx| i.set_value("Synthetic local review", w, cx));
+                v.schedule_repeat
+                    .update(cx, |i, cx| i.set_value(cron, w, cx));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("schedule-target-{first}")), cx);
+            w.click("schedule-calendar-open", cx);
+            w.render_frame(cx);
+            assert!(w.find("schedule-calendar-helper").visible());
+            for control in [
+                "schedule-calendar-helper",
+                "schedule-calendar-frequency",
+                "schedule-calendar-clock",
+                "schedule-calendar-zone",
+                "schedule-calendar-apply",
+            ] {
+                let e = w.find(control);
+                println!(
+                    "calendar {width}x{height} {control}: visible={} bounds={:?}",
+                    e.visible(),
+                    e.bounds()
+                );
+            }
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            assert_eq!(w.find("review-schedule-create").disabled(), Some(true));
+            choose(w, "schedule-calendar-frequency", 0, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .schedule_calendar
+                    .as_ref()
+                    .unwrap()
+                    .frequency(cx),
+                Some("Daily")
+            );
+
+            clock(w, cx);
+            zone(w, "Local", cx);
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            zone(w, "UTC", cx);
+            let helper = view.read(cx).schedule_calendar.as_ref().unwrap();
+            assert_eq!(helper.clock.read(cx).time().hour(), 9);
+            assert_eq!(helper.clock.read(cx).time().minute(), 30);
+            assert_eq!(helper.zone.read(cx).value().as_ref(), "UTC");
+            assert_eq!(helper.rule(cx).unwrap(), "daily@09:30Z");
+            preview(w, "daily@09:30Z");
+            assert_ne!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            assert_eq!(
+                view.read(cx).schedule_repeat.read(cx).value().as_ref(),
+                cron
+            );
+            w.click("schedule-calendar-cancel", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).schedule_calendar.is_none());
+            assert_eq!(
+                view.read(cx).schedule_repeat.read(cx).value().as_ref(),
+                cron
+            );
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            w.click("schedule-calendar-open", cx);
+            choose(w, "schedule-calendar-frequency", 2, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .schedule_calendar
+                    .as_ref()
+                    .unwrap()
+                    .frequency(cx),
+                Some("Weekly")
+            );
+
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            choose(w, "schedule-calendar-weekday", 4, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .schedule_calendar
+                    .as_ref()
+                    .unwrap()
+                    .weekday
+                    .read(cx)
+                    .selected_value()
+                    .copied(),
+                Some("Friday")
+            );
+
+            clock(w, cx);
+            zone(w, "america/new_york", cx);
+            let helper = view.read(cx).schedule_calendar.as_ref().unwrap();
+            assert_eq!(helper.clock.read(cx).time().hour(), 9);
+            assert_eq!(helper.clock.read(cx).time().minute(), 30);
+            assert_eq!(helper.zone.read(cx).value().as_ref(), "america/new_york");
+            assert_eq!(
+                helper.rule(cx).unwrap(),
+                "weekly@fri@09:30[America/New_York]"
+            );
+            preview(w, "weekly@fri@09:30[America/New_York]");
+            w.click("schedule-calendar-apply", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.schedule_calendar.is_none() && v.schedule_create_review.is_none());
+            assert_eq!(
+                v.schedule_repeat.read(cx).value().as_ref(),
+                "weekly@fri@09:30[America/New_York]"
+            );
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+            assert!(v.data.schedules.is_empty());
+            w.click("review-schedule-create", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            let review = v.schedule_create_review.as_ref().unwrap();
+            let rule = conclave::schedule_zone::ZonedCalendarRule::parse(
+                "weekly@fri@09:30[America/New_York]",
+            )
+            .unwrap();
+            assert_eq!(review.candidate().zoned_calendar.as_ref(), Some(&rule));
+            assert!(review.candidate().next_at_ms.unwrap() > conclave::now_ms());
+            assert_ne!(w.find("enable-schedule").disabled(), Some(true));
+            w.click("cancel-schedule-create", cx);
+            w.click("schedule-calendar-open", cx);
+            choose(w, "schedule-calendar-frequency", 1, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .schedule_calendar
+                    .as_ref()
+                    .unwrap()
+                    .frequency(cx),
+                Some("Weekdays (Mon–Fri)")
+            );
+
+            clock(w, cx);
+            zone(w, "UTC", cx);
+            let helper = view.read(cx).schedule_calendar.as_ref().unwrap();
+            assert_eq!(helper.clock.read(cx).time().hour(), 9);
+            assert_eq!(helper.clock.read(cx).time().minute(), 30);
+            assert_eq!(helper.zone.read(cx).value().as_ref(), "UTC");
+            assert_eq!(helper.rule(cx).unwrap(), "weekdays@09:30Z");
+            preview(w, "weekdays@09:30Z");
+            view.update(cx, |v, cx| {
+                let helper = v.schedule_calendar.as_ref().unwrap();
+                let id = helper.id;
+                let expected = helper.rule(cx).unwrap();
+                v.schedule_repeat.update(cx, |i, cx| {
+                    i.set_value("once@2027-01-04T09:30:00+05:00", w, cx)
+                });
+                // Stale callback must not overwrite the later manual grammar.
+                v.apply_schedule_calendar(id, &expected, w, cx);
+                v.preview_schedule_create(cx);
+                assert!(v.schedule_create_review.is_none());
+                assert_eq!(
+                    v.schedule_repeat.read(cx).value().as_ref(),
+                    "once@2027-01-04T09:30:00+05:00"
+                );
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            w.click("schedule-calendar-cancel", cx);
+            w.click("schedule-calendar-open", cx);
+            let second_target = SharedString::from(format!("schedule-target-{second}"));
+            w.render_frame(cx);
+            // A partly clipped second row can be registered as visible while
+            // its center is outside the conditional one-row scroll area.
+            w.scroll(
+                "schedule-targets",
+                ScrollDelta::Pixels(point(px(0.), px(-80.))),
+                cx,
+            );
+            w.render_frame(cx);
+            assert!(w.find(second_target.clone()).visible());
+            w.click(second_target, cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.schedule_calendar.is_none() && v.schedule_create_review.is_none());
+            assert_eq!(
+                v.schedule_repeat.read(cx).value().as_ref(),
+                "once@2027-01-04T09:30:00+05:00"
+            );
+            assert!(v.data.schedules.is_empty() && v.busy.is_empty() && v.credentials.is_empty());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        })
+        .unwrap();
+        println!(
+            "Native calendar helper {width}x{height}: real Select and HH:MM keyboard, canonical explicit zone, cancel/stale/target gates, existing review only, no enable/send"
+        );
+    }
+}

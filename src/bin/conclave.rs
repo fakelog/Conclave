@@ -43,6 +43,8 @@ mod room_caps;
 mod room_rename;
 #[path = "conclave/saved_document.rs"]
 mod saved_document;
+#[path = "conclave/schedule_calendar.rs"]
+mod schedule_calendar;
 #[path = "conclave/unsent.rs"]
 mod unsent;
 #[path = "conclave/virtual_direct.rs"]
@@ -1333,6 +1335,7 @@ struct View {
     schedule_prompt: Entity<TextareaState>,
     schedule_target: Option<Id>,
     schedule_create_review: Option<conclave::schedule::ScheduleCreateReview>,
+    schedule_calendar: Option<schedule_calendar::CalendarHelper>,
     schedule_edit: Option<Id>,
     slack_app: Entity<InputState>,
     slack_bot: Entity<InputState>,
@@ -1610,6 +1613,8 @@ impl View {
         let schedule_repeat = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Minutes or typed calendar/once/cron rule")
         });
+        cx.observe(&schedule_repeat, |_, _, cx| cx.notify())
+            .detach();
         let schedule_prompt = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Exact prompt to send automatically")
         });
@@ -1884,6 +1889,7 @@ impl View {
             schedule_prompt,
             schedule_target: None,
             schedule_create_review: None,
+            schedule_calendar: None,
             schedule_edit: None,
             slack_app,
             slack_bot,
@@ -8120,7 +8126,7 @@ impl View {
     }
     fn preview_schedule_create(&mut self, cx: &mut Context<Self>) {
         self.schedule_create_review = None;
-        if self.schedule_edit.is_some() || self.vault_busy {
+        if self.schedule_edit.is_some() || self.vault_busy || self.schedule_calendar.is_some() {
             return;
         }
         let result = (|| -> conclave::Result<_> {
@@ -8159,7 +8165,7 @@ impl View {
         else {
             return false;
         };
-        if self.schedule_edit.is_some() || self.vault_busy {
+        if self.schedule_edit.is_some() || self.vault_busy || self.schedule_calendar.is_some() {
             return false;
         }
         let name = self.schedule_name.read(cx).value();
@@ -8180,7 +8186,7 @@ impl View {
         )
     }
     fn create_schedule(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.schedule_edit.is_some() || self.vault_busy {
+        if self.schedule_edit.is_some() || self.vault_busy || self.schedule_calendar.is_some() {
             return;
         }
         let result = (|| -> conclave::Result<()> {
@@ -8256,6 +8262,7 @@ impl View {
                 .update(cx, |i, cx| i.set_value(prompt, w, cx));
             self.schedule_edit = Some(id);
             self.schedule_create_review = None;
+            self.schedule_calendar = None;
             self.status = "Editing pinned local schedule: saving will pause future sends.".into();
             cx.notify();
         }
@@ -8330,14 +8337,15 @@ impl View {
         v_flex().size_full().min_h_0().gap_3().p_4()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Prompt schedules"))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. Calendar rules: daily@09:30Z, weekdays@09:30Z (Mon–Fri), weekly@mon@09:30Z; or use an explicit IANA zone, e.g. weekdays@09:30[Europe/Berlin]. Use once@2027-01-04T09:30:00+05:00 for an exact one-time instant, or cron@*/15 9-17 * * MON-FRI[Europe/Berlin] for five-field cron with explicit IANA zone (including [UTC]). First delay is ignored for typed rules. Weekdays skip weekends. Native Hermes sessions and rooms not yet supported."))
-            .child(div().id("schedule-targets").max_h(px(100.)).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|conclave::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
+            .child(div().id("schedule-targets").test_support().max_h(px(100.)).when(self.schedule_calendar.is_some(),|list|list.flex_shrink_0().max_h(px(40.))).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|conclave::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
                 let id=a.id;
-                Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);this.schedule_create_review=None;cx.notify();}))
+                Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);this.schedule_create_review=None;this.schedule_calendar=None;cx.notify();}))
             }))))
             .child(Input::new(&self.schedule_name))
             .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.schedule_delay))).child(div().flex_1().child(Input::new(&self.schedule_repeat))))
+            .child(self.schedule_calendar_panel(cx))
             .child(Textarea::new(&self.schedule_prompt).max_h(px(100.)))
-            .child(Button::new("review-schedule-create").label("Review schedule and next UTC run").primary().disabled(self.schedule_target.is_none()||self.schedule_edit.is_some()||self.vault_busy).on_click(cx.listener(|this,_,_,cx|this.preview_schedule_create(cx))))
+            .child(Button::new("review-schedule-create").label("Review schedule and next UTC run").primary().disabled(self.schedule_target.is_none()||self.schedule_edit.is_some()||self.vault_busy||self.schedule_calendar.is_some()).on_click(cx.listener(|this,_,_,cx|this.preview_schedule_create(cx))))
             .when_some(self.schedule_create_review.as_ref(),|v,review|{
                 let s=review.candidate();
                 let route=&s.target;
@@ -8403,6 +8411,13 @@ impl View {
             .is_some_and(|review| !review.scope_current(&self.data, &self.credentials))
         {
             self.schedule_create_review = None;
+        }
+        if self
+            .schedule_calendar
+            .as_ref()
+            .is_some_and(|helper| !helper.route_matches(self))
+        {
+            self.schedule_calendar = None;
         }
         self.kept_drafts.reconcile(&self.data, &self.credentials);
         if let Some((pin, stale)) = self.restored_draft.as_mut() {
@@ -8690,6 +8705,7 @@ impl View {
                 return;
             }
             self.close_install_review(w, cx);
+            self.schedule_calendar = None;
             self.older_history_progress = None;
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.
@@ -14448,6 +14464,13 @@ impl Render for View {
             self.clear_primary_observation();
         }
 
+        if self
+            .schedule_calendar
+            .as_ref()
+            .is_some_and(|helper| !helper.route_matches(self))
+        {
+            self.schedule_calendar = None;
+        }
         let workbench_narrow = window.viewport_size().width < px(1200.);
         // The memory editor is intentionally ephemeral. Clear it whenever
         // the exact direct owner/pane is gone, including alternate navigation.
