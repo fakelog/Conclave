@@ -1461,6 +1461,7 @@ dependencies = [
  "directories",
  "getrandom 0.4.4",
  "gpui-kit",
+ "image",
  "reqwest",
  "ring",
  "rustix",

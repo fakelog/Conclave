@@ -2,6 +2,7 @@
 //! from BotArk (MIT, Copyright (c) 2026 BotHub contributors).
 #![forbid(unsafe_code)]
 pub mod antigravity;
+pub mod attachment;
 pub mod cue;
 pub mod dsbot;
 pub mod export;

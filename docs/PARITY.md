@@ -36,7 +36,7 @@ Statuses: **implemented** = code path exists; **locally verified** = actual loca
 | Named local API chats | OpenAI-compatible, Gemini API, Grok API, Qwen/Doubao: independent named transcripts and original default chat, GUI/CLI create/select, exact account/session schedule pin, no remote session creation; native Hermes routes remain separate. |
 | Transcript search | Native local search across account, room and archived sessions; bounded results, Unicode snippets, exact-message read-only preview and CLI. Core search tests verified |
 | Command palette | Native filterable navigation to accounts, rooms and workspace panels; Ctrl/Cmd+Shift+P and search shortcut. Runtime acceptance pending |
-| Native media, rich canvas, PDF and markdown | Planned |
+| Native media, rich canvas, PDF and markdown | Initial bounded PNG/JPEG local decode and metadata-stripped PNG preparation, SHA-256 confirmation and explicit OpenAI-compatible/Gemini image body builders; CLI preview implemented. Dispatch, native preview, PDF and rich canvas pending |
 | Schedules | Native one-time/interval direct-account prompts while app runs, exact target pin, atomic claim and run history, missed/blocked skip, pause/resume recurring. CLI add/pause/resume/scoped tick and explicit Run now; real loopback HTTP test verifies durable once-only claim and reply. Daily/weekly/cron, rooms and background service planned |
 | Mobile sync, encrypted bundles, peer sync | Planned |
 | Native MSI/DMG/Windows package and Linux distribution | Planned; CI configured |

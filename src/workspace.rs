@@ -28,6 +28,15 @@ impl Scope {
         Ok(Self { roots: out })
     }
     pub fn read_approved(&self, path: &Path, explicit_approval: bool) -> Result<String> {
+        let bytes = self.read_bytes(path, explicit_approval, MAX_ATTACHMENT)?;
+        String::from_utf8(bytes).map_err(|_| Error::Invalid("file is not UTF-8 text"))
+    }
+    pub(crate) fn read_bytes(
+        &self,
+        path: &Path,
+        explicit_approval: bool,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
         if !explicit_approval {
             return Err(Error::Conflict);
         }
@@ -37,13 +46,13 @@ impl Scope {
         }
         let f = read_pinned(&p)?;
         let mut bytes = vec![];
-        f.take(MAX_ATTACHMENT + 1)
+        f.take(limit + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Local)?;
-        if bytes.len() as u64 > MAX_ATTACHMENT {
+        if bytes.len() as u64 > limit {
             return Err(Error::Limit);
         }
-        String::from_utf8(bytes).map_err(|_| Error::Invalid("file is not UTF-8 text"))
+        Ok(bytes)
     }
 }
 #[cfg(target_os = "linux")]
