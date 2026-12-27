@@ -7244,7 +7244,7 @@ impl View {
                     )
                     .child(h_flex().flex_1().min_w_0().justify_end().gap_1()
                     .when(is_dot,|bar|bar.child(Button::new("refresh-room").icon(IconName::RefreshCw).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Refresh room history").accessibility_label("Refresh room history").disabled(busy||dot_unready).on_click(cx.listener(move|this,_,_,cx|this.refresh_history(id,cx)))))
-                    .child(Button::new("workbench-export").icon(IconName::Upload).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Export transcript").accessibility_label("Export transcript").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Export,w,cx))))
+                    .child(Button::new("workbench-export").icon(IconName::FileText).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Export transcript").accessibility_label("Export transcript").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Export,w,cx))))
                     .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip(if search.is_some(){"Close find"}else{"Find"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
                     .when(room, |bar| {
                         bar.child(
@@ -8829,7 +8829,15 @@ impl View {
                 .small()
                 .flex_1()
                 .justify_start()
-                .label("Workspace context")
+                .accessibility_label("Workspace context")
+                .child(
+                    div()
+                        .w_full()
+                        .text_left()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Workspace context"),
+                )
                 .aria_expanded(!closed)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.workbench_section_closed = None;
@@ -8889,7 +8897,15 @@ impl View {
                     .small()
                     .flex_1()
                     .justify_start()
-                    .label(Self::inspector_section_name(pane))
+                    .accessibility_label(Self::inspector_section_name(pane))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_left()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(Self::inspector_section_name(pane)),
+                    )
                     .aria_expanded(expanded)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_inspector_pane(id, pane, cx);
@@ -8940,11 +8956,19 @@ impl View {
                     .ghost()
                     .small()
                     .justify_start()
-                    .label(if dispatch_open {
-                        "▾ Coordination"
-                    } else {
-                        "▸ Coordination"
-                    })
+                    .accessibility_label("Coordination")
+                    .child(
+                        div()
+                            .w_full()
+                            .text_left()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if dispatch_open {
+                                "▾ Coordination"
+                            } else {
+                                "▸ Coordination"
+                            }),
+                    )
                     .aria_expanded(dispatch_open)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.room_dispatch_closed = if dispatch_open { Some(id) } else { None };
@@ -8963,11 +8987,19 @@ impl View {
                     .ghost()
                     .small()
                     .justify_start()
-                    .label(format!(
-                        "{} Members ({})",
-                        if members_open { "▾" } else { "▸" },
-                        room.members.len()
-                    ))
+                    .accessibility_label("Members")
+                    .child(
+                        div()
+                            .w_full()
+                            .text_left()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!(
+                                "{} Members ({})",
+                                if members_open { "▾" } else { "▸" },
+                                room.members.len()
+                            )),
+                    )
                     .aria_expanded(members_open)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.room_members_closed = if members_open { Some(id) } else { None };
