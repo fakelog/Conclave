@@ -409,6 +409,11 @@ impl Adapter {
                     && m.image.as_ref() == Some(image.receipt())
             })
             .ok_or(Error::Conflict)?;
+        if latest.dot_file_upload.is_some()
+            || (a.provider != Provider::Dot && latest.dot_image_approval.is_some())
+        {
+            return Err(Error::Conflict);
+        }
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }

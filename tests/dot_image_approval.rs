@@ -142,3 +142,24 @@ fn image_approval_rejects_wrong_route_receipt_and_legacy_empty() {
     state.append(a.id, legacy).unwrap();
     assert!(state.validate().is_err());
 }
+
+#[test]
+fn dot_approved_image_cannot_be_reused_by_non_dot_adapter() {
+    let (a, image) = fixture();
+    let row = Message::new_dot_image(&a, String::new(), image.receipt().clone()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let other = Account::new("other", Provider::OpenAiCompatible, &endpoint, "model").unwrap();
+    let adapter = conclave::Adapter::for_account(&other).unwrap();
+    let result = adapter.send_image(
+        &other,
+        Some("synthetic-local-fixture"),
+        std::slice::from_ref(&row),
+        image.approve(&image.receipt().sha256).unwrap(),
+        row.id,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    assert!(matches!(result, Err(Error::Conflict)));
+    assert!(listener.accept().is_err());
+}
