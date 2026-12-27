@@ -241,3 +241,62 @@ fn provenance_tampering_and_wrong_turn_cannot_validate() {
     s.rooms[0].messages.last_mut().unwrap().text = "different prompt".into();
     assert!(s.validate().is_err());
 }
+
+#[test]
+fn queued_forward_tombstone_refuses_both_dispatchers_without_consuming() {
+    for projected in [false, true] {
+        for dot_recipient in [false, true] {
+            let (_dir, store, mut s, rid, aid, bid, cid, source) = fixture();
+            let target = if dot_recipient { bid } else { cid };
+            let author = s.account(aid).unwrap().clone();
+            if projected {
+                let canonical = s.messages(aid).last().unwrap();
+                let epoch = s.rooms[0].member_epoch(aid).unwrap();
+                let stamp = crate::room_projected_provenance::ProjectionProvenance::new(
+                    &author, epoch, canonical,
+                )
+                .unwrap();
+                s.rooms[0].projection_provenance.insert(source, stamp);
+            }
+            let draft = ForwardDraft::prepare(&s, rid, source, target).unwrap();
+            let approved = store
+                .queue_group_forward(&mut s, draft, true, &BTreeSet::new())
+                .unwrap();
+            let tombstone = crate::dot_tombstone::RemoteTombstone::from_wire(
+                &author,
+                &serde_json::json!({
+                    "id": "actual-observation",
+                    "room_id": "room-A",
+                    "deleted_at": "2026-01-01T00:00:05Z"
+                }),
+            )
+            .unwrap()
+            .unwrap();
+            s.dot_tombstones.insert(&author, tombstone).unwrap();
+            store.save(&s).unwrap();
+            let before = std::fs::read(store.path()).unwrap();
+            let target_messages = s.messages(target).to_vec();
+            if dot_recipient {
+                assert!(matches!(
+                    store.claim_dot_room_turn(&mut s, rid, true),
+                    Err(Error::Conflict)
+                ));
+            } else {
+                assert!(matches!(
+                    store.claim_sync_room_turn(&mut s, rid),
+                    Err(Error::Conflict)
+                ));
+            }
+            assert!(s.rooms[0].active.is_none());
+            assert_eq!(s.rooms[0].queue[0].id, approved.turn);
+            assert_eq!(s.rooms[0].forward_provenance, vec![approved]);
+            assert_eq!(s.messages(target), target_messages);
+            assert_eq!(std::fs::read(store.path()).unwrap(), before);
+            // Explicit local Stop remains possible; no automatic retry.
+            s.rooms[0].stop();
+            store.save(&s).unwrap();
+            assert!(s.rooms[0].queue.is_empty());
+            assert_eq!(s.rooms[0].forward_provenance.len(), 1);
+        }
+    }
+}

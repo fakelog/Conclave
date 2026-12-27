@@ -117,8 +117,9 @@ impl Snapshot {
         Ok(id)
     }
     pub fn select_local_session(&mut self, account: Id, session: Option<Id>) -> Result<()> {
-        self.require_direct_owner(account)?;
-        let a = self.account(account)?;
+        let a = self
+            .active_account(account, crate::active_route::RouteUse::Direct)?
+            .account();
         if !supported(a.provider) {
             return Err(Error::Unsupported);
         }

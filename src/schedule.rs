@@ -1,6 +1,9 @@
 //! Persistent, locally clocked prompt schedules, adapted from the claim-before-
 //! dispatch design in BotArk schedules (MIT). No unattended provider login.
-use crate::{Account, Delivery, Error, Id, Message, Provider, Result, Role, SendOutcome, Snapshot};
+use crate::{
+    Account, Delivery, Error, Id, Message, Provider, Result, Role, SendOutcome, Snapshot,
+    active_route::RouteUse,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -453,7 +456,8 @@ impl Snapshot {
             .iter()
             .position(|s| s.id == schedule)
             .ok_or(Error::NotFound)?;
-        let target = self.schedules[index].target.id;
+        let expected = self.schedules[index].target.clone();
+        let target = expected.id;
         if !self.schedules[index]
             .history
             .iter()
@@ -465,26 +469,35 @@ impl Snapshot {
         {
             return Err(Error::Conflict);
         }
-        let (outcome, delivery, reply, remote) = match result {
-            Ok(SendOutcome::Reply(text)) => {
-                (Outcome::Accepted, Delivery::Accepted, Some(text), None)
-            }
-            Ok(SendOutcome::Accepted { remote_id }) => {
-                (Outcome::Accepted, Delivery::Accepted, None, remote_id)
-            }
-            Err(e) => {
-                let ambiguous = matches!(
-                    e,
-                    Error::Transport
-                        | Error::Protocol
-                        | Error::Cancelled
-                        | Error::Limit
-                        | Error::Http(500..=599)
-                );
-                if ambiguous {
-                    (Outcome::Unknown, Delivery::Unknown, None, None)
-                } else {
-                    (Outcome::Failed, Delivery::Failed, None, None)
+        // A callback is not fresh authorization. If the previously pinned
+        // account or ownership changed, never project a successful reply or
+        // remote receipt onto the new route. Retire only the exact old local
+        // Sending claim as Unknown, so it cannot be retried.
+        let route_current = self.active_account_for(&expected, RouteUse::Direct).is_ok();
+        let (outcome, delivery, reply, remote) = if !route_current {
+            (Outcome::Unknown, Delivery::Unknown, None, None)
+        } else {
+            match result {
+                Ok(SendOutcome::Reply(text)) => {
+                    (Outcome::Accepted, Delivery::Accepted, Some(text), None)
+                }
+                Ok(SendOutcome::Accepted { remote_id }) => {
+                    (Outcome::Accepted, Delivery::Accepted, None, remote_id)
+                }
+                Err(e) => {
+                    let ambiguous = matches!(
+                        e,
+                        Error::Transport
+                            | Error::Protocol
+                            | Error::Cancelled
+                            | Error::Limit
+                            | Error::Http(500..=599)
+                    );
+                    if ambiguous {
+                        (Outcome::Unknown, Delivery::Unknown, None, None)
+                    } else {
+                        (Outcome::Failed, Delivery::Failed, None, None)
+                    }
                 }
             }
         };
@@ -503,6 +516,9 @@ impl Snapshot {
             let _ = self.append(target, m);
         }
         self.schedules[index].finish(run, outcome, now)?;
+        if !route_current {
+            self.schedules[index].pause();
+        }
         Ok(outcome)
     }
     /// Explicit manual trigger of an enabled schedule. A near pending slot is
@@ -521,13 +537,12 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let original = self.schedules[index].clone();
-        self.require_direct_owner(original.target.id)?;
+        self.active_account_for(&original.target, RouteUse::Direct)?;
         let next = original.next_at_ms.ok_or(Error::Conflict)?;
         if busy
             || self.native_journal.active_account(original.target.id)
             || original.pending()
             || original.history.last().is_some_and(|r| r.slot_ms >= now)
-            || self.account(original.target.id)? != &original.target
         {
             return Err(Error::Conflict);
         }
@@ -561,10 +576,9 @@ impl Snapshot {
     }
     pub fn add_schedule(&mut self, schedule: Schedule) -> Result<Id> {
         schedule.validate()?;
-        self.require_direct_owner(schedule.target.id)?;
+        self.active_account_for(&schedule.target, RouteUse::Direct)?;
         if self.schedules.len() >= MAX_SCHEDULES
             || self.schedules.iter().any(|s| s.id == schedule.id)
-            || self.account(schedule.target.id)? != &schedule.target
         {
             return Err(Error::Conflict);
         }
@@ -584,10 +598,10 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let original = &self.schedules[i];
-        if original.pending()
-            || (!original.is_recurring() && !original.history.is_empty())
-            || self.account(original.target.id)? != &original.target
-        {
+        // Editing pauses the job; valid group owner administration remains
+        // possible, but an ambiguous or inactive target cannot be repinned.
+        self.active_account_for(&original.target, RouteUse::Management)?;
+        if original.pending() || (!original.is_recurring() && !original.history.is_empty()) {
             return Err(Error::Conflict);
         }
         let mut candidate = original.clone();
@@ -617,10 +631,7 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let original = &self.schedules[i];
-        self.require_direct_owner(original.target.id)?;
-        if self.account(original.target.id)? != &original.target {
-            return Err(Error::Conflict);
-        }
+        self.active_account_for(&original.target, RouteUse::Direct)?;
         let mut candidate = original.clone();
         candidate.resume(now)?;
         candidate.validate()?;
@@ -640,11 +651,8 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let original = &self.schedules[i];
-        self.require_direct_owner(original.target.id)?;
-        if original.is_recurring()
-            || original.next_at_ms.is_some()
-            || !original.history.is_empty()
-            || self.account(original.target.id)? != &original.target
+        self.active_account_for(&original.target, RouteUse::Direct)?;
+        if original.is_recurring() || original.next_at_ms.is_some() || !original.history.is_empty()
         {
             return Err(Error::Conflict);
         }
@@ -687,11 +695,14 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let target = self.schedules[i].target.clone();
-        if self.require_direct_owner(target.id).is_err() {
+        // Legacy forbidden ownership remains a silent safe pause, not a
+        // consumed slot or a new dispatch. A still-active but changed exact
+        // pin retains the existing TargetChanged history behavior.
+        if self.active_account(target.id, RouteUse::Direct).is_err() {
             self.schedules[i].pause();
             return Ok(None);
         }
-        let decision = if self.account(target.id).ok() != Some(&target) {
+        let decision = if self.active_account_for(&target, RouteUse::Direct).is_err() {
             Outcome::TargetChanged
         } else if busy || self.native_journal.active_account(target.id) {
             Outcome::Busy

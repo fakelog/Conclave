@@ -845,8 +845,8 @@ impl Snapshot {
     /// Preserve a local conversation when selecting a different remote session.
     /// The old and new session identifiers are scoped to one account.
     pub fn switch_remote(&mut self, id: Id, old: Option<&str>, new: &str) -> Result<()> {
-        self.require_direct_owner(id)?;
-        if crate::sessions::supported(self.account(id)?.provider) {
+        let active = self.active_account(id, crate::active_route::RouteUse::Direct)?;
+        if crate::sessions::supported(active.account().provider) {
             return Err(Error::Unsupported);
         }
         if old == Some(new) {
@@ -971,11 +971,12 @@ impl crate::Store {
         id: Id,
         message: Message,
     ) -> Result<()> {
-        state.require_direct_owner(id)?;
+        let account = state
+            .active_account(id, crate::active_route::RouteUse::Direct)?
+            .account();
         if state.native_journal.active_account(id) {
             return Err(Error::Conflict);
         }
-        let account = state.account(id)?;
         let journal = message.dot_file_upload.as_ref().ok_or(Error::Conflict)?;
         if message.delivery != Delivery::Sending
             || message.role != Role::User
@@ -1011,7 +1012,17 @@ impl crate::Store {
         {
             return Err(Error::Conflict);
         }
+        let route_current = state
+            .active_account(id, crate::active_route::RouteUse::Direct)
+            .is_ok_and(|active| {
+                expected.dot_file_upload.as_ref().is_some_and(|journal| {
+                    journal
+                        .matches(active.account(), &expected.text, &journal.files)
+                        .unwrap_or(false)
+                })
+            });
         let result = match result {
+            Ok(_) if !route_current => Err(Error::Conflict),
             Ok(crate::SendOutcome::Accepted {
                 remote_id: Some(remote),
             }) if crate::dot::valid_id(&remote)

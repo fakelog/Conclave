@@ -10,6 +10,33 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_FORWARD_RECORDS: usize = 5000;
 
+/// A deletion observed after approval but before durable claim invalidates
+/// that exact queued forward. Preserve local provenance and require explicit
+/// cancellation, never silently dispatch or remove the approved text.
+pub(crate) fn require_undeleted_forward(state: &Snapshot, room: &Room, turn: Id) -> Result<()> {
+    let Some(p) = room.forward_provenance.iter().find(|p| p.turn == turn) else {
+        return Ok(());
+    };
+    let deleted = if room.projection_provenance.contains_key(&p.source_message) {
+        // Exact historical projection route, including workspace.
+        state
+            .dot_group_message_deleted_at(room.id, p.source_message)
+            .is_some()
+    } else {
+        // Legacy projection without route provenance: only the current
+        // original author and exact remote ID can match.
+        p.source_remote_id.as_deref().is_some_and(|remote| {
+            state
+                .dot_message_deleted_at(p.source_member, remote)
+                .is_some()
+        })
+    };
+    if deleted {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 /// Durable local-only provenance. Local IDs, membership epochs and digests
 /// never enter the outgoing prompt. Source content can be updated by a later
 /// observation; the exact forwarded text remains in the user message.
@@ -66,12 +93,14 @@ impl ForwardDraft {
         if author_id == target {
             return Err(Error::Conflict);
         }
-        state.require_group_owner(room_id, author_id)?;
-        state.require_group_owner(room_id, target)?;
-        let author = state.account(author_id)?.clone();
-        let target = state.account(target)?.clone();
-        author.validate()?;
-        target.validate()?;
+        let author = state
+            .active_account(author_id, crate::active_route::RouteUse::Group(room_id))?
+            .account()
+            .clone();
+        let target = state
+            .active_account(target, crate::active_route::RouteUse::Group(room_id))?
+            .account()
+            .clone();
         if !target.provider.supported()
             || (target.provider.asynchronous() && target.provider != Provider::Dot)
         {

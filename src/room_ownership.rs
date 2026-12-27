@@ -154,7 +154,7 @@ impl Snapshot {
     }
 
     fn require_joinable(&self, account: Id) -> Result<()> {
-        self.require_direct_owner(account)?;
+        self.active_account(account, crate::active_route::RouteUse::Direct)?;
         self.require_owner_idle(account)?;
         // Joining would make *any* pre-existing Dot alias a conflicting
         // direct/group or group/group route. Never silently merge identities.

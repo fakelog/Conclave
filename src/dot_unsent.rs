@@ -3,6 +3,7 @@
 //! automatic dispatch, retry, hidden send or credential material on disk.
 use crate::{
     Account, Credentials, Delivery, Error, Id, Message, Provider, Result, Role, Snapshot, Store,
+    active_route::RouteUse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,8 +95,9 @@ impl UnsentQueue {
                 || !ids.insert(item.id)
                 || state.account(item.target.id).is_err()
                 || (!item.route_invalidated
-                    && (state.account(item.target.id).ok() != Some(&item.target)
-                        || state.require_direct_owner(item.target.id).is_err()))
+                    && state
+                        .active_account_for(&item.target, RouteUse::Direct)
+                        .is_err())
             {
                 return Err(Error::Conflict);
             }
@@ -190,8 +192,8 @@ impl Snapshot {
             .items
             .iter()
             .filter(|item| {
-                self.account(item.target.id).ok() != Some(&item.target)
-                    || self.require_direct_owner(item.target.id).is_err()
+                self.active_account_for(&item.target, RouteUse::Direct)
+                    .is_err()
             })
             .map(|item| item.id)
             .collect::<BTreeSet<_>>();
@@ -204,8 +206,7 @@ impl Snapshot {
         account: Id,
         credentials: &Credentials,
     ) -> Result<QueueReview> {
-        self.require_direct_owner(account)?;
-        let current = self.account(account)?;
+        let current = self.active_account(account, RouteUse::Direct)?.account();
         exact_dot(current)?;
         let generation = credentials
             .generation(account)
@@ -241,8 +242,10 @@ impl Store {
         credentials: &Credentials,
         text: String,
     ) -> Result<Id> {
-        state.require_direct_owner(account)?;
-        let target = state.account(account)?.clone();
+        let target = state
+            .active_account(account, RouteUse::Direct)?
+            .account()
+            .clone();
         exact_dot(&target)?;
         valid_text(&text)?;
         let mut next = state.clone();
@@ -331,7 +334,9 @@ impl Store {
         busy: bool,
     ) -> Result<QueueClaim> {
         let account = review.item.target.id;
-        let target = state.account(account)?;
+        let target = state
+            .active_account_for(&review.item.target, RouteUse::Direct)?
+            .account();
         // The supplied busy flag includes live caller leases (including
         // aliases). Also reject durable claims on exact account or any remote
         // profile/room alias, including saved conversations/native/schedules.
@@ -389,9 +394,8 @@ impl Store {
         result: Result<crate::SendOutcome>,
     ) -> Result<Delivery> {
         let account = claim.target.id;
-        state.require_direct_owner(account)?;
-        if state.account(account)? != &claim.target
-            || claim.message.delivery != Delivery::Sending
+        state.active_account_for(&claim.target, RouteUse::Direct)?;
+        if claim.message.delivery != Delivery::Sending
             || !state
                 .messages(account)
                 .iter()

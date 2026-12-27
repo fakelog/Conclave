@@ -2,6 +2,7 @@
 //! No transport or credentials in this module; no Calpico projection.
 use crate::{
     Account, Delivery, Error, Id, Result, Snapshot, Store,
+    active_route::RouteUse,
     dot_native::{NativeThreadTarget, NativeTurnEvent, NativeTurnObservation},
     dot_native_journal::{NativeClaim, NativeMode, NativeState},
 };
@@ -15,10 +16,8 @@ pub struct NativeClaimSpec<'a> {
     pub prompt: &'a str,
 }
 fn scope(state: &Snapshot, expected: &Account, target: &NativeThreadTarget) -> Result<()> {
-    state.require_direct_owner(expected.id)?;
-    if state.account(expected.id)? != expected
-        || NativeThreadTarget::new(expected, target.thread())? != *target
-    {
+    state.active_account_for(expected, RouteUse::Direct)?;
+    if NativeThreadTarget::new(expected, target.thread())? != *target {
         return Err(Error::Conflict);
     }
     Ok(())

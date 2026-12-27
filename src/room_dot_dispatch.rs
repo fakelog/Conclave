@@ -77,9 +77,6 @@ impl DotRoomDispatch {
         }
     }
 }
-fn owned(state: &Snapshot, room: Id, account: Id) -> Result<()> {
-    state.require_group_owner(room, account)
-}
 fn dot_target(account: &Account) -> Result<()> {
     account.validate()?;
     if account.provider != Provider::Dot {
@@ -136,9 +133,12 @@ impl Store {
             return Ok(None);
         }
         let front = r.queue.front().ok_or(Error::Conflict)?.clone();
-        owned(state, room, front.member)?;
+        crate::room_forward::require_undeleted_forward(state, r, front.id)?;
+        let account = state
+            .active_account(front.member, crate::active_route::RouteUse::Group(room))?
+            .account()
+            .clone();
         let epoch = r.member_epoch(front.member)?;
-        let account = state.account(front.member)?.clone();
         dot_target(&account)?;
         // New Dot work is explicit user-selected only. An uncorrelated
         // assistant message or legacy autonomous relay is not authorization.
@@ -206,10 +206,8 @@ impl Store {
             dispatch: d,
             result,
         } = completion;
-        owned(state, d.room, d.account.id)?;
-        if state.account(d.account.id)? != &d.account
-            || !state.messages(d.account.id).iter().any(|m| m == &d.message)
-        {
+        state.active_account_for(&d.account, crate::active_route::RouteUse::Group(d.room))?;
+        if !state.messages(d.account.id).iter().any(|m| m == &d.message) {
             return Err(Error::Conflict);
         }
         let r = room_at(state, d.room)?;

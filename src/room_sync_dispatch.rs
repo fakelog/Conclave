@@ -73,8 +73,11 @@ impl Store {
             return Ok(None);
         }
         let front = r.queue.front().ok_or(Error::Conflict)?.clone();
-        state.require_group_owner(id, front.member)?;
-        let account = state.account(front.member)?.clone();
+        crate::room_forward::require_undeleted_forward(state, r, front.id)?;
+        let account = state
+            .active_account(front.member, crate::active_route::RouteUse::Group(id))?
+            .account()
+            .clone();
         if !account.provider.supported() || account.provider.asynchronous() {
             return Err(Error::Unsupported);
         }
@@ -114,10 +117,7 @@ impl Store {
             dispatch: d,
             result,
         } = completion;
-        state.require_group_owner(d.room, d.account.id)?;
-        if state.account(d.account.id)? != &d.account {
-            return Err(Error::Conflict);
-        }
+        state.active_account_for(&d.account, crate::active_route::RouteUse::Group(d.room))?;
         let r = room(state, d.room)?;
         if r.member_epoch(d.account.id)? != d.epoch
             || r.active.as_ref().is_none_or(|t| !same_turn(t, &d.turn))

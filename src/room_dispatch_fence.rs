@@ -42,12 +42,14 @@ pub fn include_live_lease(
 /// Gate direct send, history, watch, live, profile/session switch, and
 /// schedule admission **before** transport or transcript mutation.
 pub fn require_direct(s: &Snapshot, member: Id) -> Result<()> {
-    s.require_direct_owner(member)
+    s.active_account(member, crate::active_route::RouteUse::Direct)
+        .map(|_| ())
 }
 /// Gate group dispatch and observation application; never select first owner
 /// from a conflicting legacy multi-group state.
 pub fn require_group_member(s: &Snapshot, room: Id, member: Id) -> Result<()> {
-    s.require_group_owner(room, member)
+    s.active_account(member, crate::active_route::RouteUse::Group(room))
+        .map(|_| ())
 }
 
 pub(crate) fn pending_account(s: &Snapshot, id: Id) -> bool {
