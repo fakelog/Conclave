@@ -7,6 +7,7 @@ pub mod hark;
 pub mod hermes;
 pub mod mcp;
 pub mod model;
+pub mod models;
 pub mod provider;
 pub mod room;
 pub mod search;

@@ -89,6 +89,7 @@ struct View {
     hermes_sessions: BTreeMap<Id, Vec<HermesSession>>,
     hark_projects: BTreeMap<Id, Vec<HarkProject>>,
     grok_agents: BTreeMap<Id, Vec<GrokAgent>>,
+    model_catalogs: BTreeMap<Id, dotpool::models::Catalog>,
     hermes_runs: BTreeMap<Id, String>,
     approvals: BTreeMap<Id, BTreeMap<String, Approval>>,
     approving: BTreeSet<(Id, String)>,
@@ -194,6 +195,7 @@ impl View {
             hermes_sessions: BTreeMap::new(),
             hark_projects: BTreeMap::new(),
             grok_agents: BTreeMap::new(),
+            model_catalogs: BTreeMap::new(),
             hermes_runs: BTreeMap::new(),
             approvals: BTreeMap::new(),
             approving: BTreeSet::new(),
@@ -331,6 +333,70 @@ impl View {
             });
         })
         .detach();
+    }
+    fn refresh_models(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.proxy_locked(id) {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let secret = self.credentials.get(id);
+        self.busy.insert(id, Arc::new(AtomicBool::new(false)));
+        self.model_catalogs.remove(&id);
+        self.status = "Discovering models…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.models(&a, secret.as_ref().map(|s| s.as_str()))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                match result {
+                    Ok(catalog) => {
+                        this.status = format!(
+                            "{} advertised models{}",
+                            catalog.models.len(),
+                            if catalog.truncated {
+                                " • partial list"
+                            } else {
+                                ""
+                            }
+                        );
+                        this.model_catalogs.insert(id, catalog);
+                    }
+                    Err(e) => this.status = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn select_model(&mut self, id: Id, model: String, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || !self
+                .model_catalogs
+                .get(&id)
+                .is_some_and(|c| c.models.iter().any(|m| m.id == model))
+        {
+            return;
+        }
+        let result = (|| -> dotpool::Result<()> {
+            let mut next = self.data.clone();
+            let a = next.account_mut(id)?;
+            a.model = model;
+            a.validate()?;
+            self.store.save(&next)?;
+            self.data = next;
+            Ok(())
+        })();
+        self.status = match result {
+            Ok(()) => "Selected model saved for future requests".into(),
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
     }
     fn refresh_dots(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.busy.contains_key(&id) {
@@ -2144,6 +2210,45 @@ impl View {
                                         cx.listener(move |this, _, w, cx| this.unlock(id, w, cx)),
                                     ),
                             );
+                    if dotpool::models::supports_discovery(a.provider) {
+                        panel = panel
+                            .child(div().text_xs().child(format!("Model: {}", a.model)))
+                            .child(
+                                Button::new("discover-models")
+                                    .label("Discover models")
+                                    .disabled(self.proxy_locked(id))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.refresh_models(id, cx)
+                                    })),
+                            );
+                        if let Some(catalog) = self.model_catalogs.get(&id) {
+                            panel = panel.child(
+                                div()
+                                    .id("model-catalog")
+                                    .max_h(px(180.))
+                                    .overflow_y_scroll()
+                                    .child(v_flex().gap_1().children(
+                                        catalog.models.iter().enumerate().map(|(i, m)| {
+                                            let model = m.id.clone();
+                                            Button::new(SharedString::from(format!("model-{i}")))
+                                                .label(format!(
+                                                    "{}{}",
+                                                    m.name,
+                                                    if m.text_generation_advertised {
+                                                        ""
+                                                    } else {
+                                                        " • unverified chat"
+                                                    }
+                                                ))
+                                                .disabled(self.proxy_locked(id))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_model(id, model.clone(), cx)
+                                                }))
+                                        }),
+                                    )),
+                            );
+                        }
+                    }
                     if a.provider == Provider::Dot {
                         panel =
                             panel
