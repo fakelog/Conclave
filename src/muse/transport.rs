@@ -343,7 +343,10 @@ impl Assembler {
     }
 }
 enum Traffic {
-    Prederived { send: Cipher, recv: Cipher },
+    Prederived {
+        send: Box<Cipher>,
+        recv: Box<Cipher>,
+    },
     VerifiedNoise(Box<snow::TransportState>),
 }
 impl Traffic {
@@ -411,8 +414,8 @@ impl Transport {
         }
         Ok(Self {
             traffic: Traffic::Prederived {
-                send: Cipher::new(&send)?,
-                recv: Cipher::new(&recv)?,
+                send: Box::new(Cipher::new(&send)?),
+                recv: Box::new(Cipher::new(&recv)?),
             },
             assembler: Assembler::default(),
             next_stream: 1,
