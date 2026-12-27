@@ -86,10 +86,33 @@ enum DotUsageResult {
     Limits(dotpool::dot_goal::DotRateLimits),
     Models(dotpool::dot_goal::DotModelRoster),
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DotLiveMode {
+    Sse,
+    Celsius,
+}
+impl DotLiveMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sse => "Dot SSE",
+            Self::Celsius => "Celsius WS",
+        }
+    }
+}
+enum DotLiveEvent {
+    Sse(dotpool::dot::LiveObservation),
+    Celsius(dotpool::dot_celsius::CelsiusObservation),
+}
+
 struct DotImageDraft {
     target: Account,
     image: Arc<dotpool::attachment::PreparedImage>,
     preview: Arc<Image>,
+}
+struct DotSavedText {
+    target: Account,
+    snapshot: dotpool::download_preview::SavedTextPreview,
+    visible: bool,
 }
 struct View {
     store: Store,
@@ -146,6 +169,7 @@ struct View {
     workspace_file: Entity<InputState>,
     dot_workspace_id: Entity<InputState>,
     dot_download_path: Entity<InputState>,
+    dot_memory_path: Entity<InputState>,
     export_path: Entity<InputState>,
     room_name: Entity<InputState>,
     mcp_name: Entity<InputState>,
@@ -165,8 +189,10 @@ struct View {
     streaming: BTreeMap<Id, String>,
     dots: BTreeMap<Id, Vec<RemoteDot>>,
     dot_image: Option<DotImageDraft>,
+    dot_saved_text: Option<DotSavedText>,
     dot_watch: Option<dotpool::dot::Watch>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
+    dot_live_mode: DotLiveMode,
     dot_threads_observed: Option<(Account, dotpool::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, dotpool::dot_goal::GoalObservation)>,
     dot_usage_limits: Option<(Account, dotpool::dot_goal::DotRateLimits)>,
@@ -176,6 +202,7 @@ struct View {
     dot_library_observed: Option<dotpool::dot::LibraryRoster>,
     dot_create_name: Entity<InputState>,
     dot_create_draft: Option<dotpool::dot::ProfileCreateDraft>,
+    dot_delete_draft: Option<dotpool::dot::DeleteDraft>,
     dot_page_title: Entity<InputState>,
     dot_page_layout: dotpool::dot::PageLayout,
     dot_page_draft: Option<dotpool::dot::PageDraft>,
@@ -319,6 +346,8 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional ChatGPT workspace ID"));
         let dot_download_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("Explicit new output file path"));
+        let dot_memory_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New absolute private .md path"));
         let export_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("New absolute .md export path"));
         let room_name = cx.new(|cx| InputState::new(window, cx).placeholder("Room name"));
@@ -385,6 +414,7 @@ impl View {
             workspace_file,
             dot_workspace_id,
             dot_download_path,
+            dot_memory_path,
             export_path,
             room_name,
             mcp_name,
@@ -404,8 +434,10 @@ impl View {
             streaming: BTreeMap::new(),
             dots: BTreeMap::new(),
             dot_image: None,
+            dot_saved_text: None,
             dot_watch: None,
             dot_live: None,
+            dot_live_mode: DotLiveMode::Sse,
             dot_threads_observed: None,
             dot_goal_observed: None,
             dot_usage_limits: None,
@@ -415,6 +447,7 @@ impl View {
             dot_library_observed: None,
             dot_create_name,
             dot_create_draft: None,
+            dot_delete_draft: None,
             dot_page_title,
             dot_page_layout: dotpool::dot::PageLayout::Document,
             dot_page_draft: None,
@@ -595,6 +628,7 @@ impl View {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) {
             return;
         }
+        self.dot_delete_draft = None;
         let raw = self.edit_proxy.read(cx).value().to_string();
         let result = (|| -> dotpool::Result<()> {
             let mut next = self.data.clone();
@@ -605,6 +639,7 @@ impl View {
         })();
         self.status = match result {
             Ok(()) => {
+                self.dot_saved_text = None;
                 self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
                 "Account network route saved".into()
             }
@@ -656,9 +691,11 @@ impl View {
         self.dot_library_observed = None;
         self.dot_page_draft = None;
         self.dot_create_draft = None;
+        self.dot_delete_draft = None;
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
         self.dot_image = None;
+        self.dot_saved_text = None;
         self.dots.remove(&id);
         let pass = self.secret.read(cx).value().to_string();
         let result = (|| -> dotpool::Result<_> {
@@ -698,6 +735,7 @@ impl View {
                 flag.store(true, Ordering::Release);
             }
             self.dot_image = None;
+            self.dot_saved_text = None;
             self.dots.remove(&id);
             self.dot_threads_observed = None;
             self.dot_goal_observed = None;
@@ -709,6 +747,7 @@ impl View {
             self.dot_runtime_status = None;
             self.dot_runtime_change = None;
             self.dot_create_draft = None;
+            self.dot_delete_draft = None;
         }
         self.status = match result {
             Ok(report) => format!(
@@ -738,9 +777,11 @@ impl View {
         self.dot_library_observed = None;
         self.dot_page_draft = None;
         self.dot_create_draft = None;
+        self.dot_delete_draft = None;
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
         self.dot_image = None;
+        self.dot_saved_text = None;
         self.dots.clear();
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
@@ -871,6 +912,7 @@ impl View {
         if self.busy.contains_key(&id) {
             return;
         }
+        self.dot_delete_draft = None;
         let Ok(a) = self.data.account(id).cloned() else {
             return;
         };
@@ -912,6 +954,7 @@ impl View {
             cx.notify();
             return;
         }
+        self.dot_delete_draft = None;
         let Ok(a) = self.data.account(id).cloned() else {
             return;
         };
@@ -952,6 +995,7 @@ impl View {
                     this.store.save(&next)?;
                     this.data = next;
                     this.dot_image = None;
+                    this.dot_saved_text = None;
                     this.dot_watch = None;
                     this.search_open = None;
                     this.search_results = Default::default();
@@ -984,6 +1028,7 @@ impl View {
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         self.dot_create_draft = None;
+        self.dot_delete_draft = None;
         self.status = "Reading exact account roster…".into();
         cx.notify();
         let expected = a.clone();
@@ -1053,6 +1098,162 @@ impl View {
             let result=task.await;let _=weak.update(cx,|this,cx|{
                 this.busy.remove(&id);
                 this.status=match result{Ok(r)=>format!("Dot creation acknowledged: {} • {}. Discover profiles then select explicitly.",r.id,r.observed_name),Err(e)=>format!("Creation not confirmed: {e}. Discover profiles before retrying manually; no automatic retry.")};cx.notify();
+            });
+        }).detach();
+    }
+    fn preview_dot_delete(
+        &mut self,
+        id: Id,
+        kind: dotpool::dot::DeleteKind,
+        target_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        self.dot_delete_draft = None;
+        self.status = "Reading exact remote deletion target…".into();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        cx.notify();
+        let expected = a.clone();
+        let expected_pane = self.dot_pane;
+        let worker = flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_preview_delete(
+                &a,
+                Some(secret.as_str()),
+                kind,
+                &target_id,
+                &worker,
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if !flag.load(Ordering::Acquire)
+                    && this.selection == Selection::Account(id)
+                    && this.dot_pane == expected_pane
+                    && this.data.account(id).ok() == Some(&expected)
+                {
+                    this.status = match result.and_then(|draft| {
+                        this.data.check_dot_delete_unpinned(&draft)?;
+                        Ok(draft)
+                    }) {
+                        Ok(draft) => {
+                            this.dot_delete_draft = Some(draft);
+                            "Review permanent remote deletion. No mutation sent.".into()
+                        }
+                        Err(e) => format!("Deletion preview blocked: {e}"),
+                    };
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn apply_dot_delete(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+            return;
+        }
+        let Ok(a) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(draft) = self.dot_delete_draft.take() else {
+            return;
+        };
+        if !draft.matches(&a)
+            || self.data.check_dot_delete_unpinned(&draft).is_err()
+            || !matches!(
+                (self.dot_pane, draft.kind()),
+                (DotPane::Profiles, dotpool::dot::DeleteKind::Profile)
+                    | (DotPane::Library, dotpool::dot::DeleteKind::Page)
+            )
+        {
+            self.status = "Deletion target changed or is locally pinned; review again".into();
+            cx.notify();
+            return;
+        }
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.dots.remove(&id);
+        self.dot_library_observed = None;
+        self.status = "Rechecking target before one reviewed DELETE…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            Adapter::for_account(&a)?.dot_delete_reviewed(&a, Some(secret.as_str()), draft, &flag)
+        });
+        cx.spawn(async move|weak,cx|{let result=task.await;let _=weak.update(cx,|this,cx|{
+            this.busy.remove(&id);
+            this.status=match result{Ok(r)=>format!("Deletion request accepted (HTTP {}), completion not proven. Refresh roster; no automatic selection.",r.http_status),Err(e)=>format!("Deletion not confirmed: {e}. Refresh roster before any manual retry.")};cx.notify();
+        });}).detach();
+    }
+    fn export_dot_memory_snapshot(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || self.vault_busy
+            || self.busy.contains_key(&id)
+        {
+            return;
+        }
+        let path = std::path::PathBuf::from(self.dot_memory_path.read(cx).value().to_string());
+        if let Err(e) = dotpool::dot_memory_snapshot::validate_destination(&path) {
+            self.status = e.to_string();
+            cx.notify();
+            return;
+        }
+        let plan = match dotpool::dot_memory_snapshot::FastMemoryPlan::new(&self.data, id) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.status = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        let Some(secret) = self.credentials.get(id) else {
+            self.status = "Enter session credential first".into();
+            cx.notify();
+            return;
+        };
+        let credential_pin = ring::digest::digest(&ring::digest::SHA256, secret.as_bytes());
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.status =
+            "Reading explicitly approved private memory snapshot; no message will be sent…".into();
+        cx.notify();
+        let cancel = flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = plan.collect(Some(secret.as_str()), &cancel);
+            (plan, result)
+        });
+        cx.spawn(async move |weak,cx| {
+            let (plan,result)=task.await;
+            let _=weak.update(cx, |this,cx| {
+                this.busy.remove(&id);
+                if !flag.load(Ordering::Acquire) && this.selection == Selection::Account(id) && plan.matches(&this.data,id) && !this.vault_busy && this.credentials.get(id).is_some_and(|key| ring::digest::digest(&ring::digest::SHA256,key.as_bytes()).as_ref()==credential_pin.as_ref()) {
+                    this.status=match result.and_then(|doc| {
+                        doc.save_new(&path)?;
+                        Ok((doc.memory_count(),doc.local_history_count(),doc.goal_observed()))
+                    }) {
+                        Ok((memory,history,goal)) => format!("Private Markdown saved: {memory} global rows, {history} local records; root goal observed: {goal}. Completeness unknown."),
+                        Err(e) => e.to_string(),
+                    };
+                }
+                cx.notify();
             });
         }).detach();
     }
@@ -1243,6 +1444,7 @@ impl View {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
             return;
         }
+        self.dot_delete_draft = None;
         let Ok(a) = self.data.account(id).cloned() else {
             return;
         };
@@ -1291,6 +1493,7 @@ impl View {
         let Ok(a) = self.data.account(id) else {
             return;
         };
+        self.dot_delete_draft = None;
         let title = self.dot_page_title.read(cx).value().to_string();
         self.status = match dotpool::dot::PageDraft::new(a, &title, self.dot_page_layout) {
             Ok(draft) => {
@@ -1596,14 +1799,20 @@ impl View {
         })
         .detach();
     }
-    fn toggle_dot_live(&mut self, id: Id, cx: &mut Context<Self>) {
-        if let Some((_, flag)) = &self.dot_live {
-            flag.store(true, Ordering::Release);
-            self.status = "Stopping live subscription (bounded timeout)".into();
-            cx.notify();
+    fn toggle_dot_live(&mut self, id: Id, mode: DotLiveMode, cx: &mut Context<Self>) {
+        if let Some((target, flag)) = &self.dot_live {
+            if target.id == id && self.dot_live_mode == mode {
+                flag.store(true, Ordering::Release);
+                self.status = format!("Stopping {} subscription (bounded timeout)", mode.label());
+                cx.notify();
+            }
             return;
         }
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+        if self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Chat
+            || self.proxy_locked(id)
+            || self.vault_busy
+        {
             return;
         }
         let Ok(a) = self.data.account(id).cloned() else {
@@ -1614,60 +1823,120 @@ impl View {
             cx.notify();
             return;
         }
+        if mode == DotLiveMode::Celsius && (a.proxy.is_some() || a.dot_account_id.is_some()) {
+            self.status =
+                "Celsius workspace/proxy routing is unsupported; no direct fallback.".into();
+            cx.notify();
+            return;
+        }
         let Some(secret) = self.credentials.get(id) else {
             self.status = "Enter session credential first".into();
             cx.notify();
             return;
         };
+        // One observer at a time; all paths merge through the same scoped
+        // history model. The manual history read remains available.
         self.dot_watch = None;
         let flag = Arc::new(AtomicBool::new(false));
         self.dot_live = Some((a.clone(), flag.clone()));
-        self.status = "Opening one bounded Dot live stream…".into();
+        self.dot_live_mode = mode;
+        self.status = format!("Opening one bounded {} subscription…", mode.label());
         cx.notify();
         let (tx, rx) = async_channel::bounded(32);
         let expected = a.clone();
         let worker_flag = flag.clone();
         let job = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_live(&a, Some(secret.as_str()), &worker_flag, |event| {
+            let adapter = Adapter::for_account(&a)?;
+            let send = |event| {
                 if worker_flag.load(Ordering::Acquire) {
                     return Err(Error::Cancelled);
                 }
                 tx.send_blocking(event).map_err(|_| Error::Cancelled)
-            })
+            };
+            match mode {
+                DotLiveMode::Sse => {
+                    adapter.dot_live(&a, Some(secret.as_str()), &worker_flag, |event| {
+                        send(DotLiveEvent::Sse(event))
+                    })
+                }
+                DotLiveMode::Celsius => {
+                    adapter.dot_celsius(&a, Some(secret.as_str()), &worker_flag, |event| {
+                        send(DotLiveEvent::Celsius(event))
+                    })
+                }
+            }
         });
         cx.spawn(async move |weak, cx| {
+            let mut merge_error = None;
             while let Ok(event) = rx.recv().await {
                 let applied = weak.update(cx, |this, cx| -> dotpool::Result<()> {
                     if flag.load(Ordering::Acquire)
                         || this.selection != Selection::Account(id)
+                        || this.dot_pane != DotPane::Chat
                         || this.data.account(id)? != &expected
+                        || !this.dot_live.as_ref().is_some_and(|(target, current)| {
+                            target == &expected && Arc::ptr_eq(current, &flag)
+                        })
                     {
                         return Err(Error::Cancelled);
                     }
-                    match event {
-                        dotpool::dot::LiveObservation::Message(page) => {
-                            let mut next = this.data.clone();
-                            let merged = next.merge_dot_page(id, *page)?;
-                            if merged.added > 0 || merged.updated > 0 {
-                                this.store.save(&next)?;
-                                this.data = next;
-                                this.status = "Dot live message observed".into();
-                            }
+                    let mut next = this.data.clone();
+                    let (merged, activity) = match event {
+                        DotLiveEvent::Sse(dotpool::dot::LiveObservation::Message(page)) => {
+                            (next.merge_dot_page(id, *page)?, None)
                         }
-                        dotpool::dot::LiveObservation::Activity { busy, label } => {
-                            this.status = if busy {
-                                label.unwrap_or("Dot is responding…".into())
-                            } else {
-                                "Dot reports idle (not a delivery guarantee)".into()
+                        DotLiveEvent::Sse(dotpool::dot::LiveObservation::Activity {
+                            busy,
+                            label,
+                        }) => (dotpool::dot::Merge::default(), Some((busy, label))),
+                        DotLiveEvent::Celsius(observation) => {
+                            let activity = match &observation.event {
+                                dotpool::dot_celsius::CelsiusEvent::Activity { busy, label } => {
+                                    Some((*busy, label.clone()))
+                                }
+                                _ => None,
                             };
+                            (next.merge_celsius_observation(id, observation)?, activity)
                         }
+                    };
+                    if merged.added > 0 || merged.updated > 0 {
+                        this.store.save(&next)?;
+                        this.data = next;
+                        this.status = format!(
+                            "{}: room message observed (not turn completion)",
+                            mode.label()
+                        );
+                    }
+                    if let Some((busy, label)) = activity {
+                        this.status = if busy {
+                            format!(
+                                "{}: {}",
+                                mode.label(),
+                                label.unwrap_or("Dot is responding…".into())
+                            )
+                        } else {
+                            format!(
+                                "{}: Dot reports idle (not a delivery guarantee)",
+                                mode.label()
+                            )
+                        };
                     }
                     cx.notify();
                     Ok(())
                 });
-                if !matches!(applied, Ok(Ok(()))) {
-                    flag.store(true, Ordering::Release);
-                    break;
+                match applied {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if !matches!(e, Error::Cancelled) {
+                            merge_error = Some(e);
+                        }
+                        flag.store(true, Ordering::Release);
+                        break;
+                    }
+                    Err(_) => {
+                        flag.store(true, Ordering::Release);
+                        break;
+                    }
                 }
             }
             drop(rx);
@@ -1679,16 +1948,29 @@ impl View {
                     .is_some_and(|(_, current)| Arc::ptr_eq(current, &flag))
                 {
                     this.dot_live = None;
-                    this.status = if flag.load(Ordering::Acquire) {
-                        "Dot live stopped; refresh history to reconcile".into()
-                    } else {
-                        match result {
-                            Ok(n) => format!(
-                                "Dot live closed, {n} observations; refresh history to reconcile"
-                            ),
-                            Err(e) => format!("Dot live ended: {e}. No automatic reconnect."),
-                        }
-                    };
+                    if this.selection == Selection::Account(id)
+                        && this.dot_pane == DotPane::Chat
+                        && this.data.account(id).ok() == Some(&expected)
+                    {
+                        this.status = if let Some(e) = merge_error {
+                            format!(
+                                "{} merge stopped: {e}. Refresh history to reconcile.",
+                                mode.label()
+                            )
+                        } else if flag.load(Ordering::Acquire) {
+                            format!("{} stopped; refresh history to reconcile", mode.label())
+                        } else {
+                            match result {
+                                Ok(n) => format!(
+                                    "{} closed, {n} observations; refresh history to reconcile",
+                                    mode.label()
+                                ),
+                                Err(e) => {
+                                    format!("{} ended: {e}. No automatic reconnect.", mode.label())
+                                }
+                            }
+                        };
+                    }
                     cx.notify();
                 }
             });
@@ -1696,6 +1978,9 @@ impl View {
         .detach();
     }
     fn toggle_dot_watch(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.dot_live.is_some() {
+            return;
+        }
         if self.dot_watch.as_ref().is_some_and(|w| w.account() == id) {
             self.dot_watch = None;
             self.status = "Dot auto-refresh stopped".into();
@@ -1726,6 +2011,7 @@ impl View {
     fn dot_watch_tick(&mut self, cx: &mut Context<Self>) {
         if let Some((target, flag)) = &self.dot_live {
             if self.selection != Selection::Account(target.id)
+                || self.dot_pane != DotPane::Chat
                 || self.data.account(target.id).ok() != Some(target)
             {
                 flag.store(true, Ordering::Release);
@@ -2531,6 +2817,7 @@ impl View {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
             return;
         }
+        self.dot_delete_draft = None;
         let input = self.dot_workspace_id.read(cx).value().to_string();
         let r = (|| -> dotpool::Result<()> {
             let mut next = self.data.clone();
@@ -2540,6 +2827,7 @@ impl View {
             self.dots.remove(&id);
             self.dot_watch = None;
             self.dot_image = None;
+            self.dot_saved_text = None;
             Ok(())
         })();
         self.status = match r {
@@ -2597,6 +2885,9 @@ impl View {
         }
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
+        self.dot_saved_text = None;
+        let expected = a.clone();
+        let completion_flag = flag.clone();
         self.status =
             "Rechecking selected account-library file, then saving only that file…".into();
         cx.notify();
@@ -2610,10 +2901,11 @@ impl View {
             if flag.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            downloaded.save_new(&path)?;
+            let preview = downloaded.save_new_with_text_preview(&path)?;
             Ok::<_, Error>((
                 downloaded.receipt().bytes,
                 downloaded.receipt().sha256.clone(),
+                preview,
             ))
         });
         cx.spawn(async move |weak, cx| {
@@ -2621,7 +2913,20 @@ impl View {
             let _ = weak.update(cx, |this, cx| {
                 this.busy.remove(&id);
                 this.status = match result {
-                    Ok((n, sha)) => format!("Saved new library file: {n} bytes • SHA-256 {sha}"),
+                    Ok((bytes, sha, preview)) => {
+                        if !completion_flag.load(Ordering::Acquire)
+                            && this.selection == Selection::Account(id)
+                            && this.data.account(id).is_ok_and(|a| a == &expected)
+                            && !this.vault_busy
+                        {
+                            this.dot_saved_text = preview.map(|snapshot| DotSavedText {
+                                target: expected,
+                                snapshot,
+                                visible: false,
+                            });
+                        }
+                        format!("Saved new library file: {bytes} bytes • SHA-256 {sha}")
+                    }
                     Err(e) => format!("Library download not confirmed: {e}. Refresh the list."),
                 };
                 cx.notify();
@@ -2663,6 +2968,9 @@ impl View {
         }
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
+        self.dot_saved_text = None;
+        let expected = a.clone();
+        let completion_flag = flag.clone();
         self.status =
             "Downloading selected observed Dot file; never opening it automatically…".into();
         cx.notify();
@@ -2676,15 +2984,32 @@ impl View {
             if flag.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            result.save_new(&path)?;
-            Ok::<_, Error>((result.receipt().bytes, result.receipt().sha256.clone()))
+            let preview = result.save_new_with_text_preview(&path)?;
+            Ok::<_, Error>((
+                result.receipt().bytes,
+                result.receipt().sha256.clone(),
+                preview,
+            ))
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.busy.remove(&id);
                 this.status = match result {
-                    Ok((bytes, sha)) => format!("Saved new file: {bytes} bytes • SHA-256 {sha}"),
+                    Ok((bytes, sha, preview)) => {
+                        if !completion_flag.load(Ordering::Acquire)
+                            && this.selection == Selection::Account(id)
+                            && this.data.account(id).is_ok_and(|a| a == &expected)
+                            && !this.vault_busy
+                        {
+                            this.dot_saved_text = preview.map(|snapshot| DotSavedText {
+                                target: expected,
+                                snapshot,
+                                visible: false,
+                            });
+                        }
+                        format!("Saved new file: {bytes} bytes • SHA-256 {sha}")
+                    }
                     Err(e) => format!("Download not confirmed: {e}"),
                 };
                 cx.notify();
@@ -4147,17 +4472,21 @@ impl View {
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_download_path
                 .update(cx, |i, cx| i.set_value("", w, cx));
+            self.dot_memory_path
+                .update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_goal_draft
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_page_title
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.session_name.update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_image = None;
+            self.dot_saved_text = None;
             self.dot_goal_change = None;
             self.dot_usage_limits = None;
             self.dot_usage_models = None;
             self.dot_page_draft = None;
             self.dot_create_draft = None;
+            self.dot_delete_draft = None;
             self.dot_create_name
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_runtime_change = None;
@@ -5364,6 +5693,16 @@ impl View {
                                                     b
                                                 };
                                                 b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    if pane != DotPane::Chat {
+                                                        if let Some((_, flag)) = &this.dot_live {
+                                                            flag.store(true, Ordering::Release);
+                                                        }
+                                                        this.dot_watch = None;
+                                                    }
+                                                    if this.dot_pane != pane {
+                                                        this.dot_delete_draft = None;
+                                                        this.dot_saved_text = None;
+                                                    }
                                                     this.dot_pane = pane;
                                                     cx.notify();
                                                 }))
@@ -5402,6 +5741,14 @@ impl View {
                                             }))
                                     }),
                                 ))
+                                .child(v_flex().gap_1().children(self.dots.get(&id).filter(|rows|rows.len()>1).into_iter().flatten().filter(|d|!d.primary&&a.remote_profile.as_deref()!=Some(d.id.as_str())).map(|d|{
+                                    let target=d.id.clone();
+                                    Button::new(SharedString::from(format!("review-delete-profile-{}",d.id))).label(format!("Review delete {}",d.name)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_delete(id,dotpool::dot::DeleteKind::Profile,target.clone(),cx)))
+                                })))
+                                .when_some(self.dot_delete_draft.as_ref().filter(|draft|draft.matches(a)&&draft.kind()==dotpool::dot::DeleteKind::Profile),|panel,draft|panel
+                                    .child(div().text_xs().child(format!("Permanently delete Dot {:?} ({:?}) in account {:?}, workspace {:?}. No local history deletion.",draft.title(),draft.id(),a.name,a.dot_account_id.as_deref().unwrap_or("credential default"))))
+                                    .child(Button::new("delete-profile-confirm").primary().label("Delete reviewed Dot once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_delete(id,cx))))
+                                    .child(Button::new("delete-profile-cancel").label("Discard deletion review").on_click(cx.listener(|this,_,_,cx|{this.dot_delete_draft=None;cx.notify();}))))
                                 .child(Input::new(&self.dot_create_name))
                                 .child(Button::new("dot-create-preview").label("Review new Dot").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_creation(id,cx))))
                                 .when_some(self.dot_create_draft.as_ref().filter(|d|d.matches(a)),|panel,draft|panel
@@ -5421,33 +5768,29 @@ impl View {
                                             this.refresh_history(id, cx)
                                         })),
                                 )
-                                .child(
-                                    Button::new("dot-live")
-                                        .label(if self.dot_live.is_some() {
-                                            "Stop live stream"
-                                        } else {
-                                            "Observe live stream (20 seconds)"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_dot_live(id, cx)
-                                        })),
-                                )
+                                .child(div().text_xs().text_color(rgb(MUTED)).child("One observer at a time; observations do not confirm a completed reply."))
+                                .child(h_flex().gap_1()
+                                    .children([DotLiveMode::Sse, DotLiveMode::Celsius].into_iter().map(|mode| {
+                                        let active = self.dot_live.as_ref().is_some_and(|(target,_)|target.id==id && self.dot_live_mode==mode);
+                                        let stopping = self.dot_live.as_ref().is_some_and(|(_,flag)|flag.load(Ordering::Acquire));
+                                        let blocked = if active { stopping } else {
+                                            self.dot_live.is_some() || self.proxy_locked(id) || self.vault_busy || a.remote_profile.is_none() || a.remote_room.is_none() || !self.credentials.contains(id)
+                                            || (mode == DotLiveMode::Celsius && (a.proxy.is_some() || a.dot_account_id.is_some()))
+                                        };
+                                        Button::new(if mode==DotLiveMode::Sse {"dot-live"} else {"dot-celsius-live"})
+                                            .small()
+                                            .label(if active && stopping {"Stopping…"} else if active {
+                                                if mode==DotLiveMode::Sse {"Stop SSE"} else {"Stop Celsius"}
+                                            } else if mode==DotLiveMode::Sse {"Observe SSE"} else {"Observe Celsius"})
+                                            .disabled(blocked)
+                                            .on_click(cx.listener(move |this,_,_,cx| this.toggle_dot_live(id,mode,cx)))
+                                    })))
+                                .when(a.proxy.is_some() || a.dot_account_id.is_some(), |panel| panel.child(div().text_xs().child("Celsius unavailable for explicit workspace/proxy routes; no fallback.")))
                                 .child(
                                     Button::new("dot-watch")
-                                        .label(
-                                            if self
-                                                .dot_watch
-                                                .as_ref()
-                                                .is_some_and(|w| w.account() == id)
-                                            {
-                                                "Stop auto-refresh"
-                                            } else {
-                                                "Start auto-refresh (read only)"
-                                            },
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_dot_watch(id, cx)
-                                        })),
+                                        .label(if self.dot_watch.as_ref().is_some_and(|w|w.account()==id) {"Stop auto-refresh"} else {"Start auto-refresh (read only)"})
+                                        .disabled(self.dot_live.is_some())
+                                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_dot_watch(id,cx))),
                                 )
                                 .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
                                     "Selected profile: {} • room: {}",
@@ -5481,6 +5824,9 @@ impl View {
                             panel = panel
                                 .child(div().text_xs().child("Global ChatGPT memory (whole account/workspace, not selected Dot). Explicit read; only count displayed. No automatic import or storage."))
                                 .child(Button::new("dot-memory-count").label("Read memories and show count").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_memory_count(id,cx))))
+                                .child(div().text_xs().child("Private fast snapshot: account-wide global memories, exact selected root goal only on supported route, recent local room text cache. Explicit local Markdown export only, never import/send/overwrite."))
+                                .child(Input::new(&self.dot_memory_path))
+                                .child(Button::new("dot-memory-snapshot").label("Export private snapshot to new .md").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()).on_click(cx.listener(move|this,_,_,cx|this.export_dot_memory_snapshot(id,cx))))
                                 .child(div().text_xs().child("Optional: paste reviewed access-token JSON into masked credential field above. No browser extraction."))
                                 .child(Button::new("dot-json-import").label("Import reviewed JSON (session only)").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.import_dot_credentials(id,w,cx))))
 
@@ -5503,6 +5849,33 @@ impl View {
                                         )
                                     },
                                 );
+                        }
+                        if matches!(self.dot_pane, DotPane::Media | DotPane::Library) {
+                            panel = panel.when_some(
+                                self.dot_saved_text.as_ref().filter(|saved| saved.target == *a),
+                                |panel, saved| panel
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Last saved plaintext file"))
+                                    .child(div().text_xs().child(saved.snapshot.path().display().to_string()))
+                                    .child(div().text_xs().child(format!("SHA-256: {}", saved.snapshot.sha256())))
+                                    .child(Button::new("dot-saved-preview-toggle")
+                                        .label(if saved.visible {"Hide local preview"} else {"Preview exact saved text"})
+                                        .on_click(cx.listener(move |this,_,_,cx| {
+                                            if this.selection == Selection::Account(id)
+                                                && let Some(saved) = &mut this.dot_saved_text
+                                                && this.data.account(id).is_ok_and(|a| a == &saved.target)
+                                            {
+                                                saved.visible = !saved.visible;
+                                                cx.notify();
+                                            }
+                                        })))
+                                    .child(Button::new("dot-saved-preview-discard").label("Discard local preview").on_click(cx.listener(|this,_,_,cx| {
+                                        this.dot_saved_text = None;
+                                        cx.notify();
+                                    })))
+                                    .when(saved.visible, |panel| panel
+                                        .child(div().text_xs().child("Exact snapshot saved earlier; not a reread of the current disk file. Content is inert plain text."))
+                                        .child(div().id("dot-saved-preview-body").max_h(px(220.)).overflow_y_scroll().p_2().border_1().border_color(rgb(LINE)).text_xs().child(saved.snapshot.text().to_owned())))
+                            );
                         }
                         if self.dot_pane == DotPane::Media {
                             panel=panel
@@ -5606,6 +5979,15 @@ impl View {
                                     let node_id=node.id.clone();let file_id=file.clone();
                                     Button::new(SharedString::from(format!("lib-download-{n}"))).label(format!("Save {} ({})",node.title,file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_library_file(id,node_id.clone(),file_id.clone(),cx)))
                                 })))))
+                            .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
+                                .child(v_flex().gap_1().children(roster.items.iter().filter(|n|n.file_id.is_none()&&n.kind.as_deref().is_none_or(|k|matches!(k,"page"|"document"|"spatial"))).map(|n|{
+                                    let target=n.id.clone();
+                                    Button::new(SharedString::from(format!("review-delete-page-{}",n.id))).label(format!("Review delete {}",n.title)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_delete(id,dotpool::dot::DeleteKind::Page,target.clone(),cx)))
+                                }))))
+                            .when_some(self.dot_delete_draft.as_ref().filter(|draft|draft.matches(a)&&draft.kind()==dotpool::dot::DeleteKind::Page),|panel,draft|panel
+                                .child(div().text_xs().child(format!("Permanently delete page {:?} ({:?}) in account {:?}, workspace {:?}.",draft.title(),draft.id(),a.name,a.dot_account_id.as_deref().unwrap_or("credential default"))))
+                                .child(Button::new("delete-page-confirm").primary().label("Delete reviewed page once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_delete(id,cx))))
+                                .child(Button::new("delete-page-cancel").label("Discard deletion review").on_click(cx.listener(|this,_,_,cx|{this.dot_delete_draft=None;cx.notify();}))))
                             .child(Input::new(&self.dot_page_title))
                             .child(h_flex().gap_1()
                                 .child(Button::new("dot-page-doc").label(if self.dot_page_layout==dotpool::dot::PageLayout::Document{"✓ Document"}else{"Document"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=dotpool::dot::PageLayout::Document;this.dot_page_draft=None;cx.notify();})))

@@ -664,6 +664,19 @@ impl Downloaded {
     pub fn receipt(&self) -> &DownloadReceipt {
         &self.receipt
     }
+    /// Save exactly once and optionally retain a bounded plaintext snapshot of
+    /// the bytes that were successfully written. No later path read.
+    pub fn save_new_with_text_preview(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<crate::download_preview::SavedTextPreview>> {
+        self.save_new(path)?;
+        Ok(crate::download_preview::SavedTextPreview::after_save(
+            path,
+            &self.receipt,
+            &self.bytes,
+        ))
+    }
     /// Explicit caller-chosen new local file. Never use a provider filename
     /// as a path, auto-open, overwrite, or run downloaded content.
     pub fn save_new(&self, path: &std::path::Path) -> Result<()> {
@@ -3083,7 +3096,11 @@ mod tests {
         worker.join().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("explicit-output");
-        item.save_new(&path).unwrap();
+        let preview = item.save_new_with_text_preview(&path).unwrap().unwrap();
+        assert_eq!(preview.path(), path);
+        assert_eq!(preview.text(), "fixture");
+        assert_eq!(preview.sha256(), item.receipt().sha256);
+        assert!(item.save_new_with_text_preview(&path).is_err());
         assert!(item.save_new(&path).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"fixture");
         assert_eq!(item.receipt().bytes, 7);
