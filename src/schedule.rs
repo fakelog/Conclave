@@ -2,10 +2,14 @@
 //! dispatch design in BotArk schedules (MIT). No unattended provider login.
 use crate::{
     Account, Credentials, Delivery, Error, Id, Message, Provider, Result, Role, SendOutcome,
-    Snapshot, Store, active_route::RouteUse,
+    Snapshot, Store,
+    active_route::{RouteUse, WorkerRoutePin},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, atomic::AtomicBool},
+};
 use uuid::Uuid;
 
 pub const MAX_SCHEDULES: usize = 200;
@@ -593,6 +597,185 @@ pub struct Dispatch {
     pub account: Account,
     pub message: Message,
 }
+impl Dispatch {
+    /// Correlate the complete claimed message and the original schedule pin,
+    /// not merely a local UUID. This allows safe historical retirement
+    /// even if the account is no longer active, without changing routes.
+    fn require_exact_claim(&self, state: &Snapshot) -> Result<()> {
+        let mut schedules = state.schedules.iter().filter(|s| s.id == self.schedule);
+        let schedule = schedules.next().ok_or(Error::NotFound)?;
+        if schedules.next().is_some()
+            || schedule.target != self.account
+            || schedule.prompt != self.message.text
+            || !schedule
+                .history
+                .iter()
+                .any(|r| r.id == self.run && r.outcome == Outcome::Claimed)
+            || self.message.id != self.run
+            || self.message.role != Role::User
+            || self.message.delivery != Delivery::Sending
+            || self.message.member.is_some()
+            || self.message.remote_id.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let mut rows = state
+            .messages(self.account.id)
+            .iter()
+            .filter(|m| m.id == self.run);
+        if rows.next() != Some(&self.message) || rows.next().is_some() {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
+
+/// Single-use session worker for one *already durable* schedule claim. It
+/// owns the exact route/credential-generation/lease witness. Credentials
+/// are zeroized immediately when the one transport attempt finishes and
+/// are never carried into a completion or persisted.
+pub struct ScheduleWorker {
+    dispatch: Dispatch,
+    pin: WorkerRoutePin,
+    secret: Option<zeroize::Zeroizing<String>>,
+}
+pub struct ScheduleCompletion {
+    dispatch: Dispatch,
+    pin: WorkerRoutePin,
+    result: Result<SendOutcome>,
+}
+impl ScheduleWorker {
+    pub fn send(self) -> ScheduleCompletion {
+        let Self {
+            dispatch,
+            pin,
+            secret,
+        } = self;
+        let result = pin.adapter().and_then(|adapter| {
+            adapter.send(
+                pin.account(),
+                secret.as_ref().map(|value| value.as_str()),
+                std::slice::from_ref(&dispatch.message),
+                dispatch.run,
+                &pin.cancellation(),
+            )
+        });
+        drop(secret);
+        ScheduleCompletion {
+            dispatch,
+            pin,
+            result,
+        }
+    }
+}
+impl Store {
+    /// Register one GUI worker only after Store::claim_due/claim_manual
+    /// persisted the exact Dispatch. No network or secret read occurs until
+    /// the active-route gate and nonconflicting session lease have passed.
+    /// If admission becomes stale after the claim, conservatively retire
+    /// that original slot Unknown and pause for review, never retry.
+    pub fn admit_schedule_worker(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        leases: &mut BTreeMap<Id, Arc<AtomicBool>>,
+        dispatch: Dispatch,
+        now: u64,
+    ) -> Result<Option<ScheduleWorker>> {
+        dispatch.require_exact_claim(state)?;
+        let id = dispatch.account.id;
+        let admitted = (|| {
+            if leases.contains_key(&id) {
+                return Err(Error::Conflict);
+            }
+            state.active_account_for(&dispatch.account, RouteUse::Direct)?;
+            let pin = WorkerRoutePin::capture(state, credentials, id, RouteUse::Direct)?;
+            let secret = pin.credential(state, credentials)?;
+            let local_hermes = dispatch.account.provider == Provider::Hermes
+                && dispatch.account.base_url.starts_with("http://127.0.0.1:");
+            if secret.is_none() && !local_hermes {
+                return Err(Error::MissingCredential);
+            }
+            Ok((pin, secret))
+        })();
+        let Ok((pin, secret)) = admitted else {
+            self.finish_exact_schedule_dispatch(
+                state,
+                &dispatch,
+                Err(Error::Cancelled),
+                now,
+                false,
+            )?;
+            return Ok(None);
+        };
+        leases.insert(id, pin.cancellation());
+        Ok(Some(ScheduleWorker {
+            dispatch,
+            pin,
+            secret,
+        }))
+    }
+
+    /// Correlate the callback with both the exact durable claim and its
+    /// current registered worker, account, owner and credential generation.
+    /// A stale/missing/replaced/cancelled worker may only retire its original
+    /// claim Unknown. Never project the stale result or remove another
+    /// worker's lease. Persist before releasing our own lease; on save
+    /// failure the durable Sending journal remains recoverable on restart.
+    pub fn complete_schedule_worker(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        leases: &mut BTreeMap<Id, Arc<AtomicBool>>,
+        completion: ScheduleCompletion,
+        now: u64,
+    ) -> Result<Outcome> {
+        let ScheduleCompletion {
+            dispatch,
+            pin,
+            result,
+        } = completion;
+        let id = dispatch.account.id;
+        let owns = pin.owns_lease(leases.get(&id));
+        let current = pin.account() == &dispatch.account
+            && pin
+                .require_current_callback(state, credentials, leases.get(&id))
+                .is_ok();
+        let outcome =
+            self.finish_exact_schedule_dispatch(state, &dispatch, result, now, current)?;
+        if owns {
+            leases.remove(&id);
+        }
+        Ok(outcome)
+    }
+    fn finish_exact_schedule_dispatch(
+        &self,
+        state: &mut Snapshot,
+        dispatch: &Dispatch,
+        result: Result<SendOutcome>,
+        now: u64,
+        current: bool,
+    ) -> Result<Outcome> {
+        dispatch.require_exact_claim(state)?;
+        let mut next = state.clone();
+        let outcome = next.finish_schedule(
+            dispatch.schedule,
+            dispatch.run,
+            if current {
+                result
+            } else {
+                Err(Error::Cancelled)
+            },
+            now,
+        )?;
+        if !current {
+            next.pause_schedule(dispatch.schedule)?;
+        }
+        self.save(&next)?;
+        *state = next;
+        Ok(outcome)
+    }
+}
 impl Snapshot {
     /// Complete precisely one pending scheduled message. A duplicate or
     /// changed schedule/run reference cannot alter another conversation.
@@ -903,6 +1086,221 @@ mod tests {
             .unwrap();
         (s, id, aid)
     }
+    fn worker_fixture() -> (tempfile::TempDir, Store, Snapshot, Credentials, Id, Id) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let (state, sid, aid) = state(Some(10));
+        store.save(&state).unwrap();
+        let mut credentials = Credentials::default();
+        credentials
+            .set(aid, "synthetic-worker-token".into())
+            .unwrap();
+        (dir, store, state, credentials, sid, aid)
+    }
+    /// Test-only synthetic provider result with the exact single-use worker.
+    fn synthetic_completion(
+        worker: ScheduleWorker,
+        result: Result<SendOutcome>,
+    ) -> ScheduleCompletion {
+        let ScheduleWorker {
+            dispatch,
+            pin,
+            secret,
+        } = worker;
+        drop(secret);
+        ScheduleCompletion {
+            dispatch,
+            pin,
+            result,
+        }
+    }
+
+    #[test]
+    fn schedule_worker_exact_current_callback_preserves_future_slot() {
+        let (_dir, store, mut s, credentials, sid, aid) = worker_fixture();
+        let dispatch = store
+            .claim_due(&mut s, sid, MINUTE, false, true)
+            .unwrap()
+            .unwrap();
+        let run = dispatch.run;
+        let next = s.schedules[0].next_at_ms;
+        let mut leases = BTreeMap::new();
+        let worker = store
+            .admit_schedule_worker(&mut s, &credentials, &mut leases, dispatch, MINUTE)
+            .unwrap()
+            .unwrap();
+        assert!(worker.pin.owns_lease(leases.get(&aid)));
+        let completion = synthetic_completion(worker, Ok(SendOutcome::Reply("exact reply".into())));
+        assert_eq!(
+            store
+                .complete_schedule_worker(&mut s, &credentials, &mut leases, completion, MINUTE + 1)
+                .unwrap(),
+            Outcome::Accepted
+        );
+        assert!(leases.is_empty());
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.schedules[0].next_at_ms, next);
+        assert_eq!(loaded.schedules[0].history[0].id, run);
+        assert_eq!(loaded.schedules[0].history[0].outcome, Outcome::Accepted);
+        assert_eq!(loaded.messages(aid)[0].delivery, Delivery::Accepted);
+        assert_eq!(loaded.messages(aid)[1].text, "exact reply");
+    }
+
+    #[test]
+    fn schedule_worker_stale_callback_retires_only_exact_claim_and_preserves_replacement() {
+        for scenario in 0..5 {
+            let (_dir, store, mut s, mut credentials, sid, aid) = worker_fixture();
+            let dispatch = store
+                .claim_due(&mut s, sid, MINUTE, false, true)
+                .unwrap()
+                .unwrap();
+            let run = dispatch.run;
+            let mut leases = BTreeMap::new();
+            let worker = store
+                .admit_schedule_worker(&mut s, &credentials, &mut leases, dispatch, MINUTE)
+                .unwrap()
+                .unwrap();
+            let replacement = Arc::new(AtomicBool::new(false));
+            match scenario {
+                0 => {
+                    credentials.set(aid, "rotated".into()).unwrap();
+                    credentials
+                        .set(aid, "synthetic-worker-token".into())
+                        .unwrap();
+                }
+                1 => s.account_mut(aid).unwrap().model = "changed".into(),
+                2 => {
+                    leases.insert(aid, replacement.clone());
+                }
+                3 => {
+                    leases.remove(&aid);
+                }
+                _ => worker
+                    .pin
+                    .cancellation()
+                    .store(true, std::sync::atomic::Ordering::Release),
+            }
+            let completion = synthetic_completion(
+                worker,
+                Ok(SendOutcome::Accepted {
+                    remote_id: Some("never-promote".into()),
+                }),
+            );
+            assert_eq!(
+                store
+                    .complete_schedule_worker(
+                        &mut s,
+                        &credentials,
+                        &mut leases,
+                        completion,
+                        MINUTE + 2
+                    )
+                    .unwrap(),
+                Outcome::Unknown
+            );
+            if scenario == 2 {
+                assert!(Arc::ptr_eq(leases.get(&aid).unwrap(), &replacement));
+            } else {
+                assert!(leases.is_empty());
+            }
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded.schedules[0].history[0].id, run);
+            assert_eq!(loaded.schedules[0].history[0].outcome, Outcome::Unknown);
+            assert!(loaded.schedules[0].next_at_ms.is_none());
+            assert_eq!(loaded.messages(aid).len(), 1);
+            assert_eq!(loaded.messages(aid)[0].delivery, Delivery::Unknown);
+            assert!(loaded.messages(aid)[0].remote_id.is_none());
+        }
+    }
+
+    #[test]
+    fn schedule_worker_post_claim_admission_failure_never_reads_or_replaces_lease() {
+        for scenario in 0..3 {
+            let (_dir, store, mut s, mut credentials, sid, aid) = worker_fixture();
+            let dispatch = store
+                .claim_due(&mut s, sid, MINUTE, false, true)
+                .unwrap()
+                .unwrap();
+            let mut leases = BTreeMap::new();
+            let replacement = Arc::new(AtomicBool::new(false));
+            match scenario {
+                0 => credentials.remove(aid),
+                1 => s.account_mut(aid).unwrap().name = "changed".into(),
+                _ => {
+                    leases.insert(aid, replacement.clone());
+                }
+            }
+            assert!(
+                store
+                    .admit_schedule_worker(&mut s, &credentials, &mut leases, dispatch, MINUTE + 1)
+                    .unwrap()
+                    .is_none()
+            );
+            if scenario == 2 {
+                assert!(Arc::ptr_eq(leases.get(&aid).unwrap(), &replacement));
+            } else {
+                assert!(leases.is_empty());
+            }
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded.schedules[0].history[0].outcome, Outcome::Unknown);
+            assert!(loaded.schedules[0].next_at_ms.is_none());
+            assert_eq!(loaded.messages(aid)[0].delivery, Delivery::Unknown);
+        }
+    }
+
+    #[test]
+    fn schedule_worker_forged_claim_and_failed_save_do_not_commit_or_release() {
+        let (dir, store, mut s, credentials, sid, aid) = worker_fixture();
+        let mut dispatch = store
+            .claim_due(&mut s, sid, MINUTE, false, true)
+            .unwrap()
+            .unwrap();
+        let durable = std::fs::read(store.path()).unwrap();
+        let original = dispatch.message.clone();
+        dispatch.message.text = "forged".into();
+        let mut leases = BTreeMap::new();
+        assert!(
+            store
+                .admit_schedule_worker(&mut s, &credentials, &mut leases, dispatch, MINUTE)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), durable);
+        assert!(leases.is_empty());
+        let dispatch = Dispatch {
+            schedule: sid,
+            run: original.id,
+            account: s.account(aid).unwrap().clone(),
+            message: original,
+        };
+        let worker = store
+            .admit_schedule_worker(&mut s, &credentials, &mut leases, dispatch, MINUTE)
+            .unwrap()
+            .unwrap();
+        let own = worker.pin.cancellation();
+        let completion =
+            synthetic_completion(worker, Ok(SendOutcome::Reply("not durably saved".into())));
+        let before = serde_json::to_vec(&s).unwrap();
+        let backup = dir.path().join("original.json");
+        std::fs::rename(store.path(), &backup).unwrap();
+        std::fs::create_dir(store.path()).unwrap();
+        assert!(
+            store
+                .complete_schedule_worker(&mut s, &credentials, &mut leases, completion, MINUTE + 2)
+                .is_err()
+        );
+        assert_eq!(serde_json::to_vec(&s).unwrap(), before);
+        assert!(Arc::ptr_eq(leases.get(&aid).unwrap(), &own));
+        assert_eq!(std::fs::read(&backup).unwrap(), durable);
+        std::fs::remove_dir(store.path()).unwrap();
+        std::fs::rename(backup, store.path()).unwrap();
+        let recovered = store.load().unwrap();
+        assert_eq!(recovered.schedules[0].history[0].outcome, Outcome::Unknown);
+        assert_eq!(recovered.messages(aid)[0].delivery, Delivery::Unknown);
+        assert_eq!(recovered.messages(aid).len(), 1);
+    }
+
     #[test]
     fn calendar_strict_utc_and_epoch_alignment() {
         let daily = CalendarRule::parse_utc("daily@09:30Z").unwrap();

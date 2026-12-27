@@ -7914,35 +7914,42 @@ impl View {
         }
     }
     fn dispatch_schedule(&mut self, d: conclave::schedule::Dispatch, cx: &mut Context<Self>) {
-        let sid = d.schedule;
-        let aid = d.account.id;
-        let secret = self.credentials.get(aid);
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(aid, flag.clone());
+        let worker = match self.store.admit_schedule_worker(
+            &mut self.data,
+            &self.credentials,
+            &mut self.busy,
+            d,
+            conclave::now_ms(),
+        ) {
+            Ok(Some(worker)) => worker,
+            Ok(None) => {
+                self.status =
+                    "Schedule claim retired Unknown before dispatch; paused for review.".into();
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.status = format!("Schedule worker not admitted: {e}. No automatic retry.");
+                cx.notify();
+                return;
+            }
+        };
         self.status = "Scheduled prompt dispatched • no automatic retry".into();
         cx.notify();
-        let run = d.run;
-        let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&d.account)?.send(
-                &d.account,
-                secret.as_ref().map(|s| s.as_str()),
-                &[d.message],
-                run,
-                &flag,
-            )
-        });
+        let task = cx.background_executor().spawn(async move { worker.send() });
         cx.spawn(async move |weak, cx| {
-            let result = task.await;
+            let completion = task.await;
             let _ = weak.update(cx, |this, cx| {
-                this.busy.remove(&aid);
-                this.status = match this
-                    .data
-                    .finish_schedule(sid, run, result, conclave::now_ms())
-                {
+                this.status = match this.store.complete_schedule_worker(
+                    &mut this.data,
+                    &this.credentials,
+                    &mut this.busy,
+                    completion,
+                    conclave::now_ms(),
+                ) {
                     Ok(outcome) => format!("Scheduled run: {outcome:?}"),
-                    Err(e) => format!("Scheduled result not correlated: {e}"),
+                    Err(e) => format!("Scheduled result not correlated or saved: {e}. Restart to recover the pending claim; no retry."),
                 };
-                this.save();
                 cx.notify();
             });
         })
