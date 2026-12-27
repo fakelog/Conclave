@@ -814,3 +814,307 @@ fn exercise_direct_transcript_search() {
         "Native direct transcript local search: exact UUID navigation, actual viewport scroll, filter, clear, account isolation. No credentials/network."
     );
 }
+
+// Native prompt-variable fill regression. Real pointer + focused input events
+// are used. Every value is synthetic and manually typed: no clipboard access,
+// credential, send, or remote request occurs.
+#[test]
+fn native_prompt_variable_fill_offscreen_window() {
+    std::thread::Builder::new()
+        .name("conclave-prompt-fill-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_prompt_variable_fill)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_prompt_variable_fill() {
+    use conclave::prompts::PromptDraft;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut accounts = Vec::new();
+    for suffix in ["prompt-first", "prompt-second"] {
+        let a = Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let id = a.id;
+        data.add_account(a).unwrap();
+        let profile = conclave::dot::parse_profile(&serde_json::json!({
+            "id":format!("fixture-{suffix}"),
+            "display_name":suffix,
+            "messaging_room_id":format!("fixture-room-{suffix}"),
+            "active_root_thread_id":format!("fixture-thread-{suffix}"),
+            "is_primary":true
+        }))
+        .unwrap();
+        data.choose_dot(id, &profile).unwrap();
+        accounts.push(id);
+    }
+    let first = accounts[0];
+    let second = accounts[1];
+    let body = r"Hello {{name}} / {{name}} / {{date}} / {{bot}} / {{clipboard}} / \{{literal}} {{cursor}} end";
+    let draft = PromptDraft::new(
+        "Variable fill fixture",
+        body,
+        None,
+        None,
+        Some("fill".into()),
+    )
+    .unwrap();
+    let template = data.prompts.create(draft.clone(), 1).unwrap();
+    store.save(&data).unwrap();
+    let path = store.path().to_owned();
+    let view_cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let view_capture = view_cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1400.), px(1800.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *view_capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = view_cell.borrow_mut().take().unwrap();
+    let button = |prefix: &str, id| SharedString::from(format!("{prefix}-{id}"));
+    let template_button = button("prompt-insert", template);
+    let expanded = "Hello typed {{bot}} / typed {{bot}} / manual-date / manual-bot / manual-clip / {{literal}}  end";
+    let cursor = expanded.len() - " end".len();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(button("account", first), cx);
+        window.click("dot-pane-Chat", cx);
+        assert!(window.find(template_button.clone()).visible());
+        window.click(template_button.clone(), cx);
+        assert!(window.find("prompt-variable-form").visible());
+        assert!(window.try_find("prompt-variable-confirm").is_none());
+        assert!(view.read(cx).composer.read(cx).value().is_empty());
+        let fill = view.read(cx).prompt_fill.as_ref().unwrap();
+        assert_eq!(
+            fill.fields
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["name", "date", "bot", "clipboard"]
+        );
+        assert!(
+            fill.fields
+                .iter()
+                .all(|(_, field)| field.read(cx).value().is_empty()),
+            "reserved fields never auto-filled"
+        );
+        for (index, value) in ["typed {{bot}}", "manual-date", "manual-bot", "manual-clip"]
+            .into_iter()
+            .enumerate()
+        {
+            window.click(SharedString::from(format!("prompt-variable-{index}")), cx);
+            window.input(value, cx);
+            assert_eq!(
+                view.read(cx).prompt_fill.as_ref().unwrap().fields[index]
+                    .1
+                    .read(cx)
+                    .value()
+                    .as_ref(),
+                value
+            );
+        }
+        window.click("prompt-variable-review", cx);
+        assert!(window.find("prompt-variable-preview").visible());
+        assert_eq!(
+            view.read(cx)
+                .prompt_fill
+                .as_ref()
+                .unwrap()
+                .reviewed
+                .as_ref()
+                .unwrap()
+                .text,
+            expanded
+        );
+        assert_eq!(
+            view.read(cx)
+                .prompt_fill
+                .as_ref()
+                .unwrap()
+                .reviewed
+                .as_ref()
+                .unwrap()
+                .cursor,
+            cursor
+        );
+        assert!(view.read(cx).composer.read(cx).value().is_empty());
+        assert_eq!(
+            view.read(cx)
+                .data
+                .prompts
+                .get(template)
+                .unwrap()
+                .usage_count,
+            0
+        );
+        assert!(view.read(cx).data.messages(first).is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let image = cx
+        .capture_screenshot(handle)
+        .expect("native prompt review image");
+    assert!(image.pixels().any(|p| p.0 != image.get_pixel(0, 0).0));
+    if let Some(path) = std::env::var_os("CONCLAVE_PROMPT_FILL_SMOKE_SCREENSHOT") {
+        image.save(path).unwrap();
+    }
+    // Alter a reviewed field. The old preview remains visible but cannot be
+    // confirmed. Re-review restores explicit insert and single-substitution.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("prompt-variable-0", cx);
+        window.press("ctrl-a", cx);
+        window.input("changed", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("prompt-variable-confirm").disabled(),
+            Some(true)
+        );
+        assert!(view.read(cx).composer.read(cx).value().is_empty());
+        window.click("prompt-variable-0", cx);
+        window.press("ctrl-a", cx);
+        window.input("typed {{bot}}", cx);
+        window.click("prompt-variable-review", cx);
+        assert_ne!(
+            window.find("prompt-variable-confirm").disabled(),
+            Some(true)
+        );
+        window.click("prompt-variable-confirm", cx);
+        let v = view.read(cx);
+        assert!(v.prompt_fill.is_none());
+        assert_eq!(v.composer.read(cx).value().as_ref(), expanded);
+        assert_eq!(v.composer.read(cx).selections()[0].0, cursor..cursor);
+        assert!(v.selection == Selection::Account(first));
+        assert_eq!(v.data.prompts.get(template).unwrap().usage_count, 1);
+        assert!(v.data.messages(first).is_empty() && v.data.messages(second).is_empty());
+        assert_eq!(window.find(template_button.clone()).disabled(), Some(true));
+        assert!(v.busy.is_empty());
+        assert!(!v.credentials.contains(first) && !v.credentials.contains(second));
+    })
+    .unwrap();
+    let persisted = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !persisted.contains("manual-clip") && !persisted.contains("typed {{bot}}"),
+        "typed values remain only in composer, not durable template store"
+    );
+    // Changing account, exact target, template revision or composer contents
+    // revokes an open form before it can mutate the new target.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |input, cx| input.set_value("", window, cx))
+        });
+        window.render_frame(cx);
+        window.click(template_button.clone(), cx);
+        assert!(view.read(cx).prompt_fill.is_some());
+        window.click(button("account", second), cx);
+        assert!(view.read(cx).prompt_fill.is_none());
+        assert!(view.read(cx).composer.read(cx).value().is_empty());
+        window.click(button("account", first), cx);
+        window.click("dot-pane-Chat", cx);
+        window.click(template_button.clone(), cx);
+        assert!(view.read(cx).prompt_fill.is_some());
+        // Test-only local metadata change: do not call any remote discovery.
+        view.update(cx, |v, cx| {
+            v.data
+                .account_mut(first)
+                .unwrap()
+                .set_proxy("http://127.0.0.1:1")
+                .unwrap();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).prompt_fill.is_none());
+        assert!(window.try_find("prompt-variable-confirm").is_none());
+        window.click(template_button.clone(), cx);
+        assert!(view.read(cx).prompt_fill.is_some());
+        view.update(cx, |v, cx| {
+            let mut changed = draft.clone();
+            changed.body.push_str(" revised");
+            v.data.prompts.update(template, changed, 2).unwrap();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).prompt_fill.is_none());
+        assert!(view.read(cx).composer.read(cx).value().is_empty());
+        window.click(template_button.clone(), cx);
+        assert!(view.read(cx).prompt_fill.is_some());
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |input, cx| {
+                input.set_value("Existing user draft", window, cx)
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).prompt_fill.is_none());
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "Existing user draft"
+        );
+        assert!(window.try_find("prompt-variable-confirm").is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |input, cx| input.set_value("", window, cx))
+        });
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).prompt_fill.is_none(),
+            "old form cannot reappear after clearing composer"
+        );
+        assert_eq!(
+            view.read(cx)
+                .data
+                .prompts
+                .get(template)
+                .unwrap()
+                .usage_count,
+            1
+        );
+        assert!(
+            view.read(cx).data.messages(first).is_empty()
+                && view.read(cx).data.messages(second).is_empty()
+        );
+        assert!(view.read(cx).busy.is_empty());
+        assert!(
+            !view.read(cx).credentials.contains(first)
+                && !view.read(cx).credentials.contains(second)
+        );
+    })
+    .unwrap();
+    println!(
+        "Conclave native prompt variables: typed repeated/reserved fields, exact one-pass review, cursor and empty draft insertion, stale values/account/route/template/draft blocked; no clipboard/network/send."
+    );
+}

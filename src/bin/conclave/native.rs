@@ -1360,7 +1360,7 @@ impl View {
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Review local native thread export"))
                     .child(div().text_xs().child(format!("{} records · {} accepted · {} terminal · {} unknown · {} redacted tokens · {} bytes",summary.records,summary.accepted,summary.remote_terminal,summary.unknown,summary.redacted_tokens,summary.bytes)))
                     .child(div().text_xs().text_color(rgb(MUTED)).child("Exact selected thread only; local private file. URLs/known credential-like tokens redacted; other private text may remain. No remote fetch/import. Preview below may be clipped; CLI preview can show complete redacted Markdown."))
-                    .child(div().id("native-export-preview").max_h(px(120.)).overflow_y_scroll().child(div().text_xs().child(r.markdown().chars().take(8192).collect::<String>())))
+                    .child(div().id("native-export-preview").max_h(px(120.)).overflow_y_scroll().child(div().text_xs().child(r.markdown().chars().take(8192).collect::<String>())).test_support())
                     .child(h_flex().gap_2().child(Button::new("native-export-confirm").primary().label("Confirm new private Markdown file").on_click(cx.listener(move|this,_,_,cx|this.native_confirm_export(id,cx))))
                         .child(Button::new("native-export-cancel").label("Cancel export").on_click(cx.listener(|this,_,_,cx|{this.native.export_review=None;cx.notify();}))))
                 )
@@ -1730,6 +1730,445 @@ mod tests {
         assert!(persisted.native_journal.get(other_thread).is_ok());
         assert!(persisted.native_journal.get(foreign).is_ok());
         assert_eq!(persisted.messages(one)[0].text, "separate Calpico fixture");
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[test]
+    fn native_export_review_offscreen_fixture() {
+        std::thread::Builder::new()
+            .name("native-export-review-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_native_export_review)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_native_export_review() {
+        use conclave::dot_native::NativeThreadObservation;
+        use conclave::dot_native_commit::NativeClaimSpec;
+        use gpui_kit::test::TestWindowExt;
+        use std::{cell::RefCell, rc::Rc};
+        let (mut data, one, two) = fixture();
+        let a = data.account(one).unwrap().clone();
+        let b = data.account(two).unwrap().clone();
+        let other = record(&mut data, &a, "native-other", NativeState::Completed, 5);
+        let claim=data.native_journal.claim(&a,"native-one",NativeMode::ExistingThread,"fixture-model","medium",
+            "private preview fixture https://signed.invalid/path?token=RAW_URL Authorization: Bearer RAW_CREDENTIAL",10).unwrap();
+        let completed = claim.id();
+        let target = claim.draft().target();
+        data.native_journal
+            .event(
+                completed,
+                target,
+                NativeTurnEvent::Accepted {
+                    turn_id: "PRIVATE-REMOTE-ID".into(),
+                },
+                11,
+            )
+            .unwrap();
+        data.native_journal
+            .finish(
+                completed,
+                target,
+                Ok(NativeTurnObservation {
+                    target: target.clone(),
+                    turn_id: "PRIVATE-REMOTE-ID".into(),
+                    messages: vec![NativeMessageObservation {
+                        item_id: "PRIVATE-ITEM-ID".into(),
+                        text: "observed answer\n# fake heading https://private.invalid/signed"
+                            .into(),
+                    }],
+                    tools: vec![NativeToolObservation {
+                        item_id: "PRIVATE-TOOL-ID".into(),
+                        name: "read_file".into(),
+                        completed: true,
+                    }],
+                }),
+                12,
+            )
+            .unwrap();
+        let unknown = record(&mut data, &a, "native-one", NativeState::Unknown, 20);
+        let foreign_claim = data
+            .native_journal
+            .claim(
+                &b,
+                "native-one",
+                NativeMode::ExistingThread,
+                "fixture-model",
+                "medium",
+                "FOREIGN ACCOUNT CONTENT",
+                30,
+            )
+            .unwrap();
+        let foreign = foreign_claim.id();
+        data.native_journal
+            .finish(
+                foreign,
+                foreign_claim.draft().target(),
+                Err(conclave::Error::Transport),
+                31,
+            )
+            .unwrap();
+        data.append(
+            one,
+            conclave::Message::new(
+                conclave::Role::User,
+                "PRIVATE CALPICO CONTENT".into(),
+                None,
+                conclave::Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace.json");
+        let cancelled_path = dir.path().join("cancelled.md");
+        let stale_path = dir.path().join("stale.md");
+        let changed_path = dir.path().join("changed.md");
+        let account_path = dir.path().join("account.md");
+        let final_path = dir.path().join("final.md");
+        let store = Store::new(workspace.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1400.), px(1000.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, window, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let mut saved_preview = String::new();
+        let mut worker_id = None;
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{one}")), cx);
+            w.render_frame(cx);
+            w.click("dot-pane-Native", cx);
+            w.render_frame(cx);
+            assert!(
+                w.try_find("native-export-review").is_none(),
+                "no export until exact local thread selection"
+            );
+            w.click("native-index-select-0", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).native.selected.as_ref().unwrap().1.thread(),
+                "native-one"
+            );
+            view.update(cx, |v, cx| {
+                v.native.export_path.update(cx, |i, cx| {
+                    i.set_value(cancelled_path.to_str().unwrap(), w, cx)
+                })
+            });
+            w.render_frame(cx);
+            w.click("native-export-review", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("native-export-preview").is_some());
+            assert!(w.try_find("native-export-confirm").is_some());
+            {
+                let v = view.read(cx);
+                let plan = v.native.export_review.as_ref().unwrap();
+                assert_eq!(plan.account_id(), one);
+                assert_eq!(plan.thread(), "native-one");
+                assert_eq!(plan.destination(), cancelled_path.as_path());
+                assert_eq!(plan.summary().records, 2);
+                assert_eq!(plan.summary().remote_terminal, 1);
+                assert_eq!(plan.summary().unknown, 1);
+                assert!(plan.summary().redacted_tokens >= 3);
+                let md = plan.markdown();
+                assert!(md.contains("private preview fixture"));
+                assert!(md.contains("Local turn 1 — Completed"));
+                assert!(md.contains("Local turn 2 — Unknown"));
+                assert!(md.contains("read_file"));
+                for absent in [
+                    "https://",
+                    "RAW_URL",
+                    "RAW_CREDENTIAL",
+                    "PRIVATE-REMOTE-ID",
+                    "PRIVATE-ITEM-ID",
+                    "PRIVATE-TOOL-ID",
+                    "FOREIGN ACCOUNT CONTENT",
+                    "PRIVATE CALPICO CONTENT",
+                    "\n# fake heading",
+                ] {
+                    assert!(!md.contains(absent), "unexpected preview leak: {absent}");
+                }
+                assert!(
+                    !cancelled_path.exists(),
+                    "review alone cannot create output"
+                );
+            }
+            w.click("native-export-cancel", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).native.export_review.is_none());
+            assert!(!cancelled_path.exists());
+
+            // Changing the reviewed destination invalidates even a stale
+            // queued confirm handler. Neither path may be created.
+            w.click("native-export-review", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).native.export_review.is_some());
+            view.update(cx, |v, cx| {
+                v.native.export_path.update(cx, |i, cx| {
+                    i.set_value(changed_path.to_str().unwrap(), w, cx)
+                })
+            });
+            w.render_frame(cx);
+            // GPUI may defer the input observer until the event batch
+            // finishes. A still-visible confirmation must nevertheless
+            // reject the changed path even before that observer runs.
+            if w.try_find("native-export-confirm").is_some() {
+                w.click("native-export-confirm", cx);
+            } else {
+                view.update(cx, |v, cx| v.native_confirm_export(one, cx));
+            }
+            assert!(view.read(cx).native.export_review.is_none());
+            assert!(!changed_path.exists());
+            assert!(!cancelled_path.exists());
+
+            // Source evidence changes after the exact review. Keep the old
+            // approval on screen and click real confirm; digest must reject.
+            view.update(cx, |v, cx| {
+                v.native
+                    .export_path
+                    .update(cx, |i, cx| i.set_value(stale_path.to_str().unwrap(), w, cx))
+            });
+            w.render_frame(cx);
+            w.click("native-export-review", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .native
+                    .export_review
+                    .as_ref()
+                    .unwrap()
+                    .summary()
+                    .records,
+                2
+            );
+            view.update(cx, |v, _cx| {
+                let mut next = v.data.clone();
+                record(&mut next, &a, "native-one", NativeState::Unknown, 40);
+                v.store.save(&next).unwrap();
+                v.data = next;
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("native-export-confirm").is_some());
+            w.click("native-export-confirm", cx);
+            w.render_frame(cx);
+            assert!(!stale_path.exists());
+            assert!(view.read(cx).status.contains("Native export not saved"));
+
+            // Switching accounts clears the exact review/path and cannot
+            // reuse an old queued confirmation for the previous account.
+            view.update(cx, |v, cx| {
+                v.native.export_path.update(cx, |i, cx| {
+                    i.set_value(account_path.to_str().unwrap(), w, cx)
+                })
+            });
+            w.render_frame(cx);
+            w.click("native-export-review", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).native.export_review.is_some());
+            w.click(SharedString::from(format!("account-{two}")), cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).selection == Selection::Account(two));
+            assert!(view.read(cx).native.export_review.is_none());
+            view.update(cx, |v, cx| v.native_confirm_export(one, cx));
+            assert!(!account_path.exists());
+
+            // Return, select same exact source anew, explicitly confirm.
+            w.click(SharedString::from(format!("account-{one}")), cx);
+            w.render_frame(cx);
+            w.click("dot-pane-Native", cx);
+            w.render_frame(cx);
+            w.click("native-index-select-0", cx);
+            w.render_frame(cx);
+            view.update(cx, |v, cx| {
+                v.native
+                    .export_path
+                    .update(cx, |i, cx| i.set_value(final_path.to_str().unwrap(), w, cx))
+            });
+            w.render_frame(cx);
+            w.click("native-export-review", cx);
+            w.render_frame(cx);
+            {
+                let v = view.read(cx);
+                let plan = v.native.export_review.as_ref().unwrap();
+                assert_eq!(plan.summary().records, 3);
+                saved_preview = plan.markdown().to_owned();
+            }
+            assert!(!final_path.exists());
+            w.click("native-export-confirm", cx);
+            w.render_frame(cx);
+            assert_eq!(std::fs::read_to_string(&final_path).unwrap(), saved_preview);
+            assert!(
+                view.read(cx)
+                    .status
+                    .contains("Private native Markdown saved")
+            );
+            w.click("native-export-review", cx);
+            w.render_frame(cx);
+            assert!(
+                view.read(cx).native.export_review.is_none(),
+                "existing destination cannot be approved"
+            );
+            assert_eq!(std::fs::read_to_string(&final_path).unwrap(), saved_preview);
+
+            // Model a live Native worker with a durable claim and transient
+            // exact lease, but deliberately never spawn any adapter. Browse a
+            // different local thread while busy, then project one synthetic
+            // event only through the original captured native target.
+            let (local_id, worker_target, flag, generation) = view.update(cx, |v, cx| {
+                let claim = v
+                    .store
+                    .claim_native_turn(
+                        &mut v.data,
+                        NativeClaimSpec {
+                            account: &a,
+                            thread: "native-worker",
+                            mode: NativeMode::ExistingThread,
+                            model: "fixture-model",
+                            effort: "medium",
+                            prompt: "worker fixture",
+                        },
+                        100,
+                    )
+                    .unwrap();
+                let target = claim.draft().target().clone();
+                let flag = v.native_begin_lease(one);
+                v.native.observed = Some((
+                    a.clone(),
+                    NativeThreadObservation {
+                        target: target.clone(),
+                        status: "fixture".into(),
+                    },
+                ));
+                let generation = v.native.view_generation;
+                // Empty typed input returns the local index; no dispatch.
+                v.native.thread.update(cx, |i, cx| i.set_value("", w, cx));
+                (claim.id(), target, flag, generation)
+            });
+            worker_id = Some(local_id);
+            w.render_frame(cx);
+            let index = super::journal_threads(&view.read(cx).data, one)
+                .iter()
+                .position(|t| t.thread == "native-one")
+                .unwrap();
+            w.click(
+                SharedString::from(format!("native-index-select-{index}")),
+                cx,
+            );
+            w.render_frame(cx);
+            {
+                let v = view.read(cx);
+                assert_eq!(v.native.selected.as_ref().unwrap().1.thread(), "native-one");
+                assert_ne!(v.native.view_generation, generation);
+                assert!(v.native.observed.is_none());
+                assert!(v.native_lease_matches(one, &flag));
+                assert!(v.data.native_journal.active_account(one));
+                assert_eq!(
+                    v.data.native_journal.get(local_id).unwrap().thread(),
+                    "native-worker"
+                );
+            }
+            view.update(cx, |v, _cx| {
+                v.store
+                    .commit_native_event(
+                        &mut v.data,
+                        &a,
+                        local_id,
+                        &worker_target,
+                        NativeTurnEvent::Accepted {
+                            turn_id: "fixture-worker-turn".into(),
+                        },
+                        101,
+                    )
+                    .unwrap();
+                assert!(v.native_lease_matches(one, &flag));
+            });
+            w.render_frame(cx);
+            assert!(
+                w.try_find(SharedString::from(format!(
+                    "native-journal-record-{local_id}"
+                )))
+                .is_none(),
+                "active worker record must not leak into a different selected thread timeline"
+            );
+            view.update(cx, |v, _cx| {
+                v.store
+                    .mark_native_unknown(&mut v.data, local_id, &worker_target, 102)
+                    .unwrap();
+                v.native_end_lease(one, &flag);
+            });
+            let v = view.read(cx);
+            assert!(v.credentials.get(one).is_none());
+            assert!(v.credentials.get(two).is_none());
+            assert!(v.native.jobs.is_empty());
+            assert!(v.busy.is_empty());
+            assert!(v.data.schedules.is_empty());
+            assert_eq!(v.data.messages(one)[0].text, "PRIVATE CALPICO CONTENT");
+            assert_eq!(
+                v.data.native_journal.get(local_id).unwrap().state(),
+                NativeState::Unknown
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&final_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&final_path).unwrap(), saved_preview);
+        assert!(
+            !cancelled_path.exists()
+                && !stale_path.exists()
+                && !changed_path.exists()
+                && !account_path.exists()
+        );
+        let persisted: Snapshot =
+            serde_json::from_slice(&std::fs::read(workspace).unwrap()).unwrap();
+        assert!(persisted.native_journal.get(completed).is_ok());
+        assert!(persisted.native_journal.get(unknown).is_ok());
+        assert!(persisted.native_journal.get(other).is_ok());
+        assert!(persisted.native_journal.get(foreign).is_ok());
+        assert_eq!(
+            persisted
+                .native_journal
+                .get(worker_id.unwrap())
+                .unwrap()
+                .remote_turn_id(),
+            Some("fixture-worker-turn")
+        );
+        assert_eq!(persisted.messages(one)[0].text, "PRIVATE CALPICO CONTENT");
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     #[test]

@@ -73,6 +73,7 @@ fn approval(
     thread: &str,
     rows: &[&NativeRecord],
     path: &Path,
+    parent_identity: &[u8; 16],
     markdown: &str,
 ) -> Result<String> {
     let destination = path
@@ -84,11 +85,12 @@ fn approval(
     serde_json::to_writer(
         &mut writer,
         &(
-            "native-local-export-v1",
+            "native-local-export-v2",
             a,
             thread,
             rows,
             destination,
+            parent_identity,
             markdown,
         ),
     )
@@ -101,12 +103,36 @@ fn approval(
         .map(|b| format!("{b:02x}"))
         .collect())
 }
+fn pinned_destination(path: &Path) -> Result<crate::export_html::OutputParent> {
+    use std::path::Component;
+    let raw = path
+        .to_str()
+        .ok_or(Error::Invalid("UTF-8 native export path"))?;
+    if !path.is_absolute()
+        || raw.len() > 4096
+        || raw.chars().any(char::is_control)
+        || path.extension().and_then(|s| s.to_str()) != Some("md")
+        || path.file_name().is_none()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::CurDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(Error::Invalid("new absolute Markdown output path"));
+    }
+    let parent = crate::export_html::output_parent(path)?;
+    crate::export_html::ensure_absent(&parent, path)?;
+    Ok(parent)
+}
 impl NativeExportPlan {
     pub fn prepare(state: &Snapshot, id: Id, thread: &str, destination: &Path) -> Result<Self> {
-        crate::dot_memory_snapshot::validate_destination(destination)?;
+        let parent = pinned_destination(destination)?;
         let (a, rows) = scoped(state, id, thread)?;
         let (markdown, summary) = render(&rows)?;
-        let approval_sha256 = approval(a, thread, &rows, destination, &markdown)?;
+        let approval_sha256 =
+            approval(a, thread, &rows, destination, &parent.identity(), &markdown)?;
         Ok(Self {
             account: a.clone(),
             thread: thread.into(),
@@ -141,15 +167,21 @@ impl NativeExportPlan {
         if approved_sha256 != self.approval_sha256 {
             return Err(Error::Conflict);
         }
+        let parent = pinned_destination(&self.destination)?;
         let (a, rows) = scoped(state, self.account.id, &self.thread)?;
         if a != &self.account
-            || approval(a, &self.thread, &rows, &self.destination, &self.markdown)?
-                != self.approval_sha256
+            || approval(
+                a,
+                &self.thread,
+                &rows,
+                &self.destination,
+                &parent.identity(),
+                &self.markdown,
+            )? != self.approval_sha256
         {
             return Err(Error::Conflict);
         }
-        crate::dot_memory_snapshot::validate_destination(&self.destination)?;
-        crate::export::write_new(&self.destination, &self.markdown)
+        crate::export_html::write_exclusive(&parent, &self.destination, &self.markdown)
     }
 }
 
@@ -605,6 +637,37 @@ mod tests {
         }
         assert!(state.messages(a.id).is_empty());
         assert!(state.schedules.is_empty());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_replaced_or_symlinked_review_parent() {
+        let (mut state, a, _) = fixture();
+        complete(
+            &mut state,
+            &a,
+            "thread",
+            "private prompt",
+            "answer",
+            "remote",
+        );
+        let d = tempfile::tempdir().unwrap();
+        let parent = d.path().join("reviewed");
+        let moved = d.path().join("moved");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("native.md");
+        let plan = NativeExportPlan::prepare(&state, a.id, "thread", &path).unwrap();
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        assert!(plan.save_reviewed(&state, plan.approval_sha256()).is_err());
+        assert!(!path.exists() && !moved.join("native.md").exists());
+        std::fs::remove_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(&moved, &parent).unwrap();
+        assert!(NativeExportPlan::prepare(&state, a.id, "thread", &path).is_err());
+        assert!(plan.save_reviewed(&state, plan.approval_sha256()).is_err());
+        assert!(!moved.join("native.md").exists());
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::rename(&moved, &parent).unwrap();
+        plan.save_reviewed(&state, plan.approval_sha256()).unwrap();
     }
     #[test]
     fn rejects_unknown_scope_wrong_destination_and_oversized_render() {

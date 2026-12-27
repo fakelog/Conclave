@@ -8950,3 +8950,7 @@ mod desktop_file_review_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_outbox_smoke.rs"]
 mod desktop_outbox_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_html_export_smoke.rs"]
+mod desktop_html_export_smoke;

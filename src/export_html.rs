@@ -321,14 +321,14 @@ fn validate_destination(path: &Path) -> Result<()> {
     Ok(())
 }
 #[cfg(target_os = "linux")]
-struct OutputParent {
+pub(crate) struct OutputParent {
     fd: rustix::fd::OwnedFd,
     dev: u64,
     ino: u64,
 }
 #[cfg(target_os = "linux")]
 impl OutputParent {
-    fn identity(&self) -> [u8; 16] {
+    pub(crate) fn identity(&self) -> [u8; 16] {
         let mut bytes = [0; 16];
         bytes[..8].copy_from_slice(&self.dev.to_be_bytes());
         bytes[8..].copy_from_slice(&self.ino.to_be_bytes());
@@ -336,7 +336,7 @@ impl OutputParent {
     }
 }
 #[cfg(target_os = "linux")]
-fn output_parent(path: &Path) -> Result<OutputParent> {
+pub(crate) fn output_parent(path: &Path) -> Result<OutputParent> {
     use rustix::fs::{Mode, OFlags, fstat, open, openat};
     use std::path::Component;
     let parent = path.parent().ok_or(Error::Invalid("export parent"))?;
@@ -359,7 +359,7 @@ fn output_parent(path: &Path) -> Result<OutputParent> {
     })
 }
 #[cfg(target_os = "linux")]
-fn ensure_absent(parent: &OutputParent, path: &Path) -> Result<()> {
+pub(crate) fn ensure_absent(parent: &OutputParent, path: &Path) -> Result<()> {
     use rustix::{
         fs::{AtFlags, statat},
         io::Errno,
@@ -375,7 +375,7 @@ fn ensure_absent(parent: &OutputParent, path: &Path) -> Result<()> {
     }
 }
 #[cfg(target_os = "linux")]
-fn write_exclusive(parent: &OutputParent, path: &Path, html: &str) -> Result<()> {
+pub(crate) fn write_exclusive(parent: &OutputParent, path: &Path, html: &str) -> Result<()> {
     use rustix::{
         fs::{Mode, OFlags, fchmod, openat},
         io::Errno,
@@ -404,23 +404,23 @@ fn write_exclusive(parent: &OutputParent, path: &Path, html: &str) -> Result<()>
         .map_err(|_| Error::Local)
 }
 #[cfg(not(target_os = "linux"))]
-struct OutputParent;
+pub(crate) struct OutputParent;
 #[cfg(not(target_os = "linux"))]
 impl OutputParent {
-    fn identity(&self) -> [u8; 16] {
+    pub(crate) fn identity(&self) -> [u8; 16] {
         [0; 16]
     }
 }
 #[cfg(not(target_os = "linux"))]
-fn output_parent(_: &Path) -> Result<OutputParent> {
+pub(crate) fn output_parent(_: &Path) -> Result<OutputParent> {
     Err(Error::Unsupported)
 }
 #[cfg(not(target_os = "linux"))]
-fn ensure_absent(_: &OutputParent, _: &Path) -> Result<()> {
+pub(crate) fn ensure_absent(_: &OutputParent, _: &Path) -> Result<()> {
     Err(Error::Unsupported)
 }
 #[cfg(not(target_os = "linux"))]
-fn write_exclusive(_: &OutputParent, _: &Path, _: &str) -> Result<()> {
+pub(crate) fn write_exclusive(_: &OutputParent, _: &Path, _: &str) -> Result<()> {
     Err(Error::Unsupported)
 }
 

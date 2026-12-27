@@ -196,7 +196,7 @@ impl Adapter {
             .client
             .post(u)
             .header("Accept", "text/event-stream")
-            .header("X-Hermes-Session-Key", format!("conclave:{}", a.id))
+            .header("X-Hermes-Session-Key", hermes_session_key(a.id))
             .json(&json!({"message":text,"model":a.model}));
         if !key.is_empty() {
             req = req.bearer_auth(key)
@@ -354,9 +354,22 @@ impl Run {
         Ok(())
     }
 }
+// Wire identity is deliberately independent from the display/CLI name.
+// Renaming it would silently change the remote session/cache namespace.
+fn hermes_session_key(id: crate::Id) -> String {
+    format!("dotpool:{id}")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn renamed_app_keeps_original_remote_session_key() {
+        let id = crate::Id::parse_str("01234567-89ab-cdef-0123-456789abcdef").unwrap();
+        assert_eq!(
+            hermes_session_key(id),
+            "dotpool:01234567-89ab-cdef-0123-456789abcdef"
+        );
+    }
     #[test]
     fn rejects_changed_session_run_and_scopes_approval() {
         let mut r = Run::default();
