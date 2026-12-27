@@ -128,6 +128,7 @@ impl Store {
         }
         let mut s: Snapshot = serde_json::from_slice(&b).map_err(|_| Error::Local)?;
         s.validate()?;
+        crate::room_projected_provenance::validate_persisted_contents(&s)?;
         // A crash cannot prove a remote POST failed. Never auto-resend.
         for c in s
             .conversations
@@ -199,6 +200,7 @@ impl Store {
     pub fn save(&self, s: &Snapshot) -> Result<()> {
         self.require_lock()?;
         s.validate()?;
+        crate::room_projected_provenance::validate_persisted_contents(s)?;
         let b = serde_json::to_vec_pretty(s).map_err(|_| Error::Local)?;
         if b.len() as u64 > MAX_STORE_BYTES {
             return Err(Error::Limit);

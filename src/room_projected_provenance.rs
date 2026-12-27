@@ -124,10 +124,30 @@ pub(crate) fn validate_room(room: &Room, known: &BTreeSet<Id>) -> Result<()> {
 /// row. Prior epochs deliberately need no currently selected account route
 /// or current source transcript: leave/rejoin/profile switching is allowed.
 pub(crate) fn validate_for_snapshot(room: &Room, state: &Snapshot) -> Result<()> {
+    validate_sources(room, state, false)
+}
+
+/// At durable Store boundaries the source and visible current projection
+/// must agree, not just have matching identifiers. The internal history
+/// merge temporarily changes canonical source before updating its group
+/// row; it intentionally uses the identity-only snapshot validation above.
+/// Historical and legacy frozen rows need no current source/content match.
+pub(crate) fn validate_persisted_contents(state: &Snapshot) -> Result<()> {
+    for room in &state.rooms {
+        validate_sources(room, state, true)?;
+    }
+    Ok(())
+}
+fn validate_sources(room: &Room, state: &Snapshot, strict: bool) -> Result<()> {
+    let projected: BTreeMap<_, _> = if strict {
+        room.messages.iter().map(|m| (m.id, m)).collect()
+    } else {
+        BTreeMap::new()
+    };
     // One canonical remote index per current member; avoid re-scanning the
     // same 10k-message transcript for every projected row on each save.
     let mut canonical: BTreeMap<Id, BTreeMap<&str, &Message>> = BTreeMap::new();
-    for stamp in room.projection_provenance.values() {
+    for (row_id, stamp) in &room.projection_provenance {
         let account = state.account(stamp.member)?;
         if account.provider != Provider::Dot {
             return Err(Error::Conflict);
@@ -154,6 +174,18 @@ pub(crate) fn validate_for_snapshot(room: &Room, state: &Snapshot) -> Result<()>
                 .ok_or(Error::Conflict)?;
             if !stamp.matches_source(source) {
                 return Err(Error::Conflict);
+            }
+            if strict {
+                let row = projected.get(row_id).ok_or(Error::Conflict)?;
+                // Identity/role/delivery/attachment-kind constraints were
+                // validated by Room::validate; compare the mutable display
+                // payload against the exact canonical source without copying.
+                if row.text != source.text
+                    || row.created_at_ms != source.created_at_ms
+                    || row.dot_attachments != source.dot_attachments
+                {
+                    return Err(Error::Conflict);
+                }
             }
         }
     }

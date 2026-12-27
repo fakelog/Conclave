@@ -639,6 +639,7 @@ struct View {
     dot_live_mode: DotLiveMode,
     dot_threads_observed: Option<(Account, conclave::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, conclave::dot_goal::GoalObservation)>,
+    dot_auth_hints_open: bool,
     dot_outbox_open: bool,
     dot_outbox_offset: usize,
     dot_outbox_review: Option<(Account, Id)>,
@@ -923,6 +924,7 @@ impl View {
             dot_live_mode: DotLiveMode::Sse,
             dot_threads_observed: None,
             dot_goal_observed: None,
+            dot_auth_hints_open: false,
             dot_outbox_open: false,
             dot_outbox_offset: 0,
             dot_outbox_review: None,
@@ -5724,6 +5726,7 @@ impl View {
             self.room_history_limits.clear();
             self.group_overlap.clear();
             self.group_history_gaps.clear();
+            self.dot_auth_hints_open = false;
             self.dot_outbox_open = false;
             self.dot_outbox_offset = 0;
             self.dot_outbox_review = None;
@@ -7558,6 +7561,42 @@ impl View {
                                 );
                         }
                         if self.dot_pane == DotPane::Settings {
+                            panel = panel.child(
+                                Button::new("local-auth-hints")
+                                    .label(if self.dot_auth_hints_open {
+                                        "Hide local credential hints"
+                                    } else {
+                                        "Inspect local credential hints"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dot_auth_hints_open = !this.dot_auth_hints_open;
+                                        cx.notify();
+                                    })),
+                            );
+                            if self.dot_auth_hints_open {
+                                let key = self.credentials.get(id);
+                                match conclave::dot_auth_status::inspect(
+                                    a,
+                                    key.as_ref().map(|s| s.as_str()),
+                                    conclave::now_ms(),
+                                ) {
+                                    Ok(status) => {
+                                        panel=panel.child(div().text_xs().child(format!("Credential present: {} · token format: {:?}",status.credential_present,status.token_format)))
+                                            .child(div().text_xs().child(format!("Expiry hint: {:?} · workspace hint: {:?}",status.expiry_hint,status.workspace_hint)))
+                                            .child(div().text_xs().text_color(rgb(MUTED)).child("Unverified local payload hints only; signature, remote identity and authorization were not checked."))
+                                            .when_some(status.unverified_claims.display_name.as_ref(),|p,v|p.child(div().text_xs().child(format!("Claimed name: {v}"))))
+                                            .when_some(status.unverified_claims.email.as_ref(),|p,v|p.child(div().text_xs().child(format!("Claimed email: {v}"))))
+                                            .when_some(status.unverified_claims.plan_type.as_ref(),|p,v|p.child(div().text_xs().child(format!("Claimed plan: {v}"))));
+                                    }
+                                    Err(_) => {
+                                        panel = panel.child(
+                                            div()
+                                                .text_xs()
+                                                .child("Local credential could not be inspected."),
+                                        )
+                                    }
+                                }
+                            }
                             panel = panel
                                 .child(div().text_xs().child("Global ChatGPT memory (whole account/workspace, not selected Dot). Explicit read; only count displayed. No automatic import or storage."))
                                 .child(Button::new("dot-memory-count").label("Read memories and show count").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_memory_count(id,cx))))
