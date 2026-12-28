@@ -809,12 +809,23 @@ impl View {
                     SettingField::render({
                         let count = accounts.len();
                         move |_, _, app| {
-                            let disabled = new_weak
-                                .upgrade()
-                                .is_none_or(|entity| entity.read(app).vault_busy);
+                            let target = new_weak.upgrade().map(|entity| {
+                                let view = entity.read(app);
+                                (
+                                    view.app_settings_scope_pin(app),
+                                    view.data.local_sections().revision(),
+                                    view.vault_busy,
+                                )
+                            });
+                            let disabled = target.as_ref().is_none_or(|(_, _, busy)| *busy);
+                            // Keep local account commands in the existing
+                            // native toolbar. A second full setting row above
+                            // the virtual account list costs a visible account
+                            // action in compact windows.
                             h_flex()
                                 .gap_2()
                                 .items_center()
+                                .flex_wrap()
                                 .child(div().text_sm().child(format!("{count} total")))
                                 .child(
                                     Button::new("app-settings-new-bot")
@@ -826,6 +837,19 @@ impl View {
                                             this.open_add_dialog(w, cx)
                                         })),
                                 )
+                                .child(
+                                    Button::new("app-settings-configure-sections")
+                                        .small()
+                                        .label("Sections")
+                                        .accessibility_label("Configure sections")
+                                        .tooltip("Organize local sidebar sections; group chats and routes are unchanged")
+                                        .disabled(disabled)
+                                        .on_click(settings_click(&new_weak, move |v, w, cx| {
+                                            if let Some((scope, revision, _)) = &target {
+                                                v.open_sections_configure(scope, *revision, w, cx);
+                                            }
+                                        })),
+                                )
                         }
                     }),
                 )
@@ -833,27 +857,16 @@ impl View {
                     "settings-new-bot-{}",
                     page.slug()
                 )))
-                .keywords([page.title(), "new bot", "local accounts"]),
+                .keywords([
+                    page.title(),
+                    "new bot",
+                    "local accounts",
+                    "Configure sections",
+                    "local sidebar",
+                    "sections",
+                    "Organize accounts into local sidebar sections; group chats and routes are unchanged.",
+                ]),
             );
-        let section_weak = weak.clone();
-        header = header.item(SettingItem::new(
-            "Configure sections",
-            SettingField::render(move |_, _, app| {
-                let target = section_weak.upgrade().map(|entity| {
-                    let v = entity.read(app);
-                    (v.app_settings_scope_pin(app), v.data.local_sections().revision())
-                });
-                Button::new("app-settings-configure-sections").small().label("Configure")
-                    .disabled(target.is_none())
-                    .on_click(settings_click(&section_weak, move |v,w,cx| {
-                        if let Some((scope, revision)) = &target {
-                            v.open_sections_configure(scope, *revision, w, cx);
-                        }
-                    }))
-            }),
-        ).id(SharedString::from(format!("settings-sections-{}",page.slug())))
-         .description("Organize accounts into local sidebar sections; group chats and routes are unchanged.")
-         .keywords([page.title(), "Configure sections", "local sidebar", "sections"]));
         if page == AppSettingsPage::DotAccounts {
             let batch_weak = weak.clone();
             header = header.item(SettingItem::new(
