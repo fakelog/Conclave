@@ -497,6 +497,38 @@ mod tests {
             .join()
             .unwrap();
     }
+    // GPUI's visible() means any intersection with the clip; click()
+    // deliberately dispatches to the full element center. Make that actual
+    // pointer position reachable instead of accepting a one-pixel edge.
+    fn reveal_click_center(w: &mut Window, id: &'static str, app: &mut App) {
+        w.render_frame(app);
+        for _ in 0..18 {
+            let target = w.find(id);
+            let pane = w.find("workbench-scroll").bounds();
+            let center = target.bounds().center();
+            if target.visible()
+                && center.y >= pane.origin.y + px(2.)
+                && center.y <= pane.origin.y + pane.size.height - px(2.)
+                && center.x >= pane.origin.x + px(2.)
+                && center.x <= pane.origin.x + pane.size.width - px(2.)
+            {
+                return;
+            }
+            w.scroll(
+                "workbench-scroll",
+                ScrollDelta::Pixels(point(px(0.), pane.center().y - center.y)),
+                app,
+            );
+            w.render_frame(app);
+        }
+        let target = w.find(id);
+        let pane = w.find("workbench-scroll").bounds();
+        panic!(
+            "signed review pointer center is not reachable: {id}, target {:?}, scroll {:?}",
+            target.bounds(),
+            pane
+        );
+    }
     fn exercise() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
@@ -577,7 +609,8 @@ mod tests {
         let review = |cx: &mut gpui_kit::HeadlessAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
-                crate::reveal_inspector_section(w, "dot-files-review", app);
+                reveal_click_center(w, "dot-files-review", app);
+                assert!(!w.has_active_dialog(app) && !w.has_active_sheet(app));
                 w.click("dot-files-review", app);
             })
             .unwrap();
@@ -594,10 +627,19 @@ mod tests {
                 );
                 w.render_frame(app);
                 assert!(w.try_find("dot-files-send").is_some());
-                crate::reveal_inspector_section(w, "dot-files-signed-review", app);
+                reveal_click_center(w, "dot-files-signed-review", app);
                 assert_ne!(w.find("dot-files-signed-review").disabled(), Some(true));
+                assert!(!w.has_active_dialog(app) && !w.has_active_sheet(app));
+                assert!(
+                    view.read(app).signed_pin(id, app).is_some(),
+                    "exact signed review route must remain eligible before pointer"
+                );
                 w.click("dot-files-signed-review", app);
-                assert!(view.read(app).dot_files.is_none());
+                assert!(
+                    view.read(app).dot_files.is_none(),
+                    "actual signed review click did not consume ordinary preparation: {}",
+                    view.read(app).status
+                );
                 assert!(view.read(app).signed_files_dialog.is_some());
             })
             .unwrap();
@@ -621,8 +663,21 @@ mod tests {
             );
         })
         .unwrap();
+        // Render the closing frame before advancing the animation clock;
+        // then require the actual modal to be absent before reopening.
+        cx.update_window(window, |_, w, app| w.render_frame(app))
+            .unwrap();
         cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert!(!w.has_active_dialog(app) && !w.has_active_sheet(app));
+            assert!(
+                w.try_find("signed-files-dialog")
+                    .is_none_or(|d| !d.visible())
+            );
+        })
+        .unwrap();
         review(&mut cx);
         cx.update_window(window, |_, w, app| {
             view.update(app, |v, cx| v.send_signed_files(old.0, old.1, w, cx));
