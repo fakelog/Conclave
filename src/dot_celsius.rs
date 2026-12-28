@@ -3,7 +3,10 @@
 //! turn-completion detector, automatic watcher, or account authentication flow.
 use crate::{
     Account, Adapter, Error, Id, Message, Provider, Result, Role,
-    dot::{check_live_envelope_message_id, id_only_change_hint, valid_id, verified_live_message},
+    dot::{
+        accepts_heartbeat_source, check_live_envelope_message_id, id_only_change_hint, valid_id,
+        verified_live_message,
+    },
     dot_room_proof::DotRoomProof,
     dot_tombstone::RemoteTombstone,
     provider::{path, validate_endpoint},
@@ -150,6 +153,9 @@ fn event(a: &Account, proof: &DotRoomProof, v: &Value) -> Result<Option<CelsiusO
             }
         }
         "calpico-is-responding-heartbeat" if scoped => {
+            if !accepts_heartbeat_source(data, proof) {
+                return Ok(None);
+            }
             let Some(busy) = data.get("typing").and_then(Value::as_bool) else {
                 return Ok(None);
             };
@@ -404,6 +410,52 @@ mod tests {
         assert!(event(&a, &proof, &wrap("r1", malformed)).is_err());
     }
     #[test]
+    fn celsius_heartbeat_explicit_source_must_match_verified_dot() {
+        let a = account();
+        let proof = crate::dot_room_proof::live_fixture(&a);
+        let cases = [
+            (None, true),
+            (
+                Some(json!({"role":"user","account_user_id":"fixture-dot-member"})),
+                true,
+            ),
+            (
+                Some(json!({"role":"user","account_user_id":"fixture-human"})),
+                false,
+            ),
+            (
+                Some(json!({"role":"user","account_user_id":"foreign"})),
+                false,
+            ),
+            (
+                Some(json!({"role":"assistant","account_user_id":"fixture-dot-member"})),
+                false,
+            ),
+            (Some(json!({"account_user_id":"fixture-dot-member"})), false),
+            (Some(json!({"role":"user"})), false),
+            (Some(json!({"role":"user","account_user_id":7})), false),
+            (Some(json!(null)), false),
+            (Some(json!([])), false),
+        ];
+        for (source, accepted) in cases {
+            for typing in [true, false] {
+                let mut payload = json!({"room_id":"r1","typing":typing});
+                if let Some(source) = &source {
+                    payload["source"] = source.clone();
+                }
+                let raw = json!({"type":"message","payload":{"type":"calpico-is-responding-heartbeat","payload":payload}});
+                let observation = event(&a, &proof, &raw).unwrap();
+                if accepted {
+                    assert!(
+                        matches!(observation, Some(CelsiusObservation { event: CelsiusEvent::Activity { busy, label: None }, .. }) if busy == typing)
+                    );
+                } else {
+                    assert!(observation.is_none());
+                }
+            }
+        }
+    }
+    #[test]
     fn id_only_celsius_change_hints_require_explicit_scope_and_valid_id() {
         let a = account();
         let proof = crate::dot_room_proof::live_fixture(&a);
@@ -642,7 +694,10 @@ mod tests {
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-update","payload":{"room_id":"r1","message_id":"PRIVATE-HINT-UPDATE"}}}),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-task-associated","payload":{"room_id":"r1","message_id":"PRIVATE-HINT-TASK","message":null}}}),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"r1","message_id":"m1","message":{"id":"m1","room_id":"r1","role":"user","account_user_id":"fixture-dot-member","content":{"text":"fixture"},"created_at":"2026-01-01T00:00:01Z"}}}}),
-                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"r1","typing":true}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"r1","typing":true,"source":{"role":"user","account_user_id":"fixture-dot-member"}}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"r1","typing":false,"source":{"role":"user","account_user_id":"fixture-human"}}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"r1","typing":false,"source":{"role":"assistant","account_user_id":"fixture-dot-member"}}}}),
+                json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"r1","typing":true,"source":null}}}),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-room-live-state","payload":{"room_id":"r1","threads":[{"turn_status":"unknown"}]}}}),
                 json!({"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-room-live-state","payload":{"room_id":"r1","threads":[{"activity_status":{"status_type":"ready","status_label":"Done"}}]}}}),
             ] {

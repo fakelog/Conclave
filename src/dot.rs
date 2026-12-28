@@ -1400,6 +1400,22 @@ pub(crate) fn check_live_envelope_message_id(data: &Value, raw: &Value) -> Resul
     }
     Ok(())
 }
+/// Heartbeat source fields independently observed in Beeper a0b5a40f
+/// pkg/chatgpt/signals.go and connector/signals.go. The literal wire role
+/// "user" is not our local message Role::User: the member must be the exact
+/// verified Dot. BotArk does not require source, so absent source preserves
+/// legacy observation; an explicitly malformed or foreign source never
+/// emits busy/idle or interrupts the stream.
+pub(crate) fn accepts_heartbeat_source(
+    data: &Value,
+    proof: &crate::dot_room_proof::DotRoomProof,
+) -> bool {
+    data.get("source").is_none_or(|source| {
+        source.get("role").and_then(Value::as_str) == Some("user")
+            && source.get("account_user_id").and_then(Value::as_str) == Some(proof.dot_member())
+    })
+}
+
 fn live_event(
     a: &Account,
     proof: &crate::dot_room_proof::DotRoomProof,
@@ -1472,6 +1488,9 @@ fn live_event(
             }))))
         }
         "calpico-is-responding-heartbeat" => {
+            if !accepts_heartbeat_source(data, proof) {
+                return Ok(None);
+            }
             let Some(busy) = data.get("typing").and_then(Value::as_bool) else {
                 return Ok(None);
             };
@@ -4554,7 +4573,10 @@ mod tests {
             assert!(accept && auth);
             assert_eq!(len, 0);
             let rows = [
-                json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":true}}),
+                json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":true,"source":{"role":"user","account_user_id":"fixture-dot-member"}}}),
+                json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":false,"source":{"role":"user","account_user_id":"fixture-human"}}}),
+                json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":false,"source":{"role":"assistant","account_user_id":"fixture-dot-member"}}}),
+                json!({"type":"calpico-is-responding-heartbeat","payload":{"room_id":"room-a","typing":false,"source":null}}),
                 json!({"type":"calpico-message-add","payload":{"room_id":"other","message":{"id":"bad","role":"user","account_user_id":"fixture-dot-member","text":"foreign"}}}),
                 json!({"type":"calpico-message-add","payload":{"room_id":"room-a","message":{"id":"m","role":"user","account_user_id":"fixture-dot-member","text":"first"}}}),
                 json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message_id":"PRIVATE-HINT-UPDATE"}}),
@@ -4702,6 +4724,54 @@ mod tests {
         );
         assert!(live_event(a, &proof, &contradictory).unwrap().is_none());
         assert!(state.messages(id).is_empty());
+    }
+
+    #[test]
+    fn sse_heartbeat_explicit_source_must_match_verified_dot() {
+        let (s, id) = fixture();
+        let a = s.account(id).unwrap();
+        let proof = crate::dot_room_proof::live_fixture(a);
+        let cases = [
+            (None, true),
+            (
+                Some(json!({"role":"user","account_user_id":"fixture-dot-member"})),
+                true,
+            ),
+            (
+                Some(json!({"role":"user","account_user_id":"fixture-human"})),
+                false,
+            ),
+            (
+                Some(json!({"role":"user","account_user_id":"foreign"})),
+                false,
+            ),
+            (
+                Some(json!({"role":"assistant","account_user_id":"fixture-dot-member"})),
+                false,
+            ),
+            (Some(json!({"account_user_id":"fixture-dot-member"})), false),
+            (Some(json!({"role":"user"})), false),
+            (Some(json!({"role":"user","account_user_id":7})), false),
+            (Some(json!(null)), false),
+            (Some(json!([])), false),
+        ];
+        for (source, accepted) in cases {
+            for typing in [true, false] {
+                let mut payload = json!({"room_id":"room-a","typing":typing});
+                if let Some(source) = &source {
+                    payload["source"] = source.clone();
+                }
+                let raw = json!({"type":"calpico-is-responding-heartbeat","payload":payload});
+                let observation = live_event(a, &proof, &raw).unwrap();
+                if accepted {
+                    assert!(
+                        matches!(observation, Some(LiveObservation::Activity { busy, label: None }) if busy == typing)
+                    );
+                } else {
+                    assert!(observation.is_none());
+                }
+            }
+        }
     }
 
     #[test]
