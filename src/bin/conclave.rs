@@ -11960,6 +11960,7 @@ impl View {
         } else {
             BTreeSet::new()
         };
+        let mut previous_direct = None;
         v_flex()
             .size_full()
             .min_h_0()
@@ -12097,8 +12098,9 @@ impl View {
                         |(index, m)| {
                             if !room {
                                 let author=m.member.and_then(|member|self.data.account(member).ok()).or_else(||self.data.account(id).ok()).map_or("Agent",|a|a.name.as_str());
-                                let first_in_run=index==0||filtering||messages.get(index.saturating_sub(1)).is_none_or(|prev|prev.role!=m.role||prev.member!=m.member);
-                                return virtual_direct::render_row(m,index,first_in_run,current,rich_start,author,colors,direct_replies.get(&m.id),reply_action.as_ref()).into_any_element();
+                                let chronology=conclave::direct_chronology::row(previous_direct,m);
+                                previous_direct=Some(m);
+                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),reply_action.as_ref()).into_any_element();
                             }
                             let author = match m.role {
                                 Role::User => "You".into(),

@@ -617,3 +617,233 @@ fn exercise_semantic_colors() {
         "fallback Markdown code panel",
     );
 }
+
+/// Actual native short and retained transcripts share chronology, stable
+/// message IDs, filtering and prepend invalidation. No provider connection.
+#[test]
+fn native_direct_chronology_short_and_retained() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_direct_chronology)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_direct_chronology() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    use conclave::direct_chronology::RUN_GAP_MS;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("chronology.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut fixtures = Vec::new();
+    for (name, count) in [
+        ("Short chronology", 8),
+        (
+            "Retained chronology",
+            super::virtual_direct::VIRTUAL_THRESHOLD + 1,
+        ),
+    ] {
+        let account = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let id = account.id;
+        data.add_account(account).unwrap();
+        let mut ids = Vec::new();
+        for (role, body, stamp) in [
+            (Role::Assistant, "chronology needle first", DAY + 1000),
+            (Role::Assistant, "chronology needle second", DAY + 2000),
+            (Role::User, "hidden interruption", DAY + 3000),
+            (Role::Assistant, "chronology needle third", DAY + 4000),
+            (
+                Role::Assistant,
+                "exact five minute gap",
+                DAY + 4000 + RUN_GAP_MS,
+            ),
+            (Role::Assistant, "unknown fixture first", 0),
+            (Role::Assistant, "unknown fixture second", 0),
+            (Role::Assistant, "next day fixture", 2 * DAY),
+        ] {
+            let mut message = Message::new(role, body.into(), None, Delivery::Accepted).unwrap();
+            message.created_at_ms = stamp;
+            ids.push(message.id);
+            data.append(id, message).unwrap();
+        }
+        for index in 8..count {
+            let mut message = Message::new(
+                Role::Assistant,
+                format!("Filler {index}"),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            message.created_at_ms = 2 * DAY + index as u64;
+            data.append(id, message).unwrap();
+        }
+        fixtures.push((id, ids, count > super::virtual_direct::VIRTUAL_THRESHOLD));
+    }
+    store.save(&data).unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+
+    fn assert_day(w: &gpui_kit::Window, id: Id, expected: &str) {
+        let node = button("chat-day-divider", id);
+        let item = w.find(node.clone());
+        assert!(item.visible(), "Missing visible date divider {id}");
+        assert!(item.focused().is_none());
+        assert!(
+            gpui_kit::base::test_support::texts(w)
+                .iter()
+                .any(|text| text.visible()
+                    && text.text() == expected
+                    && text.path().contains(&node.clone().into())),
+            "Missing exact date label {expected}"
+        );
+    }
+
+    for (account, ids, retained) in fixtures {
+        cx.update_window(handle, |_, w, cx| {
+            w.set_view_retention(false);
+            w.render_frame(cx);
+            w.click(button("account", account), cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+            assert_day(w, ids[0], "1970-01-02 UTC");
+            assert!(w.find(button("chat-run-avatar", ids[0])).visible());
+            assert!(w.try_find(button("chat-run-avatar", ids[1])).is_none());
+            assert!(w.try_find(button("chat-day-divider", ids[1])).is_none());
+            assert!(w.find(button("chat-run-avatar", ids[3])).visible());
+            // The same author exactly five minutes later starts a new run,
+            // but remains under the current day heading.
+            assert!(w.find(button("chat-run-avatar", ids[4])).visible());
+            assert!(w.try_find(button("chat-day-divider", ids[4])).is_none());
+            w.click("direct-search-toggle", cx);
+            view.update(cx, |v, cx| {
+                v.direct_search_query
+                    .update(cx, |input, cx| input.set_value("chronology needle", w, cx));
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("direct-search-filter", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).direct_search.as_ref().unwrap().selected,
+                Some(ids[0])
+            );
+            if retained {
+                assert_eq!(
+                    view.read(cx).virtual_direct.as_ref().unwrap().ids(),
+                    vec![ids[0], ids[1], ids[3]]
+                );
+            }
+            assert_day(w, ids[0], "1970-01-02 UTC");
+            assert!(w.find(button("chat-message", ids[3])).visible());
+            assert!(w.try_find(button("chat-run-avatar", ids[3])).is_none());
+            let mut prepend = Message::new(
+                Role::Assistant,
+                "chronology needle earlier".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            prepend.created_at_ms = DAY + 500;
+            let prepended = prepend.id;
+            view.update(cx, |v, cx| {
+                v.data
+                    .conversations
+                    .get_mut(&account)
+                    .unwrap()
+                    .messages
+                    .insert(0, prepend);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).direct_search.as_ref().unwrap().selected,
+                Some(ids[0])
+            );
+            assert!(w.find(button("chat-message", ids[0])).visible());
+            assert!(w.try_find(button("chat-day-divider", ids[0])).is_none());
+            if retained {
+                assert_eq!(
+                    view.read(cx).virtual_direct.as_ref().unwrap().ids(),
+                    vec![prepended, ids[0], ids[1], ids[3]]
+                );
+            }
+            w.click("direct-search-prev", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).direct_search.as_ref().unwrap().selected,
+                Some(prepended)
+            );
+            assert_day(w, prepended, "1970-01-02 UTC");
+            view.update(cx, |v, cx| {
+                v.direct_search_query
+                    .update(cx, |input, cx| input.set_value("unknown fixture", w, cx));
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_day(w, ids[5], "Date unavailable");
+            assert!(w.find(button("chat-run-avatar", ids[5])).visible());
+            assert!(w.find(button("chat-run-avatar", ids[6])).visible());
+            assert!(w.try_find(button("chat-day-divider", ids[6])).is_none());
+            if retained {
+                assert_eq!(
+                    view.read(cx).virtual_direct.as_ref().unwrap().ids(),
+                    vec![ids[5], ids[6]]
+                );
+            }
+            view.update(cx, |v, cx| {
+                v.direct_search_query
+                    .update(cx, |input, cx| input.set_value("next day fixture", w, cx));
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_day(w, ids[7], "1970-01-03 UTC");
+            w.click("direct-search-toggle", cx);
+        })
+        .unwrap();
+    }
+}
