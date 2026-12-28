@@ -244,6 +244,12 @@ impl SignedFileWorker {
             report: progress.finish(result),
         }
     }
+    /// Deterministic synthetic GUI cancellation before any transport.
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn cancelled_before_transport_fixture(self) -> SignedFileCompletion {
+        self.claim.fail(Error::Cancelled)
+    }
     #[cfg(test)]
     pub(super) fn send_fixture(self, cancel: &AtomicBool, root: Url) -> SignedFileCompletion {
         let storage = StoragePolicy::Fixture(root.clone());

@@ -686,6 +686,10 @@ pub(super) fn render_row(
                                         .test_support(),
                                 )
                             })
+                            .when(journal.botark_signed_request.is_some(), |p| {
+                                let label=if m.delivery==Delivery::Unknown {"Reviewed BotArk signed transport · Delivery unconfirmed; no automatic retry"} else {"Reviewed BotArk signed transport"};
+                                p.child(div().id(SharedString::from(format!("signed-files-record-{}",m.id))).text_xs().text_color(colors.muted_foreground).child(label.to_owned().test_text(label.to_owned())).test_support())
+                            })
                             .when(m.text.is_empty(), |p| {
                                 p.child(
                                     div()

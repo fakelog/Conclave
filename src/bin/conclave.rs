@@ -134,6 +134,8 @@ mod selected_export;
 mod short_direct_jump;
 #[path = "conclave/sidebar_preview.rs"]
 mod sidebar_preview;
+#[path = "conclave/signed_files.rs"]
+mod signed_files;
 #[path = "conclave/unsent.rs"]
 mod unsent;
 #[path = "conclave/virtual_direct.rs"]
@@ -720,6 +722,7 @@ impl PickedDotFiles {
 }
 /// Session-only reviewed bytes. Only the journal is persisted, never paths or bytes.
 struct DotFilesDraft {
+    review_id: Id,
     root: String,
     selection: String,
     prompt: String,
@@ -771,6 +774,7 @@ impl DotFilesDraft {
         };
         let journal = conclave::DotFileJournal::new(account, &prompt, prepared.receipts())?;
         Ok(Self {
+            review_id: Id::new_v4(),
             root,
             selection,
             prompt,
@@ -1738,6 +1742,10 @@ struct View {
     dot_reply_blocked: bool,
     dot_reply_review: Option<Id>,
     reply_files_dialog: Option<reply_files::ReplyFilesDialog>,
+    signed_files_dialog: Option<signed_files::SignedDialog>,
+    signed_files_lease: Option<signed_files::SignedLease>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    signed_files_fixture_cancel_send: bool,
     reply_files_read: Option<reply_files::ReplyFilesRead>,
     reply_files_lease: Option<reply_files::ReplyFilesLease>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -2149,6 +2157,7 @@ impl View {
         cx.observe(&composer, |this, _, cx| {
             this.invalidate_room_note_prompt_draft(cx);
             this.invalidate_reply_files_caption(cx);
+            this.invalidate_signed_fields(cx);
             if this.composer.read(cx).value().is_empty() {
                 this.restored_draft = None;
             }
@@ -2199,14 +2208,22 @@ impl View {
         .detach();
         let workspace_root =
             cx.new(|cx| InputState::new(window, cx).placeholder("Approved absolute folder"));
+        cx.observe(&workspace_root, |this, _, cx| {
+            this.invalidate_signed_fields(cx);
+            cx.notify();
+        })
+        .detach();
         let workspace_file =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
         let dot_files_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("/absolute/file | report.pdf | application/pdf")
         });
-        cx.observe(&dot_files_input, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&dot_files_input, |this, _, cx| {
+            this.invalidate_signed_fields(cx);
+            cx.notify();
+        })
+        .detach();
         let dot_create_name = cx.new(|cx| InputState::new(window, cx).placeholder("New Dot name"));
         let dot_create_color =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional color token"));
@@ -2500,6 +2517,10 @@ impl View {
             dot_reply_blocked: false,
             dot_reply_review: None,
             reply_files_dialog: None,
+            signed_files_dialog: None,
+            signed_files_lease: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            signed_files_fixture_cancel_send: false,
             reply_files_read: None,
             reply_files_lease: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -5975,7 +5996,8 @@ impl View {
         self.picked_dot_files.as_ref().filter(|p| p.image)
     }
     fn nonimage_generic_files_pending(&self, cx: &App) -> bool {
-        self.mixed_attachment_active()
+        self.signed_files_dialog.is_some()
+            || self.mixed_attachment_active()
             || self.dot_files.is_some()
             || self.picked_dot_files.as_ref().is_some_and(|p| !p.image)
             || self.dot_picker_request.is_some()
@@ -5988,13 +6010,17 @@ impl View {
     /// its invalidated marker), or reviewed bytes. A chooser-only request
     /// has no selected content and may still be cancelled by navigation.
     fn attachment_draft_pending(&self, cx: &App) -> bool {
-        self.mixed_attachment_active()
+        self.signed_files_dialog.is_some()
+            || self.mixed_attachment_active()
             || self.dot_image.is_some()
             || self.dot_files.is_some()
             || self.picked_dot_files.is_some()
             || !self.dot_files_input.read(cx).value().trim().is_empty()
     }
     fn discard_dot_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.signed_files_dialog.is_some() {
+            return;
+        }
         self.dot_picker_request = None;
         if self.picked_image().is_some() {
             self.dot_image = None;
@@ -6091,7 +6117,10 @@ impl View {
         }).detach();
     }
     fn prepare_dot_files(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.reply_files_local_active() || self.mixed_attachment_active() {
+        if self.signed_files_dialog.is_some()
+            || self.reply_files_local_active()
+            || self.mixed_attachment_active()
+        {
             return;
         }
         if self.picked_image().is_some() {
@@ -6183,7 +6212,7 @@ impl View {
         .detach();
     }
     fn send_dot_files(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.mixed_attachment_active() {
+        if self.signed_files_dialog.is_some() || self.mixed_attachment_active() {
             return;
         }
         if self.reply_intent_pending() {
@@ -8463,7 +8492,7 @@ impl View {
             })
     }
     fn schedule_route_busy(&self, id: Id) -> bool {
-        self.outbound_session_busy(id, false)
+        self.signed_files_scope_blocks(id) || self.outbound_session_busy(id, false)
     }
     fn direct_dot_send_blocked(&self, id: Id) -> bool {
         self.outbound_session_busy(id, false)
@@ -12813,6 +12842,11 @@ impl View {
                         "Reviewed reply with generic files · Delivery unconfirmed; no automatic retry"
                     } else {"Reviewed reply with generic files"};
                     p.child(div().id(SharedString::from(format!("outbox-reply-files-{message}"))).text_xs().child(label.to_owned().test_text(label.to_owned())).test_support())
+                }).when(files.botark_signed_request.is_some(), |p| {
+                    let label=if matches!(row.state,conclave::dot_outbox::OutboxState::Unknown|conclave::dot_outbox::OutboxState::ArchivedUnknown) {
+                        "Reviewed BotArk signed transport · Delivery unconfirmed; no automatic retry"
+                    } else {"Reviewed BotArk signed transport"};
+                    p.child(div().id(SharedString::from(format!("outbox-signed-files-{message}"))).text_xs().child(label.to_owned().test_text(label.to_owned())).test_support())
                 }).children(files.files.iter().map(|f|div().text_xs().child(format!("{} · {} bytes · {}",f.name,f.bytes,f.sha256))))
                     .when_some(files.last_failure.as_ref(), |panel,d|panel.child(div().id(SharedString::from(format!("outbox-file-failure-{message}"))).text_xs().child(format!("Last local attempt: {}",d.label())).test_support())))
                 .when(unknown&&!reviewed,|p|p.child(Button::new(SharedString::from(format!("review-outbox-{message}"))).small().label("Review Unknown locally").on_click(cx.listener(move|this,_,_,cx|{if let Ok(a)=this.data.account(id).cloned(){this.dot_outbox_review=Some((a,message));cx.notify();}}))))
@@ -15449,7 +15483,9 @@ impl View {
                                         display.clone().test_text(display)
                                     }))
                                     .when(!current,|p|p.child(div().text_xs().child("Inputs changed; review again before sending.".test_text("Inputs changed; review again before sending."))))
-                                    .child(Button::new("dot-files-send").label(if d.prompt.is_empty() {"Send files only"} else {"Send files + caption"}).primary().disabled(!current||self.direct_dot_send_blocked(id)||self.dot_image.is_some()||self.picked_image().is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx))))
+                                    .child(div().text_xs().child("Default transport: Beeper room multipart."))
+                                    .child(Button::new("dot-files-send").label(if d.prompt.is_empty() {"Send files only"} else {"Send files + caption"}).primary().disabled(!current||self.direct_dot_send_blocked(id)||self.dot_image.is_some()||self.picked_image().is_some()||!self.credentials.contains(id)).on_click(cx.listener(move|this,_,w,cx|this.send_dot_files(id,w,cx)))
+                                    .child(self.signed_files_button(id,cx)))
                             })
                             .child(div().text_sm().child("Attach a single local PNG/JPEG image"))
                             .when_some(self.picked_image(), |p,picked| {
@@ -16179,6 +16215,7 @@ impl Render for View {
         self.invalidate_group_text_reference(window, cx);
         self.invalidate_mixed_attachment(window, cx);
         self.invalidate_reply_files(window, cx);
+        self.invalidate_signed_files(window, cx);
         if self.group_forward.as_ref().is_some_and(|review| {
             self.data
                 .dot_group_message_deleted_at(review.draft().room(), review.draft().source().id)
