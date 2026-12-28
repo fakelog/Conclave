@@ -798,6 +798,9 @@ mod tests {
                         .unwrap();
                     v.open_direct_attachment_preview(&pin, &attachment, w, cx);
                     assert!(v.remote_preview_review.is_none() && v.dot_pane == DotPane::Chat);
+                    // Restore the sole synthetic transport's recognized token,
+                    // with a new credential generation, after testing stale rekey.
+                    v.credentials.set(aid, TOKEN.into()).unwrap();
                     let (pin, attachment) = capture(v, cx);
                     v.dot_files_input.update(cx, |input, cx| {
                         input.set_value("Unsent attachment row", w, cx)
@@ -880,6 +883,12 @@ mod tests {
                 w.click("remote-preview-confirm", cx);
                 view.update(cx, |v, cx| {
                     let p = v.remote_preview_test_pending.take().unwrap();
+                    assert!(v.remote_preview_current(&p.pin), "preview scope changed");
+                    assert!(p.worker.owns_lease(v.busy.get(&aid)), "preview lease lost");
+                    assert!(
+                        matches!(p.result.as_ref(), Ok(Some(snapshot)) if snapshot.path().is_none()),
+                        "synthetic transport did not yield a transient preview"
+                    );
                     v.finish_remote_preview(p.worker, p.id, p.pin, p.result, cx);
                     assert!(
                         v.dot_saved_preview
