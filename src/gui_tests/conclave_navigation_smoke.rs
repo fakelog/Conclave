@@ -3444,10 +3444,17 @@ fn exercise_paused_schedule_creation(width: f32, height: f32) {
         let instant = time::OffsetDateTime::from_unix_timestamp_nanos(
             i128::from(conclave::now_ms() + 7_200_000) * 1_000_000,
         )
-        .unwrap()
-        .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
-        let rule = format!("once@{instant}");
+        let rule = format!(
+            "once@{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            instant.year(),
+            instant.month() as u8,
+            instant.day(),
+            instant.hour(),
+            instant.minute(),
+            instant.second(),
+            instant.millisecond()
+        );
         let expected = conclave::schedule_once::AbsoluteOnce::parse(&rule).unwrap();
         view.update(cx, |v, cx| {
             v.schedule_name

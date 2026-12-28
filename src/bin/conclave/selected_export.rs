@@ -9,6 +9,7 @@ use conclave::direct_export::{
 };
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, WindowExt as _,
+    dialog::DialogId,
     form::{Field, Form},
     select::{SearchableVec, Select, SelectItem, SelectState},
     tab::{Tab, TabBar},
