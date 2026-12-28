@@ -2,9 +2,20 @@
 //! ownership remain in the typed core scope. No cursor text or extra panel.
 use super::*;
 use conclave::dot_history_older::{
-    OlderHistoryProgress, OlderHistoryScope, oldest_direct_history_anchor,
+    OlderHistoryProgress, OlderHistoryScope, oldest_direct_history_anchor_revision,
 };
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct OlderHistoryIntent {
+    generation: Id,
+    step: Option<Id>,
+    anchor_revision: [u8; 32],
+}
 impl View {
+    pub(super) fn reset_older_history(&mut self) {
+        self.older_history_progress = None;
+        self.older_history_generation = Id::new_v4();
+    }
+
     fn current_older_progress(&self, id: Id) -> Option<&OlderHistoryProgress> {
         self.older_history_progress
             .as_ref()
@@ -17,17 +28,45 @@ impl View {
             None => "Read older history (one page)",
         }
     }
-    pub(super) fn older_history_allowed(&self, id: Id) -> bool {
-        self.verified_dot_read_allowed(id)
-            && !self.vault_busy
-            && !self.reply_intent_pending()
-            && self.current_older_progress(id).map_or_else(
-                || oldest_direct_history_anchor(&self.data, id).is_ok(),
-                OlderHistoryProgress::can_continue,
-            )
+    pub(super) fn older_history_intent(&self, id: Id) -> Option<OlderHistoryIntent> {
+        if !self.verified_dot_read_allowed(id)
+            || self.vault_busy
+            || self.reply_intent_pending()
+            || self.workbench_page != WorkbenchPage::Chat
+            || self.workbench_section_closed.is_some()
+        {
+            return None;
+        }
+        let progress = self.current_older_progress(id);
+        if progress.is_some_and(|p| !p.can_continue()) {
+            return None;
+        }
+        Some(OlderHistoryIntent {
+            generation: self.older_history_generation,
+            step: progress.map(OlderHistoryProgress::revision),
+            anchor_revision: oldest_direct_history_anchor_revision(&self.data, id).ok()?,
+        })
     }
-    pub(super) fn read_older_dot_history(&mut self, id: Id, cx: &mut Context<Self>) {
-        if !self.older_history_allowed(id) {
+    pub(super) fn older_history_button(&self, id: Id, cx: &mut Context<Self>) -> Button {
+        let button = Button::new("dot-older-history").small().label(self.older_history_label(id))
+            .tooltip("Read one page from the oldest live message with a verified native creation date, then only an observed previous cursor. Refresh history to verify dates and start a new session.");
+        match self.older_history_intent(id) {
+            Some(intent) => self.manual_history_button(
+                id,
+                manual_history::ManualHistoryAction::Older(intent),
+                button,
+                cx,
+            ),
+            None => button.disabled(true),
+        }
+    }
+    pub(super) fn read_older_dot_history(
+        &mut self,
+        id: Id,
+        intent: &OlderHistoryIntent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.older_history_intent(id).as_ref() != Some(intent) {
             return;
         }
         let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
@@ -38,6 +77,7 @@ impl View {
         ) else {
             return;
         };
+        self.older_history_generation = Id::new_v4();
         // Only an explicit click can consume a previous cursor minted by a
         // prior verified merge. Stale scopes cannot reuse their old token.
         let capture = match self.older_history_progress.take() {

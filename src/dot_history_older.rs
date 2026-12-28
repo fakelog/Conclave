@@ -81,6 +81,17 @@ pub fn oldest_direct_history_anchor(state: &Snapshot, account: Id) -> Result<Id>
     oldest_anchor(state, account).map(|row| row.id)
 }
 
+/// Ephemeral digest of the exact verified anchor row displayed when opening
+/// an older read. The GUI retains neither its full text nor a provider cursor.
+pub fn oldest_direct_history_anchor_revision(state: &Snapshot, account: Id) -> Result<[u8; 32]> {
+    let row = oldest_anchor(state, account)?;
+    let bytes = serde_json::to_vec(row).map_err(|_| Error::Local)?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(b"conclave.older-action-anchor.v1\0");
+    digest.update(&bytes);
+    Ok(digest.finish().as_ref().try_into().expect("SHA256"))
+}
+
 /// Ephemeral exact local anchor and credential-generation pin. It is
 /// constructed only from the selected active direct-owned history; raw
 /// provider cursors cannot be supplied by callers.
@@ -117,6 +128,7 @@ impl OlderHistoryStop {
 /// Session-only previous cursor from one successfully merged verified page.
 /// Never serializable, printable, or constructible from a caller string.
 pub struct OlderHistoryProgress {
+    revision: Id,
     account: Account,
     generation: Id,
     anchor: Message,
@@ -126,6 +138,11 @@ pub struct OlderHistoryProgress {
     pending: Option<Id>,
 }
 impl OlderHistoryProgress {
+    /// Local-only identity of this exact continuation or terminal step. It
+    /// changes on every successful page and does not reveal its cursor.
+    pub fn revision(&self) -> Id {
+        self.revision
+    }
     pub fn matches(&self, state: &Snapshot, credentials: &Credentials, account: Id) -> bool {
         account == self.account.id
             && state
@@ -218,6 +235,7 @@ impl OlderHistoryScope {
     /// fails, this marker remains terminal instead of permitting a retry.
     pub fn pending_progress(&self, request_id: Id) -> OlderHistoryProgress {
         OlderHistoryProgress {
+            revision: Id::new_v4(),
             account: self.account.clone(),
             generation: self.generation,
             anchor: self.anchor.clone(),
@@ -376,6 +394,7 @@ impl OlderHistoryPage {
             .ok_or(Error::Conflict)?
             < anchor_ns;
         let progress = OlderHistoryProgress {
+            revision: Id::new_v4(),
             account: self.scope.account,
             generation: self.scope.generation,
             anchor,

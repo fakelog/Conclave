@@ -1856,6 +1856,7 @@ struct View {
     pdf_worker_lease: saved_document::PdfWorkerLease,
     dot_watch: Option<DirectWatch>,
     older_history_progress: Option<conclave::dot_history_older::OlderHistoryProgress>,
+    older_history_generation: Id,
     dot_watch_leases: BTreeMap<Id, Arc<AtomicBool>>,
     group_watch: Option<(Id, u64, usize, Id)>,
     group_observed_unread: conclave::group_observed_unread::GroupObservedUnread,
@@ -2679,6 +2680,7 @@ impl View {
             pdf_worker_lease: saved_document::PdfWorkerLease::default(),
             dot_watch: None,
             older_history_progress: None,
+            older_history_generation: Id::new_v4(),
             dot_watch_leases: BTreeMap::new(),
             group_watch: None,
             group_observed_unread: Default::default(),
@@ -4951,7 +4953,7 @@ impl View {
             return;
         };
         // An explicit fresh history read ends the older cursor session.
-        self.older_history_progress = None;
+        self.reset_older_history();
         // Explicit verified mode is independent of the legacy watcher. Do
         // not run a heuristic read alongside this exact participant read.
         self.stop_dot_watch();
@@ -5052,7 +5054,7 @@ impl View {
             self.dot_watch_leases.insert(id, flag.clone());
         }
         if !auto {
-            self.older_history_progress = None;
+            self.reset_older_history();
             self.status =
                 "Reading selected Dot room (verified participants, bounded catch-up)…".into();
         }
@@ -9641,7 +9643,7 @@ impl View {
             self.close_current_paused_schedule_run(w, cx);
             self.schedule_history_expanded.clear();
             self.invalidate_schedule_authorization(w, cx);
-            self.older_history_progress = None;
+            self.reset_older_history();
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.
             self.clear_primary_observation();
@@ -15586,10 +15588,7 @@ impl View {
                         if self.dot_pane == DotPane::Chat {
                             panel = panel
                                 .child(self.manual_history_button(id,manual_history::ManualHistoryAction::Verified,Button::new("dot-verified-history").small().label("Verify room & read recent history"),cx))
-                                .child(Button::new("dot-older-history").small().label(self.older_history_label(id))
-                                    .tooltip("Read one page from the oldest live message with a verified native creation date, then only an observed previous cursor. Refresh history to verify dates and start a new session.")
-                                    .disabled(!self.older_history_allowed(id))
-                                    .on_click(cx.listener(move|this,_,_,cx|this.read_older_dot_history(id,cx))))
+                                .child(self.older_history_button(id,cx))
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Verified read checks the exact DM and both participant IDs; unknown actors block the whole page. Refresh, watch and live require verified participants. Celsius accepts only acknowledged topics."))
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("One observer at a time; observations do not confirm a completed reply."))
                                 .child(h_flex().gap_1()

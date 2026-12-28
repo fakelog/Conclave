@@ -756,6 +756,19 @@ pub fn normalize_message_for_desktop_fixture(v: &Value, room: &str) -> Option<Me
 pub fn verified_message_for_desktop_fixture(a: &Account, v: &Value) -> Result<Message> {
     verified_live_message(&crate::dot_room_proof::live_fixture(a), v)
 }
+/// Synthetic verified page for native UI cursor lifecycle tests; not a
+/// provider read, ordinary runtime builds have no such entry point.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn verified_older_page_for_desktop_fixture(
+    scope: crate::dot_history_older::OlderHistoryScope,
+    raw: &Value,
+) -> Result<crate::dot_history_older::OlderHistoryPage> {
+    let account = scope.account();
+    let proof = crate::dot_room_proof::live_fixture(account);
+    let page = parse_page_with_proof(account, None, MAX_PAGE, raw, Some(&proof))?;
+    crate::dot_history_older::OlderHistoryPage::from_verified(scope, page)
+}
 /// Session-only read watcher, fixed to one exact account and room. The UI
 /// stops on the first error or selection/identity change; no background POST.
 #[derive(Debug, Clone)]

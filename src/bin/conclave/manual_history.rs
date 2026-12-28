@@ -8,6 +8,7 @@ pub(super) enum ManualHistoryAction {
     Header,
     Verified,
     After(String),
+    Older(older_history::OlderHistoryIntent),
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ManualHistoryPin {
@@ -65,6 +66,11 @@ impl View {
             {
                 return None;
             }
+            ManualHistoryAction::Older(intent)
+                if self.older_history_intent(id).as_ref() != Some(intent) =>
+            {
+                return None;
+            }
             _ => {}
         }
         Some(ManualHistoryPin {
@@ -100,6 +106,7 @@ impl View {
             ManualHistoryAction::After(cursor) => {
                 self.refresh_dot_page(id, Some(cursor.clone()), false, cx)
             }
+            ManualHistoryAction::Older(intent) => self.read_older_dot_history(id, intent, cx),
         }
     }
     pub(super) fn manual_history_button(
@@ -153,14 +160,9 @@ mod tests {
             data.add_account(a).unwrap();
         }
         let [id, other] = [ids[0], ids[1]];
-        let mut row = Message::new(
-            Role::Assistant,
-            "Local history fixture".into(),
-            None,
-            Delivery::Accepted,
-        )
-        .unwrap();
-        row.remote_id = Some("fixture-history-one".into());
+        let row = conclave::dot::verified_message_for_desktop_fixture(data.account(id).unwrap(), &serde_json::json!({
+            "id":"fixture-history-one", "room_id":"fixture-room-one", "account_user_id":"fixture-dot-member", "content":{"text":"Local history fixture"}, "created_at":"2026-01-02T00:00:10Z"
+        })).unwrap();
         data.append(id, row).unwrap();
         store.save(&data).unwrap();
         let path = store.path().to_owned();
@@ -222,9 +224,40 @@ mod tests {
                 assert!(v.manual_history_current(&header, w, cx));
                 assert!(v.manual_history_current(&verified, w, cx));
                 assert!(v.manual_history_current(&after, w, cx));
+                let older_pin = |v: &View| v.manual_history_pin(id, ManualHistoryAction::Older(v.older_history_intent(id).unwrap())).unwrap();
+                let older = older_pin(v);
+                assert!(v.manual_history_current(&older,w,cx));
+                v.reset_older_history();
+                assert!(!v.manual_history_current(&older,w,cx));
+                v.open_manual_history(&older,w,cx);
+                // Same verified anchor and route, but a different observed previous
+                // cursor must never be consumed by a painted older action.
+                let initial = older_pin(v);
+                let (scope, _) = conclave::dot_history_older::OlderHistoryScope::capture(&v.data,&v.credentials,id).unwrap();
+                let page = conclave::dot::verified_older_page_for_desktop_fixture(scope,&serde_json::json!({"items":[],"prev_cursor":"fixture-prev-one","has_more":true})).unwrap();
+                let (report,progress)=page.merge_direct_with_progress(&mut v.data,&v.credentials).unwrap();
+                assert!(!report.oldest_anchor_advanced && progress.can_continue());
+                v.older_history_progress=Some(progress);
+                assert!(!v.manual_history_current(&initial,w,cx));
+                v.open_manual_history(&initial,w,cx);
+                let prev=older_pin(v);
+                assert!(v.manual_history_current(&prev,w,cx));
+                let (scope,_)=v.older_history_progress.take().unwrap().claim(&v.data,&v.credentials).unwrap();
+                let page=conclave::dot::verified_older_page_for_desktop_fixture(scope,&serde_json::json!({"items":[],"prev_cursor":"fixture-prev-two","has_more":true})).unwrap();
+                let (report,progress)=page.merge_direct_with_progress(&mut v.data,&v.credentials).unwrap();
+                assert!(!report.oldest_anchor_advanced && progress.can_continue());
+                v.older_history_progress=Some(progress);
+                assert!(!v.manual_history_current(&prev,w,cx));
+                v.open_manual_history(&prev,w,cx);
+                let older=older_pin(v);
+                let row=&mut v.data.conversations.get_mut(&id).unwrap().messages[0];
+                row.text.push_str(" edit");
+                assert!(!v.manual_history_current(&older,w,cx));
+                v.open_manual_history(&older,w,cx);
+                let older=older_pin(v);
                 // Never invoke a current authenticated action in the fixture.
                 v.credentials.set(id, "local-only-fake-two".into()).unwrap();
-                for old in [&header, &verified, &after] {
+                for old in [&header, &verified, &after, &older] {
                     assert!(!v.manual_history_current(old, w, cx));
                     v.open_manual_history(old, w, cx);
                 }
