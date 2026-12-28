@@ -86,6 +86,8 @@ mod library_url_save;
 mod member_actions;
 #[path = "conclave/older_history.rs"]
 mod older_history;
+#[path = "conclave/palette_focus.rs"]
+mod palette_focus;
 #[path = "conclave/prompt_actions.rs"]
 mod prompt_actions;
 #[path = "conclave/prompt_slash.rs"]
@@ -9866,6 +9868,7 @@ impl View {
                                     }
                                     view.close_command_palette(w, cx);
                                     view.navigate(target, w, cx);
+                                    view.defer_palette_composer_focus(target, w, cx);
                                 });
                             }),
                     )
