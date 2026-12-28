@@ -15474,6 +15474,15 @@ fn bind_navigation_keys(cx: &mut App) {
 }
 
 fn main() {
+    #[cfg(not(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64")))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--internal-pdf-worker"))
+    {
+        std::process::exit(2);
+    }
+    #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+    if let Some(code) = conclave::pdf_worker::internal_worker_entry() {
+        std::process::exit(i32::from(code));
+    }
     let opened = (|| -> conclave::Result<(Store, Snapshot)> {
         let store = Store::configured_path()?.lock()?;
         let data = store.load()?;

@@ -162,6 +162,8 @@ def stage(args, appdir):
     copy(HERE / "conclave.svg", appdir / "usr/share/icons/hicolor/scalable/apps/conclave.svg", 0o644)
     (appdir / ".DirIcon").symlink_to("conclave.svg")
     copy(HERE.parent.parent / "LICENSE", appdir / "usr/share/licenses/conclave/LICENSE", 0o644)
+    for notice in sorted((HERE / "licenses").glob("*.txt")):
+        copy(regular(notice), appdir / "usr/share/licenses/conclave" / notice.name, 0o644)
     report = {"application": "Conclave", "architecture": args.arch, "version": args.version, "minimum_detected_glibc": glibc,
               "host_dt_needed": host, "bundled_sonames": sorted(bundle),
               "gui_sha256": digest(gui), "cli_sha256": digest(cli)}

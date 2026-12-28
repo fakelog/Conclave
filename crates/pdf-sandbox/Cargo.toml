@@ -1,0 +1,11 @@
+[package]
+name = "conclave-pdf-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "=0.2.192"
+seccompiler = "=0.5.0"

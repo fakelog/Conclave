@@ -53,6 +53,8 @@ pub mod model;
 pub mod models;
 pub mod muse;
 pub mod orca;
+#[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+pub mod pdf_worker;
 pub mod prompts;
 pub mod provider;
 pub mod regional;

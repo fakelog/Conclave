@@ -17,6 +17,15 @@ fn usage() {
     eprint!("{}", conclave::dot_native_cli::NATIVE_CLI_USAGE);
 }
 fn main() -> ExitCode {
+    #[cfg(not(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64")))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--internal-pdf-worker"))
+    {
+        return ExitCode::from(2);
+    }
+    #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+    if let Some(code) = conclave::pdf_worker::internal_worker_entry() {
+        return ExitCode::from(code);
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

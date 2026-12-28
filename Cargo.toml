@@ -10,7 +10,8 @@ repository = "https://github.com/fakelog/Conclave"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui-kit", "dep:async-channel", "dep:markdown"]
+desktop = ["dep:gpui-kit", "dep:async-channel", "dep:markdown", "pdf-preview"]
+pdf-preview = ["dep:hayro", "dep:conclave-pdf-sandbox"]
 desktop-smoke = ["desktop", "gpui-kit/test-support"]
 
 [dependencies]
@@ -41,6 +42,10 @@ gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-fas
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+hayro = { version = "=0.10.0", default-features = false, features = ["embed-fonts", "embed-cmaps"], optional = true }
+conclave-pdf-sandbox = { path = "crates/pdf-sandbox", optional = true }
+
 [dev-dependencies]
 tempfile = "3"
 
@@ -59,3 +64,9 @@ debug = 0
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+[[test]]
+name = "pdf_worker_e2e"
+path = "tests/pdf_worker_e2e.rs"
+harness = false
+required-features = ["pdf-preview"]

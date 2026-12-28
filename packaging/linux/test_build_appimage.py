@@ -35,6 +35,12 @@ class PackageTests(unittest.TestCase):
                         "usr/share/icons/hicolor/scalable/apps/conclave.svg",
                         "usr/share/licenses/conclave/LICENSE",
                         "usr/share/conclave/runtime-dependencies.json"}
+            for notice in sorted((SCRIPT.parent / "licenses").glob("*.txt")):
+                target = root / "usr/share/licenses/conclave" / notice.name
+                expected.add(target.relative_to(root).as_posix())
+                self.assertEqual(target.read_bytes(), notice.read_bytes())
+            self.assertTrue((root / "usr/share/licenses/conclave/PDFium-Font-LICENSE.txt").is_file())
+            self.assertTrue((root / "usr/share/licenses/conclave/Adobe-CMap-LICENSE.txt").is_file())
             actual = {p.relative_to(root).as_posix() for p in root.rglob("*")
                       if p.is_file() or p.is_symlink()}
             self.assertEqual(actual, expected)
