@@ -1,0 +1,109 @@
+name: Build Linux Bundle
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: 'Full lowercase SHA of a main ancestor containing Bundle packaging'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: conclave-bundle-${{ github.repository }}
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+jobs:
+  build:
+    # Native payload ABI baseline is Noble, not the musl Bundle runtime.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select exact main ancestor
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git cat-file -t "$EXPECTED_SHA")" = commit
+          git merge-base --is-ancestor "$EXPECTED_SHA" "$GITHUB_SHA"
+          git checkout --detach "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain)"
+          git ls-files --error-unmatch packaging/linux/bundle.toml packaging/linux/build_bundle.py
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fakelog/Bundle
+          ref: 0c8c096663ec265843e3a750f602fd6f473252c3
+          path: bundle-toolchain
+          persist-credentials: false
+      - name: Install packaging and native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils pkg-config python3 musl-tools erofs-utils \
+            libfontconfig-dev libfreetype-dev fontconfig \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-xkb-dev libudev-dev libgl-dev libegl-dev libvulkan1
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup target add --toolchain 1.100.1 x86_64-unknown-linux-musl
+      - name: Compile official pinned Bundle CLI and runtime together
+        shell: bash
+        working-directory: bundle-toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = 0c8c096663ec265843e3a750f602fd6f473252c3
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/conclave-bundle-tool-target"
+          cargo +1.100.1 build --locked --release --target x86_64-unknown-linux-musl -p bundle-cli -p bundle-runtime
+          "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/bundle" --version
+      - name: Verify core and build exact native payload
+        run: |
+          cargo test --locked --no-default-features
+          python3 packaging/linux/test_build_appimage.py -v
+          python3 packaging/linux/test_build_bundle.py -v
+          cargo build --locked --release --bins
+      - name: Pack and verify unsigned EROFS Bundle
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          mkdir dist
+          python3 packaging/linux/build_bundle.py \
+            --gui target/release/conclave --cli target/release/conclavectl \
+            --bundle-cli "$RUNNER_TEMP/conclave-bundle-tool-target/x86_64-unknown-linux-musl/release/bundle" \
+            --bundle-source bundle-toolchain --output dist/Conclave-x86_64.bundle
+          (cd dist && sha256sum Conclave-x86_64.bundle > Conclave-x86_64.bundle.sha256)
+          {
+            echo '## Conclave Linux Bundle (unsigned EROFS)'
+            printf 'Source: `%s`\n' "$EXPECTED_SHA"
+            echo 'Bundle CLI/runtime: `0c8c096663ec265843e3a750f602fd6f473252c3` (0.4.0-rc2)'
+            echo 'Artifacts: Conclave-x86_64.bundle and its full-file SHA-256.'
+            echo 'Static verification, exact EROFS extraction and isolated native CLI smoke completed. Bundle sandbox/Wayland/portal/real Dot launch NOT tested.'
+            echo 'Wayland + shared host network namespace requested; selected read-only documents/folders and DRI optional. In-app host FileChooser is not supported by this runtime. No audio helper (PulseAudio only); PDF worker fails closed under current outer seccomp. Private workspace, no host-wide filesystem access or signing.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified Bundle without archiving
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Conclave-x86_64.bundle
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload full-file checksum without archiving
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Conclave-x86_64.bundle.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 7

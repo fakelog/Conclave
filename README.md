@@ -31,7 +31,7 @@ cargo run --locked --no-default-features --bin conclavectl -- status
 cargo test --locked --no-default-features
 ```
 
-Linux distribution uses AppImage. See [the packaging instructions](packaging/linux/README.md).
+Linux distribution uses AppImage, with an experimental manual Bundle build artifact (static validation only). See [the packaging instructions](packaging/linux/README.md).
 
 ## Data and credentials
 

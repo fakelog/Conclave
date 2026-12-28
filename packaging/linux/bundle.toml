@@ -1,0 +1,20 @@
+version = 1
+id = "io.github.fakelog.Conclave"
+entrypoint = "usr/bin/conclave"
+home_layout = "xdg-v1"
+document_recipient = "profile-v2"
+
+[desktop]
+name = "Conclave"
+comment = "Native multi-agent workspace for Dot"
+
+[permission.required]
+wayland = true
+network = true
+
+[permission.optional]
+documents = true
+document-folders = true
+
+[permission.optional.device]
+dri = true

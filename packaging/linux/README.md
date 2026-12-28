@@ -1,6 +1,8 @@
-# Conclave Linux AppImage
+# Conclave Linux packages
 
-Only AppImage packaging is supported. Build the native binaries first:
+## AppImage
+
+Build the native binaries first:
 
 ```sh
 cargo build --locked --release --bin conclave --bin conclavectl
@@ -47,3 +49,55 @@ python3 packaging/linux/test_build_appimage.py -v
 
 The launcher does not copy, move or migrate workspace data; application-level
 compatibility handles existing installations. No release is published.
+
+## Bundle (manual build artifact)
+
+The **Build Linux Bundle** Actions workflow is manual only. Enter the full
+main-ancestor commit SHA containing Bundle packaging. Download the raw
+`Conclave-x86_64.bundle` and `Conclave-x86_64.bundle.sha256` artifacts from the
+completed run; it does not create a GitHub Release.
+
+This uses [Bundle 0.4.0-rc2 source at an exact commit](https://github.com/fakelog/Bundle/commit/0c8c096663ec265843e3a750f602fd6f473252c3),
+not the older published v0.3.0 CLI. Local Linux x86_64 build (Noble 24.04 / glibc
+2.39 payload baseline; install the distro build dependencies, including
+`musl-tools`, `erofs-utils`, and `binutils`):
+
+```sh
+git clone https://github.com/fakelog/Bundle.git bundle-toolchain
+git -C bundle-toolchain checkout --detach 0c8c096663ec265843e3a750f602fd6f473252c3
+rustup target add --toolchain 1.100.1 x86_64-unknown-linux-musl
+(cd bundle-toolchain && cargo +1.100.1 build --locked --release \
+  --target x86_64-unknown-linux-musl -p bundle-cli -p bundle-runtime)
+cargo build --locked --release --bins
+python3 packaging/linux/build_bundle.py \
+  --gui target/release/conclave --cli target/release/conclavectl \
+  --bundle-cli bundle-toolchain/target/x86_64-unknown-linux-musl/release/bundle \
+  --bundle-source bundle-toolchain --output Conclave-x86_64.bundle
+sha256sum Conclave-x86_64.bundle > Conclave-x86_64.bundle.sha256
+```
+
+The build verifies the exact embedded musl runtime, unsigned Bundle integrity,
+manifest and EROFS payload bytes, then runs a fresh native CLI from the
+extracted payload outside the sandbox. It does not execute the Bundle loader,
+mount FUSE, grant permissions, sign, or test live accounts.
+
+For an artifact obtained from a trusted local build, check its full-file
+checksum, inspect the manifest and verify with the pinned CLI before making
+it executable (downloaded artifacts may lose the executable mode).
+Unsigned integrity is not publisher authentication. Launch requires a
+[compatible Bundle host](https://github.com/fakelog/Bundle/blob/0c8c096663ec265843e3a750f602fd6f473252c3/docs/host-setup.md):
+Wayland, qualified Bubblewrap and EROFS FUSE support. The manifest requests
+Wayland and network (the Bundle runtime shares the host network namespace,
+including loopback); selected read-only files/folders and DRI are optional.
+Private XDG state is independent of the existing AppImage workspace: no
+implicit migration. The external trusted Bundle manager/CLI can grant selected
+read-only paths which are visible inside the sandbox, but the GPUI in-app
+host FileChooser is not supported by this runtime's filtered D-Bus. Use
+granted virtual paths where Conclave accepts manual input. Save exports in
+the private profile and transfer them explicitly with Bundle's data exchange;
+no arbitrary host writes or home access are declared. The manifest launches
+the GUI ELF directly, without the AppImage `--cli` launcher convention. Audio
+is not packaged because this Bundle runtime exposes PulseAudio, not the native
+PipeWire socket. PDF worker initialization fails closed where the outer
+sandbox denies its required limits. Real sandboxed GUI launch/portal access
+remain untested. AppImage remains the verified release format.
