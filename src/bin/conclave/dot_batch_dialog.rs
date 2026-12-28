@@ -607,6 +607,256 @@ mod tests {
             .join()
             .unwrap();
     }
+    #[::core::prelude::v1::test]
+    fn native_dot_batch_explicit_per_entry_workspaces() {
+        std::thread::Builder::new()
+            .name("dot-batch-mixed-workspaces-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_mixed)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn exercise_mixed() {
+        const A: &str = "synthetic-mixed-private-alpha";
+        const B: &str = "synthetic-mixed-private-beta";
+        const C: &str = "synthetic-mixed-private-gamma";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let data = Snapshot::default();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1024.), px(768.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("app-settings-open", app);
+            crate::app_settings::click_settings_page(w, "ChatGPT Dot accounts", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("app-settings-dot-batch", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (handle, first, second) = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                assert!(w.find("dot-batch-workspace").visible());
+                w.click("dot-batch-mode", app);
+                let (handle, draft, old_selection) = {
+                    let d = view.read(app).dot_batch_dialog.as_ref().unwrap();
+                    assert_eq!(d.entries.as_ref().unwrap().len(), 2);
+                    (d.handle, d.input_id, d.selection(app))
+                };
+                w.click("dot-batch-add-entry", app);
+                view.update(app, |v, cx| {
+                    v.edit_dot_batch_input(
+                        handle,
+                        draft,
+                        &old_selection,
+                        BatchInputEdit::RemoveLastEntry,
+                        w,
+                        cx,
+                    );
+                });
+                let d = view.read(app).dot_batch_dialog.as_ref().unwrap();
+                let rows = d.entries.as_ref().unwrap();
+                assert_eq!(rows.len(), 3);
+                let first = SharedString::from(format!("dot-batch-entry-input-{}", rows[0].id));
+                let second = SharedString::from(format!("dot-batch-entry-input-{}", rows[1].id));
+                (handle, first, second)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert_eq!(
+                w.find(first.clone()).label(),
+                Some("Entry 1 workspace ID (optional)")
+            );
+            w.click(first.clone(), app);
+            w.input("workspace-a", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            // In a compact window the second row can be below the body fold.
+            for _ in 0..4 {
+                if w.find(second.clone()).visible() {
+                    break;
+                }
+                w.scroll(
+                    "dot-batch-body",
+                    ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                    app,
+                );
+                w.render_frame(app);
+            }
+            w.render_frame(app);
+            assert_eq!(
+                w.find(second.clone()).label(),
+                Some("Entry 2 workspace ID (optional)")
+            );
+            w.click(second.clone(), app);
+            w.input("workspace-b", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let batch = format!(
+            r#"[{{"accessToken":"{A}","chatgptAccountId":"workspace-a"}},{{"accessToken":"{B}","chatgptAccountId":"workspace-b"}},"{C}"]"#
+        );
+        let first_review = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                app.write_to_clipboard(ClipboardItem::new_string(format!("{A}\n{B}")));
+                w.click("dot-batch-paste", app);
+                let d = view.read(app).dot_batch_dialog.as_ref().unwrap();
+                assert!(d.review.is_none());
+                assert!(
+                    d.error
+                        .as_ref()
+                        .unwrap()
+                        .contains("pasted batch has 2 entries")
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                app.write_to_clipboard(ClipboardItem::new_string(batch.clone()));
+                w.click("dot-batch-paste", app);
+                let d = view.read(app).dot_batch_dialog.as_ref().unwrap();
+                let r = d.review.as_ref().unwrap();
+                let routes: Vec<_> = r
+                    .accounts()
+                    .iter()
+                    .map(|row| row.account().dot_account_id.as_deref())
+                    .collect();
+                assert_eq!(routes, vec![Some("workspace-a"), Some("workspace-b"), None]);
+                assert!(w.elements().iter().all(|e| {
+                    [e.label(), e.description(), e.value()]
+                        .into_iter()
+                        .flatten()
+                        .all(|s| !s.contains(A) && !s.contains(B) && !s.contains(C))
+                }));
+                assert!(view.read(app).credentials.is_empty());
+                assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                r.id()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // A stale hidden route mutation cannot confirm a prior review,
+        // even before the observer has delivered its invalidation.
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let input = v
+                    .dot_batch_dialog
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .as_ref()
+                    .unwrap()[1]
+                    .input
+                    .clone();
+                input.update(cx, |i, cx| i.set_value("changed", w, cx));
+                v.confirm_dot_batch(handle, first_review, w, cx);
+            });
+            assert!(
+                view.read(app)
+                    .dot_batch_dialog
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .is_none()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let input = v
+                    .dot_batch_dialog
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .as_ref()
+                    .unwrap()[1]
+                    .input
+                    .clone();
+                input.update(cx, |i, cx| i.set_value("workspace-b", w, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let expected = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                app.write_to_clipboard(ClipboardItem::new_string(batch));
+                w.click("dot-batch-paste", app);
+                let r = view
+                    .read(app)
+                    .dot_batch_dialog
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .as_ref()
+                    .unwrap();
+                assert_ne!(r.id(), first_review);
+                let expected: Vec<_> = r
+                    .accounts()
+                    .iter()
+                    .map(|row| row.account().clone())
+                    .collect();
+                w.click("dot-batch-confirm", app);
+                expected
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(v.dot_batch_dialog.is_none());
+            assert_eq!(v.data.accounts, expected);
+            for (row, token) in expected.iter().zip([A, B, C]) {
+                assert_eq!(v.credentials.get(row.id).unwrap().as_str(), token);
+            }
+            assert!(v.busy.is_empty());
+        });
+        let disk = std::fs::read_to_string(path).unwrap();
+        assert!(!disk.contains(A) && !disk.contains(B) && !disk.contains(C));
+    }
+
     fn exercise() {
         const FIRST: &str = "synthetic-private-alpha-token";
         const SECOND: &str = "synthetic-private-beta-token";
