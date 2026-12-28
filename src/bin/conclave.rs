@@ -10272,12 +10272,39 @@ impl View {
                     ),
             )
     }
+    fn toggle_sidebar_section(
+        &mut self,
+        section: Id,
+        revision: Option<Id>,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Only a currently displayed named regular section can be toggled.
+        // Rail, pin grid, group ownership and the current selection are not
+        // modified by this display preference.
+        if self.sidebar_collapsed
+            || !self.data.accounts.iter().any(|a| {
+                self.data.require_direct_owner(a.id).is_ok()
+                    && !self.data.is_account_pinned(a.id)
+                    && self.data.local_sections().assigned_section(a.id) == Some(section)
+            })
+        {
+            return;
+        }
+        if let Err(error) =
+            self.store
+                .toggle_local_section(&mut self.data, section, revision, collapsed)
+        {
+            self.status = format!("Section display preference not saved: {error}.");
+        }
+        cx.notify();
+    }
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.sidebar_collapsed {
             return self.collapsed_sidebar(cx).into_any_element();
         }
         use gpui_kit::component::{
-            IconName,
+            Icon, IconName,
             avatar::{Avatar, AvatarGroup},
         };
         let accounts: Vec<_> = self
@@ -10451,38 +10478,115 @@ impl View {
                 by_section.entry(section).or_default().push(a);
             }
             let mut rows = Vec::new();
-            let mut render_section = |id: Option<Id>, name: &str, accounts: Vec<Account>| {
-                let element_id = id.map_or_else(
-                    || "sidebar-section-default".to_owned(),
-                    |id| format!("sidebar-section-{id}"),
-                );
-                // There are no added navigation targets or nested scroll
-                // containers. The existing sidebar list still owns scrolling.
-                v_flex()
-                    .id(SharedString::from(element_id))
-                    .role(gpui_kit::Role::Group)
-                    .aria_label(format!("Local section: {name}"))
-                    .gap_0()
-                    .test_support()
-                    .child(
-                        h_flex().h(px(28.)).px_2().items_center().child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate()
-                                .child(name.to_owned()),
-                        ),
-                    )
-                    .children(accounts.into_iter().map(|a| render_regular(a, cx)))
-                    .into_any_element()
-            };
+            let mut render_section =
+                |id: Option<Id>, name: &str, collapsed: bool, accounts: Vec<Account>| {
+                    let element_id = id.map_or_else(
+                        || "sidebar-section-default".to_owned(),
+                        |id| format!("sidebar-section-{id}"),
+                    );
+                    let heading = if let Some(id) = id {
+                        let revision = sections.revision();
+                        let count = accounts.len();
+                        let accessible_label = if collapsed {
+                            format!("{name}, {count} hidden")
+                        } else {
+                            name.to_owned()
+                        };
+                        Button::new(SharedString::from(format!("sidebar-section-toggle-{id}")))
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .min_w_0()
+                            .h(px(28.))
+                            .px_2()
+                            .accessibility_label(accessible_label)
+                            .accessibility_id(format!("conclave.sidebar.section.{id}.toggle"))
+                            .aria_expanded(!collapsed)
+                            .tooltip(if collapsed {
+                                "Expand section"
+                            } else {
+                                "Collapse section"
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_left()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(name.to_owned()),
+                                    )
+                                    .when(collapsed, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(count.to_string()),
+                                        )
+                                    })
+                                    .child(
+                                        Icon::new(if collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .xsmall(),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_sidebar_section(id, revision, collapsed, cx)
+                            }))
+                            .into_any_element()
+                    } else {
+                        // The default Bots heading is intentionally unchanged.
+                        h_flex()
+                            .h(px(28.))
+                            .px_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(name.to_owned()),
+                            )
+                            .into_any_element()
+                    };
+                    // The existing sidebar list still owns scrolling. A closed
+                    // section retains only its heading, never hidden row widgets.
+                    v_flex()
+                        .id(SharedString::from(element_id))
+                        .role(gpui_kit::Role::Group)
+                        .aria_label(format!("Local section: {name}"))
+                        .gap_0()
+                        .test_support()
+                        .child(heading)
+                        .when(!collapsed, |section| {
+                            section.children(accounts.into_iter().map(|a| render_regular(a, cx)))
+                        })
+                        .into_any_element()
+                };
             if let Some(accounts) = by_section.remove(&None) {
-                rows.push(render_section(None, "Bots", accounts));
+                rows.push(render_section(None, "Bots", false, accounts));
             }
             for section in sections.sections() {
                 if let Some(accounts) = by_section.remove(&Some(section.id())) {
-                    rows.push(render_section(Some(section.id()), section.name(), accounts));
+                    rows.push(render_section(
+                        Some(section.id()),
+                        section.name(),
+                        section.collapsed(),
+                        accounts,
+                    ));
                 }
             }
             rows
