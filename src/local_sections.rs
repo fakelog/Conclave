@@ -14,6 +14,11 @@ pub const MAX_SECTION_NAME_CHARS: usize = 40;
 pub struct LocalSection {
     id: Id,
     name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    collapsed: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 impl LocalSection {
     pub fn id(&self) -> Id {
@@ -21,6 +26,9 @@ impl LocalSection {
     }
     pub fn name(&self) -> &str {
         &self.name
+    }
+    pub fn collapsed(&self) -> bool {
+        self.collapsed
     }
 }
 
@@ -214,6 +222,7 @@ impl SectionChangeReview {
         let section = LocalSection {
             id: Id::new_v4(),
             name: normalized_name(raw_name)?,
+            collapsed: false,
         };
         next.sections.push(section.clone());
         Self::prepare(state, next, None, SectionChangeSummary::Create { section })
@@ -294,6 +303,35 @@ impl SectionChangeReview {
     }
 }
 impl Store {
+    /// A reversible local header action, not an account/ownership operation.
+    /// Apply only to the exact displayed section revision and prior state.
+    pub fn toggle_local_section(
+        &self,
+        state: &mut Snapshot,
+        section_id: Id,
+        displayed_revision: Option<Id>,
+        displayed_collapsed: bool,
+    ) -> Result<()> {
+        if state.local_sections.revision() != displayed_revision {
+            return Err(Error::Conflict);
+        }
+        let mut next = state.clone();
+        let section = next
+            .local_sections
+            .sections
+            .iter_mut()
+            .find(|s| s.id == section_id)
+            .ok_or(Error::NotFound)?;
+        if section.collapsed != displayed_collapsed {
+            return Err(Error::Conflict);
+        }
+        section.collapsed = !displayed_collapsed;
+        next.local_sections.changed();
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
+
     /// Store the exact reviewed local preference transaction. Nothing is
     /// written on cancellation, stale review, missing account or failed save.
     /// Never normalize/modify existing Account or group/schedule identity.
@@ -565,6 +603,108 @@ mod tests {
         );
         assert_ne!(state.local_sections().revision(), before_section);
         state.validate().unwrap();
+    }
+
+    #[test]
+    fn named_section_collapse_persists_and_fences_stale_headers() {
+        let (mut state, a, b, c) = fixture();
+        state.set_account_pinned(c.id, true).unwrap();
+        state
+            .create_owned_room("Group", vec![b.id], RoomMode::Manual)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let create = SectionChangeReview::create(&state, "Work").unwrap();
+        let work = created_id(&create);
+        store
+            .confirm_section_change(&mut state, create, true)
+            .unwrap();
+        for id in [a.id, b.id, c.id] {
+            let assign = SectionChangeReview::assign(&state, id, Some(work)).unwrap();
+            store
+                .confirm_section_change(&mut state, assign, true)
+                .unwrap();
+        }
+        let original = other_state(&state);
+        let baseline = serde_json::to_value(&state).unwrap();
+        assert!(
+            baseline["local_sections"]["sections"][0]
+                .get("collapsed")
+                .is_none()
+        );
+        let legacy: Snapshot = serde_json::from_value(baseline).unwrap();
+        assert!(!legacy.local_sections().section(work).unwrap().collapsed());
+        let revision = state.local_sections().revision();
+        let stale_remove = SectionChangeReview::remove(&state, work).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .toggle_local_section(&mut state, work, revision, true)
+                .is_err()
+        );
+        assert!(
+            store
+                .toggle_local_section(&mut state, Id::new_v4(), revision, false)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        store
+            .toggle_local_section(&mut state, work, revision, false)
+            .unwrap();
+        assert!(state.local_sections().section(work).unwrap().collapsed());
+        assert_eq!(other_state(&state), original);
+        assert_eq!(
+            store.load().unwrap().local_sections(),
+            state.local_sections()
+        );
+        assert_eq!(
+            serde_json::to_value(&state).unwrap()["local_sections"]["sections"][0]["collapsed"],
+            true
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .toggle_local_section(&mut state, work, revision, false)
+                .is_err()
+        );
+        assert!(
+            store
+                .confirm_section_change(&mut state, stale_remove, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let current = state.local_sections().revision();
+        store
+            .toggle_local_section(&mut state, work, current, true)
+            .unwrap();
+        assert!(!state.local_sections().section(work).unwrap().collapsed());
+        assert_eq!(other_state(&state), original);
+        assert!(
+            serde_json::to_value(&state).unwrap()["local_sections"]["sections"][0]
+                .get("collapsed")
+                .is_none()
+        );
+        // Back to same bool is not back to the same revision.
+        assert!(
+            store
+                .toggle_local_section(&mut state, work, revision, false)
+                .is_err()
+        );
+        let rename = SectionChangeReview::rename(&state, work, "Renamed").unwrap();
+        store
+            .confirm_section_change(&mut state, rename, true)
+            .unwrap();
+        let current = state.local_sections().revision();
+        store
+            .toggle_local_section(&mut state, work, current, false)
+            .unwrap();
+        let remove = SectionChangeReview::remove(&state, work).unwrap();
+        store
+            .confirm_section_change(&mut state, remove, true)
+            .unwrap();
+        assert!(state.local_sections().sections().is_empty());
+        assert_eq!(other_state(&state), original);
     }
 
     #[test]
