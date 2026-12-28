@@ -33,11 +33,8 @@ impl SavedPreview {
         receipt: &DownloadReceipt,
         bytes: &[u8],
     ) -> Option<Self> {
-        if let Some(text) = SavedTextPreview::from_bytes(None, receipt, bytes) {
-            return Some(Self::Text(text));
-        }
-        if let Some(image) = SavedImagePreview::from_bytes(None, receipt, bytes) {
-            return Some(Self::Image(image));
+        if let Some(preview) = transient_text_image(receipt.into(), bytes) {
+            return Some(preview);
         }
         #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
         if let Some(pdf) = SavedPdfSource::from_bytes(scope, None, receipt, bytes) {
@@ -88,6 +85,34 @@ impl SavedPreview {
         }
     }
 }
+/// Identity-neutral body evidence. Callers must first establish the exact
+/// authenticated source; the sanitizer never fabricates a file identity.
+#[derive(Clone, Copy)]
+pub(crate) struct PreviewBody<'a> {
+    pub bytes: usize,
+    pub sha256: &'a str,
+    pub mime_type: Option<&'a str>,
+    pub transport_mime_type: Option<&'a str>,
+}
+impl<'a> From<&'a DownloadReceipt> for PreviewBody<'a> {
+    fn from(receipt: &'a DownloadReceipt) -> Self {
+        Self {
+            bytes: receipt.bytes,
+            sha256: &receipt.sha256,
+            mime_type: receipt.mime_type.as_deref(),
+            transport_mime_type: receipt.transport_mime_type.as_deref(),
+        }
+    }
+}
+/// Same inert text/image sanitizer used for ordinary direct previews and
+/// typed history results. No PDF/audio, path, or network capability.
+pub(crate) fn transient_text_image(body: PreviewBody<'_>, bytes: &[u8]) -> Option<SavedPreview> {
+    if let Some(text) = SavedTextPreview::from_body(None, body, bytes) {
+        return Some(SavedPreview::Text(text));
+    }
+    SavedImagePreview::from_body(None, body, bytes).map(SavedPreview::Image)
+}
+
 fn exact_saved_source(path: &Path, receipt: &DownloadReceipt, bytes: &[u8], limit: usize) -> bool {
     valid_saved_path(path) && exact_source_bytes(receipt, bytes, limit)
 }
@@ -97,6 +122,9 @@ fn valid_saved_path(path: &Path) -> bool {
         && !path.components().any(|c| matches!(c, Component::ParentDir))
 }
 fn exact_source_bytes(receipt: &DownloadReceipt, bytes: &[u8], limit: usize) -> bool {
+    exact_body_bytes(receipt.into(), bytes, limit)
+}
+fn exact_body_bytes(receipt: PreviewBody<'_>, bytes: &[u8], limit: usize) -> bool {
     if bytes.len() > limit || bytes.len() != receipt.bytes {
         return false;
     }
@@ -518,10 +546,13 @@ impl SavedImagePreview {
         Self::from_bytes(Some(path), receipt, bytes)
     }
     fn from_bytes(path: Option<&Path>, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
-        let mime = receipt.mime_type.as_deref()?;
+        Self::from_body(path, receipt.into(), bytes)
+    }
+    fn from_body(path: Option<&Path>, receipt: PreviewBody<'_>, bytes: &[u8]) -> Option<Self> {
+        let mime = receipt.mime_type?;
         if mime == "image/bmp" {
-            if receipt.transport_mime_type.as_deref() != Some(mime)
-                || !exact_source_bytes(receipt, bytes, crate::attachment::MAX_INPUT as usize)
+            if receipt.transport_mime_type != Some(mime)
+                || !exact_body_bytes(receipt, bytes, crate::attachment::MAX_INPUT as usize)
             {
                 return None;
             }
@@ -533,7 +564,7 @@ impl SavedImagePreview {
                 .collect();
             return Some(Self {
                 path: path.map(Path::to_path_buf),
-                sha256: receipt.sha256.clone(),
+                sha256: receipt.sha256.to_owned(),
                 source_bytes: receipt.bytes,
                 mime_type: mime.into(),
                 width,
@@ -547,7 +578,7 @@ impl SavedImagePreview {
             "image/jpeg" => image::ImageFormat::Jpeg,
             _ => return None,
         };
-        if !exact_source_bytes(receipt, bytes, crate::attachment::MAX_INPUT as usize)
+        if !exact_body_bytes(receipt, bytes, crate::attachment::MAX_INPUT as usize)
             || image::guess_format(bytes).ok() != Some(expected)
         {
             return None;
@@ -556,7 +587,7 @@ impl SavedImagePreview {
         let meta = normalized.receipt();
         Some(Self {
             path: path.map(Path::to_path_buf),
-            sha256: receipt.sha256.clone(),
+            sha256: receipt.sha256.to_owned(),
             source_bytes: receipt.bytes,
             mime_type: mime.into(),
             width: meta.width,
@@ -605,11 +636,14 @@ impl SavedTextPreview {
         Self::from_bytes(Some(path), receipt, bytes)
     }
     fn from_bytes(path: Option<&Path>, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
-        let mime = receipt.mime_type.as_deref()?;
+        Self::from_body(path, receipt.into(), bytes)
+    }
+    fn from_body(path: Option<&Path>, receipt: PreviewBody<'_>, bytes: &[u8]) -> Option<Self> {
+        let mime = receipt.mime_type?;
         if !matches!(
             mime,
             "text/plain" | "text/markdown" | "text/csv" | "application/json"
-        ) || !exact_source_bytes(receipt, bytes, MAX_PREVIEW_BYTES)
+        ) || !exact_body_bytes(receipt, bytes, MAX_PREVIEW_BYTES)
         {
             return None;
         }
@@ -625,7 +659,7 @@ impl SavedTextPreview {
         Some(Self {
             path: path.map(Path::to_path_buf),
             text: zeroize::Zeroizing::new(text.to_owned()),
-            sha256: receipt.sha256.clone(),
+            sha256: receipt.sha256.to_owned(),
             mime_type: mime.to_owned(),
         })
     }

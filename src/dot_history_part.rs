@@ -427,9 +427,18 @@ pub struct HistoryPartReceipt {
 pub struct HistoryPartDownloaded {
     nonce: Id,
     receipt: HistoryPartReceipt,
-    bytes: Vec<u8>,
+    bytes: zeroize::Zeroizing<Vec<u8>>,
 }
 impl HistoryPartDownloaded {
+    #[cfg(test)]
+    pub(super) fn test_clone(&self) -> Self {
+        Self {
+            nonce: self.nonce,
+            receipt: self.receipt.clone(),
+            bytes: self.bytes.clone(),
+        }
+    }
+
     pub fn receipt(&self) -> &HistoryPartReceipt {
         &self.receipt
     }
@@ -470,9 +479,18 @@ pub struct HistoryFileReceipt {
 pub struct HistoryFileDownloaded {
     nonce: Id,
     receipt: HistoryFileReceipt,
-    bytes: Vec<u8>,
+    bytes: zeroize::Zeroizing<Vec<u8>>,
 }
 impl HistoryFileDownloaded {
+    #[cfg(test)]
+    pub(super) fn test_clone(&self) -> Self {
+        Self {
+            nonce: self.nonce,
+            receipt: self.receipt.clone(),
+            bytes: self.bytes.clone(),
+        }
+    }
+
     pub fn receipt(&self) -> &HistoryFileReceipt {
         &self.receipt
     }
@@ -492,6 +510,97 @@ impl HistoryFileDownloaded {
             return Err(Error::Conflict);
         }
         output.write(&self.bytes, MAX_DOWNLOAD as usize)
+    }
+}
+/// Opaque, sanitized public group preview. The original downloaded body
+/// has already been dropped; display still requires the matching group
+/// plan and its current exact source/credential/ownership.
+pub struct GroupHistoryPreview {
+    nonce: Id,
+    preview: Option<crate::download_preview::SavedPreview>,
+}
+impl GroupHistoryPreview {
+    fn current(
+        self,
+        plan: &HistoryUrlPlan,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+    ) -> Result<Option<crate::download_preview::SavedPreview>> {
+        if self.nonce != plan.nonce || plan.group.is_none() || !plan.current(state, credentials) {
+            return Err(Error::Conflict);
+        }
+        Ok(self.preview)
+    }
+    pub fn into_current_part(
+        self,
+        plan: &HistoryPartDownloadPlan,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+    ) -> Result<Option<crate::download_preview::SavedPreview>> {
+        self.current(&plan.0, state, credentials)
+    }
+    pub fn into_current_file(
+        self,
+        plan: &HistoryFileDownloadPlan,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+    ) -> Result<Option<crate::download_preview::SavedPreview>> {
+        self.current(&plan.0, state, credentials)
+    }
+}
+impl HistoryPartDownloaded {
+    /// Background sanitization can only consume the exact matching group
+    /// download. No raw bytes, synthetic file ID, or path can escape.
+    pub fn sanitize_group_preview(
+        self,
+        plan: &HistoryPartDownloadPlan,
+    ) -> Result<GroupHistoryPreview> {
+        if plan.0.group.is_none()
+            || self.nonce != plan.0.nonce
+            || self.receipt.message_id != plan.message_id()
+            || self.receipt.attachment_id != plan.attachment_id()
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(GroupHistoryPreview {
+            nonce: self.nonce,
+            preview: crate::download_preview::transient_text_image(
+                crate::download_preview::PreviewBody {
+                    bytes: self.receipt.bytes,
+                    sha256: &self.receipt.sha256,
+                    mime_type: self.receipt.mime_type.as_deref(),
+                    transport_mime_type: self.receipt.transport_mime_type.as_deref(),
+                },
+                &self.bytes,
+            ),
+        })
+    }
+}
+impl HistoryFileDownloaded {
+    pub fn sanitize_group_preview(
+        self,
+        plan: &HistoryFileDownloadPlan,
+    ) -> Result<GroupHistoryPreview> {
+        if plan.0.group.is_none()
+            || self.nonce != plan.0.nonce
+            || self.receipt.message_id != plan.message_id()
+            || self.receipt.file_id != plan.file_id()
+            || self.receipt.attachment_id != plan.attachment().attachment_id
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(GroupHistoryPreview {
+            nonce: self.nonce,
+            preview: crate::download_preview::transient_text_image(
+                crate::download_preview::PreviewBody {
+                    bytes: self.receipt.bytes,
+                    sha256: &self.receipt.sha256,
+                    mime_type: self.receipt.mime_type.as_deref(),
+                    transport_mime_type: self.receipt.transport_mime_type.as_deref(),
+                },
+                &self.bytes,
+            ),
+        })
     }
 }
 fn history_rows(wire: &Value) -> Result<&[Value]> {
@@ -807,7 +916,7 @@ pub(super) fn finish_history_part(
             transport_mime_type: body.transport_mime_type,
             room_declared_mime_type: body.room_declared_mime_type,
         },
-        bytes: body.bytes,
+        bytes: zeroize::Zeroizing::new(body.bytes),
     })
 }
 pub(super) fn finish_history_file(
@@ -836,7 +945,7 @@ pub(super) fn finish_history_file(
             transport_mime_type: body.transport_mime_type,
             room_declared_mime_type: body.room_declared_mime_type,
         },
-        bytes: body.bytes,
+        bytes: zeroize::Zeroizing::new(body.bytes),
     })
 }
 impl Adapter {
@@ -890,7 +999,7 @@ pub fn history_part_downloaded_for_desktop_fixture(
             transport_mime_type: Some("application/octet-stream".into()),
             room_declared_mime_type: None,
         },
-        bytes,
+        bytes: zeroize::Zeroizing::new(bytes),
     })
 }
 
@@ -921,6 +1030,6 @@ pub fn history_file_downloaded_for_desktop_fixture(
             transport_mime_type: Some("application/octet-stream".into()),
             room_declared_mime_type: None,
         },
-        bytes,
+        bytes: zeroize::Zeroizing::new(bytes),
     })
 }

@@ -10145,6 +10145,262 @@ mod verified_history_tests {
         (state, credentials, a, p, r, raw, local)
     }
     #[test]
+    fn group_history_transient_preview_exact_file_part_and_scope() {
+        use crate::download_preview::SavedPreview;
+        use image::ImageEncoder as _;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[20, 60, 100, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        for (part, mime, bytes, expected) in [
+            (false, "text/plain", b"fixture exact bytes".to_vec(), "text"),
+            (true, "image/png", png.clone(), "image"),
+            (
+                true,
+                "text/html",
+                b"<script>inert</script>".to_vec(),
+                "none",
+            ),
+            (false, "image/png", b"not an image".to_vec(), "none"),
+            (
+                true,
+                "text/plain",
+                vec![b'x'; crate::download_preview::MAX_PREVIEW_BYTES + 1],
+                "none",
+            ),
+        ] {
+            let (_, mut credentials, a, p, r, mut wire, _) = if part {
+                history_part_fixture()
+            } else {
+                history_file_fixture(true)
+            };
+            wire["items"][0]["content"]["attachments"][0]["file"]["mime_type"] = json!(mime);
+            let mut state = Snapshot::default();
+            state.add_account(a.clone()).unwrap();
+            // The exact attachment identity was also present privately before
+            // joining. Only the stamped public contribution may be fetched.
+            let mut private = parse_page(&a, None, MAX_PAGE, &wire).unwrap().messages()[0].clone();
+            private.remote_id = Some("private-file-before-join".into());
+            let private_id = state.append(a.id, private).unwrap();
+            let room = state
+                .create_owned_room("Preview group", vec![a.id], crate::RoomMode::Manual)
+                .unwrap();
+            state.rooms[0]
+                .member_epochs
+                .get_mut(&a.id)
+                .unwrap()
+                .joined_at_ms = 1;
+            let projection =
+                crate::room_async_projection::RoomProjection::capture(&state, a.id, room, 1)
+                    .unwrap();
+            let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+                &a,
+                ACCOUNT_FILE_TOKEN,
+                parse_profile(&p).unwrap(),
+                &r,
+            )
+            .unwrap();
+            let page = parse_page_with_proof(&a, None, MAX_PAGE, &wire, Some(&proof)).unwrap();
+            projection.merge_page(&mut state, page).unwrap();
+            let row = state.rooms[0].messages[0].id;
+            let source = state.rooms[0].projection_provenance[&row].source_id;
+            let baseline = serde_json::to_vec(&state).unwrap();
+            let adapter = Adapter::for_account(&a).unwrap();
+            let cancel = AtomicBool::new(false);
+            let (root, witness) = server_with_workspace(
+                vec![(PROFILE, p), (ROOM, r), (HISTORY, wire)],
+                Some(ACCOUNT_FILE_WS),
+            );
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(ACCOUNT_FILE_TOKEN),
+                root,
+            };
+            let identity = if part {
+                "part-generic"
+            } else {
+                "CalpicoFile_fixture"
+            };
+            let mut stale = state.clone();
+            stale.rooms[0].member_epochs.get_mut(&a.id).unwrap().id = Id::new_v4();
+            let mut wrong = crate::Credentials::default();
+            wrong.set(a.id, "synthetic-changed".into()).unwrap();
+            let preview = if part {
+                assert!(
+                    HistoryPartDownloadPlan::prepare_group(
+                        &state,
+                        &credentials,
+                        room,
+                        private_id,
+                        identity
+                    )
+                    .is_err()
+                );
+                assert!(
+                    HistoryPartDownloadPlan::prepare(&state, &credentials, a.id, source, identity)
+                        .is_err()
+                );
+                let plan = HistoryPartDownloadPlan::prepare_group(
+                    &state,
+                    &credentials,
+                    room,
+                    row,
+                    identity,
+                )
+                .unwrap();
+                let other = HistoryPartDownloadPlan::prepare_group(
+                    &state,
+                    &credentials,
+                    room,
+                    row,
+                    identity,
+                )
+                .unwrap();
+                let resolved = http.resolve_history_part(&plan, &cancel).unwrap();
+                witness.join().unwrap();
+                let (url, storage) = account_file_storage_body("200 OK", mime, bytes.clone());
+                let download = history_part::finish_history_part(
+                    &http,
+                    &plan,
+                    DownloadUrl { url, ..resolved },
+                    &cancel,
+                )
+                .unwrap();
+                storage.join().unwrap();
+                // Repeat sanitization from synthetic test-only clone of the
+                // exact body result to exercise each stale completion.
+                let stale_preview = download.test_clone().sanitize_group_preview(&plan).unwrap();
+                assert!(
+                    stale_preview
+                        .into_current_part(&plan, &stale, &credentials)
+                        .is_err()
+                );
+                assert!(
+                    download
+                        .test_clone()
+                        .sanitize_group_preview(&other)
+                        .is_err()
+                );
+                assert!(
+                    download
+                        .test_clone()
+                        .sanitize_group_preview(&plan)
+                        .unwrap()
+                        .into_current_part(&other, &state, &credentials)
+                        .is_err()
+                );
+                assert!(
+                    download
+                        .test_clone()
+                        .sanitize_group_preview(&plan)
+                        .unwrap()
+                        .into_current_part(&plan, &state, &wrong)
+                        .is_err()
+                );
+                download
+                    .sanitize_group_preview(&plan)
+                    .unwrap()
+                    .into_current_part(&plan, &state, &credentials)
+                    .unwrap()
+            } else {
+                assert!(
+                    HistoryFileDownloadPlan::prepare_group(
+                        &state,
+                        &credentials,
+                        room,
+                        private_id,
+                        identity
+                    )
+                    .is_err()
+                );
+                assert!(
+                    HistoryFileDownloadPlan::prepare(&state, &credentials, a.id, source, identity)
+                        .is_err()
+                );
+                let plan = HistoryFileDownloadPlan::prepare_group(
+                    &state,
+                    &credentials,
+                    room,
+                    row,
+                    identity,
+                )
+                .unwrap();
+                let other = HistoryFileDownloadPlan::prepare_group(
+                    &state,
+                    &credentials,
+                    room,
+                    row,
+                    identity,
+                )
+                .unwrap();
+                let resolved = http.resolve_history_file(&plan, &cancel).unwrap();
+                witness.join().unwrap();
+                let (url, storage) = account_file_storage_body("200 OK", mime, bytes.clone());
+                let download = history_part::finish_history_file(
+                    &http,
+                    &plan,
+                    DownloadUrl { url, ..resolved },
+                    &cancel,
+                )
+                .unwrap();
+                storage.join().unwrap();
+                assert!(
+                    download
+                        .test_clone()
+                        .sanitize_group_preview(&other)
+                        .is_err()
+                );
+                assert!(
+                    download
+                        .test_clone()
+                        .sanitize_group_preview(&plan)
+                        .unwrap()
+                        .into_current_file(&other, &state, &credentials)
+                        .is_err()
+                );
+                assert!(
+                    download
+                        .test_clone()
+                        .sanitize_group_preview(&plan)
+                        .unwrap()
+                        .into_current_file(&plan, &stale, &credentials)
+                        .is_err()
+                );
+                assert!(
+                    download
+                        .test_clone()
+                        .sanitize_group_preview(&plan)
+                        .unwrap()
+                        .into_current_file(&plan, &state, &wrong)
+                        .is_err()
+                );
+                download
+                    .sanitize_group_preview(&plan)
+                    .unwrap()
+                    .into_current_file(&plan, &state, &credentials)
+                    .unwrap()
+            };
+            match (expected, preview) {
+                ("text", Some(SavedPreview::Text(text))) => {
+                    assert!(text.path().is_none());
+                    assert_eq!(text.text().as_bytes(), bytes);
+                }
+                ("image", Some(SavedPreview::Image(image))) => {
+                    assert!(image.path().is_none());
+                    assert_eq!(image.dimensions(), (1, 1));
+                    let pixels = ::image::load_from_memory(image.png()).unwrap().to_rgba8();
+                    assert_eq!(pixels.as_raw(), &[20, 60, 100, 255]);
+                }
+                ("none", None) => {}
+                _ => panic!("unexpected transient result for {expected} {mime}"),
+            }
+            assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+            credentials.set(a.id, "synthetic-rekey".into()).unwrap();
+        }
+    }
+
+    #[test]
     fn group_current_public_history_file_exact_download_and_save_only() {
         let (prior, mut credentials, a, p, r, wire, _) = history_file_fixture(true);
         let mut state = Snapshot::default();
@@ -10848,6 +11104,13 @@ mod verified_history_tests {
             "download_url":"https://files.oaiusercontent.com/file_fixture?sig=synthetic-only"})
     }
     fn account_file_storage(status: &'static str) -> (url::Url, thread::JoinHandle<()>) {
+        account_file_storage_body(status, "text/plain", b"fixture exact bytes".to_vec())
+    }
+    fn account_file_storage_body(
+        status: &'static str,
+        mime: &'static str,
+        body: Vec<u8>,
+    ) -> (url::Url, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = url::Url::parse(&format!(
@@ -10893,8 +11156,8 @@ mod verified_history_tests {
                         | "range"
                 ));
             }
-            let body = "fixture exact bytes";
-            write!(tcp,"HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            write!(tcp,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+            tcp.write_all(&body).unwrap();
             assert!(listener.accept().is_err());
         });
         (base, worker)
@@ -14183,8 +14446,9 @@ mod library_url_only_tests {
 #[path = "dot_history_part.rs"]
 mod history_part;
 pub use history_part::{
-    HistoryFileDownloadPlan, HistoryFileDownloaded, HistoryFileReceipt, HistoryPartDownloadError,
-    HistoryPartDownloadPlan, HistoryPartDownloadResult, HistoryPartDownloaded, HistoryPartReceipt,
+    GroupHistoryPreview, HistoryFileDownloadPlan, HistoryFileDownloaded, HistoryFileReceipt,
+    HistoryPartDownloadError, HistoryPartDownloadPlan, HistoryPartDownloadResult,
+    HistoryPartDownloaded, HistoryPartReceipt,
 };
 
 #[cfg(feature = "desktop-smoke")]
