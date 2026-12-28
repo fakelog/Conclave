@@ -49,6 +49,7 @@ pub mod hermes;
 pub mod local_drafts;
 pub mod local_settings;
 pub mod mcp;
+pub mod mcp_import;
 pub mod model;
 pub mod models;
 pub mod muse;
