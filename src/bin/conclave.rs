@@ -28,6 +28,8 @@ mod workspace_rooms;
 #[path = "conclave/account_clear.rs"]
 mod account_clear;
 
+#[path = "conclave/account_notes.rs"]
+mod account_notes;
 #[path = "conclave/account_remove_unused.rs"]
 mod account_remove_unused;
 #[path = "conclave/account_rename.rs"]
@@ -1562,6 +1564,7 @@ struct View {
     room_rename_dialog: Option<room_rename::RoomRenameDialog>,
     room_move_dialog: Option<room_member_move::RoomMoveDialog>,
     room_notes_dialog: Option<room_notes::RoomNotesDialog>,
+    account_notes_dialog: Option<account_notes::AccountNotesDialog>,
     room_note_prompt_dialog: Option<room_note_prompt::RoomNotePromptDialog>,
     room_remove_empty_dialog: Option<room_remove_empty::RemoveEmptyRoomDialog>,
     artifact_final_path: Entity<InputState>,
@@ -2277,6 +2280,7 @@ impl View {
             room_rename_dialog: None,
             room_move_dialog: None,
             room_notes_dialog: None,
+            account_notes_dialog: None,
             room_note_prompt_dialog: None,
             room_remove_empty_dialog: None,
             artifact_final_path,
@@ -3464,6 +3468,7 @@ impl View {
             && self.room_rename_dialog.is_none()
             && self.room_move_dialog.is_none()
             && self.room_notes_dialog.is_none()
+            && self.account_notes_dialog.is_none()
             && self.room_note_prompt_dialog.is_none()
             && self.room_remove_empty_dialog.is_none()
             && self.schedule_delete_dialog.is_none()
@@ -9917,6 +9922,7 @@ impl View {
         self.close_room_rename(w, cx);
         self.close_room_move(w, cx);
         self.close_room_notes(w, cx);
+        self.close_account_notes(w, cx);
         self.close_empty_room_removal(w, cx);
         self.close_current_group_text_reference(w, cx);
         self.direct_reader = None;
@@ -14414,6 +14420,7 @@ impl View {
             || self.room_rename_dialog.is_some()
             || self.room_move_dialog.is_some()
             || self.room_notes_dialog.is_some()
+            || self.account_notes_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
@@ -15098,6 +15105,12 @@ impl View {
                     section
                 };
                 scroll = scroll.child(section);
+            }
+            if category == InspectorCategory::Overview
+                && !self.group_management
+                && self.data.require_direct_owner(id).is_ok()
+            {
+                scroll = scroll.child(self.account_notes_section(id, cx));
             }
         } else if let Some(room) = room {
             let id = room.id;
@@ -16498,6 +16511,7 @@ impl View {
 }
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reconcile_account_notes(window, cx);
         self.sync_group_find(cx);
         self.reconcile_goal_editor_scope();
         self.reconcile_page_editor_scope();
