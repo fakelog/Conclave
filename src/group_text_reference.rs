@@ -6,6 +6,7 @@ use std::{
     collections::BTreeSet,
     io::Read,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use zeroize::Zeroizing;
 
@@ -63,6 +64,7 @@ impl<'a> Selection<'a> {
     }
 }
 pub struct TextReference {
+    id: Id,
     name: String,
     declared_mime: String,
     source_bytes: usize,
@@ -75,6 +77,9 @@ pub struct TextReference {
     text: Zeroizing<String>,
 }
 impl TextReference {
+    pub fn id(&self) -> Id {
+        self.id
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -107,14 +112,16 @@ impl TextReference {
         self.text.as_str()
     }
 }
-#[derive(PartialEq, Eq)]
-struct GroupPin {
+/// An owned exact roster pin only, safe to pass to a local file worker.
+/// It contains no message history, credentials, composer or dispatch state.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReferenceScope {
     group: Id,
     name: String,
     members: Vec<(Account, MemberEpoch)>,
 }
-impl GroupPin {
-    fn capture(state: &Snapshot, group: Id) -> Result<Self> {
+impl ReferenceScope {
+    pub fn capture(state: &Snapshot, group: Id) -> Result<Self> {
         let mut rooms = state.rooms.iter().filter(|room| room.id == group);
         let room = rooms.next().ok_or(Error::NotFound)?;
         if rooms.next().is_some()
@@ -144,7 +151,7 @@ impl GroupPin {
 /// Immutable preparation scoped to an exact current group roster. No paths,
 /// private histories, provider credentials or dispatch state are returned.
 pub struct PreparedReferences {
-    pin: GroupPin,
+    pin: ReferenceScope,
     existing_count: usize,
     added: Vec<TextReference>,
     skipped: Vec<SkippedReference>,
@@ -162,9 +169,17 @@ impl PreparedReferences {
     pub fn skipped(&self) -> &[SkippedReference] {
         &self.skipped
     }
+    /// Remove only the exact local candidate ID; dropping zeroizes its text.
+    pub fn remove(&mut self, id: Id) -> bool {
+        let Some(index) = self.added.iter().position(|item| item.id() == id) else {
+            return false;
+        };
+        self.added.remove(index);
+        true
+    }
     pub fn matches_current(&self, state: &Snapshot, existing_count: usize) -> bool {
         self.existing_count == existing_count
-            && GroupPin::capture(state, self.pin.group).is_ok_and(|pin| pin == self.pin)
+            && ReferenceScope::capture(state, self.pin.group).is_ok_and(|pin| pin == self.pin)
     }
     /// Exact picker rows; all paths must match the user's selection verbatim
     /// before any byte is opened. No broad workspace permission fallback.
@@ -176,6 +191,29 @@ impl PreparedReferences {
         existing_count: usize,
         explicit_read_approval: bool,
     ) -> Result<Self> {
+        let pin = ReferenceScope::capture(state, group)?;
+        Self::open_picker_selection_with_scope(
+            pin,
+            selected,
+            chosen_paths,
+            existing_count,
+            explicit_read_approval,
+            &AtomicBool::new(false),
+        )
+    }
+    /// Local worker input with no Snapshot or history clone. Caller reacquires
+    /// current scope before publication; cancel is checked for each bounded read.
+    pub fn open_picker_selection_with_scope(
+        pin: ReferenceScope,
+        selected: &[Selection<'_>],
+        chosen_paths: &[PathBuf],
+        existing_count: usize,
+        explicit_read_approval: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         if !explicit_read_approval
             || selected.len() != chosen_paths.len()
             || selected.len() > MAX_CHOOSER_ROWS
@@ -192,10 +230,12 @@ impl PreparedReferences {
         {
             return Err(Error::Conflict);
         }
-        let pin = GroupPin::capture(state, group)?;
         let mut added = Vec::new();
         let mut skipped = Vec::new();
         for (index, row) in selected.iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
             // Avoid displaying untrusted path strings or invalid names.
             let valid_name = valid_name(row.reviewed_name)
                 && row.path.file_name().and_then(|name| name.to_str()) == Some(row.reviewed_name);
@@ -213,6 +253,9 @@ impl PreparedReferences {
             } else {
                 read_candidate(row)
             };
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
             match result {
                 Ok(reference) => added.push(reference),
                 Err(reason) => skipped.push(SkippedReference {
@@ -305,6 +348,7 @@ fn read_candidate(row: &Selection<'_>) -> std::result::Result<TextReference, Ski
     let decoded_units = decoded.encode_utf16().count();
     let (retained, omitted_units) = truncate(&decoded);
     Ok(TextReference {
+        id: Id::new_v4(),
         name: row.reviewed_name.to_owned(),
         declared_mime: row.declared_mime.to_owned(),
         source_bytes: bytes.len(),
@@ -681,6 +725,49 @@ mod tests {
                 .all(|s| s.reason() == SkipReason::TooMany)
         );
     }
+    #[test]
+    fn group_reference_owned_worker_scope_exact_remove_and_cancel() {
+        let (state, group, _, _) = synth_group();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("same-a.txt"), dir.path().join("same-b.txt")];
+        for path in &paths {
+            std::fs::write(path, "identical").unwrap();
+        }
+        let rows = [
+            Selection::new(&paths[0], "same-a.txt", "text/plain"),
+            Selection::new(&paths[1], "same-b.txt", "text/plain"),
+        ];
+        let scope = ReferenceScope::capture(&state, group).unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            PreparedReferences::open_picker_selection_with_scope(
+                scope.clone(),
+                &rows,
+                &paths,
+                0,
+                true,
+                &cancel
+            ),
+            Err(Error::Cancelled)
+        ));
+        cancel.store(false, Ordering::Release);
+        let mut prepared = PreparedReferences::open_picker_selection_with_scope(
+            scope, &rows, &paths, 0, true, &cancel,
+        )
+        .unwrap();
+        let first = prepared.added()[0].id();
+        let second = prepared.added()[1].id();
+        assert_ne!(first, second);
+        assert_eq!(
+            prepared.added()[0].source_sha256(),
+            prepared.added()[1].source_sha256()
+        );
+        assert!(prepared.remove(first));
+        assert!(!prepared.remove(first));
+        assert_eq!(prepared.added()[0].id(), second);
+        assert!(prepared.matches_current(&state, 0));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn group_reference_pinned_path_refuses_symlink_ancestor_and_non_file() {
