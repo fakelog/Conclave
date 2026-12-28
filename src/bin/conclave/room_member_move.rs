@@ -565,7 +565,7 @@ mod tests {
         let destination = state
             .create_owned_room("Destination", vec![b], RoomMode::Manual)
             .unwrap();
-        let _alternative = state
+        let alternative = state
             .create_owned_room("Alternative", vec![c], RoomMode::Manual)
             .unwrap();
         let old_epoch = state.rooms[0].member_epoch(member).unwrap();
@@ -626,17 +626,44 @@ mod tests {
         let view = cell.borrow_mut().take().unwrap();
         let move_button = SharedString::from(format!("move-member-{member}"));
         let direct = SharedString::from(format!("account-{member}"));
-        let choose = |w: &mut Window, row: usize, cx: &mut App| {
-            w.click("room-move-target", cx);
-            w.render_frame(cx);
-            w.click(
-                SharedString::from(format!(
+        // Select commits via GPUI's defer_in at the end of the current
+        // effect cycle. Each real pointer event settles outside the outer
+        // HeadlessAppContext update before we inspect or review its value.
+        let choose = |cx: &mut gpui_kit::HeadlessAppContext, row: usize, expected: Id| {
+            cx.update_window(window, |_, w, cx| {
+                w.click("room-move-target", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                let item = SharedString::from(format!(
                     "list-item-{}",
                     gpui_kit::component::IndexPath::new(row)
-                )),
-                cx,
-            );
-            w.render_frame(cx);
+                ));
+                assert!(w.find(item.clone()).visible());
+                w.click(item, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                let d = view.read(cx).room_move_dialog.as_ref().unwrap();
+                assert_eq!(
+                    d.select.read(cx).selected_value(),
+                    Some(&expected),
+                    "stock Select pointer selection must commit before Review"
+                );
+                assert!(
+                    w.try_find(SharedString::from(format!(
+                        "list-item-{}",
+                        gpui_kit::component::IndexPath::new(row)
+                    )))
+                    .is_none(),
+                    "stock Select must dismiss its popup"
+                );
+            })
+            .unwrap();
         };
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
@@ -654,16 +681,41 @@ mod tests {
             w.click(move_button.clone(), cx);
             assert!(w.find("room-move-dialog").visible());
             assert_eq!(w.find("room-move-confirm").disabled(), Some(true));
-            choose(w, 0, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        choose(&mut cx, 0, destination);
+        cx.update_window(window, |_, w, cx| {
+            assert!(w.find("room-move-review").visible());
             w.click("room-move-review", cx);
-            assert!(w.find("room-move-reviewed").visible());
-            let (handle, old) = {
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (handle, old) = cx
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find("room-move-reviewed").visible());
                 let d = view.read(cx).room_move_dialog.as_ref().unwrap();
                 (d.handle, d.review.as_ref().unwrap().change.id())
-            };
-            choose(w, 1, cx);
-            choose(w, 0, cx);
+            })
+            .unwrap();
+        choose(&mut cx, 1, alternative);
+        choose(&mut cx, 0, destination);
+        cx.update_window(window, |_, w, cx| {
+            assert!(
+                view.read(cx)
+                    .room_move_dialog
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .is_none()
+            );
             w.click("room-move-review", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
             let fresh = view
                 .read(cx)
                 .room_move_dialog
