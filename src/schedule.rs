@@ -22,6 +22,34 @@ const DAY: u64 = 24 * 60 * MINUTE;
 const WEEK: u64 = 7 * DAY;
 const MAX_MINUTES: u32 = 525_600;
 const GRACE: u64 = MINUTE;
+
+/// Explicit authoring units for the existing relative repeat-minute field.
+/// This converts a period only; it does not pick a first slot or epoch phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntervalUnit {
+    Minutes,
+    Hours,
+}
+
+/// Convert a bounded whole-number amount to canonical repeat minutes.
+/// No implicit units, rounding, whitespace or signed/fractional input.
+pub fn interval_minutes(amount: &str, unit: IntervalUnit) -> Result<u32> {
+    if amount.is_empty() || amount.len() > 6 || !amount.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Invalid("whole interval amount"));
+    }
+    let amount: u32 = amount
+        .parse()
+        .map_err(|_| Error::Invalid("interval amount"))?;
+    let multiplier = match unit {
+        IntervalUnit::Minutes => 1,
+        IntervalUnit::Hours => 60,
+    };
+    amount
+        .checked_mul(multiplier)
+        .filter(|minutes| (1..=MAX_MINUTES).contains(minutes))
+        .ok_or(Error::Invalid("interval amount out of range"))
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
