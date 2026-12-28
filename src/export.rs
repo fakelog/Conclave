@@ -129,6 +129,22 @@ pub fn markdown_current(
         names,
     )
 }
+/// Same literal text serializer, limited to the independently validated
+/// selected direct rows. No adjacent messages or attachment bytes.
+pub(crate) fn markdown_selected_direct(
+    state: &crate::Snapshot,
+    account: &crate::Account,
+    rows: &[&Message],
+) -> Result<String> {
+    let names = BTreeMap::from([(account.id, account.name.clone())]);
+    let target = crate::export_html::TranscriptTarget::DirectAccount(account.id);
+    markdown_rows(
+        &account.name,
+        rows.iter()
+            .map(|m| current_transcript_row(state, target, m)),
+        &names,
+    )
+}
 pub fn markdown(
     title: &str,
     messages: &[Message],

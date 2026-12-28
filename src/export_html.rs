@@ -104,7 +104,7 @@ impl HtmlExportReview {
             .iter()
             .map(|a| (a.id, a.name.as_str()))
             .collect();
-        let html = render(&title, messages, direct_name, &names, state, target)?;
+        let html = render(&title, messages.iter(), direct_name, &names, state, target)?;
         let ids = serde_json::to_vec(&messages.iter().map(|m| m.id).collect::<Vec<_>>())
             .map_err(|_| Error::Local)?;
         let target_bytes = serde_json::to_vec(&target).map_err(|_| Error::Local)?;
@@ -208,9 +208,9 @@ fn escaped(out: &mut String, raw: &str) -> Result<()> {
     }
     Ok(())
 }
-fn render(
+fn render<'a>(
     title: &str,
-    messages: &[Message],
+    messages: impl ExactSizeIterator<Item = &'a Message>,
     direct_name: Option<&str>,
     names: &BTreeMap<Id, &str>,
     state: &Snapshot,
@@ -310,6 +310,24 @@ fn render(
     }
     bounded_push(&mut out, FOOTER)?;
     Ok(out)
+}
+
+/// Exact selected rows are already scope-validated by direct_export. Reuse
+/// the inert standalone serializer without copying their potentially large bodies.
+pub(crate) fn render_selected_direct(
+    state: &Snapshot,
+    account: &crate::Account,
+    rows: &[&Message],
+) -> Result<String> {
+    let names = BTreeMap::from([(account.id, account.name.as_str())]);
+    render(
+        &account.name,
+        rows.iter().copied(),
+        Some(account.name.as_str()),
+        &names,
+        state,
+        TranscriptTarget::DirectAccount(account.id),
+    )
 }
 
 fn validate_destination(path: &Path) -> Result<()> {
