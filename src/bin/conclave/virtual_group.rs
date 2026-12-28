@@ -124,6 +124,9 @@ impl GroupFrame {
         let current = view.group_find_selected(group);
         let rich_start = group_rich_start(&room.messages, &deleted);
         let attachments = view.group_attachment_frame_index(group, id);
+        let attachment_shapes = attachments
+            .as_ref()
+            .map(|index| index.matching_source_shapes(&view.data, id, group));
         // Names and exact local routes can change row labels and available
         // actions. Only metadata is hashed; no credential bytes are read.
         let accounts: Vec<_> = view
@@ -170,9 +173,9 @@ impl GroupFrame {
                 highlighted: current == Some(row.id),
                 attachment_source: !deleted
                     && !row.dot_attachments.is_empty()
-                    && attachments.as_ref().is_some_and(|index| {
-                        index.matching_source_shape(&view.data, id, group, row.id)
-                    }),
+                    && attachment_shapes
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&row.id)),
             });
         }
         Some(Self {

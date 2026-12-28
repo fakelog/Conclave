@@ -349,11 +349,39 @@ impl GroupAttachmentFrameIndex {
         Some((self.scope.pin(row)?, row, source_revision(source)?))
     }
 
-    /// Layout-height hint only, not an action or deletion witness. The frame
-    /// separately computes exact historical tombstone identities. This avoids
-    /// rehashing/scanning tombstones for every offscreen projected attachment.
-    pub fn matching_source_shape(&self, data: &Snapshot, frame: Id, group: Id, row: Id) -> bool {
-        self.matching_rows(data, frame, group, row).is_some()
+    /// Layout-height hints only, not action or deletion witnesses. The frame
+    /// separately computes exact historical tombstone identities. Validate
+    /// the whole group scope once over this immutable borrow rather than
+    /// reconstruct its ownership maps for every offscreen attachment.
+    pub fn matching_source_shapes(
+        &self,
+        data: &Snapshot,
+        frame: Id,
+        group: Id,
+    ) -> std::collections::BTreeSet<Id> {
+        let Some(room) = self.matching_room(data, frame, group) else {
+            return Default::default();
+        };
+        room.messages
+            .iter()
+            .filter(|row| !row.dot_attachments.is_empty())
+            .filter_map(|row| {
+                self.matching_rows_in_room(data, room, row.id)
+                    .map(|_| row.id)
+            })
+            .collect()
+    }
+
+    fn matching_room<'a>(
+        &self,
+        data: &'a Snapshot,
+        current_frame: Id,
+        group: Id,
+    ) -> Option<&'a crate::Room> {
+        if self.frame != current_frame || self.scope != GroupReplyScope::capture(data, group)? {
+            return None;
+        }
+        data.rooms.iter().find(|r| r.id == group)
     }
 
     fn matching_rows<'a>(
@@ -363,10 +391,19 @@ impl GroupAttachmentFrameIndex {
         group: Id,
         public_row: Id,
     ) -> Option<(&'a Message, &'a Message)> {
-        if self.frame != current_frame || self.scope != GroupReplyScope::capture(data, group)? {
-            return None;
-        }
-        let room = data.rooms.iter().find(|r| r.id == group)?;
+        let room = self.matching_room(data, current_frame, group)?;
+        self.matching_rows_in_room(data, room, public_row)
+    }
+
+    // Private: caller must hold the same immutable Snapshot borrow and have
+    // already verified the frame and group scope with matching_room.
+    fn matching_rows_in_room<'a>(
+        &self,
+        data: &'a Snapshot,
+        room: &'a crate::Room,
+        public_row: Id,
+    ) -> Option<(&'a Message, &'a Message)> {
+        let group = room.id;
         let row = self.public.resolve(&room.messages, public_row)?;
         if !accepted_group_reply(row) {
             return None;
@@ -987,22 +1024,52 @@ mod followup_tests {
         assert!(index.resolve(&state, frame, Id::new_v4(), row).is_none());
         let private_id = state.messages(author)[0].id;
         assert!(index.resolve(&state, frame, group, private_id).is_none());
+        assert_eq!(
+            index.matching_source_shapes(&state, frame, group),
+            [row].into_iter().collect()
+        );
+        assert!(
+            index
+                .matching_source_shapes(&state, Id::new_v4(), group)
+                .is_empty()
+        );
+        assert!(
+            index
+                .matching_source_shapes(&state, frame, Id::new_v4())
+                .is_empty()
+        );
         assert!(GroupAttachmentFrameIndex::capture(&state, group, Id::nil()).is_none());
 
         let mut changed = state.clone();
         changed.conversations.get_mut(&author).unwrap().messages[0].text =
             "Changed only canonical source".into();
         assert!(index.resolve(&changed, frame, group, row).is_none());
+        assert!(
+            index
+                .matching_source_shapes(&changed, frame, group)
+                .is_empty()
+        );
         let mut changed = state.clone();
         let duplicate = changed.rooms[0].messages[0].clone();
         changed.rooms[0].messages.push(duplicate);
         assert!(index.resolve(&changed, frame, group, row).is_none());
+        assert!(
+            index
+                .matching_source_shapes(&changed, frame, group)
+                .is_empty()
+        );
         let fresh = Id::new_v4();
         assert!(
             GroupAttachmentFrameIndex::capture(&changed, group, fresh)
                 .unwrap()
                 .resolve(&changed, fresh, group, row)
                 .is_none()
+        );
+        assert!(
+            GroupAttachmentFrameIndex::capture(&changed, group, fresh)
+                .unwrap()
+                .matching_source_shapes(&changed, fresh, group)
+                .is_empty()
         );
         let mut changed = state.clone();
         let duplicate = changed.messages(author)[0].clone();
@@ -1014,10 +1081,21 @@ mod followup_tests {
             .push(duplicate);
         assert!(index.resolve(&changed, frame, group, row).is_none());
         assert!(
+            index
+                .matching_source_shapes(&changed, frame, group)
+                .is_empty()
+        );
+        assert!(
             GroupAttachmentFrameIndex::capture(&changed, group, fresh)
                 .unwrap()
                 .resolve(&changed, fresh, group, row)
                 .is_none()
+        );
+        assert!(
+            GroupAttachmentFrameIndex::capture(&changed, group, fresh)
+                .unwrap()
+                .matching_source_shapes(&changed, fresh, group)
+                .is_empty()
         );
 
         let mut changed = state.clone();
@@ -1027,9 +1105,21 @@ mod followup_tests {
             .unwrap().unwrap();
         changed.dot_tombstones.insert(&account, marker).unwrap();
         assert!(index.resolve(&changed, frame, group, row).is_none());
+        // Layout shape matching deliberately does not assert deletion state;
+        // the frame separately excludes exact historical tombstones.
+        assert_eq!(
+            index.matching_source_shapes(&changed, frame, group),
+            [row].into_iter().collect()
+        );
+        assert!(changed.dot_group_deleted_rows(group).contains(&row));
         let mut changed = state.clone();
         changed.rooms[0].member_epochs.get_mut(&author).unwrap().id = Id::new_v4();
         assert!(index.resolve(&changed, frame, group, row).is_none());
+        assert!(
+            index
+                .matching_source_shapes(&changed, frame, group)
+                .is_empty()
+        );
         let mut changed = state.clone();
         changed
             .accounts
@@ -1038,6 +1128,11 @@ mod followup_tests {
             .unwrap()
             .remote_room = Some("different-room".into());
         assert!(index.resolve(&changed, frame, group, row).is_none());
+        assert!(
+            index
+                .matching_source_shapes(&changed, frame, group)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1072,6 +1167,10 @@ mod followup_tests {
         let frame_index = GroupAttachmentFrameIndex::capture(&state, group, frame).unwrap();
         assert_eq!(frame_index.public.rows.len(), 10_000);
         assert_eq!(frame_index.canonical[&author].rows.len(), 10_000);
+        assert_eq!(
+            frame_index.matching_source_shapes(&state, frame, group),
+            state.rooms[0].messages.iter().map(|row| row.id).collect()
+        );
         assert_eq!(index.public.len(), 10_000);
         assert_eq!(index.canonical.len(), 1);
         assert_eq!(index.canonical[&author].len(), 10_000);
