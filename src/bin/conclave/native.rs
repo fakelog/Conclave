@@ -1377,7 +1377,7 @@ impl View {
     }
     /// Local browsing remains available during an active native worker:
     /// selecting evidence cannot change the already pinned worker target.
-    fn native_select_journal_thread(
+    pub(super) fn native_select_journal_thread(
         &mut self,
         id: Id,
         thread: String,

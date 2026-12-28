@@ -14,6 +14,8 @@ mod dot_batch_dialog;
 mod dot_delete_ui;
 #[path = "conclave/live_notices.rs"]
 mod live_notices;
+#[path = "conclave/live_runs.rs"]
+mod live_runs;
 #[path = "conclave/quick_brief.rs"]
 mod quick_brief;
 #[path = "conclave/workspace_accounts.rs"]
@@ -148,6 +150,7 @@ gpui_kit::actions!(conclave_nav, [OpenPalette, OpenSearch]);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
     Workspace,
+    LiveRuns,
     Account(Id),
     Room(Id),
     Mcp,
@@ -10527,6 +10530,7 @@ impl View {
                                 this.navigate(Selection::Workspace, w, cx)
                             })),
                     )
+                    .child(self.live_runs_button(true, cx))
                     .child(
                         v_flex()
                             .id("sidebar-direct-list")
@@ -11009,6 +11013,7 @@ impl View {
                     .child(h_flex().w_full().items_center().gap_2().child(IconName::LayoutDashboard).child("Workspace"))
                     .when(self.selection==Selection::Workspace,|b|b.primary())
                     .on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Workspace,w,cx))))
+                .child(self.live_runs_button(false,cx))
                 .child(v_flex().min_h_0().flex_1()
                     .when(direct_count==0&&pinned_tiles.is_empty(),|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No direct chats")))
                     .when(direct_count>0||!pinned_tiles.is_empty(),|s|s.child(v_flex().id("sidebar-direct-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
@@ -16057,15 +16062,13 @@ impl View {
                                         .filter(|(target, _)| target == a),
                                     |panel, (_, roster)| {
                                         panel
-                                            .child(
-                                                div().text_xs().child(format!(
+                                            .child(div().text_xs().child(format!(
                                                     "Active root: {}",
                                                     roster
                                                         .active_root_thread
                                                         .as_deref()
                                                         .unwrap_or("unknown")
-                                                )),
-                                            )
+                                                )))
                                             .child(
                                                 div()
                                                     .id("dot-thread-roster")
@@ -16500,6 +16503,7 @@ impl View {
                 }
             }
             Selection::Workspace
+            | Selection::LiveRuns
             | Selection::Mcp
             | Selection::Search
             | Selection::Schedules
@@ -16677,6 +16681,7 @@ impl Render for View {
         } else {
             match self.selection {
                 Selection::Workspace => self.dashboard(cx).into_any_element(),
+                Selection::LiveRuns => self.live_runs_view(cx).into_any_element(),
                 Selection::Mcp => self.mcp_view(cx).into_any_element(),
                 Selection::Search => self.search_view(cx).into_any_element(),
                 Selection::Schedules => self.schedules_view(cx).into_any_element(),
@@ -16783,7 +16788,7 @@ impl Render for View {
                             // Workspace (Overview and Artifacts) is its own
                             // canvas, not a selected conversation. Preserve
                             // the inspector preference for the next chat.
-                            && self.selection != Selection::Workspace
+                            && !matches!(self.selection, Selection::Workspace | Selection::LiveRuns)
                             && (self.details_visible() || self.group_management),
                         |d| d.child(self.inspector_panel(workbench_narrow, cx)),
                     ),
