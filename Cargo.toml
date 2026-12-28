@@ -8,6 +8,9 @@ description = "Native multi-agent AI workspace"
 license = "MIT"
 repository = "https://github.com/fakelog/Conclave"
 
+[package.metadata.conclave.release]
+optional-audio = "pipewire-helper-v1"
+
 [features]
 default = ["desktop"]
 desktop = ["dep:gpui-kit", "dep:async-channel", "dep:markdown", "pdf-preview"]
