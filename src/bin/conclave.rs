@@ -1487,6 +1487,16 @@ struct ArtifactFinalActionPin {
     approval: Option<String>,
 }
 
+/// Paint-time Workspace canvas identity. Route/lens/source ABA cannot reuse
+/// an earlier toolbar or overview command after navigation/review changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkspaceHeaderPin {
+    route_generation: Id,
+    settings_generation: Id,
+    gallery_opening: Id,
+    artifacts: bool,
+}
+
 struct View {
     // The application shortcut scope is focusable but not an extra Tab stop.
     shortcut_focus: FocusHandle,
@@ -11512,28 +11522,115 @@ impl View {
             && self.install_account_dialog.is_none()
             && self.saved_document.is_none()
     }
+    fn workspace_header_pin(&self) -> Option<WorkspaceHeaderPin> {
+        self.artifact_route_ok().then_some(WorkspaceHeaderPin {
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            gallery_opening: self.artifact_final_opening,
+            artifacts: self.workspace_artifacts,
+        })
+    }
+    fn workspace_header_current(
+        &self,
+        pin: &WorkspaceHeaderPin,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && self.workspace_header_pin().as_ref() == Some(pin)
+    }
+    fn select_workspace_lens(
+        &mut self,
+        pin: &WorkspaceHeaderPin,
+        index: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if index > 1 || !self.workspace_header_current(pin, w, cx) {
+            return false;
+        }
+        self.workspace_artifacts = index == 1;
+        self.clear_artifact_source();
+        cx.notify();
+        true
+    }
     fn dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_kit::component::tab::{Tab, TabBar};
+        use gpui_kit::component::{
+            Icon, IconName,
+            tab::{Tab, TabBar},
+        };
+        let pin = self.workspace_header_pin();
         v_flex()
             .size_full()
             .min_h_0()
             .min_w_0()
             .child(
-                div().px_4().pt_2().child(
-                    TabBar::new("workspace-lens-tabs")
-                        .segmented()
-                        .small()
-                        .selected_index(usize::from(self.workspace_artifacts))
-                        .children([Tab::new().label("Overview"), Tab::new().label("Artifacts")])
-                        .on_click(cx.listener(|this, index: &usize, _, cx| {
-                            if !this.artifact_route_ok() || *index > 1 {
-                                return;
-                            }
-                            this.workspace_artifacts = *index == 1;
-                            this.clear_artifact_source();
-                            cx.notify();
-                        })),
-                ),
+                h_flex()
+                    .id("workspace-header")
+                    .h(px(52.))
+                    .px_4()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(IconName::LayoutDashboard).small())
+                            .child(
+                                div()
+                                    .id("workspace-header-title")
+                                    .role(gpui_kit::Role::Heading)
+                                    .aria_level(1)
+                                    .aria_label("Workspace")
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child("Workspace")
+                                    .test_support(),
+                            ),
+                    )
+                    .child(
+                        TabBar::new("workspace-lens-tabs")
+                            .segmented()
+                            .small()
+                            .flex_none()
+                            .selected_index(usize::from(self.workspace_artifacts))
+                            .children([
+                                Tab::new().label("Overview").disabled(pin.is_none()),
+                                Tab::new().label("Artifacts").disabled(pin.is_none()),
+                            ])
+                            .on_click(cx.listener(move |this, index: &usize, w, cx| {
+                                if let Some(pin) = pin.as_ref() {
+                                    this.select_workspace_lens(pin, *index, w, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("workspace-header-search")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Search)
+                            .accessibility_label("Search & commands")
+                            .tooltip("Search commands and chats")
+                            .aria_expanded(self.command_palette.is_some())
+                            .disabled(pin.is_none())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if pin
+                                    .as_ref()
+                                    .is_some_and(|pin| this.workspace_header_current(pin, w, cx))
+                                {
+                                    this.open_command_palette(w, cx);
+                                }
+                            })),
+                    )
+                    .test_support(),
             )
             .child(
                 div()
@@ -12003,6 +12100,7 @@ impl View {
             .routes
             .values()
             .any(|s| s.attention() > 0 && s.active());
+        let header_pin = self.workspace_header_pin();
         v_flex()
             .size_full()
             .min_h_0()
@@ -12014,34 +12112,26 @@ impl View {
                     .gap_2()
                     .items_center()
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Workspace"),
-                            )
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
+                        div().id("workspace-overview-summary").flex_1().min_w_0()
+                            .text_xs().text_color(cx.theme().muted_foreground).child(format!(
                                 "{} account{} · {} group{}",
                                 self.data.accounts.len(),
-                                if self.data.accounts.len() == 1 {
-                                    ""
-                                } else {
-                                    "s"
-                                },
+                                if self.data.accounts.len() == 1 { "" } else { "s" },
                                 self.data.rooms.len(),
                                 if self.data.rooms.len() == 1 { "" } else { "s" }
-                            ))),
+                            )).test_support(),
                     )
                     .child(
                         Button::new("dashboard-add")
                             .primary()
                             .small()
                             .label("Connect provider")
-                            .on_click(cx.listener(|this, _, w, cx| this.open_add_dialog(w, cx))),
+                            .disabled(header_pin.is_none())
+                            .on_click(cx.listener(move|this,_,w,cx| {
+                                if header_pin.as_ref().is_some_and(|pin|!pin.artifacts && this.workspace_header_current(pin,w,cx)) {
+                                    this.open_add_dialog(w,cx);
+                                }
+                            })),
                     ),
             )
             .child(

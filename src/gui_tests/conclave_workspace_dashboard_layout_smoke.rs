@@ -414,42 +414,117 @@ fn exercise_artifact_lens(width: f32, height: f32) {
     let direct_card = artifact_id(Source::Direct(direct), direct_id, Kind::Code);
     let group_card = artifact_id(Source::Group(room), group_id, Kind::Final);
     let private_card = artifact_id(Source::Direct(member), private_id, Kind::Final);
+    let assert_workspace_header = |w: &mut gpui_kit::Window| {
+        assert_eq!(w.find_all("workspace-header").len(), 1);
+        assert_eq!(w.find_all("workspace-header-title").len(), 1);
+        let header = w.find("workspace-header").bounds();
+        let title = w.find("workspace-header-title");
+        assert!(title.visible());
+        assert_eq!(title.label(), Some("Workspace"));
+        let title = title.bounds();
+        let overview = w.within("workspace-lens-tabs").find(0usize);
+        let artifacts = w.within("workspace-lens-tabs").find(1usize);
+        assert!(overview.visible() && artifacts.visible());
+        let first = overview.bounds();
+        let second = artifacts.bounds();
+        let search = w.find("workspace-header-search");
+        assert!(search.visible());
+        assert_eq!(search.label(), Some("Search & commands"));
+        let search = search.bounds();
+        // Actual native order, not a fixed width or approximate screenshot:
+        // left heading, both right lens tabs, then the existing search command.
+        assert!(
+            title.origin.x >= header.origin.x
+                && title.origin.x + title.size.width <= first.origin.x
+        );
+        assert!(first.origin.x + first.size.width <= second.origin.x);
+        assert!(
+            second.origin.x + second.size.width <= search.origin.x
+                && search.origin.x + search.size.width <= header.origin.x + header.size.width
+        );
+    };
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        assert!(view.read(cx).inspector);
-        assert!(w.try_find("workbench-container").is_none());
-        assert_eq!(
-            w.within("workspace-lens-tabs")
-                .find_all_by_role(AxRole::Tab)
-                .len(),
-            2
-        );
-        assert_eq!(
-            w.within("workspace-lens-tabs").find(0usize).label(),
-            Some("Overview")
-        );
-        w.within("workspace-lens-tabs").click(1usize, cx);
-        assert_eq!(
-            w.within("workspace-lens-tabs").find(1usize).selected(),
-            Some(true)
-        );
-        assert!(w.find("workspace-artifact-gallery").visible());
-        assert!(view.read(cx).inspector);
-        assert!(w.try_find("workbench-container").is_none());
-        assert!(w.find(direct_card.clone()).visible());
-        assert!(w.find(group_card.clone()).visible());
-        assert!(w.try_find(private_card.clone()).is_none());
-        w.within("artifact-kind-tabs").click(1usize, cx); // Final
-        assert!(w.find(group_card.clone()).visible());
-        assert!(w.try_find(direct_card.clone()).is_none());
-        w.within("artifact-kind-tabs").click(3usize, cx); // Code
-        assert!(w.find(direct_card.clone()).visible());
-        assert!(w.try_find(group_card.clone()).is_none());
-        w.within("artifact-kind-tabs").click(0usize, cx);
-        w.click("artifact-query", cx);
-        w.input("not a matching artifact", cx);
+        assert_workspace_header(w);
+        assert!(w.find("workspace-overview-summary").visible());
+        assert!(w.find("dashboard-add").visible());
+        // Existing add-provider action still opens only the local dialog.
+        w.click("dashboard-add", cx);
+        assert!(view.read(cx).adding);
+        w.click("cancel-add", cx);
+        assert!(!view.read(cx).adding);
+        w.render_frame(cx);
+        let before_palette = view.read(cx).workspace_header_pin().unwrap();
+        w.click("workspace-header-search", cx);
+        assert!(view.read(cx).command_palette.is_some());
+        view.update(cx, |v, cx| {
+            assert!(!v.select_workspace_lens(&before_palette, 1, w, cx));
+            v.close_command_palette(w, cx);
+        });
     })
     .unwrap();
+    cx.run_until_parked();
+    let stale_workspace_pin = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(view.read(cx).command_palette.is_none());
+            assert_workspace_header(w);
+            assert!(view.read(cx).inspector);
+            assert!(w.try_find("workbench-container").is_none());
+            assert_eq!(
+                w.within("workspace-lens-tabs")
+                    .find_all_by_role(AxRole::Tab)
+                    .len(),
+                2
+            );
+            assert_eq!(
+                w.within("workspace-lens-tabs").find(0usize).label(),
+                Some("Overview")
+            );
+            let painted = view.read(cx).workspace_header_pin().unwrap();
+            w.within("workspace-lens-tabs").click(1usize, cx);
+            assert_eq!(
+                w.within("workspace-lens-tabs").find(1usize).selected(),
+                Some(true)
+            );
+            assert_workspace_header(w);
+            assert!(w.try_find("dashboard-add").is_none());
+            view.update(cx, |v, cx| {
+                assert!(!v.select_workspace_lens(&painted, 0, w, cx))
+            });
+            // Stock horizontal tabs retain their genuine keyboard behavior:
+            // arrow moves focus, Enter activates the Overview tab.
+            w.press("left", cx);
+            assert_eq!(
+                w.within("workspace-lens-tabs").find(0usize).focused(),
+                Some(true)
+            );
+            w.press("enter", cx);
+            assert_eq!(
+                w.within("workspace-lens-tabs").find(0usize).selected(),
+                Some(true)
+            );
+            assert_workspace_header(w);
+            assert!(w.find("dashboard-add").visible());
+            w.within("workspace-lens-tabs").click(1usize, cx);
+            assert!(w.find("workspace-artifact-gallery").visible());
+            assert!(view.read(cx).inspector);
+            assert!(w.try_find("workbench-container").is_none());
+            assert!(w.find(direct_card.clone()).visible());
+            assert!(w.find(group_card.clone()).visible());
+            assert!(w.try_find(private_card.clone()).is_none());
+            w.within("artifact-kind-tabs").click(1usize, cx); // Final
+            assert!(w.find(group_card.clone()).visible());
+            assert!(w.try_find(direct_card.clone()).is_none());
+            w.within("artifact-kind-tabs").click(3usize, cx); // Code
+            assert!(w.find(direct_card.clone()).visible());
+            assert!(w.try_find(group_card.clone()).is_none());
+            w.within("artifact-kind-tabs").click(0usize, cx);
+            w.click("artifact-query", cx);
+            w.input("not a matching artifact", cx);
+            view.read(cx).workspace_header_pin().unwrap()
+        })
+        .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
@@ -486,7 +561,17 @@ fn exercise_artifact_lens(width: f32, height: f32) {
                 .visible()
         );
         assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        assert!(w.try_find("workspace-header").is_none());
+        view.update(cx, |v, cx| {
+            assert!(!v.select_workspace_lens(&stale_workspace_pin, 0, w, cx))
+        });
         w.click("workspace", cx);
+        w.render_frame(cx);
+        assert_workspace_header(w);
+        view.update(cx, |v, cx| {
+            assert!(!v.select_workspace_lens(&stale_workspace_pin, 1, w, cx))
+        });
+        assert!(!view.read(cx).workspace_artifacts);
         w.within("workspace-lens-tabs").click(1usize, cx);
         w.click(direct_card.clone(), cx);
         assert!(w.find("artifact-exact-source").visible());
