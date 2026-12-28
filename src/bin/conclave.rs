@@ -62,6 +62,8 @@ mod room_caps;
 mod room_member_move;
 #[path = "conclave/room_notes.rs"]
 mod room_notes;
+#[path = "conclave/room_remove_empty.rs"]
+mod room_remove_empty;
 #[path = "conclave/room_rename.rs"]
 mod room_rename;
 #[path = "conclave/saved_document.rs"]
@@ -1462,6 +1464,7 @@ struct View {
     room_rename_dialog: Option<room_rename::RoomRenameDialog>,
     room_move_dialog: Option<room_member_move::RoomMoveDialog>,
     room_notes_dialog: Option<room_notes::RoomNotesDialog>,
+    room_remove_empty_dialog: Option<room_remove_empty::RemoveEmptyRoomDialog>,
     artifact_final_path: Entity<InputState>,
     artifact_final_target: Option<conclave::artifact_gallery::Key>,
     artifact_final_review: Option<conclave::artifact_gallery::FinalExportReview>,
@@ -2065,6 +2068,7 @@ impl View {
             room_rename_dialog: None,
             room_move_dialog: None,
             room_notes_dialog: None,
+            room_remove_empty_dialog: None,
             artifact_final_path,
             artifact_final_target: None,
             artifact_final_review: None,
@@ -2331,6 +2335,7 @@ impl View {
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
             || self.sections_dialog.is_some()
+            || self.room_remove_empty_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.vault_busy
         {
@@ -9568,6 +9573,7 @@ impl View {
         self.close_room_rename(w, cx);
         self.close_room_move(w, cx);
         self.close_room_notes(w, cx);
+        self.close_empty_room_removal(w, cx);
         let changed = self.selection != selection || self.group_management != management;
         self.leave_app_settings(w, cx);
         self.selection = selection;
@@ -9653,6 +9659,7 @@ impl View {
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
             || self.sections_dialog.is_some()
+            || self.room_remove_empty_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.adding
             || self.room_creating
@@ -11958,6 +11965,7 @@ impl View {
             return;
         }
         if self.inspector {
+            self.close_empty_room_removal(w, cx);
             self.discard_dot_credential_draft(w, cx);
         }
         self.inspector = !self.inspector;
@@ -13733,6 +13741,7 @@ impl View {
             || self.room_rename_dialog.is_some()
             || self.room_move_dialog.is_some()
             || self.room_notes_dialog.is_some()
+            || self.room_remove_empty_dialog.is_some()
             || self.memory_migration_dialog.is_some()
         {
             return;
@@ -14059,6 +14068,7 @@ impl View {
                         .accessibility_label("Close details")
                         .disabled(self.group_management)
                         .on_click(cx.listener(|this, _, w, cx| {
+                            this.close_empty_room_removal(w, cx);
                             this.discard_dot_credential_draft(w, cx);
                             this.inspector = false;
                             cx.notify();
@@ -14240,6 +14250,7 @@ impl View {
                     if !matches!(this.selection, Selection::Room(_)) {
                         return;
                     }
+                    this.close_empty_room_removal(w, cx);
                     this.workbench_page = WorkbenchPage::Context;
                     this.workbench_section_closed = None;
                     cx.notify();
@@ -14466,7 +14477,10 @@ impl View {
                             cx,
                         )),
                 )
-                .child(self.room_notes_section(id, exact_page, cx));
+                .child(self.room_notes_section(id, exact_page, cx))
+                .when(room.members.is_empty(), |scroll| {
+                    scroll.child(self.empty_room_removal_panel(id, cx))
+                });
         } else {
             scroll = scroll.child(
                 self.inspector_contextual_panel(self.inspector_card("workbench-section", cx), cx),

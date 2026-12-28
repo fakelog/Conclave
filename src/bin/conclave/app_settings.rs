@@ -387,6 +387,7 @@ impl View {
             && self.settings_account_row_pin(pin.account_id(), cx).as_ref() == Some(pin)
     }
     pub(super) fn open_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_empty_room_removal(w, cx);
         self.close_mcp_import_dialog(w, cx);
         self.close_mcp_remove_dialog(w, cx);
         self.stop_dot_watch();
