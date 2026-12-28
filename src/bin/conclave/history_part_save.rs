@@ -11,6 +11,11 @@ use conclave::{
     export::PinnedOutput,
 };
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
+#[path = "group_attachment_preview.rs"]
+mod group_preview;
+pub(super) use group_preview::GroupPreviewDialog;
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+pub(super) use group_preview::GroupPreviewTestCompletion;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceKind {
     Part,
@@ -669,6 +674,7 @@ impl View {
             .group_watch
             .is_some_and(|(room, _, _, _)| room == group);
         let enabled = self.history_part_review.is_none()
+            && self.group_preview_dialog.is_none()
             && watch.is_some()
             && painted
                 .as_ref()
@@ -703,6 +709,7 @@ impl View {
             _ => false,
         };
         if scope.manual_path().is_some()
+            || self.group_preview_dialog.is_some()
             || self.history_part_review.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
@@ -930,6 +937,7 @@ impl View {
         }
     }
     pub(super) fn cancel_history_part_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_group_preview(w, cx);
         self.history_save_picker = None;
         if let Some((handle, id)) = self.history_part_review.as_ref().map(|d| (d.handle, d.id)) {
             self.close_history_part(handle, id, w, cx);
@@ -954,6 +962,7 @@ impl View {
         }
     }
     pub(super) fn invalidate_history_part_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_group_preview(w, cx);
         if let Some((handle, id)) = self
             .history_part_review
             .as_ref()

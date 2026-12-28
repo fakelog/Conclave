@@ -1033,3 +1033,40 @@ pub fn history_file_downloaded_for_desktop_fixture(
         bytes: zeroize::Zeroizing::new(bytes),
     })
 }
+
+/// Synthetic native public group preview fixture. Never changes production transport.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn group_history_part_preview_for_desktop_fixture(
+    plan: &HistoryPartDownloadPlan,
+    bytes: Vec<u8>,
+) -> Result<GroupHistoryPreview> {
+    let mut item = history_part_downloaded_for_desktop_fixture(plan, bytes)?;
+    let declared = plan.attachment().mime_type.as_deref();
+    item.receipt.mime_type = effective_download_mime(
+        Some("application/octet-stream"),
+        true,
+        declared,
+        &item.bytes,
+    );
+    item.receipt.room_declared_mime_type = declared.map(str::to_owned);
+    item.sanitize_group_preview(plan)
+}
+/// Synthetic native public group preview fixture. Never changes production transport.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn group_history_file_preview_for_desktop_fixture(
+    plan: &HistoryFileDownloadPlan,
+    bytes: Vec<u8>,
+) -> Result<GroupHistoryPreview> {
+    let mut item = history_file_downloaded_for_desktop_fixture(plan, bytes)?;
+    let declared = plan.attachment().mime_type.as_deref();
+    item.receipt.mime_type = effective_download_mime(
+        Some("application/octet-stream"),
+        true,
+        declared,
+        &item.bytes,
+    );
+    item.receipt.room_declared_mime_type = declared.map(str::to_owned);
+    item.sanitize_group_preview(plan)
+}

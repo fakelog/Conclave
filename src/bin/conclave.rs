@@ -1945,6 +1945,9 @@ struct View {
     history_part_review: Option<history_part_save::PartReview>,
     history_save_picker: Option<Id>,
     history_part_worker: Option<history_part_save::PartWorker>,
+    group_preview_dialog: Option<history_part_save::GroupPreviewDialog>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    group_preview_fixture_pending: Option<history_part_save::GroupPreviewTestCompletion>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     history_part_fixture_transport: Option<Vec<u8>>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -2771,6 +2774,9 @@ impl View {
             history_part_review: None,
             history_save_picker: None,
             history_part_worker: None,
+            group_preview_dialog: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            group_preview_fixture_pending: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             history_part_fixture_transport: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -7396,7 +7402,10 @@ impl View {
         }
     }
     fn toggle_group_watch(&mut self, room: Id, cx: &mut Context<Self>) {
-        if self.group_text_reference_active() || self.room_note_prompt_dialog.is_some() {
+        if self.group_text_reference_active()
+            || self.room_note_prompt_dialog.is_some()
+            || self.group_preview_dialog.is_some()
+        {
             return;
         }
         if self.group_watch.is_some_and(|(id, _, _, _)| id == room) {
@@ -12985,6 +12994,7 @@ impl View {
                                             .or(att.attachment_id.as_deref())
                                             .unwrap_or("unidentified")
                                     ))).when_some((!deleted).then(||self.group_attachment_save_button(id,m,att,group_attachment_paint_index.as_ref(),cx)).flatten(),|row,button|row.child(button))
+                                    .when_some((!deleted).then(||self.group_attachment_preview_button(id,m,att,group_attachment_paint_index.as_ref(),cx)).flatten(),|row,button|row.child(button))
                                 }))
                                 .when_some(m.dot_file_upload.as_ref(), |element, journal| {
                                     element.when(m.text.is_empty(), |p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Files only (no caption)"))).children(journal.files.iter().map(|file| div().text_xs().text_color(cx.theme().muted_foreground).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))
