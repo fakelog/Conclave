@@ -831,6 +831,16 @@ fn parse_page_with_proof(
     let mut tombstones = Vec::new();
     let mut reply_history = crate::dot_reply_send::ReplyHistoryBatch::default();
     for row in list {
+        // BotArk accepts either id or message_id; the independently observed
+        // native Message shape uses id. An ambiguous pair is not an exact
+        // verified row. Match the live, older-history and tombstone fences
+        // before collecting request evidence or normalizing any row.
+        if proof.is_some()
+            && let (Some(id), Some(alias)) = (row.get("id"), row.get("message_id"))
+            && id != alias
+        {
+            return Err(Error::Conflict);
+        }
         if proof.is_some()
             && let Some(request) = crate::dot_reply_send::history_request(row)
         {
@@ -8132,6 +8142,102 @@ mod verified_history_tests {
                 .is_err()
         );
         h.join().unwrap();
+    }
+
+    #[test]
+    fn verified_http_history_rejects_contradictory_message_aliases_atomically() {
+        let (a, p, r) = fixture();
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let mut credentials = crate::Credentials::default();
+        credentials
+            .set(a.id, "synthetic-proof-token".into())
+            .unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let cancel = AtomicBool::new(false);
+        let first = json!({"id":"first","account_user_id":"opaque-dot-member","text":"first"});
+        let conflict = |alias: Value| {
+            json!({
+                "id":"second","message_id":alias,"account_user_id":"opaque-dot-member","text":"second"
+            })
+        };
+        let before = serde_json::to_vec(&state).unwrap();
+        for alias in [json!("wrong"), json!(null), json!(42)] {
+            let (root, h) = server(vec![
+                (PROFILE, p.clone()),
+                (ROOM, r.clone()),
+                (HISTORY, json!({"items":[first.clone(), conflict(alias)]})),
+            ]);
+            let client = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some("synthetic-proof-token"),
+                root,
+            };
+            let result = client
+                .verified_history_page(None, 32, &cancel)
+                .and_then(|page| page.merge_direct(&mut state, &credentials));
+            h.join().unwrap();
+            assert!(matches!(result, Err(Error::Conflict)));
+            assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        }
+        // A valid first page (including deletion evidence) must not publish
+        // any local changes when a later cursor page has an ambiguous row.
+        let (root, h) = server(vec![
+            (PROFILE, p.clone()),
+            (ROOM, r.clone()),
+            (
+                HISTORY,
+                json!({
+                    "items":[first.clone(),{"id":"gone","deleted_at":"2026-01-01T00:00:05Z"}],
+                    "next_cursor":"explicit-token"
+                }),
+            ),
+            (
+                "GET /backend-api/messaging/rooms/fixture-room/messages?limit=32&after=explicit-token HTTP/1.1",
+                json!({"items":[conflict(json!("wrong"))]}),
+            ),
+        ]);
+        let client = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        let result = client
+            .history_catch_up(None, credentials.generation(a.id).unwrap(), &cancel)
+            .and_then(|scan| scan.merge_direct(&mut state, &credentials));
+        h.join().unwrap();
+        assert!(matches!(result, Err(Error::Conflict)));
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+
+        // Compatibility is unchanged for either single alias and a pair
+        // that agrees exactly, including when the room is implicit in GET.
+        let (root, h) = server(vec![
+            (PROFILE, p),
+            (ROOM, r),
+            (
+                HISTORY,
+                json!({"items":[first,
+                    {"message_id":"alias-only","account_user_id":"opaque-dot-member","text":"alias"},
+                    {"id":"equal","message_id":"equal","account_user_id":"human-member","text":"equal"}
+                ]}),
+            ),
+        ]);
+        let client = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("synthetic-proof-token"),
+            root,
+        };
+        let merged = client
+            .verified_history_page(None, 32, &cancel)
+            .unwrap()
+            .merge_direct(&mut state, &credentials)
+            .unwrap();
+        h.join().unwrap();
+        assert_eq!(merged.added, 3);
+        assert_eq!(state.messages(a.id).len(), 3);
     }
 
     #[test]
