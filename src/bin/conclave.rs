@@ -55,6 +55,8 @@ mod mcp_import_dialog;
 mod mcp_remove_dialog;
 #[path = "conclave/memory_migration.rs"]
 mod memory_migration;
+#[path = "conclave/memory_sealed_draft.rs"]
+mod memory_sealed_draft;
 #[path = "conclave/memory_verified_export.rs"]
 mod memory_verified_export;
 #[path = "conclave/mixed_attachment.rs"]
@@ -1674,6 +1676,7 @@ struct View {
     dot_memory_source_review: Option<conclave::dot_memory_snapshot::LocalMemorySourceReview>,
     dot_memory_draft_origin: Option<conclave::dot_memory_snapshot::LocalMemoryDraftOrigin>,
     dot_memory_save_review: Option<conclave::dot_memory_snapshot::LocalMemorySaveReview>,
+    sealed_memory: memory_sealed_draft::SealedMemoryUi,
     dot_memory_edit_feedback: Option<(String, bool)>,
     memory_migration_dialog: Option<memory_migration::MemoryMigrationDialog>,
     #[cfg(test)]
@@ -2200,6 +2203,7 @@ impl View {
             cx.new(|cx| TextareaState::new(window, cx).placeholder("Local edited snapshot text"));
         let dot_memory_draft_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("New private draft .md path"));
+        let sealed_memory = memory_sealed_draft::SealedMemoryUi::new(window, cx);
         cx.observe(&dot_memory_source_path, |this, _, cx| {
             let raw = this.dot_memory_source_path.read(cx).value().to_string();
             if this
@@ -2211,11 +2215,13 @@ impl View {
                 this.dot_memory_edit_feedback =
                     Some(("Source path changed. Review again.".into(), true));
             }
+            this.reconcile_sealed_memory_form(cx);
             cx.notify();
         })
         .detach();
         cx.observe(&dot_memory_edit_text, |this, _, cx| {
             this.invalidate_dot_memory_save_review(cx);
+            this.reconcile_sealed_memory_form(cx);
             cx.notify();
         })
         .detach();
@@ -2394,6 +2400,7 @@ impl View {
             dot_memory_source_review: None,
             dot_memory_draft_origin: None,
             dot_memory_save_review: None,
+            sealed_memory,
             dot_memory_edit_feedback: None,
             memory_migration_dialog: None,
             #[cfg(test)]
@@ -3765,6 +3772,7 @@ impl View {
     }
     fn clear_dot_memory_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.close_memory_migration(w, cx);
+        self.clear_sealed_memory_scope(w, cx);
         self.dot_memory_source_review = None;
         self.dot_memory_draft_origin = None;
         self.dot_memory_save_review = None;
@@ -4103,32 +4111,34 @@ impl View {
             }
         }
         GroupBox::new().outline().child(
-            body.when(
-                self.dot_memory_source_review.is_some() || self.dot_memory_draft_origin.is_some(),
-                |p| {
-                    p.child(
-                        Button::new("dot-memory-discard-draft")
-                            .small()
-                            .label("Discard local draft")
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.clear_dot_memory_edit(w, cx)),
-                            ),
-                    )
-                },
-            )
-            .when_some(
-                self.dot_memory_edit_feedback.as_ref(),
-                |p, (message, error)| {
-                    p.child(
-                        div()
-                            .id("dot-memory-edit-feedback")
-                            .text_xs()
-                            .text_color(if *error { cx.theme().danger } else { muted })
-                            .child(message.clone())
-                            .test_support(),
-                    )
-                },
-            ),
+            body.child(self.sealed_memory_panel(id, cx))
+                .when(
+                    self.dot_memory_source_review.is_some()
+                        || self.dot_memory_draft_origin.is_some(),
+                    |p| {
+                        p.child(
+                            Button::new("dot-memory-discard-draft")
+                                .small()
+                                .label("Discard local draft")
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.clear_dot_memory_edit(w, cx)),
+                                ),
+                        )
+                    },
+                )
+                .when_some(
+                    self.dot_memory_edit_feedback.as_ref(),
+                    |p, (message, error)| {
+                        p.child(
+                            div()
+                                .id("dot-memory-edit-feedback")
+                                .text_xs()
+                                .text_color(if *error { cx.theme().danger } else { muted })
+                                .child(message.clone())
+                                .test_support(),
+                        )
+                    },
+                ),
         )
     }
     fn export_dot_memory_snapshot(&mut self, id: Id, cx: &mut Context<Self>) {
@@ -9477,6 +9487,7 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        self.reconcile_sealed_memory_scope();
         self.schedule_row_action_generation = Id::new_v4();
         self.reconcile_goal_editor_scope();
         self.reconcile_page_editor_scope();
@@ -16536,7 +16547,9 @@ impl Render for View {
         self.invalidate_direct_reader(window, cx);
         // The memory editor is intentionally ephemeral. Clear it whenever
         // the exact direct owner/pane is gone, including alternate navigation.
-        let memory_edit_has_state = self.dot_memory_edit_feedback.is_some()
+        self.reconcile_sealed_memory_render(window, cx);
+        let memory_edit_has_state = self.sealed_memory.has_scope(cx)
+            || self.dot_memory_edit_feedback.is_some()
             || self.dot_memory_source_review.is_some()
             || self.dot_memory_draft_origin.is_some()
             || self.dot_memory_save_review.is_some()
