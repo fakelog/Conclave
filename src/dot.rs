@@ -3896,6 +3896,35 @@ mod tests {
             .is_none()
         );
         assert_eq!(std::fs::read(generic_path).unwrap(), bytes);
+        // Library candidates bind the exact observed node/file and same
+        // account/workspace/gen, but never require an unrelated room row.
+        let library = parse_library(&account,25,&json!({"nodes":[{"node_id":"lib-audio","file_id":"audio-file","title":"Fixture WAV","node_type":"file"}],"has_more":false})).unwrap();
+        let library_target = library
+            .download_target(&account, "lib-audio", "audio-file")
+            .unwrap();
+        let library_scope = || {
+            library_target
+                .capture_media_scope(&state, &credentials)
+                .unwrap()
+        };
+        let library_path = dir.path().join("library.wav");
+        let library_output = crate::export::PinnedOutput::prepare(&library_path).unwrap();
+        let mut library_item = make("audio-file", "fixture-audio-token", "audio/wav");
+        library_item.receipt.message_id = None;
+        library_item.receipt.library_node_id = Some("other-node".into());
+        assert!(
+            library_item
+                .save_pinned_with_scoped_audio_candidate(&library_output, library_scope())
+                .is_err()
+        );
+        assert!(!library_path.exists());
+        library_item.receipt.library_node_id = Some("lib-audio".into());
+        let library_audio = library_item
+            .save_pinned_with_scoped_audio_candidate(&library_output, library_scope())
+            .unwrap()
+            .unwrap();
+        assert!(library_audio.matches_current(&state, &credentials, SavedMediaPane::Library));
+        assert!(!library_audio.matches_current(&state, &credentials, SavedMediaPane::Media));
         let mut grouped = state.clone();
         grouped
             .create_owned_room("fixture group", vec![id], crate::RoomMode::Manual)
@@ -3913,6 +3942,7 @@ mod tests {
         assert!(!audio.matches_current(&deleted, &credentials, SavedMediaPane::Media));
         credentials.set(id, "changed-token".into()).unwrap();
         assert!(!audio.matches_current(&state, &credentials, SavedMediaPane::Media));
+        assert!(!library_audio.matches_current(&state, &credentials, SavedMediaPane::Library));
     }
     use super::*;
     use serde_json::json;
