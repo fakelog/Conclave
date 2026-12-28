@@ -143,18 +143,44 @@ impl CopyRowAction {
                 });
             }
         });
-        // Only the existing verified room-file preview route is supported.
-        // A part-only identity must never be minted into a file ID.
-        let preview=attachment.file_id.as_deref().filter(|file|conclave::dot::valid_id(file)
-            && message.dot_attachments.iter().filter(|candidate|candidate.file_id.as_deref()==Some(*file)).count()==1
-            && attachment.attachment_id.as_ref().is_none_or(|part|message.dot_attachments.iter().filter(|candidate|candidate.attachment_id.as_ref()==Some(part)).count()==1)
-        ).map(|file| {
+        // Known-file review stays on existing verified Media path. An exact
+        // part-only identity instead uses the typed in-memory history preview.
+        let preview_identity = if let Some(file) = attachment.file_id.as_deref() {
+            (conclave::dot::valid_id(file)
+                && message
+                    .dot_attachments
+                    .iter()
+                    .filter(|candidate| candidate.file_id.as_deref() == Some(file))
+                    .count()
+                    == 1
+                && attachment.attachment_id.as_ref().is_none_or(|part| {
+                    message
+                        .dot_attachments
+                        .iter()
+                        .filter(|candidate| candidate.attachment_id.as_ref() == Some(part))
+                        .count()
+                        == 1
+                }))
+            .then_some(file)
+        } else {
+            attachment.attachment_id.as_deref().filter(|part| {
+                conclave::dot::valid_id(part)
+                    && message
+                        .dot_attachments
+                        .iter()
+                        .filter(|candidate| candidate.attachment_id.as_deref() == Some(*part))
+                        .count()
+                        == 1
+            })
+        };
+        let preview=preview_identity.map(|identity| {
             let preview_attachment=attachment.clone();
-            Button::new(SharedString::from(format!("direct-attachment-preview-{}-{file}",message.id))).small().outline()
+            let part_only=attachment.file_id.is_none();
+            Button::new(SharedString::from(format!("direct-attachment-preview-{}-{identity}",message.id))).small().outline()
                 .label("Review preview").accessibility_label(format!("Review preview {}",attachment.name.as_deref().unwrap_or("attachment")))
-                .tooltip("Open the existing Media review for this exact file. Nothing fetched before confirmation; no output file or alternate route.")
+                .tooltip(if part_only{"Review exact history attachment part for text or image in memory. Nothing fetched before confirmation; no file written."}else{"Open the existing Media review for this exact file. Nothing fetched before confirmation; no output file or alternate route."})
                 .disabled(!self.attachment_preview_enabled||painted.is_none())
-                .on_click(move|_,w,app|if let Some(pin)=painted.as_ref(){let _=owner.update(app,|view,cx|view.open_direct_attachment_preview(pin,&preview_attachment,w,cx));})
+                .on_click(move|_,w,app|if let Some(pin)=painted.as_ref(){let _=owner.update(app,|view,cx|if part_only{view.open_direct_part_preview(pin,&preview_attachment,w,cx)}else{view.open_direct_attachment_preview(pin,&preview_attachment,w,cx)});})
         });
         Some(
             h_flex()

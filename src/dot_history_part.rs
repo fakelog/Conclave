@@ -109,6 +109,9 @@ impl GroupSource {
 }
 struct HistoryUrlPlan {
     group: Option<GroupSource>,
+    // Captured only for exact Direct part preview; Save's existing
+    // attachment-level matching semantics remain unchanged.
+    direct_part_revision: Option<[u8; 32]>,
     kind: IdentityKind,
     nonce: Id,
     account: Account,
@@ -222,8 +225,20 @@ impl HistoryUrlPlan {
         part.validate()?;
         let secret = credentials.get(id).ok_or(Error::MissingCredential)?;
         crate::dot_room_proof::check_account_hint(account, secret.as_str())?;
+        let direct_part_revision = if group.is_none() && source.kind() == IdentityKind::Part {
+            let wire = serde_json::to_vec(row).map_err(|_| Error::Local)?;
+            Some(
+                ring::digest::digest(&ring::digest::SHA256, &wire)
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| Error::Local)?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             group,
+            direct_part_revision,
             kind: source.kind(),
             nonce,
             account: account.clone(),
@@ -258,6 +273,27 @@ impl HistoryUrlPlan {
         &self.part
     }
     pub fn current(&self, state: &Snapshot, credentials: &crate::Credentials) -> bool {
+        self.matches_current(state, credentials, false)
+    }
+    fn matches_current(
+        &self,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        direct_preview: bool,
+    ) -> bool {
+        if direct_preview
+            && (self.group.is_some()
+                || self.kind != IdentityKind::Part
+                || self.direct_part_revision.is_none()
+                || state
+                    .messages(self.account.id)
+                    .iter()
+                    .filter(|row| row.id == self.local_message)
+                    .count()
+                    != 1)
+        {
+            return false;
+        }
         let current = match self.group.as_ref() {
             Some(group) => Self::capture_group(
                 state,
@@ -278,6 +314,7 @@ impl HistoryUrlPlan {
         };
         current.is_ok_and(|p| {
             p.group == self.group
+                && (!direct_preview || p.direct_part_revision == self.direct_part_revision)
                 && p.account == self.account
                 && p.message == self.message
                 && p.role == self.role
@@ -353,6 +390,15 @@ impl HistoryPartDownloadPlan {
     }
     pub fn current(&self, state: &Snapshot, credentials: &crate::Credentials) -> bool {
         self.0.current(state, credentials)
+    }
+    /// A Direct-only in-memory preview is pinned to the complete observed
+    /// local row revision as well as the exact attachment/route/credential.
+    pub fn direct_preview_current(
+        &self,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+    ) -> bool {
+        self.0.matches_current(state, credentials, true)
     }
 }
 /// Separate explicit fresh-history URL path for an existing exact file ID.
@@ -512,6 +558,26 @@ impl HistoryFileDownloaded {
         output.write(&self.bytes, MAX_DOWNLOAD as usize)
     }
 }
+/// Opaque sanitized Direct part-only result. No file ID, path, URL or
+/// original body is exposed. Consumption requires the one exact matching
+/// Direct plan and its current observed row/route/credential.
+pub struct DirectHistoryPartPreview {
+    nonce: Id,
+    preview: Option<crate::download_preview::SavedPreview>,
+}
+impl DirectHistoryPartPreview {
+    pub fn into_current(
+        self,
+        plan: &HistoryPartDownloadPlan,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+    ) -> Result<Option<crate::download_preview::SavedPreview>> {
+        if self.nonce != plan.0.nonce || !plan.direct_preview_current(state, credentials) {
+            return Err(Error::Conflict);
+        }
+        Ok(self.preview)
+    }
+}
 /// Opaque, sanitized public group preview. The original downloaded body
 /// has already been dropped; display still requires the matching group
 /// plan and its current exact source/credential/ownership.
@@ -549,33 +615,55 @@ impl GroupHistoryPreview {
     }
 }
 impl HistoryPartDownloaded {
+    /// Background sanitizer consumes only the exact Direct part plan's
+    /// authenticated bytes. The Zeroizing body drops on every path.
+    pub fn sanitize_direct_preview(
+        self,
+        plan: &HistoryPartDownloadPlan,
+    ) -> Result<DirectHistoryPartPreview> {
+        if plan.0.group.is_some()
+            || plan.0.direct_part_revision.is_none()
+            || !self.matches_preview_plan(plan)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(DirectHistoryPartPreview {
+            nonce: self.nonce,
+            preview: self.sanitized_preview(),
+        })
+    }
+    fn matches_preview_plan(&self, plan: &HistoryPartDownloadPlan) -> bool {
+        self.nonce == plan.0.nonce
+            && self.receipt.message_id == plan.message_id()
+            && self.receipt.attachment_id == plan.attachment_id()
+    }
+    fn sanitized_preview(&self) -> Option<crate::download_preview::SavedPreview> {
+        crate::download_preview::transient_text_image(
+            crate::download_preview::PreviewBody {
+                bytes: self.receipt.bytes,
+                sha256: &self.receipt.sha256,
+                mime_type: self.receipt.mime_type.as_deref(),
+                transport_mime_type: self.receipt.transport_mime_type.as_deref(),
+            },
+            &self.bytes,
+        )
+    }
     /// Background sanitization can only consume the exact matching group
     /// download. No raw bytes, synthetic file ID, or path can escape.
     pub fn sanitize_group_preview(
         self,
         plan: &HistoryPartDownloadPlan,
     ) -> Result<GroupHistoryPreview> {
-        if plan.0.group.is_none()
-            || self.nonce != plan.0.nonce
-            || self.receipt.message_id != plan.message_id()
-            || self.receipt.attachment_id != plan.attachment_id()
-        {
+        if plan.0.group.is_none() || !self.matches_preview_plan(plan) {
             return Err(Error::Conflict);
         }
         Ok(GroupHistoryPreview {
             nonce: self.nonce,
-            preview: crate::download_preview::transient_text_image(
-                crate::download_preview::PreviewBody {
-                    bytes: self.receipt.bytes,
-                    sha256: &self.receipt.sha256,
-                    mime_type: self.receipt.mime_type.as_deref(),
-                    transport_mime_type: self.receipt.transport_mime_type.as_deref(),
-                },
-                &self.bytes,
-            ),
+            preview: self.sanitized_preview(),
         })
     }
 }
+
 impl HistoryFileDownloaded {
     pub fn sanitize_group_preview(
         self,
@@ -1041,6 +1129,22 @@ pub fn group_history_part_preview_for_desktop_fixture(
     plan: &HistoryPartDownloadPlan,
     bytes: Vec<u8>,
 ) -> Result<GroupHistoryPreview> {
+    history_part_preview_fixture_body(plan, bytes)?.sanitize_group_preview(plan)
+}
+/// Synthetic native Direct part preview fixture, same exact body-only parser.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn direct_history_part_preview_for_desktop_fixture(
+    plan: &HistoryPartDownloadPlan,
+    bytes: Vec<u8>,
+) -> Result<DirectHistoryPartPreview> {
+    history_part_preview_fixture_body(plan, bytes)?.sanitize_direct_preview(plan)
+}
+#[cfg(feature = "desktop-smoke")]
+fn history_part_preview_fixture_body(
+    plan: &HistoryPartDownloadPlan,
+    bytes: Vec<u8>,
+) -> Result<HistoryPartDownloaded> {
     let mut item = history_part_downloaded_for_desktop_fixture(plan, bytes)?;
     let declared = plan.attachment().mime_type.as_deref();
     item.receipt.mime_type = effective_download_mime(
@@ -1050,7 +1154,7 @@ pub fn group_history_part_preview_for_desktop_fixture(
         &item.bytes,
     );
     item.receipt.room_declared_mime_type = declared.map(str::to_owned);
-    item.sanitize_group_preview(plan)
+    Ok(item)
 }
 /// Synthetic native public group preview fixture. Never changes production transport.
 #[cfg(feature = "desktop-smoke")]

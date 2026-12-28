@@ -1,8 +1,17 @@
-//! Explicit, ephemeral public group attachment viewer. Reuses the exact
-//! group Save source/idle/lease gates without a path, picker, or private DM.
+//! Explicit ephemeral history attachment viewer. Shared presentation with
+//! separate exact public-group and direct part-only typed source witnesses.
+//! Reuses exact Save source/idle/lease gates without a path or picker.
 use super::*;
-use conclave::{dot::GroupHistoryPreview, download_preview::SavedPreview};
+use conclave::{
+    dot::{DirectHistoryPartPreview, GroupHistoryPreview},
+    download_preview::SavedPreview,
+};
 use gpui_kit::component::ActiveTheme as _;
+
+enum HistoryPreview {
+    Group(GroupHistoryPreview),
+    Direct(DirectHistoryPartPreview),
+}
 
 enum Phase {
     Review(Plan),
@@ -23,6 +32,7 @@ pub(crate) struct GroupPreviewDialog {
     id: Id,
     handle: DialogId,
     scope: PartScope,
+    direct_focus: Option<FocusHandle>,
     phase: Phase,
 }
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -31,7 +41,7 @@ pub(crate) struct GroupPreviewTestCompletion {
     id: Id,
     scope: PartScope,
     plan: Plan,
-    result: HistoryPartDownloadResult<GroupHistoryPreview>,
+    result: HistoryPartDownloadResult<HistoryPreview>,
 }
 
 impl Phase {
@@ -45,39 +55,75 @@ impl Phase {
     }
 }
 impl Plan {
-    fn sanitize_group_preview(
+    fn preview_current(
         &self,
+        scope: &PartScope,
+        state: &Snapshot,
+        credentials: &Credentials,
+    ) -> bool {
+        if scope.group().is_some() {
+            return self.current(state, credentials);
+        }
+        matches!(self, Self::Part(p) if p.direct_preview_current(state, credentials))
+    }
+    fn sanitize_history_preview(
+        &self,
+        scope: &PartScope,
         downloaded: Downloaded,
-    ) -> conclave::Result<GroupHistoryPreview> {
-        match (self, downloaded) {
-            (Self::File(plan), Downloaded::File(d)) => d.sanitize_group_preview(plan),
-            (Self::Part(plan), Downloaded::Part(d)) => d.sanitize_group_preview(plan),
+    ) -> conclave::Result<HistoryPreview> {
+        match (scope.group().is_some(), self, downloaded) {
+            (true, Self::File(p), Downloaded::File(d)) => {
+                d.sanitize_group_preview(p).map(HistoryPreview::Group)
+            }
+            (true, Self::Part(p), Downloaded::Part(d)) => {
+                d.sanitize_group_preview(p).map(HistoryPreview::Group)
+            }
+            (false, Self::Part(p), Downloaded::Part(d)) => {
+                d.sanitize_direct_preview(p).map(HistoryPreview::Direct)
+            }
             _ => Err(Error::Conflict),
         }
     }
-    fn current_group_preview(
+    fn current_history_preview(
         &self,
-        preview: GroupHistoryPreview,
+        scope: &PartScope,
+        preview: HistoryPreview,
         state: &Snapshot,
         credentials: &Credentials,
     ) -> conclave::Result<Option<SavedPreview>> {
-        match self {
-            Self::File(plan) => preview.into_current_file(plan, state, credentials),
-            Self::Part(plan) => preview.into_current_part(plan, state, credentials),
+        match (scope.group().is_some(), self, preview) {
+            (true, Self::File(p), HistoryPreview::Group(d)) => {
+                d.into_current_file(p, state, credentials)
+            }
+            (true, Self::Part(p), HistoryPreview::Group(d)) => {
+                d.into_current_part(p, state, credentials)
+            }
+            (false, Self::Part(p), HistoryPreview::Direct(d)) => {
+                d.into_current(p, state, credentials)
+            }
+            _ => Err(Error::Conflict),
         }
     }
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
-    fn fixture_group_preview(
+    fn fixture_history_preview(
         &self,
+        scope: &PartScope,
         bytes: Vec<u8>,
-    ) -> HistoryPartDownloadResult<GroupHistoryPreview> {
-        match self {
-            Self::File(plan) => {
-                conclave::dot::group_history_file_preview_for_desktop_fixture(plan, bytes)
+    ) -> HistoryPartDownloadResult<HistoryPreview> {
+        match (scope.group().is_some(), self) {
+            (true, Self::File(p)) => {
+                conclave::dot::group_history_file_preview_for_desktop_fixture(p, bytes)
+                    .map(HistoryPreview::Group)
             }
-            Self::Part(plan) => {
-                conclave::dot::group_history_part_preview_for_desktop_fixture(plan, bytes)
+            (true, Self::Part(p)) => {
+                conclave::dot::group_history_part_preview_for_desktop_fixture(p, bytes)
+                    .map(HistoryPreview::Group)
             }
+            (false, Self::Part(p)) => {
+                conclave::dot::direct_history_part_preview_for_desktop_fixture(p, bytes)
+                    .map(HistoryPreview::Direct)
+            }
+            _ => Err(Error::Conflict),
         }
         .map_err(HistoryPartDownloadError::from)
     }
@@ -122,15 +168,42 @@ impl View {
             .on_click(actions.listener(move |v,_,w,cx|if let Some(watch)=watch{v.open_group_preview(&painted,watch,w,cx)})))
     }
 
+    fn direct_part_preview_scope_current(&self, scope: &PartScope, cx: &App) -> bool {
+        matches!(&scope.origin, PartOrigin::DirectRow(_))
+            && scope.kind == SourceKind::Part
+            && scope.attachment.file_id.is_none()
+            && self.direct_attachment_preview_local_ready(cx)
+            && self.history_part_scope_current(scope, cx)
+    }
     fn group_preview_current(&self, dialog: &GroupPreviewDialog, cx: &App) -> bool {
-        dialog.scope.group().is_some()
-            && self.history_part_scope_current(&dialog.scope, cx)
+        let scope = &dialog.scope;
+        let current = if scope.group().is_some() {
+            self.history_part_scope_current(scope, cx)
+        } else {
+            self.direct_part_preview_scope_current(scope, cx)
+        };
+        current
             && dialog
                 .phase
                 .plan()
-                .is_none_or(|plan| plan.current(&self.data, &self.credentials))
+                .is_none_or(|plan| plan.preview_current(scope, &self.data, &self.credentials))
     }
-
+    pub(crate) fn open_direct_part_preview(
+        &mut self,
+        pin: &crate::direct_copy::DirectAttachmentPin,
+        attachment: &RemoteAttachment,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if attachment.file_id.is_some() || !self.direct_attachment_button_enabled(pin.account_id())
+        {
+            return;
+        }
+        let Some(scope) = self.direct_history_row_scope(pin, attachment, cx) else {
+            return;
+        };
+        self.open_history_preview(&scope, None, w, cx);
+    }
     fn open_group_preview(
         &mut self,
         scope: &PartScope,
@@ -138,25 +211,50 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(group) = scope.group() else {
-            return;
+        self.open_history_preview(scope, Some(watch), w, cx);
+    }
+    fn open_history_preview(
+        &mut self,
+        scope: &PartScope,
+        watch: Option<GroupSaveWatch>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = match (scope.group(), watch) {
+            (Some(group), Some(watch)) => {
+                self.group_save_watch_pin(group.pin.group()) == Some(watch)
+                    && self
+                        .group_history_part_scope(
+                            group.pin.group(),
+                            group.pin.message(),
+                            scope.kind,
+                            &scope.attachment,
+                        )
+                        .as_ref()
+                        == Some(scope)
+            }
+            (None, None) => {
+                self.direct_part_preview_scope_current(scope, cx)
+                    && self.direct_attachment_button_enabled(scope.account.id)
+            }
+            _ => false,
         };
-        let gid = group.pin.group();
         if self.group_preview_dialog.is_some()
             || self.history_part_review.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
             || !self.history_part_scope_idle(scope)
-            || self.group_save_watch_pin(gid) != Some(watch)
-            || self
-                .group_history_part_scope(gid, group.pin.message(), scope.kind, &scope.attachment)
-                .as_ref()
-                != Some(scope)
+            || !current
         {
             return;
         }
         let Ok(plan) = Plan::prepare(scope, &self.data, &self.credentials) else {
-            self.status = "The public attachment is no longer eligible. Nothing fetched.".into();
+            self.status = if scope.group().is_some() {
+                "The public attachment is no longer eligible. Nothing fetched."
+            } else {
+                "The attachment is no longer eligible. Nothing fetched."
+            }
+            .into();
             cx.notify();
             return;
         };
@@ -167,10 +265,12 @@ impl View {
         {
             return;
         }
-        if matches!(watch, GroupSaveWatch::Armed(_)) {
+        if matches!(watch, Some(GroupSaveWatch::Armed(_))) {
             self.set_group_watch(None);
         }
-        if !self.history_part_scope_current(scope, cx) {
+        if !self.history_part_scope_current(scope, cx)
+            || !plan.preview_current(scope, &self.data, &self.credentials)
+        {
             cx.notify();
             return;
         }
@@ -178,81 +278,113 @@ impl View {
         let weak = cx.weak_entity();
         let opening = std::rc::Rc::new(std::cell::Cell::new(None));
         let dialog_id = opening.clone();
+        let prior_focus = w.focused(cx);
         let handle=w.open_dialog(cx,move|dialog,window,app|{
             let Some(handle)=dialog_id.get()else{return dialog;};
             let Some(entity)=weak.upgrade()else{return dialog;};
             let v=entity.read(app);
             let Some(open)=v.group_preview_dialog.as_ref().filter(|d|d.id==id&&d.handle==handle)else{return dialog;};
             let current=v.group_preview_current(open,app);
-            let mut body=v_flex().id("group-public-preview-dialog").gap_3().min_w_0().test_support();
+            let group_preview=open.scope.group().is_some();
+            let eid=|suffix:&str|SharedString::from(format!("{}-{suffix}",if group_preview{"group-public-preview"}else{"direct-part-preview"}));
+            let mut body=v_flex().id(eid("dialog")).gap_3().min_w_0().test_support();
             let cancel=weak.clone();let closed=weak.clone();let confirm=weak.clone();
-            let mut footer=h_flex().gap_2().justify_end().child(Button::new("group-public-preview-close").label(if matches!(open.phase,Phase::Review(_)|Phase::Loading){"Cancel"}else{"Close"})
+            let mut footer=h_flex().gap_2().justify_end().child(Button::new(eid("close")).label(if matches!(open.phase,Phase::Review(_)|Phase::Loading){"Cancel"}else{"Close"})
                 .on_click(move|_,w,app|{let _=cancel.update(app,|v,cx|v.close_group_preview(handle,id,w,cx));}));
             if !current {
-                body=body.child(div().text_sm().child("Group or attachment changed. Preview not displayed."));
+                body=body.child(div().text_sm().child(if group_preview{"Group or attachment changed. Preview not displayed."}else{"Attachment scope changed. Preview not displayed."}));
             } else {
                 let group=open.scope.group().and_then(|g|v.data.rooms.iter().find(|r|r.id==g.pin.group())).map(|r|r.name.as_str()).unwrap_or("Group");
                 body=body.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(open.scope.attachment.name.clone().unwrap_or_else(||"Unnamed attachment".into())))
-                    .child(div().text_xs().text_color(app.theme().muted_foreground).child(format!("{group} • {} • public contribution only",open.scope.account.name)));
+                    .child(div().text_xs().text_color(app.theme().muted_foreground).child(if group_preview{format!("{group} • {} • public contribution only",open.scope.account.name)}else{format!("Direct conversation • {}",open.scope.account.name)}));
                 match &open.phase {
                     Phase::Review(plan)=>{
                         body=body.child(div().text_xs().child(format!("Workspace: {} • Profile: {} • Room: {}",open.scope.account.dot_account_id.as_deref().unwrap_or("Credential default"),open.scope.account.remote_profile.as_deref().unwrap_or(""),open.scope.account.remote_room.as_deref().unwrap_or(""))))
                             .child(div().text_xs().child(format!("Message: {} • {}: {}",plan.message_id(),if plan.kind()==SourceKind::Part{"Attachment part"}else{"Existing file ID"},plan.identity())))
-                            .child(div().text_sm().child("Fetch the exact attachment from the latest verified room history (up to 32 messages). Only safe text or images can be displayed in memory. No file saved, no fallback, no private conversation shown. Group observation stays stopped until restarted explicitly."));
-                        footer=footer.child(Button::new("group-public-preview-confirm").primary().label("Fetch preview only").disabled(!v.history_part_scope_idle(&open.scope))
+                            .child(div().text_sm().child(if group_preview{"Fetch the exact attachment from the latest verified room history (up to 32 messages). Only safe text or images can be displayed in memory. No file saved, no fallback, no private conversation shown. Group observation stays stopped until restarted explicitly."}else{"Fetch the exact attachment part from the latest verified room history (up to 32 messages). Only safe text or images can be displayed in memory. No file saved, no alternate lookup, no fallback or automatic retry."}));
+                        footer=footer.child(Button::new(eid("confirm")).primary().label("Fetch preview only").disabled(!v.history_part_scope_idle(&open.scope)||(!group_preview&&!v.direct_attachment_button_enabled(open.scope.account.id)))
                             .on_click(move|_,w,app|{let _=confirm.update(app,|v,cx|v.confirm_group_preview(handle,id,w,cx));}));
                     }
-                    Phase::Loading=>{body=body.child(div().id("group-public-preview-loading").text_sm().child("Fetching and checking this exact attachment…").test_support());}
-                    Phase::Unavailable{detail,..}=>{body=body.child(div().id("group-public-preview-unavailable").text_sm().child(detail.clone()).test_support());}
+                    Phase::Loading=>{body=body.child(div().id(eid("loading")).text_sm().child("Fetching and checking this exact attachment…").test_support());}
+                    Phase::Unavailable{detail,..}=>{body=body.child(div().id(eid("unavailable")).text_sm().child(detail.clone()).test_support());}
                     Phase::Ready{snapshot,image,actual,copy_requested,..}=>{
                         body=body.child(div().text_xs().text_color(app.theme().muted_foreground).child(format!("In-memory snapshot · SHA-256 {} · No file saved",snapshot.sha256())));
                         match (snapshot,image) {
                             (SavedPreview::Text(text),_)=>{
                                 let text=text.text().to_owned();
-                                body=body.child(div().id("group-public-preview-text-scroll").max_h(window.viewport_size().height*0.52).min_h_0().min_w_0().overflow_y_scroll()
-                                    .child(div().id("group-public-preview-text").w_full().text_sm().font_family("monospace").child(text.clone().test_text(text)).test_support()).test_support());
+                                body=body.child(div().id(eid("text-scroll")).max_h(window.viewport_size().height*0.52).min_h_0().min_w_0().overflow_y_scroll()
+                                    .child(div().id(eid("text")).w_full().text_sm().font_family("monospace").child(text.clone().test_text(text)).test_support()).test_support());
                                 let copy=weak.clone();let sha=snapshot.sha256().to_owned();
-                                footer=footer.child(Button::new("group-public-preview-copy").label(if *copy_requested{"Copy requested"}else{"Copy text"})
-                                    .on_click(move|_,_,app|{let _=copy.update(app,|v,cx|v.copy_group_preview(handle,id,&sha,cx));}));
+                                footer=footer.child(Button::new(eid("copy")).label(if *copy_requested{"Copy requested"}else{"Copy text"})
+                                    .on_click(move|_,w,app|{let _=copy.update(app,|v,cx|v.copy_group_preview(handle,id,&sha,w,cx));}));
                             }
                             (SavedPreview::Image(snapshot),Some(image))=>{
                                 let (width,height)=snapshot.dimensions();
                                 let image=if *actual{img(image.clone()).w(px(width as f32)).h(px(height as f32)).flex_shrink_0().object_fit(ObjectFit::Contain).into_any_element()}
                                     else{img(image.clone()).w_full().h(window.viewport_size().height*0.48).object_fit(ObjectFit::Contain).into_any_element()};
                                 body=body.child(div().text_xs().child(format!("{width} × {height} • {}",snapshot.mime_type())))
-                                    .child(div().id("group-public-preview-image").w_full().h(window.viewport_size().height*0.5).overflow_scroll().child(image).test_support());
+                                    .child(div().id(eid("image")).w_full().h(window.viewport_size().height*0.5).overflow_scroll().child(image).test_support());
                                 let zoom=weak.clone(); let actual=!*actual;let sha=snapshot.sha256().to_owned();
-                                footer=footer.child(Button::new("group-public-preview-zoom").label(if actual{"Actual size"}else{"Fit"})
-                                    .on_click(move|_,_,app|{let _=zoom.update(app,|v,cx|v.zoom_group_preview(handle,id,&sha,actual,cx));}));
+                                footer=footer.child(Button::new(eid("zoom")).label(if actual{"Actual size"}else{"Fit"})
+                                    .on_click(move|_,w,app|{let _=zoom.update(app,|v,cx|v.zoom_group_preview(handle,id,&sha,actual,w,cx));}));
                             }
                             _=>{}
                         }
                     }
                 }
             }
-            dialog.title("Public group attachment preview").width((window.viewport_size().width-px(48.)).clamp(px(300.),px(780.))).overlay_closable(false)
+            dialog.title(if group_preview{"Public group attachment preview"}else{"Direct attachment part preview"}).width((window.viewport_size().width-px(48.)).clamp(px(300.),px(780.))).overlay_closable(false)
                 .child(body).footer(footer)
                 .on_close(move|_,_,app|{let _=closed.update(app,|v,cx|v.drop_group_preview(handle,id,cx));})
         });
         opening.set(Some(handle));
+        // Native dialog shell focus is captured only for the new Direct path.
+        // A replaced/nested shell may not launch the old review or copy it.
+        let direct_focus = if scope.group().is_none() {
+            let Some(focus) = w.focused(cx).filter(|f| prior_focus.as_ref() != Some(f)) else {
+                w.close_dialog_by_id(handle, cx);
+                return;
+            };
+            Some(focus)
+        } else {
+            None
+        };
         self.group_preview_dialog = Some(GroupPreviewDialog {
             id,
             handle,
             scope: scope.clone(),
+            direct_focus,
             phase: Phase::Review(plan),
         });
         cx.notify();
     }
-    fn group_preview_pinned(&self, handle: DialogId, id: Id, sha: &str, cx: &App) -> bool {
+    fn group_preview_pinned(
+        &self,
+        handle: DialogId,
+        id: Id,
+        sha: &str,
+        w: &Window,
+        cx: &App,
+    ) -> bool {
         self.group_preview_dialog.as_ref().is_some_and(|d| {
             d.handle == handle
                 && d.id == id
+                && d.direct_focus
+                    .as_ref()
+                    .is_none_or(|f| f.contains_focused(w, cx))
                 && self.group_preview_current(d, cx)
                 && matches!(&d.phase,Phase::Ready{snapshot,..} if snapshot.sha256()==sha)
         })
     }
-    fn copy_group_preview(&mut self, handle: DialogId, id: Id, sha: &str, cx: &mut Context<Self>) {
-        if !self.group_preview_pinned(handle, id, sha, cx) {
+    fn copy_group_preview(
+        &mut self,
+        handle: DialogId,
+        id: Id,
+        sha: &str,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.group_preview_pinned(handle, id, sha, w, cx) {
             return;
         }
         let Some(GroupPreviewDialog {
@@ -277,9 +409,10 @@ impl View {
         id: Id,
         sha: &str,
         actual: bool,
+        w: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.group_preview_pinned(handle, id, sha, cx) {
+        if !self.group_preview_pinned(handle, id, sha, w, cx) {
             return;
         }
         if let Some(GroupPreviewDialog {
@@ -354,8 +487,13 @@ impl View {
             d.handle == handle
                 && d.id == id
                 && matches!(d.phase, Phase::Review(_))
+                && d.direct_focus
+                    .as_ref()
+                    .is_none_or(|focus| focus.contains_focused(w, cx))
                 && self.group_preview_current(d, cx)
                 && self.history_part_scope_idle(&d.scope)
+                && (d.scope.group().is_some()
+                    || self.direct_attachment_button_enabled(d.scope.account.id))
         }) else {
             return;
         };
@@ -363,14 +501,14 @@ impl View {
             return;
         }
         let scope = d.scope.clone();
-        let Some(group) = scope.group() else {
-            return;
-        };
-        let gid = group.pin.group();
+        let gid = scope.group().map(|g| g.pin.group());
         let aid = scope.account.id;
-        let Ok(worker) =
-            WorkerRoutePin::capture(&self.data, &self.credentials, aid, RouteUse::Group(gid))
-        else {
+        let Ok(worker) = WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            aid,
+            gid.map_or(RouteUse::Direct, RouteUse::Group),
+        ) else {
             return;
         };
         let Ok(Some(secret)) = worker.credential(&self.data, &self.credentials) else {
@@ -384,7 +522,9 @@ impl View {
         };
         let cancel = worker.cancellation();
         self.busy.insert(aid, cancel.clone());
-        self.busy.insert(gid, cancel.clone());
+        if let Some(gid) = gid {
+            self.busy.insert(gid, cancel.clone());
+        }
         self.history_part_worker = Some(PartWorker {
             id,
             scope: scope.clone(),
@@ -393,7 +533,7 @@ impl View {
         cx.notify();
         #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
         if let Some(bytes) = self.history_part_fixture_transport.as_ref() {
-            let result = plan.fixture_group_preview(bytes.clone());
+            let result = plan.fixture_history_preview(&scope, bytes.clone());
             self.group_preview_fixture_pending = Some(GroupPreviewTestCompletion {
                 worker,
                 id,
@@ -416,7 +556,7 @@ impl View {
                     )
                 })
                 .and_then(|download| {
-                    plan.sanitize_group_preview(download)
+                    plan.sanitize_history_preview(&scope, download)
                         .map_err(HistoryPartDownloadError::from)
                 });
             (worker, id, scope, plan, result)
@@ -435,18 +575,16 @@ impl View {
         id: Id,
         scope: PartScope,
         plan: Plan,
-        result: HistoryPartDownloadResult<GroupHistoryPreview>,
+        result: HistoryPartDownloadResult<HistoryPreview>,
         cx: &mut Context<Self>,
     ) {
         let aid = scope.account.id;
-        let Some(gid) = scope.group().map(|g| g.pin.group()) else {
-            return;
-        };
+        let gid = scope.group().map(|g| g.pin.group());
         let same = self.history_part_worker.as_ref().is_some_and(|pending| {
             pending.id == id && pending.scope == scope && worker.owns_lease(Some(&pending.cancel))
         });
         let owns = worker.owns_lease(self.busy.get(&aid));
-        let owns_group = worker.owns_lease(self.busy.get(&gid));
+        let owns_group = gid.is_none_or(|gid| worker.owns_lease(self.busy.get(&gid)));
         let current = same
             && owns
             && owns_group
@@ -459,11 +597,11 @@ impl View {
                     && matches!(d.phase, Phase::Loading)
                     && self.group_preview_current(d, cx)
             })
-            && plan.current(&self.data, &self.credentials);
+            && plan.preview_current(&scope, &self.data, &self.credentials);
         if owns {
             self.busy.remove(&aid);
         }
-        if owns_group {
+        if let Some(gid) = gid.filter(|_| owns_group) {
             self.busy.remove(&gid);
         }
         if same {
@@ -486,7 +624,7 @@ impl View {
             return;
         }
         let result = result.and_then(|preview| {
-            plan.current_group_preview(preview, &self.data, &self.credentials)
+            plan.current_history_preview(&scope, preview, &self.data, &self.credentials)
                 .map_err(HistoryPartDownloadError::from)
         });
         let phase = match result {
@@ -571,6 +709,275 @@ mod tests {
             .join()
             .unwrap();
     }
+    #[::core::prelude::v1::test]
+    fn native_direct_part_preview_short_virtual_and_late_cancel() {
+        for long in [false, true] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let mut cx = gpui_kit::TestAppContext::build(
+                        gpui_kit::TestDispatcher::new(0),
+                        Some("direct-part-preview"),
+                    );
+                    exercise_direct_part(&mut cx, long);
+                    cx.run_until_parked();
+                    cx.quit();
+                    cx.run_until_parked();
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise_direct_part(cx: &mut gpui_kit::TestAppContext, long: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Direct attachment author",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        let aid = account.id;
+        data.add_account(account).unwrap();
+        let mut row = Message::new(
+            Role::Assistant,
+            "Exact direct attachment".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        row.remote_id = Some("fixture-direct-part-message".into());
+        row.dot_attachments.push(RemoteAttachment {
+            attachment_id: Some("fixture-text-part".into()),
+            file_id: None,
+            name: Some("exact.txt".into()),
+            mime_type: Some("text/plain".into()),
+        });
+        row.dot_attachments.push(RemoteAttachment {
+            attachment_id: Some("fixture-image-part".into()),
+            file_id: None,
+            name: Some("safe.png".into()),
+            mime_type: Some("image/png".into()),
+        });
+        let local = data.append(aid, row).unwrap();
+        if long {
+            for i in 0..super::super::virtual_direct::VIRTUAL_THRESHOLD {
+                data.append(
+                    aid,
+                    Message::new(
+                        Role::Assistant,
+                        format!("Synthetic filler {i}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                app,
+                move |w, app| {
+                    let v = app.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let text_button = SharedString::from(format!(
+            "direct-attachment-preview-{local}-fixture-text-part"
+        ));
+        let image_button = SharedString::from(format!(
+            "direct-attachment-preview-{local}-fixture-image-part"
+        ));
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                // Hard synthetic transport BEFORE any credentials.
+                v.history_part_fixture_transport = Some(b"Direct exact part fixture".to_vec());
+                v.navigate(Selection::Account(aid), w, cx);
+                v.credentials
+                    .set(aid, "synthetic-direct-preview".into())
+                    .unwrap();
+                v.dot_pane = DotPane::Chat;
+                v.inspector = false;
+                let row = &v.data.messages(aid)[0];
+                let pin = v
+                    .direct_copy_action(aid, cx)
+                    .unwrap()
+                    .attachment_pin(row)
+                    .unwrap();
+                let attachment = row.dot_attachments[0].clone();
+                let mut wrong = attachment.clone();
+                wrong.file_id = Some("invented-file".into());
+                v.open_direct_part_preview(&pin, &wrong, w, cx);
+                assert!(v.group_preview_dialog.is_none());
+                v.credentials
+                    .set(aid, "synthetic-direct-rekey".into())
+                    .unwrap();
+                v.open_direct_part_preview(&pin, &attachment, w, cx);
+                assert!(v.group_preview_dialog.is_none() && v.busy.is_empty());
+                v.composer
+                    .update(cx, |input, cx| input.set_value("Unsent caption", w, cx));
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let open = |cx: &mut gpui_kit::TestAppContext, button: &SharedString| {
+            cx.update_window(window, |_, w, app| {
+                w.set_view_retention(false);
+                w.render_frame(app);
+                assert_eq!(view.read(app).virtual_direct.is_some(), long);
+                assert!(w.find(button.clone()).visible());
+                assert_ne!(w.find(button.clone()).disabled(), Some(true));
+                w.click(button.clone(), app);
+                let v = view.read(app);
+                assert!(matches!(
+                    v.group_preview_dialog.as_ref().map(|d| &d.phase),
+                    Some(Phase::Review(Plan::Part(_)))
+                ));
+                assert!(
+                    v.selection == Selection::Account(aid)
+                        && v.dot_pane == DotPane::Chat
+                        && !v.inspector
+                        && v.busy.is_empty()
+                );
+                assert!(v.group_preview_fixture_pending.is_none());
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let confirm = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                assert!(w.find("direct-part-preview-dialog").visible());
+                w.click("direct-part-preview-confirm", app);
+                let v = view.read(app);
+                assert!(matches!(
+                    v.group_preview_dialog.as_ref().map(|d| &d.phase),
+                    Some(Phase::Loading)
+                ));
+                assert!(
+                    v.group_preview_fixture_pending.is_some()
+                        && v.busy.len() == 1
+                        && v.busy.contains_key(&aid)
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let complete = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|app| {
+                view.update(app, |v, cx| {
+                    let c = v.group_preview_fixture_pending.take().unwrap();
+                    v.finish_group_preview(c.worker, c.id, c.scope, c.plan, c.result, cx);
+                    assert!(v.history_part_worker.is_none() && v.busy.is_empty());
+                })
+            });
+            cx.run_until_parked();
+        };
+        let close = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                w.click("direct-part-preview-close", app);
+                assert!(view.read(app).group_preview_dialog.is_none());
+            })
+            .unwrap();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+        open(cx, &text_button);
+        close(cx); // cancel review before worker admission
+        cx.update(|app| assert!(view.read(app).group_preview_fixture_pending.is_none()));
+        open(cx, &text_button);
+        confirm(cx);
+        complete(cx);
+        cx.update_window(window,|_,w,app|{
+            w.render_frame(app);
+            assert!(w.find("direct-part-preview-text").visible());
+            let v=view.read(app);
+            assert!(matches!(&v.group_preview_dialog.as_ref().unwrap().phase,Phase::Ready{snapshot:SavedPreview::Text(t),..} if t.path().is_none()&&t.text()=="Direct exact part fixture"));
+            assert!(v.dot_saved_preview.is_none() && v.saved_document.is_none());
+            assert_eq!(v.composer.read(app).value().as_ref(),"Unsent caption");
+        }).unwrap();
+        close(cx);
+        use image::ImageEncoder as _;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[20, 60, 100, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.history_part_fixture_transport = Some(png);
+                cx.notify();
+            })
+        });
+        open(cx, &image_button);
+        confirm(cx);
+        complete(cx);
+        cx.update_window(window,|_,w,app|{
+            w.render_frame(app);
+            assert!(w.find("direct-part-preview-image").visible());
+            assert!(matches!(&view.read(app).group_preview_dialog.as_ref().unwrap().phase,Phase::Ready{snapshot:SavedPreview::Image(i),..} if i.path().is_none()&&i.dimensions()==(1,1)));
+        }).unwrap();
+        close(cx);
+        // Cancel after a claim; the busy lease survives until exact completion.
+        open(cx, &image_button);
+        confirm(cx);
+        close(cx);
+        cx.update(|app| {
+            assert!(
+                view.read(app)
+                    .history_part_worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.cancel.load(Ordering::Acquire))
+            )
+        });
+        complete(cx);
+        cx.update(|app| assert!(view.read(app).group_preview_dialog.is_none()));
+        // Rekey after a confirmed claim; old completion can only retire its lease.
+        open(cx, &image_button);
+        confirm(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.credentials
+                    .set(aid, "synthetic-direct-replaced-again".into())
+                    .unwrap();
+                v.invalidate_history_part_scope(w, cx);
+                assert!(v.group_preview_dialog.is_none());
+            })
+        })
+        .unwrap();
+        complete(cx);
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        assert!(!dir.path().join("exact.txt").exists() && !dir.path().join("safe.png").exists());
+    }
+
     fn exercise(cx: &mut gpui_kit::TestAppContext, long: bool) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))

@@ -837,7 +837,7 @@ mod tests {
                         w.try_find(SharedString::from(format!(
                             "direct-attachment-preview-{part_id}-part-only"
                         )))
-                        .is_none()
+                        .is_some()
                     );
                     assert_ne!(w.find(button.clone()).disabled(), Some(true));
                     w.click(button.clone(), cx);

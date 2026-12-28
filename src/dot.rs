@@ -10268,6 +10268,13 @@ mod verified_history_tests {
                 )
                 .unwrap();
                 storage.join().unwrap();
+                assert!(!plan.direct_preview_current(&state, &credentials));
+                assert!(
+                    download
+                        .test_clone()
+                        .sanitize_direct_preview(&plan)
+                        .is_err()
+                );
                 // Repeat sanitization from synthetic test-only clone of the
                 // exact body result to exercise each stale completion.
                 let stale_preview = download.test_clone().sanitize_group_preview(&plan).unwrap();
@@ -10838,6 +10845,202 @@ mod verified_history_tests {
         assert!(state.messages(a.id)[0].dot_attachments[0].file_id.is_none());
         (state, credentials, a, p, r, raw, local)
     }
+    #[test]
+    fn direct_history_part_transient_preview_exact_scope_no_write() {
+        use crate::download_preview::SavedPreview;
+        use image::ImageEncoder as _;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[70, 20, 120, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        for (mime, bytes, expected) in [
+            ("text/plain", b"exact direct part text".to_vec(), "text"),
+            ("image/png", png, "image"),
+            ("image/png", b"bad bytes".to_vec(), "none"),
+            (
+                "text/html",
+                b"<script>literal unsafe type</script>".to_vec(),
+                "none",
+            ),
+            (
+                "text/plain",
+                vec![b'x'; crate::download_preview::MAX_PREVIEW_BYTES + 1],
+                "none",
+            ),
+        ] {
+            let (_, credentials, a, p, r, mut history, _) = history_part_fixture();
+            history["items"][0]["content"]["attachments"][0]["file"]["mime_type"] = json!(mime);
+            let mut state = Snapshot::default();
+            state.add_account(a.clone()).unwrap();
+            state
+                .merge_dot_page(a.id, parse_page(&a, None, MAX_PAGE, &history).unwrap())
+                .unwrap();
+            let local = state.messages(a.id)[0].id;
+            let plan =
+                HistoryPartDownloadPlan::prepare(&state, &credentials, a.id, local, "part-generic")
+                    .unwrap();
+            assert!(plan.direct_preview_current(&state, &credentials));
+            assert!(plan.attachment().file_id.is_none());
+            let other =
+                HistoryPartDownloadPlan::prepare(&state, &credentials, a.id, local, "part-generic")
+                    .unwrap();
+            let baseline = serde_json::to_vec(&state).unwrap();
+            let adapter = Adapter::for_account(&a).unwrap();
+            let cancel = AtomicBool::new(false);
+            let (root, witness) = server_with_workspace(
+                vec![(PROFILE, p), (ROOM, r), (HISTORY, history)],
+                Some(ACCOUNT_FILE_WS),
+            );
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(ACCOUNT_FILE_TOKEN),
+                root,
+            };
+            let resolved = http.resolve_history_part(&plan, &cancel).unwrap();
+            witness.join().unwrap();
+            assert!(!resolved.send_bearer);
+            let (url, storage) = account_file_storage_body("200 OK", mime, bytes.clone());
+            let download = history_part::finish_history_part(
+                &http,
+                &plan,
+                DownloadUrl { url, ..resolved },
+                &cancel,
+            )
+            .unwrap();
+            storage.join().unwrap();
+            let receipt = serde_json::to_value(download.receipt()).unwrap();
+            assert!(receipt.get("file_id").is_none() && receipt.get("download_url").is_none());
+            assert!(download.test_clone().sanitize_group_preview(&plan).is_err());
+            assert!(
+                download
+                    .test_clone()
+                    .sanitize_direct_preview(&other)
+                    .is_err()
+            );
+            assert!(
+                download
+                    .test_clone()
+                    .sanitize_direct_preview(&plan)
+                    .unwrap()
+                    .into_current(&other, &state, &credentials)
+                    .is_err()
+            );
+            for mode in [
+                "row-revision",
+                "attachment",
+                "tombstone",
+                "ownership",
+                "alias",
+                "duplicate-local",
+            ] {
+                let mut changed = state.clone();
+                match mode {
+                    "row-revision" => {
+                        changed.conversations.get_mut(&a.id).unwrap().messages[0]
+                            .text
+                            .push_str(" changed");
+                        // Existing attachment-level Save behavior remains
+                        // intact; the new display-only plan is stricter.
+                        assert!(plan.current(&changed, &credentials));
+                    }
+                    "attachment" => {
+                        changed.conversations.get_mut(&a.id).unwrap().messages[0].dot_attachments
+                            [0]
+                        .name = Some("changed.txt".into())
+                    }
+                    "tombstone" => {
+                        let page=parse_page(&a,None,MAX_PAGE,&json!({"items":[{"id":"generic-msg","room_id":"fixture-room","deleted_at":"2026-01-02T00:00:00Z"}]})).unwrap();
+                        changed.merge_dot_page(a.id, page).unwrap();
+                    }
+                    "ownership" => {
+                        changed
+                            .create_owned_room("Other owner", vec![a.id], crate::RoomMode::Manual)
+                            .unwrap();
+                    }
+                    "alias" => {
+                        let mut alias = a.clone();
+                        alias.id = Id::new_v4();
+                        alias.name = "Alias".into();
+                        changed.accounts.push(alias);
+                    }
+                    "duplicate-local" => {
+                        let rows = &mut changed.conversations.get_mut(&a.id).unwrap().messages;
+                        let mut duplicate = rows[0].clone();
+                        duplicate.remote_id = Some("different-remote".into());
+                        rows.push(duplicate);
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(
+                    !plan.direct_preview_current(&changed, &credentials),
+                    "{mode}"
+                );
+                assert!(
+                    download
+                        .test_clone()
+                        .sanitize_direct_preview(&plan)
+                        .unwrap()
+                        .into_current(&plan, &changed, &credentials)
+                        .is_err(),
+                    "{mode}"
+                );
+            }
+            let mut changed_credentials = credentials.clone();
+            changed_credentials
+                .set(a.id, "different-synthetic-key".into())
+                .unwrap();
+            assert!(
+                download
+                    .test_clone()
+                    .sanitize_direct_preview(&plan)
+                    .unwrap()
+                    .into_current(&plan, &state, &changed_credentials)
+                    .is_err()
+            );
+            changed_credentials
+                .set(a.id, ACCOUNT_FILE_TOKEN.into())
+                .unwrap();
+            // Even restoration of identical token bytes is a new reviewed
+            // credential generation, so old result cannot display.
+            assert!(
+                download
+                    .test_clone()
+                    .sanitize_direct_preview(&plan)
+                    .unwrap()
+                    .into_current(&plan, &state, &changed_credentials)
+                    .is_err()
+            );
+            let sha = download.receipt().sha256.clone();
+            let preview = download
+                .sanitize_direct_preview(&plan)
+                .unwrap()
+                .into_current(&plan, &state, &credentials)
+                .unwrap();
+            match (expected, preview) {
+                ("text", Some(SavedPreview::Text(text))) => {
+                    assert!(text.path().is_none());
+                    assert_eq!(text.text().as_bytes(), bytes);
+                    assert_eq!(text.sha256(), sha);
+                }
+                ("image", Some(SavedPreview::Image(image))) => {
+                    assert!(image.path().is_none());
+                    assert_eq!(image.sha256(), sha);
+                    assert_eq!(
+                        ::image::load_from_memory(image.png())
+                            .unwrap()
+                            .to_rgba8()
+                            .as_raw(),
+                        &[70, 20, 120, 255]
+                    );
+                }
+                ("none", None) => {}
+                _ => panic!("unexpected Direct part preview for {expected} {mime}"),
+            }
+            assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+        }
+    }
+
     #[test]
     fn explicit_history_part_latest_url_exact_storage_and_scoped_pinned_save() {
         let (state, mut credentials, a, p, r, history, local) = history_part_fixture();
@@ -14446,14 +14649,15 @@ mod library_url_only_tests {
 #[path = "dot_history_part.rs"]
 mod history_part;
 pub use history_part::{
-    GroupHistoryPreview, HistoryFileDownloadPlan, HistoryFileDownloaded, HistoryFileReceipt,
-    HistoryPartDownloadError, HistoryPartDownloadPlan, HistoryPartDownloadResult,
-    HistoryPartDownloaded, HistoryPartReceipt,
+    DirectHistoryPartPreview, GroupHistoryPreview, HistoryFileDownloadPlan, HistoryFileDownloaded,
+    HistoryFileReceipt, HistoryPartDownloadError, HistoryPartDownloadPlan,
+    HistoryPartDownloadResult, HistoryPartDownloaded, HistoryPartReceipt,
 };
 
 #[cfg(feature = "desktop-smoke")]
 #[doc(hidden)]
 pub use history_part::{
+    direct_history_part_preview_for_desktop_fixture,
     group_history_file_preview_for_desktop_fixture, group_history_part_preview_for_desktop_fixture,
     history_file_downloaded_for_desktop_fixture, history_part_downloaded_for_desktop_fixture,
 };
