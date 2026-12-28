@@ -1,4 +1,4 @@
-//! Narrow local deletion of a never-used, archived group record.
+//! Narrow local deletion of an archived group with no retained records.
 //! Adapted from BotArk's explicit room deletion action, but intentionally
 //! excludes transcript clearing, membership release, and workspace disposal.
 //! No provider operation, file deletion, history pruning or cascade.
@@ -68,7 +68,7 @@ impl ArchivedEmptyRoomRemovalReview {
             || !room.visits.is_empty()
         {
             return Err(Error::Invalid(
-                "only never-used archived empty groups can be removed",
+                "group must be archived with no retained local records",
             ));
         }
         if state.is_room_pinned(id) {
