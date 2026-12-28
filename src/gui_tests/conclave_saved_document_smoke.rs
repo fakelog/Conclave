@@ -83,6 +83,19 @@ fn reveal(w: &mut gpui_kit::Window, id: &'static str, cx: &mut gpui_kit::App) {
     }
     assert!(w.find(id).visible());
 }
+fn assert_copy(w: &mut gpui_kit::Window, cx: &mut gpui_kit::App, source: &str) {
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+        "SYNTHETIC_COPY_SENTINEL".into(),
+    ));
+    assert!(w.find("dot-saved-document-copy").visible());
+    w.click("dot-saved-document-copy", cx);
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(source)
+    );
+}
 fn assert_literal(w: &gpui_kit::Window, source: &str) {
     assert!(w.find("dot-saved-literal-body").visible());
     assert!(w.try_find("dot-saved-document-tabs").is_none());
@@ -192,6 +205,7 @@ fn exercise(width: u32, height: u32) {
         reveal(w, "dot-saved-text-open", cx);
         w.click("dot-saved-text-open", cx);
         assert_literal(w, SOURCE);
+        assert_copy(w, cx, SOURCE);
         w.click("dot-saved-document-close", cx);
         assert!(view.read(cx).saved_document.is_none());
     })
@@ -207,6 +221,7 @@ fn exercise(width: u32, height: u32) {
             reveal(w, "dot-saved-text-open", cx);
             w.click("dot-saved-text-open", cx);
             assert_literal(w, source);
+            assert_copy(w, cx, source);
             w.click("dot-saved-document-close", cx);
             assert!(view.read(cx).saved_document.is_none());
         })
@@ -219,11 +234,29 @@ fn exercise(width: u32, height: u32) {
         reveal(w, "dot-saved-text-open", cx);
         w.click("dot-saved-text-open", cx);
         assert_literal(w, json_source);
+        let (old_handle, old_snapshot, old_sha) = view
+            .read(cx)
+            .saved_document
+            .as_ref()
+            .unwrap()
+            .copy_test_pin();
         view.update(cx, |v, cx| v.navigate(Selection::Account(bid), w, cx));
         w.render_frame(cx);
         assert!(view.read(cx).saved_document.is_none());
         assert!(view.read(cx).dot_saved_preview.is_none());
         assert!(w.try_find("dot-saved-literal-body").is_none());
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "STALE_ROUTE_SENTINEL".into(),
+        ));
+        view.update(cx, |v, cx| {
+            v.copy_saved_source_for_test(old_handle, old_snapshot, &old_sha, cx)
+        });
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("STALE_ROUTE_SENTINEL")
+        );
     })
     .unwrap();
     finish_motion(&mut cx, handle);
@@ -244,6 +277,7 @@ fn exercise(width: u32, height: u32) {
         assert!(w.find("dot-saved-document-rendered-body").visible());
         assert!(w.try_find("dot-saved-document-source-body").is_none());
         assert!(view.read(cx).saved_document.is_some());
+        assert_copy(w, cx, SOURCE);
         let body: gpui_kit::ElementId = "dot-saved-document-rendered-body".into();
         assert!(!snapshots(w).iter().any(
             |e| e.path().contains(&body) && matches!(e.role(), Some(Role::Link | Role::Button))
@@ -267,6 +301,7 @@ fn exercise(width: u32, height: u32) {
                 .any(|t| t.text().contains("DISK_REPLACEMENT_NEVER_DISPLAY"))
         );
         assert!(view.read(cx).composer.read(cx).value().is_empty());
+        assert_copy(w, cx, SOURCE);
     })
     .unwrap();
     shot(&mut cx, handle, "source", width, height);
@@ -276,26 +311,61 @@ fn exercise(width: u32, height: u32) {
     })
     .unwrap();
     finish_motion(&mut cx, handle);
-    cx.update_window(handle, |_, w, cx| {
-        reveal(w, "dot-saved-document-open", cx);
-        w.click("dot-saved-document-open", cx);
-        assert!(w.find("dot-saved-document-rendered-body").visible());
-        // A newly saved preview on the same route invalidates the exact
-        // generation; no stale modal can reveal the previous contents.
-        view.update(cx, |v, cx| {
-            v.dot_saved_preview = Some(DotSavedPreview::new(target.clone(), replacement));
-            cx.notify();
-        });
-        w.render_frame(cx);
-        assert!(view.read(cx).saved_document.is_none());
-        assert!(w.try_find("dot-saved-document-rendered-body").is_none());
-    })
-    .unwrap();
+    let stale_copy_pin = cx
+        .update_window(handle, |_, w, cx| {
+            reveal(w, "dot-saved-document-open", cx);
+            w.click("dot-saved-document-open", cx);
+            assert!(w.find("dot-saved-document-rendered-body").visible());
+            // A newly saved preview on the same route invalidates the exact
+            // generation; no stale modal can reveal/copy the previous contents.
+            let (old_handle, old_snapshot, old_sha) = view
+                .read(cx)
+                .saved_document
+                .as_ref()
+                .unwrap()
+                .copy_test_pin();
+            view.update(cx, |v, cx| {
+                v.dot_saved_preview = Some(DotSavedPreview::new(target.clone(), replacement));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).saved_document.is_none());
+            assert!(w.try_find("dot-saved-document-rendered-body").is_none());
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                "STALE_SNAPSHOT_SENTINEL".into(),
+            ));
+            view.update(cx, |v, cx| {
+                v.copy_saved_source_for_test(old_handle, old_snapshot, &old_sha, cx)
+            });
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("STALE_SNAPSHOT_SENTINEL")
+            );
+            (old_handle, old_snapshot, old_sha)
+        })
+        .unwrap();
     finish_motion(&mut cx, handle);
     cx.update_window(handle, |_, w, cx| {
         reveal(w, "dot-saved-document-open", cx);
         w.click("dot-saved-document-open", cx);
         assert!(w.find("dot-saved-document-rendered-body").visible());
+        // An old painted callback also cannot copy a different, newly open
+        // document on the same account and pane.
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "STALE_NEW_DIALOG_SENTINEL".into(),
+        ));
+        view.update(cx, |v, cx| {
+            v.copy_saved_source_for_test(stale_copy_pin.0, stale_copy_pin.1, &stale_copy_pin.2, cx)
+        });
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("STALE_NEW_DIALOG_SENTINEL")
+        );
+        assert_copy(w, cx, "# Replacement snapshot");
         // Programmatic synthetic navigation simulates a late target change
         // while the modal exists, without any real connection.
         view.update(cx, |v, cx| v.navigate(Selection::Account(bid), w, cx));

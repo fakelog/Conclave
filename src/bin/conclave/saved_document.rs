@@ -170,6 +170,7 @@ pub(super) struct SavedDocumentDialog {
     handle: DialogId,
     pin: Pin,
     view: SavedView,
+    copy_requested: bool,
 }
 
 impl View {
@@ -373,15 +374,47 @@ impl View {
                 })
             });
             let footer = weak.upgrade().map(|entity| {
-                entity.update(app, |_, cx| {
+                entity.update(app, |view, cx| {
                     let id = dialog_id.get();
-                    Button::new("dot-saved-document-close")
-                        .label("Close")
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            if let Some(id) = id {
-                                this.close_saved_document(id, w, cx);
-                            }
-                        }))
+                    let copy_target = view
+                        .saved_document
+                        .as_ref()
+                        .filter(|open| Some(open.handle) == id)
+                        .and_then(|open| match view.pinned_saved_preview(&open.pin) {
+                            Some(SavedPreview::Text(text)) if !text.text().is_empty() => Some((
+                                open.handle,
+                                open.pin.snapshot_id,
+                                open.pin.source_sha256.clone(),
+                                open.copy_requested,
+                            )),
+                            _ => None,
+                        });
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .when_some(copy_target, |footer, (handle, snapshot, sha, requested)| {
+                            footer.child(
+                                Button::new("dot-saved-document-copy")
+                                    .label(if requested {
+                                        "Copy requested"
+                                    } else {
+                                        "Copy exact source"
+                                    })
+                                    .tooltip("Copy the exact saved text, not rendered formatting")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_saved_source(handle, snapshot, &sha, cx)
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("dot-saved-document-close")
+                                .label("Close")
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if let Some(id) = id {
+                                        this.close_saved_document(id, w, cx);
+                                    }
+                                })),
+                        )
                         .into_any_element()
                 })
             });
@@ -409,8 +442,54 @@ impl View {
                 })
         });
         opening_id.set(Some(handle));
-        self.saved_document = Some(SavedDocumentDialog { handle, pin, view });
+        self.saved_document = Some(SavedDocumentDialog {
+            handle,
+            pin,
+            view,
+            copy_requested: false,
+        });
         cx.notify();
+    }
+    /// Explicit action on the exact currently painted document. Never read
+    /// the clipboard or saved path; copy the immutable allowlisted source.
+    fn copy_saved_source(
+        &mut self,
+        handle: DialogId,
+        snapshot_id: Id,
+        source_sha256: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.saved_document.as_ref().filter(|open| {
+            open.handle == handle
+                && open.pin.snapshot_id == snapshot_id
+                && open.pin.source_sha256 == source_sha256
+        }) else {
+            return;
+        };
+        let Some(SavedPreview::Text(text)) = self.pinned_saved_preview(&open.pin) else {
+            return;
+        };
+        if text.text().is_empty() {
+            return;
+        }
+        let source = text.text().to_owned();
+        // GPUI's write API has no delivery receipt. This is a local copy
+        // request only; never claim remote confirmation or send a message.
+        cx.write_to_clipboard(ClipboardItem::new_string(source));
+        if let Some(open) = self.saved_document.as_mut() {
+            open.copy_requested = true;
+        }
+        cx.notify();
+    }
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn copy_saved_source_for_test(
+        &mut self,
+        handle: DialogId,
+        snapshot_id: Id,
+        source_sha256: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_saved_source(handle, snapshot_id, source_sha256, cx);
     }
     fn close_saved_document(&mut self, handle: DialogId, w: &mut Window, cx: &mut Context<Self>) {
         if self
@@ -912,6 +991,14 @@ impl SavedDocumentDialog {
             SavedView::Audio(view) => Some(view.install_inert_fixture_probe()),
             _ => None,
         }
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn copy_test_pin(&self) -> (DialogId, Id, String) {
+        (
+            self.handle,
+            self.pin.snapshot_id,
+            self.pin.source_sha256.clone(),
+        )
     }
     pub(super) fn normalized_image_bytes(&self) -> Option<&[u8]> {
         match &self.view {
