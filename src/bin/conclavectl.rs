@@ -14,6 +14,9 @@ fn usage() {
     println!(
         "conclavectl transcript-json-preview <account|group> <id> <new-absolute-json-path>\nconclavectl transcript-json-export <account|group> <id> <new-absolute-json-path> <exported-at-ms> <approval-sha256>"
     );
+    println!(
+        "conclavectl dot-memory-snapshot-verified <account-id> <new-absolute-md-path> confirm-verified-read (explicit direct DM read, interactive final save)"
+    );
     eprint!("{}", conclave::dot_native_cli::NATIVE_CLI_USAGE);
 }
 fn main() -> ExitCode {
@@ -459,6 +462,60 @@ fn run() -> conclave::Result<()> {
                 doc.local_history_count(),
                 doc.goal_observed()
             );
+        }
+        [
+            "dot-memory-snapshot-verified",
+            id,
+            output,
+            "confirm-verified-read",
+        ] => {
+            use std::io::Write as _;
+            let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;
+            let secret = data
+                .active_account(id, RouteUse::Direct)?
+                .cli_credential()
+                .ok_or(conclave::Error::MissingCredential)?;
+            let mut credentials = conclave::Credentials::default();
+            credentials.set(id, secret.as_str().to_owned())?;
+            let plan = conclave::dot_memory_snapshot::VerifiedFastMemoryPlan::prepare(
+                &data,
+                &credentials,
+                id,
+                std::path::Path::new(output),
+            )?;
+            let observed = plan.collect(secret.as_str())?;
+            let doc = plan.finish(observed, &data, &credentials)?;
+            let summary = doc.summary();
+            // Do not print private memory text to a terminal or pipeline.
+            // This exact in-process document and pinned path are reviewed
+            // once; rejecting/EOF creates no file or remote write.
+            eprintln!(
+                "Review verified snapshot to {} ({} bytes): {} global rows, {} local cache rows, root goal observed: {}; {} verified room text rows, parser skipped {}, deleted {}, nontext/ambiguous {}, budget omitted {}, more observed: {}. Completeness unknown.",
+                doc.output_path().display(),
+                doc.preview().len(),
+                doc.memory_count(),
+                doc.local_history_count(),
+                doc.goal_observed(),
+                summary.included,
+                summary.skipped_by_parser,
+                summary.deleted,
+                summary.nontext_or_ambiguous,
+                summary.omitted_by_budget,
+                summary.has_more
+            );
+            eprint!("Type SAVE to write this exact private document: ");
+            std::io::stderr()
+                .flush()
+                .map_err(|_| conclave::Error::Local)?;
+            let mut confirm = String::new();
+            std::io::stdin()
+                .read_line(&mut confirm)
+                .map_err(|_| conclave::Error::Local)?;
+            if confirm.trim() != "SAVE" {
+                return Err(conclave::Error::Cancelled);
+            }
+            doc.save(&data, &credentials, true)?;
+            println!("Private verified Markdown saved; no transcript merge or remote send.");
         }
         ["dot-memory-export", id] => {
             let id = Uuid::parse_str(id).map_err(|_| conclave::Error::Invalid("account id"))?;

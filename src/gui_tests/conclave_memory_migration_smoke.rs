@@ -832,3 +832,216 @@ fn exercise_goal_restore() {
         "Separate goal restore local fixture: exact generation, two explicit apply attempts only, exact success readback, ambiguous failure clears observation, no message send or store mutation"
     );
 }
+
+#[test]
+fn verified_recent_memory_export_standard_and_compact_no_transport() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("verified-memory-export-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_verified_recent_memory(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_verified_recent_memory(width: f32, height: f32) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("verified.md");
+    let other_path = dir.path().join("changed.md");
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut account = Account::new(
+        "Verified memory fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account
+        .set_dot_account_id("verified-memory-fixture-workspace")
+        .unwrap();
+    account.remote_profile = Some("verified-memory-fixture-profile".into());
+    account.remote_room = Some("verified-memory-fixture-room".into());
+    let id = account.id;
+    data.add_account(account).unwrap();
+    store.save(&data).unwrap();
+    let metadata_path = store.path().to_owned();
+    let baseline = std::fs::read(&metadata_path).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| {
+                    let mut v = View::new(store, data, w, cx);
+                    v.verified_memory_fixture_hold = true;
+                    v.credentials.set(id, "fixture-token".into()).unwrap();
+                    v
+                });
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let open_goals = |w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        w.click("workbench-category-Memory", cx);
+        crate::open_inspector_section(w, "dot-pane-Goals", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).dot_pane == DotPane::Goals);
+    };
+    let enter_path = |w: &mut gpui_kit::Window, p: &std::path::Path, cx: &mut gpui_kit::App| {
+        reveal(w, "workbench-scroll", "dot-memory-snapshot-path", cx);
+        w.click("dot-memory-snapshot-path", cx);
+        w.press("ctrl-a", cx);
+        w.input(p.to_str().unwrap(), cx);
+        w.render_frame(cx);
+    };
+    let click = |w: &mut gpui_kit::Window, button: &'static str, cx: &mut gpui_kit::App| {
+        reveal(w, "workbench-scroll", button, cx);
+        assert_ne!(w.find(button).disabled(), Some(true));
+        w.click(button, cx);
+        w.render_frame(cx);
+    };
+    let complete = |w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        view.update(cx, |v, cx| v.complete_verified_memory_fixture(w, cx));
+        w.render_frame(cx);
+    };
+    cx.update_window(handle, |_, w, cx| {
+        open_goals(w, cx);
+        enter_path(w, &path, cx);
+        // Existing cached-only export remains independently visible; never
+        // click it in the synthetic fixture (it is a real read operation).
+        reveal(w, "workbench-scroll", "dot-memory-snapshot", cx);
+        assert!(w.find("dot-memory-snapshot").visible());
+        assert_ne!(w.find("dot-memory-snapshot").disabled(), Some(true));
+        click(w, "dot-memory-snapshot-verified", cx);
+        assert!(view.read(cx).verified_memory_pending.is_some());
+        assert!(view.read(cx).busy.contains_key(&id));
+        assert!(!path.exists());
+        click(w, "dot-memory-verified-cancel-read", cx);
+        assert!(view.read(cx).verified_memory_pending.is_none());
+        // The exact worker lease remains until its held callback arrives.
+        assert!(view.read(cx).busy.contains_key(&id));
+        complete(w, cx);
+        assert!(view.read(cx).busy.is_empty());
+        assert!(view.read(cx).verified_memory_review.is_none());
+        assert!(!path.exists());
+
+        click(w, "dot-memory-snapshot-verified", cx);
+        enter_path(w, &other_path, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).verified_memory_pending.is_none());
+        complete(w, cx);
+        assert!(view.read(cx).verified_memory_review.is_none());
+        assert!(!path.exists() && !other_path.exists());
+
+        enter_path(w, &path, cx);
+        click(w, "dot-memory-snapshot-verified", cx);
+        w.click("workspace", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).verified_memory_pending.is_none());
+        complete(w, cx);
+        assert!(view.read(cx).busy.is_empty());
+        assert!(view.read(cx).verified_memory_review.is_none());
+        assert!(!path.exists());
+        open_goals(w, cx);
+        enter_path(w, &path, cx);
+        click(w, "dot-memory-snapshot-verified", cx);
+        complete(w, cx);
+        let old = view.read(cx).verified_memory_fixture_review().unwrap().0;
+        assert!(
+            view.read(cx)
+                .verified_memory_fixture_review()
+                .unwrap()
+                .1
+                .contains("Synthetic verified room text")
+        );
+        assert!(!path.exists());
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(id, "rotated-fixture-token".into())
+                .unwrap();
+            v.reconcile_local_drafts();
+            v.credentials.set(id, "fixture-token".into()).unwrap();
+            v.reconcile_local_drafts();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).verified_memory_review.is_none());
+        assert!(!path.exists());
+        click(w, "dot-memory-snapshot-verified", cx);
+        complete(w, cx);
+        let current = view.read(cx).verified_memory_fixture_review().unwrap().0;
+        assert_ne!(old, current);
+        // Changed output path discards the exact reviewed document.
+        enter_path(w, &other_path, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).verified_memory_review.is_none());
+        assert!(!path.exists() && !other_path.exists());
+        enter_path(w, &path, cx);
+        click(w, "dot-memory-snapshot-verified", cx);
+        complete(w, cx);
+        click(w, "dot-memory-verified-discard", cx);
+        assert!(view.read(cx).verified_memory_review.is_none());
+        assert!(!path.exists());
+        click(w, "dot-memory-snapshot-verified", cx);
+        complete(w, cx);
+        let expected = view
+            .read(cx)
+            .verified_memory_fixture_review()
+            .unwrap()
+            .1
+            .to_owned();
+        assert!(expected.contains("Synthetic memory preview"));
+        assert!(expected.contains("Synthetic verified room text"));
+        reveal(w, "workbench-scroll", "dot-memory-verified-confirm", cx);
+        assert!(w.find("dot-memory-verified-confirm").visible());
+        assert!(!path.exists());
+        click(w, "dot-memory-verified-confirm", cx);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert!(!other_path.exists());
+        assert!(view.read(cx).verified_memory_review.is_none());
+        assert!(view.read(cx).busy.is_empty());
+        assert!(view.read(cx).data.messages(id).is_empty());
+        assert_eq!(std::fs::read(&metadata_path).unwrap(), baseline);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    })
+    .unwrap();
+}

@@ -1,6 +1,6 @@
 //! Explicit fast local Dot memory observation, concept adapted from BotArk MIT:
 //! dotClient.ts exportDotMemorySnapshot and dotNormalizers.ts formatDotMemorySnapshot.
-//! No deep prompting, import, restore, remote history fetch, or memory mutation.
+//! No deep prompting or memory mutation. Optional verified direct-room read is explicit.
 use crate::{
     Account, Adapter, Delivery, Error, Id, Provider, Result, Role, Snapshot,
     dot::{AccountMemoryObservation, valid_id},
@@ -27,6 +27,7 @@ struct HistoryRow {
     delivery: Delivery,
     created_at_ms: u64,
     has_remote_id: bool,
+    remote_id: Option<String>,
     text: Zeroizing<String>,
 }
 
@@ -81,6 +82,7 @@ impl FastMemoryPlan {
                 delivery: m.delivery,
                 created_at_ms: m.created_at_ms,
                 has_remote_id: m.remote_id.is_some(),
+                remote_id: m.remote_id.clone(),
                 text: Zeroizing::new(text.to_owned()),
             });
         }
@@ -180,6 +182,22 @@ impl FastMemoryPlan {
         goal: Option<&GoalObservation>,
         goal_read_at_ms: Option<u64>,
     ) -> Result<FastMemoryDocument> {
+        self.render_with_fresh_deletions(
+            memories,
+            memory_read_at_ms,
+            goal,
+            goal_read_at_ms,
+            &std::collections::BTreeSet::new(),
+        )
+    }
+    fn render_with_fresh_deletions<'a>(
+        &self,
+        memories: impl ExactSizeIterator<Item = &'a str>,
+        memory_read_at_ms: u64,
+        goal: Option<&GoalObservation>,
+        goal_read_at_ms: Option<u64>,
+        freshly_deleted: &std::collections::BTreeSet<&str>,
+    ) -> Result<FastMemoryDocument> {
         if self.goal_supported() != goal.is_some() || goal.is_some() != goal_read_at_ms.is_some() {
             return Err(Error::Conflict);
         }
@@ -249,7 +267,16 @@ impl FastMemoryPlan {
                 row.role, row.delivery, row.created_at_ms, row.has_remote_id
             )
             .map_err(|_| Error::Local)?;
-            literal(&mut out, &row.text)?;
+            let text = if row
+                .remote_id
+                .as_deref()
+                .is_some_and(|id| freshly_deleted.contains(id))
+            {
+                crate::export::REMOTE_DELETED_NOTICE
+            } else {
+                &row.text
+            };
+            literal(&mut out, text)?;
         }
         if out.len() > MAX_SNAPSHOT_BYTES {
             return Err(Error::Limit);
@@ -260,6 +287,351 @@ impl FastMemoryPlan {
             local_history_count: self.history.len(),
             goal_observed: goal.is_some(),
         })
+    }
+}
+
+/// Explicit verified recent-room mode. A single direct DM page uses the
+/// existing stricter 32-row protocol bound (BotArk requests 40). Never
+/// paginate, merge returned rows, send a message or restore any memory.
+pub const VERIFIED_RECENT_ROOM_LIMIT: usize = crate::dot::MAX_PAGE;
+
+pub struct VerifiedFastMemoryPlan {
+    base: FastMemoryPlan,
+    output: crate::export::PinnedOutput,
+    pin: crate::active_route::WorkerRoutePin,
+    credential_generation: Id,
+    credential_sha: ring::digest::Digest,
+}
+pub struct VerifiedMemoryObserved {
+    global: AccountMemoryObservation,
+    memory_read_at_ms: u64,
+    goal: Option<GoalObservation>,
+    goal_read_at_ms: Option<u64>,
+    page: crate::dot::VerifiedHistoryPage,
+    room_read_at_ms: u64,
+}
+#[cfg(test)]
+impl VerifiedMemoryObserved {
+    pub(crate) fn fixture(
+        global: AccountMemoryObservation,
+        page: crate::dot::VerifiedHistoryPage,
+    ) -> Self {
+        Self {
+            global,
+            memory_read_at_ms: 100,
+            goal: None,
+            goal_read_at_ms: None,
+            page,
+            room_read_at_ms: 101,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub struct VerifiedRecentRoomSummary {
+    pub included: usize,
+    pub skipped_by_parser: usize,
+    pub deleted: usize,
+    pub nontext_or_ambiguous: usize,
+    pub omitted_by_budget: usize,
+    pub has_more: bool,
+}
+pub struct VerifiedFastMemoryDocument {
+    document: FastMemoryDocument,
+    output: crate::export::PinnedOutput,
+    account: Account,
+    credential_generation: Id,
+    deletion_pin: Vec<(String, Option<u64>)>,
+    summary: VerifiedRecentRoomSummary,
+}
+fn verified_scope_current(state: &Snapshot, account: &Account) -> bool {
+    state
+        .active_account_for(account, crate::active_route::RouteUse::Direct)
+        .is_ok()
+        && crate::room_dispatch_fence::require_direct_write_idle(state, account.id).is_ok()
+}
+impl VerifiedFastMemoryPlan {
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        id: Id,
+        destination: &Path,
+    ) -> Result<Self> {
+        let account = state
+            .active_account(id, crate::active_route::RouteUse::Direct)?
+            .account();
+        if !verified_scope_current(state, account) {
+            return Err(Error::Conflict);
+        }
+        let output = crate::export::PinnedOutput::markdown(destination)?;
+        let base = FastMemoryPlan::new(state, id)?;
+        let pin = crate::active_route::WorkerRoutePin::capture(
+            state,
+            credentials,
+            id,
+            crate::active_route::RouteUse::Direct,
+        )?;
+        let secret = pin
+            .credential(state, credentials)?
+            .ok_or(Error::MissingCredential)?;
+        let credential_generation = credentials.generation(id).ok_or(Error::MissingCredential)?;
+        let credential_sha = ring::digest::digest(&ring::digest::SHA256, secret.as_bytes());
+        Ok(Self {
+            base,
+            output,
+            pin,
+            credential_generation,
+            credential_sha,
+        })
+    }
+    pub fn worker_pin(&self) -> &crate::active_route::WorkerRoutePin {
+        &self.pin
+    }
+    pub fn matches(
+        &self,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        selected: Id,
+    ) -> bool {
+        self.base.matches(state, selected)
+            && verified_scope_current(state, &self.base.account)
+            && credentials.generation(selected) == Some(self.credential_generation)
+            && !self.pin.cancellation().load(Ordering::Acquire)
+    }
+    pub fn collect(&self, secret: &str) -> Result<VerifiedMemoryObserved> {
+        if self.pin.cancellation().load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if self.credential_sha.as_ref()
+            != ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()).as_ref()
+        {
+            return Err(Error::Conflict);
+        }
+        let adapter = self.pin.adapter()?;
+        let cancel = self.pin.cancellation();
+        let a = self.pin.account();
+        let global = adapter.dot_account_memories(a, Some(secret), &cancel)?;
+        let memory_read_at_ms = now_ms();
+        let goal = if self.base.goal_supported() {
+            Some(adapter.dot_goal(a, Some(secret), &cancel)?)
+        } else {
+            None
+        };
+        let goal_read_at_ms = goal.as_ref().map(|_| now_ms());
+        // No "fast" fallback if the explicitly requested proof/read fails.
+        let page = adapter.dot_verified_history_page(
+            a,
+            Some(secret),
+            None,
+            VERIFIED_RECENT_ROOM_LIMIT,
+            &cancel,
+        )?;
+        Ok(VerifiedMemoryObserved {
+            global,
+            memory_read_at_ms,
+            goal,
+            goal_read_at_ms,
+            page,
+            room_read_at_ms: now_ms(),
+        })
+    }
+    /// Pure synthetic observation, used only by the application's
+    /// test-only held collector. No adapter creation or transport.
+    #[cfg(feature = "desktop-smoke")]
+    #[doc(hidden)]
+    pub fn collect_desktop_fixture(&self) -> Result<VerifiedMemoryObserved> {
+        if self.pin.cancellation().load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let a = self.pin.account();
+        if a.remote_profile.as_deref() != Some("verified-memory-fixture-profile")
+            || a.remote_room.as_deref() != Some("verified-memory-fixture-room")
+            || a.dot_account_id.as_deref() != Some("verified-memory-fixture-workspace")
+            || self.credential_sha.as_ref()
+                != ring::digest::digest(&ring::digest::SHA256, b"fixture-token").as_ref()
+        {
+            return Err(Error::Conflict);
+        }
+        let (global, page) = crate::dot::verified_memory_observation_for_desktop_fixture(a)?;
+        Ok(VerifiedMemoryObserved {
+            global,
+            memory_read_at_ms: 100,
+            goal: None,
+            goal_read_at_ms: None,
+            page,
+            room_read_at_ms: 101,
+        })
+    }
+    /// Render only from the still-exact direct route, generation and current
+    /// local deletions. The caller also owns the live alias/session lease.
+    pub fn finish(
+        self,
+        observed: VerifiedMemoryObserved,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+    ) -> Result<VerifiedFastMemoryDocument> {
+        let a = &self.base.account;
+        if !self.matches(state, credentials, a.id) {
+            return Err(Error::Conflict);
+        }
+        let secret = self
+            .pin
+            .credential(state, credentials)?
+            .ok_or(Error::MissingCredential)?;
+        let page = observed.page.page();
+        if !observed.page.proof().matches(a, &secret)
+            || !page.matches_account(a)
+            || page.after().is_some()
+            || observed.global.account_id() != a.id
+            || observed.global.workspace_id() != a.dot_account_id.as_deref()
+            || page.messages().len() + page.tombstones().len() + page.skipped()
+                > VERIFIED_RECENT_ROOM_LIMIT
+        {
+            return Err(Error::Conflict);
+        }
+        let received_deleted: std::collections::BTreeSet<_> =
+            page.tombstones().iter().map(|t| t.remote_id()).collect();
+        let mut document = self.base.render_with_fresh_deletions(
+            observed.global.contents(),
+            observed.memory_read_at_ms,
+            observed.goal.as_ref(),
+            observed.goal_read_at_ms,
+            &received_deleted,
+        )?;
+        let mut deletion_pin = self.base.history_deletion_pin.clone();
+        let mut deleted = received_deleted.len();
+        let mut nontext = 0;
+        let mut candidates = Vec::new();
+        // Page order is already reversed by the strict newest-first parser.
+        // Preserve it; never sort by inferred or missing native dates.
+        for row in page.messages() {
+            let remote = row.remote_id.as_deref().ok_or(Error::Conflict)?;
+            let marker = state.dot_message_deleted_at(a.id, remote);
+            deletion_pin.push((remote.to_owned(), marker));
+            if marker.is_some() || received_deleted.contains(remote) {
+                deleted += 1;
+                continue;
+            }
+            if !matches!(row.role, Role::User | Role::Assistant)
+                || row.delivery != Delivery::Accepted
+            {
+                return Err(Error::Conflict);
+            }
+            // Existing parser supplies display-only placeholders for media,
+            // passive cards and reply-only rows. Do not claim those strings
+            // were native chat text, even if literal text could coincide.
+            if matches!(
+                row.text.as_str(),
+                "[Attachment only]"
+                    | "[Interactive request]"
+                    | "[Interactive request no longer observed]"
+                    | "[Reply relation observed]"
+                    | crate::dot_observation::NON_FILE_ATTACHMENT_NOTICE
+            ) {
+                nontext += 1;
+                continue;
+            }
+            candidates.push(row);
+        }
+        let mut selected = Vec::new();
+        let mut bytes = 0usize;
+        for row in candidates.iter().rev() {
+            let size = bytes.checked_add(row.text.len()).ok_or(Error::Limit)?;
+            if size > MAX_HISTORY_BYTES {
+                break;
+            }
+            bytes = size;
+            selected.push(*row);
+        }
+        let summary = VerifiedRecentRoomSummary {
+            included: selected.len(),
+            skipped_by_parser: page.skipped(),
+            deleted,
+            nontext_or_ambiguous: nontext,
+            omitted_by_budget: candidates.len() - selected.len(),
+            has_more: page.has_more(),
+        };
+        let out = &mut document.markdown;
+        out.push_str("## Verified recent selected room text — explicit fresh DM read
+
+Independent read-only observation; no transcript merge, attachments, inferred actor, or pagination. Earlier local cache may overlap. Completeness unknown.
+
+");
+        writeln!(out, "Exact profile, room and two participants verified for this credential. Read completed at Unix milliseconds {}. Single page limit {}, {} text rows included; parser skipped {}, deleted {}, nontext/ambiguous {}, budget omitted {}, more observed: {}.
+", observed.room_read_at_ms, VERIFIED_RECENT_ROOM_LIMIT, summary.included, summary.skipped_by_parser, summary.deleted, summary.nontext_or_ambiguous, summary.omitted_by_budget, summary.has_more).map_err(|_| Error::Local)?;
+        for row in selected.into_iter().rev() {
+            let date = crate::dot_observation::verified_created_at_ns(row, page.room())
+                .map_or_else(
+                    || "native created-at unavailable".into(),
+                    |ns| format!("native created-at Unix nanoseconds {ns}"),
+                );
+            writeln!(
+                out,
+                "### {:?} · {}
+",
+                row.role, date
+            )
+            .map_err(|_| Error::Local)?;
+            literal(out, &row.text)?;
+        }
+        if out.len() > MAX_SNAPSHOT_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(VerifiedFastMemoryDocument {
+            document,
+            output: self.output,
+            account: a.clone(),
+            credential_generation: self.credential_generation,
+            deletion_pin,
+            summary,
+        })
+    }
+}
+impl VerifiedFastMemoryDocument {
+    pub fn summary(&self) -> VerifiedRecentRoomSummary {
+        self.summary
+    }
+    pub fn memory_count(&self) -> usize {
+        self.document.memory_count()
+    }
+    pub fn local_history_count(&self) -> usize {
+        self.document.local_history_count()
+    }
+    pub fn goal_observed(&self) -> bool {
+        self.document.goal_observed()
+    }
+    pub fn preview(&self) -> &str {
+        &self.document.markdown
+    }
+    pub fn matches(
+        &self,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        selected: Id,
+    ) -> bool {
+        selected == self.account.id
+            && verified_scope_current(state, &self.account)
+            && credentials.generation(selected) == Some(self.credential_generation)
+            && self
+                .deletion_pin
+                .iter()
+                .all(|(remote, marker)| state.dot_message_deleted_at(selected, remote) == *marker)
+    }
+    pub fn account_id(&self) -> Id {
+        self.account.id
+    }
+    pub fn output_path(&self) -> &Path {
+        self.output.path()
+    }
+    pub fn save(
+        self,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        explicit_confirm: bool,
+    ) -> Result<()> {
+        if !explicit_confirm || !self.matches(state, credentials, self.account.id) {
+            return Err(Error::Conflict);
+        }
+        self.document.save_pinned(&self.output)
     }
 }
 

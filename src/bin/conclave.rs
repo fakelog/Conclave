@@ -41,6 +41,8 @@ mod mcp_import_dialog;
 mod mcp_remove_dialog;
 #[path = "conclave/memory_migration.rs"]
 mod memory_migration;
+#[path = "conclave/memory_verified_export.rs"]
+mod memory_verified_export;
 #[path = "conclave/mixed_attachment.rs"]
 mod mixed_attachment;
 
@@ -1590,6 +1592,16 @@ struct View {
     dot_workspace_id: Entity<InputState>,
     dot_download_path: Entity<InputState>,
     dot_memory_path: Entity<InputState>,
+    verified_memory_pending: Option<memory_verified_export::VerifiedMemoryPending>,
+    verified_memory_review: Option<memory_verified_export::VerifiedMemoryReview>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    verified_memory_fixture_hold: bool,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    verified_memory_fixture_plan: Option<(
+        Id,
+        Id,
+        conclave::dot_memory_snapshot::VerifiedFastMemoryPlan,
+    )>,
     dot_memory_source_path: Entity<InputState>,
     dot_memory_edit_text: Entity<TextareaState>,
     dot_memory_draft_path: Entity<InputState>,
@@ -2050,6 +2062,11 @@ impl View {
         .detach();
         let dot_memory_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("New absolute private .md path"));
+        cx.observe(&dot_memory_path, |this, _, cx| {
+            this.reconcile_verified_memory_path(cx);
+            cx.notify();
+        })
+        .detach();
         let dot_memory_source_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("Existing fast snapshot .md path"));
         let dot_memory_edit_text =
@@ -2229,6 +2246,12 @@ impl View {
             dot_workspace_id,
             dot_download_path,
             dot_memory_path,
+            verified_memory_pending: None,
+            verified_memory_review: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            verified_memory_fixture_hold: false,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            verified_memory_fixture_plan: None,
             dot_memory_source_path,
             dot_memory_edit_text,
             dot_memory_draft_path,
@@ -9565,6 +9588,7 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        self.reconcile_verified_memory_export();
         self.invalidate_paused_schedule_run_review();
         if self
             .schedule_create_review
@@ -9911,6 +9935,7 @@ impl View {
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_download_path
                 .update(cx, |i, cx| i.set_value("", w, cx));
+            self.cancel_verified_memory_export();
             self.dot_memory_path
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.clear_dot_memory_edit(w, cx);
@@ -14434,6 +14459,7 @@ impl View {
             self.stop_dot_watch();
         }
         if self.dot_pane != pane {
+            self.cancel_verified_memory_export();
             if self.dot_pane == DotPane::Native || pane == DotPane::Native {
                 self.direct_scroll_generation = Id::new_v4();
             }
@@ -15821,8 +15847,9 @@ impl View {
                             panel=panel                                .child(div().text_xs().child("Global ChatGPT memory (whole account/workspace, not selected Dot). Explicit read; only count displayed. No automatic import or storage."))
                                 .child(Button::new("dot-memory-count").small().label("Read memories and show count").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_memory_count(id,cx))))
                                 .child(div().text_xs().child("Private fast snapshot: account-wide global memories, exact selected root goal only on supported route, recent local room text cache. Explicit local Markdown export only, never import/send/overwrite."))
-                                .child(Input::new(&self.dot_memory_path))
+                                .child(div().id("dot-memory-snapshot-path").test_support().child(Input::new(&self.dot_memory_path)))
                                 .child(Button::new("dot-memory-snapshot").label("Export private snapshot to new .md").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()).on_click(cx.listener(move|this,_,_,cx|this.export_dot_memory_snapshot(id,cx))))
+                                .child(self.verified_memory_export_panel(id,cx))
                                 .child(self.local_dot_memory_draft_panel(id,cx))
 ;
 
@@ -16277,6 +16304,7 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_group_find(cx);
+        self.reconcile_verified_memory_path(cx);
         self.invalidate_native_completion_watch(cx);
         self.invalidate_paused_schedule_run_review();
         if !self.workspace_artifacts || !self.artifact_route_ok() {

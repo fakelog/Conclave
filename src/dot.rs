@@ -818,6 +818,29 @@ impl HistoryPage {
         &self.room
     }
 }
+/// Pure synthetic parser bridge for the verified-memory desktop fixture.
+/// Only compiled with desktop-smoke; no transport or external data.
+#[cfg(feature = "desktop-smoke")]
+pub(crate) fn verified_memory_observation_for_desktop_fixture(
+    account: &Account,
+) -> Result<(AccountMemoryObservation, VerifiedHistoryPage)> {
+    let proof = crate::dot_room_proof::live_fixture(account);
+    let global = parse_account_memories(
+        account,
+        &serde_json::json!({"memories":[{"content":"Synthetic memory preview"}]}),
+    )?;
+    let page = parse_page_with_proof(
+        account,
+        None,
+        MAX_PAGE,
+        &serde_json::json!({"items":[
+        {"id":"fixture-verified-row","room_id":proof.room(),"account_user_id":"fixture-dot-member","text":"Synthetic verified room text","created_at":"2026-01-01T00:00:03Z"}
+    ],"has_more":false}),
+        Some(&proof),
+    )?;
+    Ok((global, VerifiedHistoryPage { proof, page }))
+}
+
 /// Explicit verified history read: carries transient proof and its page.
 pub struct VerifiedHistoryPage {
     proof: crate::dot_room_proof::DotRoomProof,
@@ -9696,6 +9719,213 @@ mod reply_send_tests {
     }
     const PROFILE: &str = "GET /backend-api/tbo/reply-profile HTTP/1.1";
     const ROOM: &str = "GET /backend-api/messaging/rooms/reply-room HTTP/1.1";
+    fn verified_memory_fixture() -> (
+        tempfile::TempDir,
+        crate::Store,
+        Snapshot,
+        crate::Credentials,
+        Account,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut a = Account::new(
+            "verified memory fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        // Select workspace *before* any local profile, room or history.
+        a.set_dot_account_id("team-fixture").unwrap();
+        a.remote_profile = Some("reply-profile".into());
+        a.remote_room = Some("reply-room".into());
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let mut m = Message::new(
+            Role::Assistant,
+            "Exact existing text".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        m.remote_id = Some("reply-target".into());
+        state.append(a.id, m).unwrap();
+        store.save(&state).unwrap();
+        let mut credentials = crate::Credentials::default();
+        credentials.set(a.id, "fixture-reply-token".into()).unwrap();
+        (dir, store, state, credentials, a)
+    }
+    #[test]
+    fn verified_recent_memory_snapshot_loopback_text_only_and_exact_output() {
+        use crate::dot_memory_snapshot::{VerifiedFastMemoryPlan, VerifiedMemoryObserved};
+        let (_dir, store, mut state, mut credentials, a) = verified_memory_fixture();
+        let durable_deleted = parse_page(&a,None,32,&json!({"items":[{"id":"locally-deleted","room_id":"reply-room","deleted_at":"2026-01-01T00:00:05Z"}]})).unwrap();
+        state.merge_dot_page(a.id, durable_deleted).unwrap();
+        store.save(&state).unwrap();
+        let original = serde_json::to_vec(&state).unwrap();
+        let saved = std::fs::read(store.path()).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("verified.md");
+        let plan = VerifiedFastMemoryPlan::prepare(&state, &credentials, a.id, &path).unwrap();
+        let (root, server) = fixture_server(vec![
+            (
+                "GET /backend-api/memories HTTP/1.1",
+                json!({"memories":[{"content":"global memory fixture","download_url":"https://invalid.invalid/private-field"}]}),
+                None,
+            ),
+            (PROFILE, profile(), None),
+            (ROOM, room(), None),
+            (
+                "GET /backend-api/messaging/rooms/reply-room/messages?limit=32 HTTP/1.1",
+                json!({"items":[
+                {"id":"newer","room_id":"reply-room","account_user_id":"fixture-dot","text":"verified newer fixture","created_at":"2026-01-01T00:00:03.000000001Z"},
+                {"id":"reply-target","room_id":"reply-room","deleted_at":"2026-01-01T00:00:04Z"},
+                {"id":"locally-deleted","room_id":"reply-room","account_user_id":"fixture-dot","text":"NEVER EXPORT LOCALLY DELETED"},
+                {"id":"media","room_id":"reply-room","account_user_id":"fixture-dot","content":{"attachments":[{"type":"file","file_id":"NEVER_EXPORT_FILE_ID","name":"NEVER_EXPORT_NAME.pdf"}]}},
+                {"id":"empty","room_id":"reply-room","account_user_id":"fixture-human","text":""},
+                {"id":"older","room_id":"reply-room","account_user_id":"fixture-human","text":"verified older fixture"}
+            ],"has_more":true}),
+                None,
+            ),
+        ]);
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("fixture-reply-token"),
+            root,
+        };
+        let cancel = AtomicBool::new(false);
+        let global = http.account_memories(&cancel).unwrap();
+        let page = http.verified_history_page(None, 32, &cancel).unwrap();
+        server.join().unwrap();
+        let doc = plan
+            .finish(
+                VerifiedMemoryObserved::fixture(global, page),
+                &state,
+                &credentials,
+            )
+            .unwrap();
+        assert_eq!(doc.summary().included, 2);
+        assert_eq!(doc.summary().skipped_by_parser, 1);
+        assert_eq!(doc.summary().deleted, 2);
+        assert_eq!(doc.summary().nontext_or_ambiguous, 1);
+        assert!(doc.summary().has_more);
+        let preview = doc.preview().to_owned();
+        assert!(preview.contains("global memory fixture"));
+        assert!(preview.contains("Verified recent selected room text"));
+        assert!(preview.contains("native created-at unavailable"));
+        assert!(preview.contains("native created-at Unix nanoseconds 1767225603000000001"));
+        assert!(
+            preview.find("verified older fixture").unwrap()
+                < preview.find("verified newer fixture").unwrap()
+        );
+        assert!(preview.contains(crate::export::REMOTE_DELETED_NOTICE));
+        for secret in [
+            "Exact existing text",
+            "NEVER EXPORT LOCALLY DELETED",
+            "NEVER_EXPORT_FILE_ID",
+            "NEVER_EXPORT_NAME.pdf",
+            "private-field",
+            "fixture-reply-token",
+            "[Attachment only]",
+        ] {
+            assert!(!preview.contains(secret), "{secret}");
+        }
+        assert!(!path.exists());
+        assert!(doc.matches(&state, &credentials, a.id));
+        // A local deletion observed after rendering invalidates the preview.
+        let mut changed = state.clone();
+        let deletion=parse_page(&a,None,32,&json!({"items":[{"id":"newer","room_id":"reply-room","deleted_at":"2026-01-01T00:00:06Z"}]})).unwrap();
+        changed.merge_dot_page(a.id, deletion).unwrap();
+        assert!(!doc.matches(&changed, &credentials, a.id));
+        credentials.set(a.id, "rotated".into()).unwrap();
+        assert!(!doc.matches(&state, &credentials, a.id));
+        // The original generation's document may not be saved after A-B-A.
+        credentials.set(a.id, "fixture-reply-token".into()).unwrap();
+        assert!(doc.save(&state, &credentials, true).is_err());
+        assert!(!path.exists());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), original);
+        assert_eq!(std::fs::read(store.path()).unwrap(), saved);
+    }
+
+    #[test]
+    fn verified_recent_memory_snapshot_budget_and_save_one_exact_file() {
+        use crate::dot_memory_snapshot::{VerifiedFastMemoryPlan, VerifiedMemoryObserved};
+        let (_dir, _store, mut state, credentials, a) = verified_memory_fixture();
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("verified.md");
+        let plan = VerifiedFastMemoryPlan::prepare(&state, &credentials, a.id, &path).unwrap();
+        let newer = format!("NEWER BOUNDED {}", "N".repeat(70 * 1024));
+        let older = format!("OLDER OMITTED {}", "O".repeat(70 * 1024));
+        let (root, server) = fixture_server(vec![
+            (
+                "GET /backend-api/memories HTTP/1.1",
+                json!({"memories":[]}),
+                None,
+            ),
+            (PROFILE, profile(), None),
+            (ROOM, room(), None),
+            (
+                "GET /backend-api/messaging/rooms/reply-room/messages?limit=32 HTTP/1.1",
+                json!({"items":[
+                {"id":"newer","account_user_id":"fixture-dot","text":newer},
+                {"id":"older","account_user_id":"fixture-human","text":older}
+            ],"has_more":false}),
+                None,
+            ),
+        ]);
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("fixture-reply-token"),
+            root,
+        };
+        let cancel = AtomicBool::new(false);
+        let global = http.account_memories(&cancel).unwrap();
+        let page = http.verified_history_page(None, 32, &cancel).unwrap();
+        server.join().unwrap();
+        let doc = plan
+            .finish(
+                VerifiedMemoryObserved::fixture(global, page),
+                &state,
+                &credentials,
+            )
+            .unwrap();
+        assert_eq!(doc.summary().included, 1);
+        assert_eq!(doc.summary().omitted_by_budget, 1);
+        assert!(doc.preview().contains("NEWER BOUNDED"));
+        assert!(!doc.preview().contains("OLDER OMITTED"));
+        let expected = doc.preview().to_owned();
+        assert_eq!(doc.output_path(), path.as_path());
+        doc.save(&state, &credentials, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(VerifiedFastMemoryPlan::prepare(&state, &credentials, a.id, &path).is_err());
+        state
+            .create_owned_room("Fixture group", vec![a.id], crate::RoomMode::Manual)
+            .unwrap();
+        assert!(
+            VerifiedFastMemoryPlan::prepare(
+                &state,
+                &credentials,
+                a.id,
+                &dest.path().join("blocked.md")
+            )
+            .is_err()
+        );
+    }
+
     const AROUND: &str = "GET /backend-api/messaging/rooms/reply-room/messages?limit=32&around=reply-target HTTP/1.1";
     const SEND: &str = "POST /backend-api/messaging/rooms/reply-room/messages HTTP/1.1";
     fn profile() -> Value {

@@ -390,6 +390,7 @@ pub fn preflight_cli_route(state: &Snapshot, args: &[&str]) -> Result<()> {
         | "proxy"
         | "schedule-tick" => Target::Account(Management),
         "dot-download"
+        | "dot-memory-snapshot-verified"
         | "dot-select"
         | "dot-celsius"
         | "dot-live"
