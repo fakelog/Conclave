@@ -52,6 +52,33 @@ struct SavedImageView {
     zoom: ImageZoom,
     scroll: ScrollHandle,
 }
+/// One worker may exist (including cancel/kill/reap or raster encoding)
+/// per View. This lease deliberately outlives the selected dialog: clearing
+/// or dropping PdfPending cancels the worker, it does not admit a new worker.
+#[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+#[derive(Default)]
+pub(super) struct PdfWorkerLease(Option<Id>);
+#[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+impl PdfWorkerLease {
+    fn active(&self) -> bool {
+        self.0.is_some()
+    }
+    fn reserve(&mut self, nonce: Id) -> bool {
+        if self.active() {
+            return false;
+        }
+        self.0 = Some(nonce);
+        true
+    }
+    fn finish(&mut self, nonce: Id) -> bool {
+        if self.0 != Some(nonce) {
+            return false;
+        }
+        self.0 = None;
+        true
+    }
+}
+
 #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
 struct PdfPending {
     nonce: Id,
@@ -527,6 +554,9 @@ impl View {
     fn render_saved_pdf_page(&mut self, handle: DialogId, cx: &mut Context<Self>) {
         use conclave::download_preview::SavedPdfPane;
         use conclave::pdf_worker::RenderRequest;
+        if self.pdf_worker_lease.active() {
+            return;
+        }
         let Some(open) = self
             .saved_document
             .as_ref()
@@ -566,6 +596,11 @@ impl View {
         let SavedView::Pdf(view) = &mut open.view else {
             return;
         };
+        // All current route/page checks succeeded. Reserve before the
+        // worker can spawn; only its completed callback may release this.
+        if !self.pdf_worker_lease.reserve(nonce) {
+            return;
+        }
         view.pending = Some(PdfPending { nonce, cancel });
         view.raster = None;
         view.status = "Rendering selected page in an isolated local worker…".into();
@@ -612,6 +647,13 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
+                // The background task has returned, including the child's
+                // kill/reap path and parent pixel encoding. Even a stale or
+                // already-closed dialog releases only its own exact lease.
+                if !this.pdf_worker_lease.finish(nonce) {
+                    return;
+                }
+                cx.notify();
                 if !this.pdf_document_current(handle) {
                     return;
                 }
@@ -733,6 +775,7 @@ impl View {
             ImageZoom::Percent(n) => format!("{n}%"),
         };
         let pending = view.pending.is_some();
+        let draining = self.pdf_worker_lease.active() && !pending;
         v_flex().id("dot-saved-pdf-document").min_w_0().gap_3()
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(filename))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} saved bytes · SHA-256 {}",source.source_bytes(),source.sha256())))
@@ -744,7 +787,7 @@ impl View {
                 .child(Button::new("dot-saved-pdf-next").small().label("Next").disabled(view.page_count.is_none_or(|count|view.page+1>=count))
                     .on_click(cx.listener(move|this,_,_,cx|this.select_saved_pdf_page(handle,true,cx)))))
             .child(h_flex().gap_2().items_center()
-                .child(Button::new("dot-saved-pdf-render").small().primary().label(if pending{"Rendering…"}else{"Render page"}).disabled(pending)
+                .child(Button::new("dot-saved-pdf-render").small().primary().label(if pending{"Rendering…"}else if draining{"Stopping previous render…"}else{"Render page"}).disabled(pending||draining)
                     .on_click(cx.listener(move|this,_,_,cx|this.render_saved_pdf_page(handle,cx))))
                 .child(Button::new("dot-saved-pdf-cancel").small().label("Cancel").disabled(!pending)
                     .on_click(cx.listener(move|this,_,_,cx|this.cancel_saved_pdf_page(handle,cx)))))
@@ -806,6 +849,37 @@ impl SavedDocumentDialog {
 ))]
 mod pdf_lifecycle_tests {
     use super::*;
+    #[test]
+    fn saved_pdf_lease_waits_for_background_return_even_after_dialog_drop() {
+        let mut lease = PdfWorkerLease::default();
+        let first = Id::new_v4();
+        let second = Id::new_v4();
+        assert!(lease.reserve(first));
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut dialog = SavedPdfView::new();
+        dialog.pending = Some(PdfPending {
+            nonce: first,
+            cancel: flag.clone(),
+        });
+        // Next page/Cancel/close destroy the dialog request, not the
+        // process lease. No new worker while cancellation is draining.
+        dialog.select_page(1);
+        assert!(flag.load(Ordering::Acquire));
+        drop(dialog);
+        assert!(lease.active());
+        assert!(!lease.reserve(second));
+        assert!(!lease.finish(second));
+        assert!(lease.active());
+        assert!(lease.finish(first));
+        assert!(!lease.active());
+        assert!(lease.reserve(second));
+        // A late or duplicate completion cannot clear the newer lease.
+        assert!(!lease.finish(first));
+        assert!(lease.active());
+        assert!(lease.finish(second));
+        assert!(!lease.active());
+    }
+
     #[test]
     fn saved_pdf_request_nonce_page_and_drop_cancel_never_accept_stale_raster() {
         let mut view = SavedPdfView::new();

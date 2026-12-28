@@ -1558,6 +1558,8 @@ struct View {
     dot_picker_request: Option<Id>,
     dot_saved_preview: Option<DotSavedPreview>,
     saved_document: Option<saved_document::SavedDocumentDialog>,
+    #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+    pdf_worker_lease: saved_document::PdfWorkerLease,
     dot_watch: Option<DirectWatch>,
     older_history_progress: Option<conclave::dot_history_older::OlderHistoryProgress>,
     dot_watch_leases: BTreeMap<Id, Arc<AtomicBool>>,
@@ -2144,6 +2146,8 @@ impl View {
             dot_picker_request: None,
             dot_saved_preview: None,
             saved_document: None,
+            #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+            pdf_worker_lease: saved_document::PdfWorkerLease::default(),
             dot_watch: None,
             older_history_progress: None,
             dot_watch_leases: BTreeMap::new(),
