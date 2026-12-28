@@ -50,8 +50,9 @@ impl NewDotAccountReview {
     }
     /// One pasted New bot field: pick exactly one strict parser from the
     /// bounded top-level shape, never retry or infer credentials from values.
-    /// A session's exact account.id is only a new-account review candidate,
-    /// and is not committed until the separate explicit creation approval.
+    /// An explicit JSON workspace (minimal record or session account.id)
+    /// is only a new-account review candidate, never committed before the
+    /// separate explicit creation approval.
     pub fn prepare_pasted(account: &Account, raw: &[u8]) -> Result<Self> {
         Self::validate_new_account(account)?;
         let kind = NewDotCredentialKind::classify_pasted(raw)?;
@@ -59,7 +60,9 @@ impl NewDotAccountReview {
             NewDotCredentialKind::AccessToken => {
                 CredentialImport::prepare_pasted_access_token(account, raw)?
             }
-            NewDotCredentialKind::MinimalJson => CredentialImport::prepare(account, raw)?,
+            NewDotCredentialKind::MinimalJson => {
+                CredentialImport::prepare_new_minimal_candidate(account, raw)?
+            }
             NewDotCredentialKind::SessionJson => {
                 CredentialImport::prepare_new_session_candidate(account, raw)?
             }
@@ -318,6 +321,102 @@ mod tests {
         let saved = std::fs::read_to_string(store.path()).unwrap();
         assert!(!saved.contains("fixture-pasted") && !saved.contains("Discard me"));
     }
+    #[test]
+    fn original_minimal_json_workspace_is_only_a_new_account_review_candidate() {
+        // Exact access_token/chatgpt_account_id pair from BotArk's
+        // dotAuth.test.ts safeStorage fixture, with our synthetic values.
+        let a = account();
+        let raw =
+            br#"{"access_token":"fixture-minimal-token","chatgpt_account_id":"workspace-minimal"}"#;
+        let review = NewDotAccountReview::prepare_pasted(&a, raw).unwrap();
+        assert!(review.kind() == NewDotCredentialKind::MinimalJson);
+        assert_eq!(
+            review.account().dot_account_id.as_deref(),
+            Some("workspace-minimal")
+        );
+        assert!(a.dot_account_id.is_none());
+        assert_eq!(review.account().id, a.id);
+        // Legacy strict single record, batch path and existing account
+        // replacement never acquire a workspace from the pasted record.
+        assert!(NewDotAccountReview::prepare(&a, raw).is_err());
+        let mut existing = Snapshot::default();
+        existing.add_account(a.clone()).unwrap();
+        assert!(
+            crate::credential_fence::InstallSessionReview::prepare_pasted(
+                &existing,
+                &Credentials::default(),
+                a.id,
+                raw
+            )
+            .is_err()
+        );
+        let mut explicit = a.clone();
+        explicit.set_dot_account_id("other-workspace").unwrap();
+        assert!(matches!(
+            NewDotAccountReview::prepare_pasted(&explicit, raw),
+            Err(Error::Conflict)
+        ));
+        explicit.set_dot_account_id("workspace-minimal").unwrap();
+        assert_eq!(
+            NewDotAccountReview::prepare_pasted(&explicit, raw)
+                .unwrap()
+                .account(),
+            &explicit
+        );
+        for rejected in [
+            br#"{"access_token":"fixture","chatgpt_account_id":"workspace-minimal","account_id":"workspace-minimal"}"#.as_slice(),
+            br#"{"access_token":"fixture","chatgpt_account_id":"workspace-minimal","refresh_token":"NEVER"}"#,
+            br#"{"access_token":"fixture","chatgpt_account_id":"invalid workspace"}"#,
+            br#"{"access_token":"fixture","chatgptAccountId":"workspace-minimal"}"#,
+            br#"{"access_token":"fixture","account_id":"workspace-minimal"}"#,
+        ] {
+            assert!(NewDotAccountReview::prepare_pasted(&a, rejected).is_err());
+        }
+        for alias in [
+            br#"{"access_token":"fixture","chatgptAccountId":"workspace-minimal"}"#.as_slice(),
+            br#"{"access_token":"fixture","account_id":"workspace-minimal"}"#,
+        ] {
+            assert_eq!(
+                NewDotAccountReview::prepare_pasted(&explicit, alias)
+                    .unwrap()
+                    .account(),
+                &explicit
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut state = Snapshot::default();
+        store.save(&state).unwrap();
+        let baseline = std::fs::read(store.path()).unwrap();
+        let mut credentials = Credentials::default();
+        assert!(
+            review
+                .commit(&store, &mut state, &mut credentials, false)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), baseline);
+        assert!(state.accounts.is_empty() && credentials.is_empty());
+        let approved = NewDotAccountReview::prepare_pasted(&a, raw).unwrap();
+        approved
+            .commit(&store, &mut state, &mut credentials, true)
+            .unwrap();
+        assert_eq!(
+            state.account(a.id).unwrap().dot_account_id.as_deref(),
+            Some("workspace-minimal")
+        );
+        assert_eq!(
+            credentials.get(a.id).unwrap().as_str(),
+            "fixture-minimal-token"
+        );
+        assert!(
+            !std::fs::read_to_string(store.path())
+                .unwrap()
+                .contains("fixture-minimal-token")
+        );
+    }
+
     #[test]
     fn pasted_new_account_bearer_retains_only_exact_token_after_approval() {
         let a = account();

@@ -172,18 +172,20 @@ impl View {
         };
         let account = review.prepared.account();
         let muted = cx.theme().muted_foreground;
-        let session_candidate = review.prepared.kind() == NewDotCredentialKind::SessionJson
-            && review.form.workspace.trim().is_empty();
+        let workspace_candidate =
+            account.dot_account_id.is_some() && review.form.workspace.trim().is_empty();
+        let session_candidate =
+            workspace_candidate && review.prepared.kind() == NewDotCredentialKind::SessionJson;
         v_flex().id("add-dot-review").gap_3().min_h_0().min_w_0().max_h(max_height).overflow_y_scroll()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Review new Dot account"))
-            .child(div().text_sm().text_color(muted).child(if session_candidate {
-                "Review the workspace candidate from the pasted session. Create confirms this exact local destination; remote identity is not verified."
+            .child(div().text_sm().text_color(muted).child(if workspace_candidate {
+                "Review the workspace candidate from the pasted JSON. Create confirms this exact local destination; remote identity is not verified."
             } else {
                 "Only local metadata will be saved. The credential is session-only and not verified remotely."
             }))
             .children([
                 ("Account",account.name.clone()),
-                (if session_candidate {"Workspace from session (unverified)"} else {"Workspace"},account.dot_account_id.clone().unwrap_or_else(|| "Default / not selected".into())),
+                (if session_candidate {"Workspace from session (unverified)"} else if workspace_candidate {"Workspace from credential JSON (unverified)"} else {"Workspace"},account.dot_account_id.clone().unwrap_or_else(|| "Default / not selected".into())),
                 ("Credential format",review.prepared.kind().label().into()),
                 ("Provider",account.provider.label().into()),
                 ("Endpoint",account.base_url.clone()),

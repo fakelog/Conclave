@@ -402,6 +402,11 @@ fn exercise_reviewed_dot_creation(
             std::fs::read(view.read(app).store.path()).unwrap(),
             baseline
         );
+        w.click("add-dot-advanced", app);
+        w.render_frame(app);
+        view.update(app, |v, cx| {
+            v.add_dot_workspace.update(cx, |i, cx| i.set_value("explicit-fixture-workspace", w, cx));
+        });
         type_secret(
             w,
             app,
@@ -414,6 +419,14 @@ fn exercise_reviewed_dot_creation(
             std::fs::read(view.read(app).store.path()).unwrap(),
             baseline
         );
+        assert!(view.read(app).add_error.as_deref().unwrap().contains("conflicts"));
+        view.update(app, |v, cx| {
+            v.add_dot_workspace.update(cx, |i, cx| i.set_value("", w, cx));
+        });
+        w.render_frame(app);
+        w.click("add-dot-advanced", app);
+        w.render_frame(app);
+        assert!(w.try_find("add-dot-workspace").is_none());
         // The actual single-line Paste event must not silently normalize
         // invalid credential bytes into a different valid token/JSON.
         for invalid in [
@@ -440,7 +453,7 @@ fn exercise_reviewed_dot_creation(
         paste_secret(
             w,
             app,
-            "{\n\t\"accessToken\":\"fixture-minimal-not-real\"\n}",
+            "{\n\t\"access_token\":\"fixture-minimal-not-real\",\n\t\"chatgpt_account_id\":\"fixture-minimal-workspace\"\n}",
         );
         assert!(
             view.read(app)
@@ -456,6 +469,12 @@ fn exercise_reviewed_dot_creation(
                 .iter()
                 .any(|t| t.text() == "Single access-token JSON record")
         );
+        let labels = gpui_kit::base::test_support::texts(w);
+        assert!(labels.iter().any(|t| t.visible() && t.text() == "Workspace from credential JSON (unverified)"));
+        assert!(labels.iter().any(|t| t.visible() && t.text() == "fixture-minimal-workspace"));
+        assert!(view.read(app).add_dot_workspace.read(app).value().is_empty());
+        assert!(view.read(app).credentials.is_empty());
+        assert_eq!(std::fs::read(view.read(app).store.path()).unwrap(), baseline);
         w.click("back-add-dot-review", app);
         assert!(view.read(app).add_secret.read(app).value().is_empty());
         paste_secret(w, app, " \tBearer fixture-raw-not-real\r\n");

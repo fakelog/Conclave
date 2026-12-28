@@ -329,38 +329,48 @@ struct PastedSessionRecord {
 /// All values are discarded here; the selected strict parser runs once next.
 /// Duplicate/malformed objects never reach a different parser.
 pub(crate) fn json_is_session_record(json: &[u8]) -> Result<bool> {
+    Ok(credential_json_shape(json)?.session)
+}
+
+#[derive(Default)]
+struct CredentialJsonShape {
+    session: bool,
+    canonical_workspace: bool,
+}
+fn credential_json_shape(json: &[u8]) -> Result<CredentialJsonShape> {
     if json.len() > MAX_DOT_CREDENTIAL_JSON {
         return Err(Error::Limit);
     }
     struct Shape;
     impl<'de> de::Visitor<'de> for Shape {
-        type Value = bool;
+        type Value = CredentialJsonShape;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("single credential object")
         }
         fn visit_map<A: de::MapAccess<'de>>(
             self,
             mut map: A,
-        ) -> std::result::Result<bool, A::Error> {
+        ) -> std::result::Result<CredentialJsonShape, A::Error> {
             let mut seen = KeySet::new();
-            let mut session = false;
+            let mut shape = CredentialJsonShape::default();
             while let Some(key) = map.next_key::<String>()? {
                 let key = Zeroizing::new(key);
                 unique_key(&mut seen, &key)?;
-                session |= key.as_str() == "account";
+                shape.session |= key.as_str() == "account";
+                shape.canonical_workspace |= key.as_str() == "chatgpt_account_id";
                 map.next_value::<de::IgnoredAny>()?;
             }
-            Ok(session)
+            Ok(shape)
         }
     }
     let mut deserializer = serde_json::Deserializer::from_slice(json);
-    let session = deserializer
+    let shape = deserializer
         .deserialize_map(Shape)
         .map_err(|_| Error::Invalid("Dot credential JSON"))?;
     deserializer
         .end()
         .map_err(|_| Error::Invalid("Dot credential JSON"))?;
-    Ok(session)
+    Ok(shape)
 }
 
 /// Preserve the meaning of explicit clipboard text before a single-line
@@ -419,6 +429,27 @@ impl CredentialImport {
     /// chatgptAccountId (or chatgpt_account_id/account_id). Other fields,
     /// duplicate aliases, collections and nested credential bundles are rejected.
     pub fn prepare(account: &Account, json: &[u8]) -> Result<Self> {
+        Self::prepare_minimal_candidate(account, json, false)
+    }
+
+    /// A new unbound local account may review an explicitly supplied
+    /// workspace in a minimal JSON record, just as with session JSON.
+    /// No existing account, workspace or credential map is mutated.
+    pub(crate) fn prepare_new_minimal_candidate(account: &Account, json: &[u8]) -> Result<Self> {
+        if account.remote_profile.is_some()
+            || account.remote_room.is_some()
+            || account.local_session.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        Self::prepare_minimal_candidate(account, json, true)
+    }
+
+    fn prepare_minimal_candidate(
+        account: &Account,
+        json: &[u8],
+        allow_new_candidate: bool,
+    ) -> Result<Self> {
         validate_account(account)?;
         if json.len() > MAX_DOT_CREDENTIAL_JSON {
             return Err(Error::Limit);
@@ -436,18 +467,30 @@ impl CredentialImport {
         {
             return Err(Error::Invalid("Dot credential workspace ID"));
         }
-        // No implicit selection or mutation of the workspace route. If one
-        // is explicitly configured, the record must name exactly that workspace
-        // (and omission is only accepted for a default/None workspace).
-        if record.workspace_id.as_deref() != account.dot_account_id.as_deref() {
-            return Err(Error::Conflict);
+        // An existing or explicitly configured route must match exactly.
+        // Only the separate new-account review may show an explicit JSON
+        // workspace as a candidate; never infer a route from a JWT hint.
+        let mut candidate = account.clone();
+        match (
+            account.dot_account_id.as_deref(),
+            record.workspace_id.as_deref(),
+        ) {
+            (current, requested) if current == requested => {}
+            (None, Some(requested)) if allow_new_candidate => {
+                // Preserve existing aliases for explicitly configured
+                // workspaces only. The new candidate is grounded in the
+                // exact canonical key used by BotArk's tested import.
+                if !credential_json_shape(json)?.canonical_workspace {
+                    return Err(Error::Conflict);
+                }
+                candidate.set_dot_account_id(requested)?
+            }
+            _ => return Err(Error::Conflict),
         }
-        // Like the pasted-session path, reject an explicitly conflicting
-        // bounded JWT hint. Never infer workspace or establish identity.
-        crate::dot_room_proof::check_account_hint(account, &access_token)?;
+        crate::dot_room_proof::check_account_hint(&candidate, &access_token)?;
 
         Ok(Self {
-            account: account.clone(),
+            account: candidate,
             access_token,
         })
     }
