@@ -82,6 +82,8 @@ mod direct_copy;
 mod direct_reader;
 #[path = "conclave/library_url_save.rs"]
 mod library_url_save;
+#[path = "conclave/member_actions.rs"]
+mod member_actions;
 #[path = "conclave/older_history.rs"]
 mod older_history;
 #[path = "conclave/prompt_actions.rs"]
@@ -6986,7 +6988,7 @@ impl View {
                 return Err(Error::Conflict);
             }
             let mut next = self.data.clone();
-            let busy = self.ownership_busy_ids();
+            let busy = self.room_caps_busy_ids();
             if add {
                 conclave::room_dispatch_fence::prepare_acquisition(
                     &mut next,
@@ -7001,6 +7003,7 @@ impl View {
             }
             self.store.save(&next)?;
             self.data = next;
+            self.invalidate_profile_switch_route();
             self.reconcile_local_drafts();
             self.room_history_member = None;
             self.room_history_limits.clear();
@@ -15071,10 +15074,8 @@ impl View {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = r.id;
-        let locked = self.busy.contains_key(&id)
-            || r.active.is_some()
-            || !r.queue.is_empty()
-            || self.vault_busy;
+        use member_actions::MemberAction;
+        let member_roster = self.member_action_roster(id);
         panel=panel
                         .child(div().text_xs().child("Owned bots have no separate direct chat. Leaving restores the direct route; previous private history stays local."))
                         .children(r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|{
@@ -15087,10 +15088,10 @@ impl View {
                                 .when_some(self.group_history_gaps.get(&member),|p,gap|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(gap.clone())))
                                 .when(!exact,|p|p.child(div().text_xs().child("Ownership conflict: remove from one group to resolve.")))
                                 .child(h_flex().flex_wrap().gap_1()
-                                    .child(Button::new(SharedString::from(format!("manage-member-{member}"))).small().label("Settings").disabled(!exact||locked).on_click(cx.listener(move|this,_,w,cx|this.manage_group_account(id,member,w,cx))))
-                                    .child(Button::new(SharedString::from(format!("history-member-{member}"))).small().label("Local history").disabled(!exact).on_click(cx.listener(move|this,_,_,cx|{this.room_history_member=if this.room_history_member==Some(member){None}else{Some(member)};cx.notify();})))
+                                    .child(self.member_action_button(member_roster.as_ref(),a,MemberAction::Settings,cx))
+                                    .child(self.member_action_button(member_roster.as_ref(),a,MemberAction::History,cx))
                                     .child(self.room_move_button(id,member,cx))
-                                    .child(Button::new(SharedString::from(format!("leave-member-{member}"))).small().label("Leave / DM").disabled(locked||self.busy.contains_key(&member)).on_click(cx.listener(move|this,_,_,cx|this.change_group_member(id,member,false,cx)))))
+                                    .child(self.member_action_button(member_roster.as_ref(),a,MemberAction::Leave,cx)))
                         }))
                         .when_some(self.room_history_member.filter(|member|self.data.require_group_owner(id,*member).is_ok()),|p,member|{
                             let (total,rows)=self.retained_member_rows(r,member,50);
@@ -15099,8 +15100,7 @@ impl View {
                         })
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("ADD UNOWNED BOT"))
                         .children(self.data.accounts.iter().filter(|a|self.data.require_direct_owner(a.id).is_ok()).map(|a|{
-                            let member=a.id;
-                            Button::new(SharedString::from(format!("join-member-{member}"))).label(format!("Add {}",a.name)).disabled(locked||!self.group_member_available(member)).on_click(cx.listener(move|this,_,_,cx|this.change_group_member(id,member,true,cx)))
+                            self.member_action_button(member_roster.as_ref(),a,MemberAction::Add,cx)
                         }));
         panel
     }
