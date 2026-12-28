@@ -87,6 +87,27 @@ impl Scope {
         let bytes = self.read_bytes(path, explicit_approval, MAX_ATTACHMENT)?;
         String::from_utf8(bytes).map_err(|_| Error::Invalid("file is not UTF-8 text"))
     }
+    /// Explicit one-level directory listing (BotArk workspace list, not recursive search).
+    /// Enumerates the selected directory only, never opens any child or follows a link.
+    pub fn list_directory_approved(&self, path: &Path, explicit_approval: bool) -> Result<String> {
+        if !explicit_approval {
+            return Err(Error::Conflict);
+        }
+        if !path.is_absolute()
+            || path.as_os_str().len() > 4096
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(Error::Invalid(
+                "absolute directory without parent traversal required",
+            ));
+        }
+        if !self.roots.iter().any(|root| path.starts_with(root)) {
+            return Err(Error::Invalid("directory outside approved workspace"));
+        }
+        list_pinned_directory(path)
+    }
     pub(crate) fn read_bytes(
         &self,
         path: &Path,
@@ -110,6 +131,77 @@ impl Scope {
         }
         Ok(bytes)
     }
+}
+#[cfg(target_os = "linux")]
+fn list_pinned_directory(path: &Path) -> Result<String> {
+    use rustix::fs::{Dir, FileType, Mode, OFlags, open, openat};
+    use std::path::Component;
+    const MAX_ENTRIES: usize = 200;
+    const MAX_LIST_BYTES: usize = 96 * 1024;
+    // Open each component relative to its pinned parent without resolving
+    // symlinks. The final descriptor, not a re-opened string path, is enumerated.
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory = open("/", flags, Mode::empty()).map_err(|_| Error::Local)?;
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            directory = openat(&directory, name, flags, Mode::empty()).map_err(|_| Error::Local)?;
+        }
+    }
+    let fd = openat(
+        &directory,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| Error::Local)?;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut bytes = 0usize;
+    for (visited, entry) in Dir::new(fd).map_err(|_| Error::Local)?.enumerate() {
+        let entry = entry.map_err(|_| Error::Local)?;
+        if visited >= MAX_ENTRIES + 2 {
+            truncated = true;
+            break;
+        }
+        let name = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| Error::Invalid("directory contains a non-UTF-8 name"))?;
+        if name == "." || name == ".." {
+            continue;
+        }
+        if entries.len() == MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
+        // Quote names to keep control characters and embedded newlines from
+        // becoming misleading extra rows. Only dirent metadata is inspected.
+        let suffix = match entry.file_type() {
+            FileType::Directory => "/",
+            FileType::RegularFile => "",
+            FileType::Symlink => " (symlink; not followed)",
+            _ => " (other or unknown type; not opened)",
+        };
+        let line = format!("{name:?}{suffix}");
+        bytes = bytes.checked_add(line.len() + 1).ok_or(Error::Limit)?;
+        if bytes > MAX_LIST_BYTES {
+            return Err(Error::Limit);
+        }
+        entries.push(line);
+    }
+    entries.sort_unstable();
+    if truncated {
+        entries.push("… (listing truncated at 200 entries)".into());
+    }
+    if entries.is_empty() {
+        return Ok("(empty directory)".into());
+    }
+    Ok(entries.join("\n"))
+}
+#[cfg(not(target_os = "linux"))]
+fn list_pinned_directory(_: &Path) -> Result<String> {
+    // No portable path-reopen fallback that could follow a replacement symlink.
+    Err(Error::Unsupported)
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn read_pinned(path: &Path) -> Result<fs::File> {
@@ -193,6 +285,79 @@ mod tests {
         ] {
             assert!(LineRange::parse(invalid).is_err(), "{invalid}");
         }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_level_directory_approval_scope_and_bounds() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        let outside = d.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("hidden-secret"), "never open").unwrap();
+        fs::create_dir(root.join("child")).unwrap();
+        fs::write(root.join("child/grandchild"), "never read").unwrap();
+        fs::write(root.join("z.txt"), "never read").unwrap();
+        fs::write(root.join("a\nline.txt"), "never read").unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
+        symlink(root.join("child"), root.join("internal-link")).unwrap();
+        let scope = Scope::new(&[root.clone()]).unwrap();
+        assert!(scope.list_directory_approved(&root, false).is_err());
+        assert!(scope.list_directory_approved(&outside, true).is_err());
+        assert!(
+            scope
+                .list_directory_approved(&root.join("../outside"), true)
+                .is_err()
+        );
+        assert!(
+            scope
+                .list_directory_approved(&root.join("escape"), true)
+                .is_err()
+        );
+        assert!(
+            scope
+                .list_directory_approved(&root.join("internal-link"), true)
+                .is_err()
+        );
+        assert!(
+            scope
+                .list_directory_approved(&root.join("z.txt"), true)
+                .is_err()
+        );
+        let listed = scope.list_directory_approved(&root, true).unwrap();
+        assert_eq!(
+            listed,
+            "\"a\\nline.txt\"\n\"child\"/\n\"escape\" (symlink; not followed)\n\"internal-link\" (symlink; not followed)\n\"z.txt\""
+        );
+        assert_eq!(
+            scope
+                .list_directory_approved(&root.join("child"), true)
+                .unwrap(),
+            "\"grandchild\""
+        );
+        assert!(
+            scope
+                .list_directory_approved(&root, true)
+                .unwrap()
+                .lines()
+                .count()
+                == 5
+        );
+        let empty = root.join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert_eq!(
+            scope.list_directory_approved(&empty, true).unwrap(),
+            "(empty directory)"
+        );
+        let wide = root.join("wide");
+        fs::create_dir(&wide).unwrap();
+        for i in 0..201 {
+            fs::write(wide.join(format!("entry-{i:03}")), []).unwrap();
+        }
+        let listing = scope.list_directory_approved(&wide, true).unwrap();
+        assert_eq!(listing.lines().count(), 201);
+        assert!(listing.ends_with("… (listing truncated at 200 entries)"));
     }
     #[test]
     fn approval_and_scope() {

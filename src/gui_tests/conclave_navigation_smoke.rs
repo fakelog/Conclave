@@ -4,7 +4,7 @@ use conclave::{Account, Provider, Snapshot, Store};
 use gpui_kit::{
     AppContext as _, Bounds, Entity, Focusable as _, SharedString, WindowBounds, WindowOptions,
     component::{Theme, ThemeMode},
-    px, size,
+    point, px, size,
     test::TestWindowExt,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
