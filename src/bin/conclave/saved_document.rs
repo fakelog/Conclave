@@ -734,7 +734,7 @@ impl View {
                 .test_support()
                 .into_any_element()
         };
-        let body = v_flex().id("dot-saved-image-document").min_w_0().gap_3()
+        self.saved_image_key_scope(v_flex(), handle, cx).id("dot-saved-image-document").min_w_0().gap_3()
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(filename))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} · {}×{} normalized pixels · {} original bytes",snapshot.mime_type(),natural_width,natural_height,snapshot.source_bytes())))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Source SHA-256: {}",snapshot.sha256())))
@@ -754,8 +754,7 @@ impl View {
                     .disabled(zoom==ImageZoom::Percent(ImageZoom::MAX))
                     .on_click(cx.listener(move|this,_,_,cx|this.change_saved_image_zoom(handle,ZoomAction::Increase,cx)))))
             .child(div().id("dot-saved-image-scroll").w_full().h(height*0.48).min_w_0().min_h_0().overflow_scroll().track_scroll(&view.scroll).child(pixels).test_support())
-            .test_support();
-        self.saved_image_key_scope(body, handle, cx)
+            .test_support()
     }
 }
 
