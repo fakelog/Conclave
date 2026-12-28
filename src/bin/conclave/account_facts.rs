@@ -381,6 +381,7 @@ impl View {
 mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt;
+    use std::{cell::RefCell, rc::Rc};
 
     #[::core::prelude::v1::test]
     fn native_private_short_facts_exact_review_and_direct_privacy() {
