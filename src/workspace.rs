@@ -302,7 +302,7 @@ mod tests {
         fs::write(root.join("a\nline.txt"), "never read").unwrap();
         symlink(&outside, root.join("escape")).unwrap();
         symlink(root.join("child"), root.join("internal-link")).unwrap();
-        let scope = Scope::new(&[root.clone()]).unwrap();
+        let scope = Scope::new(std::slice::from_ref(&root)).unwrap();
         assert!(scope.list_directory_approved(&root, false).is_err());
         assert!(scope.list_directory_approved(&outside, true).is_err());
         assert!(
