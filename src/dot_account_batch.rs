@@ -233,6 +233,12 @@ impl NewDotBatchReview {
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .take(MAX_DOT_BATCH_ENTRIES + 1)
                 .collect();
+            // The bounded collection is only a sentinel when there are
+            // more than 16 rows; do not report its truncated length as an
+            // exact pasted count.
+            if lines.len() > MAX_DOT_BATCH_ENTRIES {
+                return Err(BatchPrepareError::Format);
+            }
             selection.validate_count(lines.len())?;
             validate_count(lines.len(), state)?;
             for (ix, line) in lines.into_iter().enumerate() {

@@ -2,9 +2,27 @@
 //! multiline secret widget (native Textarea cannot mask), clipboard polling,
 //! browser, refresh, credential persistence or provider requests.
 use super::*;
-use conclave::dot_account_batch::NewDotBatchReview;
+use conclave::dot_account_batch::{MAX_DOT_BATCH_ENTRIES, NewDotBatchReview};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, dialog::DialogId};
 use zeroize::Zeroizing;
+
+#[derive(Clone, PartialEq, Eq)]
+enum BatchWorkspaceSelection {
+    Shared(SharedString),
+    PerEntry(Vec<SharedString>),
+}
+struct BatchWorkspaceEntry {
+    id: Id,
+    input: Entity<InputState>,
+    observed: SharedString,
+}
+#[derive(Clone, Copy)]
+enum BatchInputEdit {
+    Shared,
+    PerEntry,
+    AddEntry,
+    RemoveLastEntry,
+}
 
 pub(super) struct DotBatchDialog {
     handle: DialogId,
@@ -13,9 +31,47 @@ pub(super) struct DotBatchDialog {
     input_id: Id,
     cancel_focus: FocusHandle,
     observed_workspace: SharedString,
+    entries: Option<Vec<BatchWorkspaceEntry>>,
+    review_selection: Option<BatchWorkspaceSelection>,
     review: Option<NewDotBatchReview>,
     error: Option<String>,
 }
+impl DotBatchDialog {
+    fn selection(&self, cx: &App) -> BatchWorkspaceSelection {
+        match &self.entries {
+            None => BatchWorkspaceSelection::Shared(self.workspace.read(cx).value()),
+            Some(rows) => BatchWorkspaceSelection::PerEntry(
+                rows.iter().map(|r| r.input.read(cx).value()).collect(),
+            ),
+        }
+    }
+    fn observed_selection(&self) -> BatchWorkspaceSelection {
+        match &self.entries {
+            None => BatchWorkspaceSelection::Shared(self.observed_workspace.clone()),
+            Some(rows) => {
+                BatchWorkspaceSelection::PerEntry(rows.iter().map(|r| r.observed.clone()).collect())
+            }
+        }
+    }
+    fn selection_matches(&self, selection: &BatchWorkspaceSelection, cx: &App) -> bool {
+        self.selection(cx) == *selection && self.observed_selection() == *selection
+    }
+    fn invalidate_review(&mut self) {
+        self.input_id = Id::new_v4();
+        self.review = None;
+        self.review_selection = None;
+        self.error = None;
+    }
+    fn focus_input(&self, w: &mut Window, cx: &mut Context<View>) {
+        let input = self
+            .entries
+            .as_ref()
+            .and_then(|rows| rows.first())
+            .map_or(&self.workspace, |r| &r.input);
+        input.read(cx).focus_handle(cx).focus(w, cx);
+    }
+}
+
 impl View {
     fn dot_batch_route_open(&self, cx: &App) -> bool {
         self.app_settings_open
@@ -52,7 +108,9 @@ impl View {
         self.dot_batch_scope_current(handle, cx)
             && self.dot_batch_dialog.as_ref().is_some_and(|d| {
                 d.review.as_ref().is_some_and(|r| r.id() == review)
-                    && d.workspace.read(cx).value() == d.observed_workspace
+                    && d.review_selection
+                        .as_ref()
+                        .is_some_and(|selection| d.selection_matches(selection, cx))
             })
     }
     pub(super) fn close_dot_batch_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -75,23 +133,7 @@ impl View {
         }
         let origin = self.current_add_origin(cx);
         let workspace = cx.new(|cx| InputState::new(w, cx).placeholder("Default / not selected"));
-        cx.observe(&workspace, |v, observed, cx| {
-            if let Some(d) = v
-                .dot_batch_dialog
-                .as_mut()
-                .filter(|d| d.workspace.entity_id() == observed.entity_id())
-            {
-                let value = observed.read(cx).value();
-                if value != d.observed_workspace {
-                    d.observed_workspace = value;
-                    d.input_id = Id::new_v4();
-                    d.review = None;
-                    d.error = None;
-                    cx.notify();
-                }
-            }
-        })
-        .detach();
+        Self::observe_batch_workspace(&workspace, cx);
 
         let weak = cx.weak_entity();
         let handle_cell = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -101,9 +143,12 @@ impl View {
                 return dialog;
             };
             let body = weak.upgrade().map(|entity| {
-                entity
-                    .read(app)
-                    .dot_batch_body(handle, window.viewport_size().height * 0.52, app)
+                entity.read(app).dot_batch_body(
+                    handle,
+                    window.viewport_size().height * 0.52,
+                    &weak,
+                    app,
+                )
             });
             let footer = weak.upgrade().map(|entity| {
                 entity.update(app, |v, cx| {
@@ -112,7 +157,7 @@ impl View {
                     };
                     let current = v.dot_batch_scope_current(handle, cx);
                     let draft = d.input_id;
-                    let workspace = d.workspace.read(cx).value();
+                    let selection = d.selection(cx);
                     h_flex()
                         .gap_2()
                         .flex_wrap()
@@ -155,7 +200,7 @@ impl View {
                                         .label("Paste batch for review")
                                         .disabled(!current)
                                         .on_click(cx.listener(move |v, _, w, cx| {
-                                            v.paste_dot_batch(handle, draft, &workspace, w, cx)
+                                            v.paste_dot_batch(handle, draft, &selection, w, cx)
                                         })),
                                 )
                             }
@@ -187,13 +232,114 @@ impl View {
             input_id: Id::new_v4(),
             cancel_focus: cx.focus_handle().tab_stop(true),
             observed_workspace: SharedString::default(),
+            entries: None,
+            review_selection: None,
             review: None,
             error: None,
         });
         cx.notify();
     }
 
-    fn dot_batch_body(&self, handle: DialogId, height: Pixels, cx: &App) -> AnyElement {
+    fn observe_batch_workspace(input: &Entity<InputState>, cx: &mut Context<Self>) {
+        cx.observe(input, |v, observed, cx| {
+            let Some(d) = v.dot_batch_dialog.as_mut() else {
+                return;
+            };
+            let value = observed.read(cx).value();
+            let slot = if d.workspace.entity_id() == observed.entity_id() {
+                Some(&mut d.observed_workspace)
+            } else {
+                d.entries
+                    .as_mut()
+                    .and_then(|rows| {
+                        rows.iter_mut()
+                            .find(|r| r.input.entity_id() == observed.entity_id())
+                    })
+                    .map(|r| &mut r.observed)
+            };
+            if let Some(slot) = slot
+                && *slot != value
+            {
+                *slot = value;
+                d.invalidate_review();
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
+    fn new_batch_workspace(w: &mut Window, cx: &mut Context<Self>) -> BatchWorkspaceEntry {
+        let input = cx.new(|cx| InputState::new(w, cx).placeholder("Default / not selected"));
+        Self::observe_batch_workspace(&input, cx);
+        BatchWorkspaceEntry {
+            id: Id::new_v4(),
+            input,
+            observed: SharedString::default(),
+        }
+    }
+
+    fn dot_batch_input_current(
+        &self,
+        handle: DialogId,
+        input_id: Id,
+        selection: &BatchWorkspaceSelection,
+        cx: &App,
+    ) -> bool {
+        self.dot_batch_scope_current(handle, cx)
+            && self.dot_batch_dialog.as_ref().is_some_and(|d| {
+                d.input_id == input_id && d.review.is_none() && d.selection_matches(selection, cx)
+            })
+    }
+
+    fn edit_dot_batch_input(
+        &mut self,
+        handle: DialogId,
+        input_id: Id,
+        selection: &BatchWorkspaceSelection,
+        edit: BatchInputEdit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dot_batch_input_current(handle, input_id, selection, cx) {
+            return;
+        }
+        let d = self.dot_batch_dialog.as_mut().unwrap();
+        match edit {
+            BatchInputEdit::Shared if d.entries.is_some() => d.entries = None,
+            BatchInputEdit::PerEntry if d.entries.is_none() => {
+                d.entries = Some(vec![
+                    Self::new_batch_workspace(w, cx),
+                    Self::new_batch_workspace(w, cx),
+                ]);
+            }
+            BatchInputEdit::AddEntry
+                if d.entries
+                    .as_ref()
+                    .is_some_and(|rows| rows.len() < MAX_DOT_BATCH_ENTRIES) =>
+            {
+                d.entries
+                    .as_mut()
+                    .unwrap()
+                    .push(Self::new_batch_workspace(w, cx));
+            }
+            BatchInputEdit::RemoveLastEntry
+                if d.entries.as_ref().is_some_and(|rows| rows.len() > 2) =>
+            {
+                d.entries.as_mut().unwrap().pop();
+            }
+            _ => return,
+        }
+        d.invalidate_review();
+        cx.notify();
+    }
+
+    fn dot_batch_body(
+        &self,
+        handle: DialogId,
+        height: Pixels,
+        weak: &WeakEntity<View>,
+        cx: &App,
+    ) -> AnyElement {
         let Some(d) = self
             .dot_batch_dialog
             .as_ref()
@@ -217,12 +363,18 @@ impl View {
         }
         body = body.child(div().text_sm().child("Creates new local, unbound Dot accounts only. Access tokens remain session-only. No remote authentication or refresh is performed."));
         if let Some(review) = d.review.as_ref() {
+            let mixed = matches!(
+                d.review_selection.as_ref(),
+                Some(BatchWorkspaceSelection::PerEntry(_))
+            );
             body = body
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Review {} new accounts", review.accounts().len())))
-                .child(div().text_sm().text_color(muted).child(format!(
-                    "Workspace for every account: {} · Fixed Dot endpoint · Direct network route",
-                    review.accounts()[0].account().dot_account_id.as_deref().unwrap_or("Default / not selected")
-                )))
+                .child(div().text_sm().text_color(muted).child(if mixed {
+                    "Explicit workspace on each row · Fixed Dot endpoint · Direct network route".to_owned()
+                } else {
+                    format!("Workspace for every account: {} · Fixed Dot endpoint · Direct network route",
+                        review.accounts()[0].account().dot_account_id.as_deref().unwrap_or("Default / not selected"))
+                }))
                 .child(div().text_xs().text_color(muted).child("Every row will be created together or none will be installed. Different tokens do not prove different remote identities."))
                 .children(review.accounts().iter().map(|row| {
                     let account = row.account();
@@ -230,16 +382,78 @@ impl View {
                         .gap_1().p_2().border_1().border_color(cx.theme().border).rounded_md()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(account.name.clone()))
                         .child(div().text_xs().text_color(muted).child(account.id.to_string()))
+                        .when(mixed, |row| row.child(div().text_sm().child(format!("Workspace: {}", account.dot_account_id.as_deref().unwrap_or("Default / not selected")))))
                         .child(div().text_xs().text_color(muted).child(row.kind().label()))
                         .test_support()
                 }));
         } else {
+            let selection = d.selection(cx);
+            let draft = d.input_id;
+            let valid = d.selection_matches(&selection, cx);
+            let edit = |kind| {
+                let selection = selection.clone();
+                app_settings::settings_click(weak, move |v, w, cx| {
+                    v.edit_dot_batch_input(handle, draft, &selection, kind, w, cx);
+                })
+            };
+            body = body.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                        if d.entries.is_some() {
+                            "Workspace per entry"
+                        } else {
+                            "Shared workspace"
+                        },
+                    ))
+                    .child(
+                        Button::new("dot-batch-mode")
+                            .small()
+                            .label(if d.entries.is_some() {
+                                "Use shared workspace"
+                            } else {
+                                "Choose workspace per entry"
+                            })
+                            .disabled(!valid)
+                            .on_click(edit(if d.entries.is_some() {
+                                BatchInputEdit::Shared
+                            } else {
+                                BatchInputEdit::PerEntry
+                            })),
+                    ),
+            );
+            if let Some(rows) = d.entries.as_ref() {
+                body = body
+                    .child(div().text_sm().text_color(muted).child("Choose the exact optional workspace for every entry in clipboard order. Blank means Default. Blank/comment lines in raw mode do not count."))
+                    .child(h_flex().gap_2().items_center().flex_wrap()
+                        .child(div().id("dot-batch-entry-count").test_support().text_sm().child(format!("{} entries", rows.len())))
+                        .child(Button::new("dot-batch-add-entry").small().label("Add entry")
+                            .disabled(!valid || rows.len() >= MAX_DOT_BATCH_ENTRIES)
+                            .on_click(edit(BatchInputEdit::AddEntry)))
+                        .child(Button::new("dot-batch-remove-entry").small().label("Remove last entry")
+                            .disabled(!valid || rows.len() <= 2)
+                            .on_click(edit(BatchInputEdit::RemoveLastEntry))))
+                    .children(rows.iter().enumerate().map(|(ix, row)| {
+                        let label = format!("Entry {} workspace ID (optional)", ix + 1);
+                        v_flex().gap_1().id(SharedString::from(format!("dot-batch-entry-{}", row.id)))
+                            .child(div().text_sm().child(label.clone()))
+                            .child(Input::new(&row.input)
+                                .id(SharedString::from(format!("dot-batch-entry-input-{}", row.id)))
+                                .accessibility_id(format!("conclave.dot-batch.workspace.{}", row.id))
+                                .aria_label(label))
+                            .test_support()
+                    }));
+            } else {
+                body = body
+                    .child(v_flex().gap_1().child(div().text_sm().child("Shared ChatGPT workspace ID (optional)"))
+                        .child(Input::new(&d.workspace).id("dot-batch-workspace")
+                            .accessibility_id("conclave.dot-batch.workspace")
+                            .aria_label("Shared ChatGPT workspace ID (optional)")))
+                    .child(div().text_sm().text_color(muted).child("Enter the exact workspace for all entries, or leave it unset. Minimal JSON records must match it."));
+            }
             body = body
-                .child(v_flex().gap_1().child(div().text_sm().child("Shared ChatGPT workspace ID (optional)"))
-                    .child(Input::new(&d.workspace).id("dot-batch-workspace")
-                        .accessibility_id("conclave.dot-batch.workspace")
-                        .aria_label("Shared ChatGPT workspace ID (optional)")))
-                .child(div().text_sm().text_color(muted).child("Enter the exact workspace for all entries, or leave it unset. Minimal JSON records must match it."))
                 .child(div().text_sm().child("Copy 2–16 access-token lines (one per account) or a JSON array of access-token strings / minimal access-token objects. Then choose Paste batch for review."))
                 .child(div().text_xs().text_color(muted).child("Only clipboard text is read on that click; it is not displayed, stored on disk, copied back, or sent. Refresh tokens, other JSON shapes and duplicate session tokens are rejected."));
         }
@@ -258,18 +472,11 @@ impl View {
         &mut self,
         handle: DialogId,
         input_id: Id,
-        workspace: &SharedString,
+        selection: &BatchWorkspaceSelection,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.dot_batch_scope_current(handle, cx)
-            || !self.dot_batch_dialog.as_ref().is_some_and(|d| {
-                d.input_id == input_id
-                    && d.review.is_none()
-                    && d.workspace.read(cx).value() == *workspace
-                    && d.observed_workspace == *workspace
-            })
-        {
+        if !self.dot_batch_input_current(handle, input_id, selection, cx) {
             return;
         }
         // Do not use ClipboardItem::text(): GPUI concatenates entries and
@@ -279,19 +486,37 @@ impl View {
             .and_then(plain_clipboard_text)
             .ok_or_else(|| "Copy one plain-text batch, then paste for review.".to_owned())
             .and_then(|raw| {
-                NewDotBatchReview::prepare(raw.as_bytes(), workspace, &self.data, &self.credentials)
-                    .map_err(|error| error.to_string())
+                match selection {
+                    BatchWorkspaceSelection::Shared(workspace) => NewDotBatchReview::prepare(
+                        raw.as_bytes(),
+                        workspace,
+                        &self.data,
+                        &self.credentials,
+                    ),
+                    BatchWorkspaceSelection::PerEntry(rows) => {
+                        let routes: Vec<_> = rows.iter().map(ToString::to_string).collect();
+                        NewDotBatchReview::prepare_with_workspaces(
+                            raw.as_bytes(),
+                            &routes,
+                            &self.data,
+                            &self.credentials,
+                        )
+                    }
+                }
+                .map_err(|error| error.to_string())
             });
         let d = self.dot_batch_dialog.as_mut().unwrap();
         d.input_id = Id::new_v4(); // invalidate retained Paste action, incl. failures
         match result {
             Ok(review) => {
                 d.review = Some(review);
+                d.review_selection = Some(selection.clone());
                 d.error = None;
                 d.cancel_focus.focus(w, cx);
             }
             Err(error) => {
                 d.review = None;
+                d.review_selection = None;
                 d.error = Some(error);
             }
         }
@@ -309,10 +534,8 @@ impl View {
             .as_mut()
             .filter(|d| d.handle == handle && d.review.as_ref().is_some_and(|r| r.id() == id))
         {
-            d.review = None;
-            d.input_id = Id::new_v4();
-            d.error = None;
-            d.workspace.read(cx).focus_handle(cx).focus(w, cx);
+            d.invalidate_review();
+            d.focus_input(w, cx);
             cx.notify();
         }
     }
@@ -341,7 +564,7 @@ impl View {
             }
             Err(error) => {
                 if let Some(d) = self.dot_batch_dialog.as_mut() {
-                    d.input_id = Id::new_v4();
+                    d.invalidate_review();
                     d.error = Some(format!(
                         "Batch not confirmed: {error}. No credentials installed; verify local metadata before retrying."
                     ));
@@ -491,7 +714,13 @@ mod tests {
                 app.write_to_clipboard(ClipboardItem::new_string(format!("{FIRST}\n{SECOND}")));
                 // Old rendered input callback may not acquire clipboard again.
                 view.update(app, |v, cx| {
-                    v.paste_dot_batch(handle, old_input_id, &SharedString::default(), w, cx)
+                    v.paste_dot_batch(
+                        handle,
+                        old_input_id,
+                        &BatchWorkspaceSelection::Shared(SharedString::default()),
+                        w,
+                        cx,
+                    )
                 });
                 assert!(
                     view.read(app)
