@@ -1115,7 +1115,7 @@ mod tests {
             std::fs::read(&output).unwrap(),
             b"exact group fixture bytes"
         );
-        cx.advance_clock(Duration::from_secs(1));
+        cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         choose(cx, &stale);
         confirm(cx);
