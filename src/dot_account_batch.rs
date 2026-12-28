@@ -25,6 +25,10 @@ pub enum BatchPrepareError {
     Limit,
     #[error("Invalid explicitly selected workspace.")]
     Workspace,
+    #[error("Entry {entry}: invalid explicitly selected workspace.")]
+    EntryWorkspace { entry: usize },
+    #[error("Selected {selected} entry workspaces, but the pasted batch has {actual} entries.")]
+    EntryCount { selected: usize, actual: usize },
     #[error("Not enough local account capacity for this batch.")]
     Capacity,
     #[error("Entry {entry}: invalid or unsupported credential syntax, or conflicting workspace.")]
@@ -33,6 +37,46 @@ pub enum BatchPrepareError {
     Duplicate { entry: usize },
     #[error("Local account changed; review the batch again.")]
     Conflict,
+}
+
+/// The caller selects routes before supplying credentials. Never inspect the
+/// credential blob to discover a workspace, even for minimal JSON records.
+#[derive(Clone, Copy)]
+enum WorkspaceSelection<'a> {
+    Shared(&'a str),
+    PerEntry(&'a [String]),
+}
+impl<'a> WorkspaceSelection<'a> {
+    fn validate_count(self, count: usize) -> std::result::Result<(), BatchPrepareError> {
+        if let Self::PerEntry(rows) = self
+            && rows.len() != count
+        {
+            return Err(BatchPrepareError::EntryCount {
+                selected: rows.len(),
+                actual: count,
+            });
+        }
+        Ok(())
+    }
+    fn fresh_account(
+        self,
+        index: usize,
+        names: &mut BTreeSet<String>,
+        next_name: &mut usize,
+    ) -> std::result::Result<Account, BatchPrepareError> {
+        match self {
+            Self::Shared(workspace) => fresh_account(names, next_name, workspace),
+            Self::PerEntry(rows) => {
+                let workspace = rows.get(index).ok_or(BatchPrepareError::Conflict)?;
+                fresh_account(names, next_name, workspace).map_err(|error| match error {
+                    BatchPrepareError::Workspace => {
+                        BatchPrepareError::EntryWorkspace { entry: index + 1 }
+                    }
+                    other => other,
+                })
+            }
+        }
+    }
 }
 
 struct ArrayRecords<'a>(Vec<&'a RawValue>);
@@ -100,6 +144,38 @@ impl NewDotBatchReview {
         state: &Snapshot,
         credentials: &Credentials,
     ) -> std::result::Result<Self, BatchPrepareError> {
+        Self::prepare_selected(
+            raw,
+            WorkspaceSelection::Shared(workspace),
+            state,
+            credentials,
+        )
+    }
+
+    /// Exact ordered workspaces selected by the user before reading the
+    /// batch. Empty means explicitly unset/default. Count must match the
+    /// raw nonblank/noncomment lines or the JSON array length exactly.
+    pub fn prepare_with_workspaces(
+        raw: &[u8],
+        workspaces: &[String],
+        state: &Snapshot,
+        credentials: &Credentials,
+    ) -> std::result::Result<Self, BatchPrepareError> {
+        validate_count(workspaces.len(), state)?;
+        Self::prepare_selected(
+            raw,
+            WorkspaceSelection::PerEntry(workspaces),
+            state,
+            credentials,
+        )
+    }
+
+    fn prepare_selected(
+        raw: &[u8],
+        selection: WorkspaceSelection<'_>,
+        state: &Snapshot,
+        credentials: &Credentials,
+    ) -> std::result::Result<Self, BatchPrepareError> {
         if raw.len() > MAX_DOT_BATCH_BYTES {
             return Err(BatchPrepareError::Limit);
         }
@@ -123,10 +199,11 @@ impl NewDotBatchReview {
         if input.starts_with('[') {
             let records: ArrayRecords<'_> =
                 serde_json::from_str(input).map_err(|_| BatchPrepareError::Format)?;
+            selection.validate_count(records.0.len())?;
             validate_count(records.0.len(), state)?;
             for (ix, row) in records.0.into_iter().enumerate() {
                 let row = row.get();
-                let account = fresh_account(&mut names, &mut next_name, workspace)?;
+                let account = selection.fresh_account(ix, &mut names, &mut next_name)?;
                 let prepared = if row.starts_with('"') {
                     // Zeroize decoded string immediately; serde parser internals
                     // and caller-owned buffers are not guaranteed erased.
@@ -156,12 +233,13 @@ impl NewDotBatchReview {
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .take(MAX_DOT_BATCH_ENTRIES + 1)
                 .collect();
+            selection.validate_count(lines.len())?;
             validate_count(lines.len(), state)?;
             for (ix, line) in lines.into_iter().enumerate() {
                 if line.starts_with('{') {
                     return Err(BatchPrepareError::Credential { entry: ix + 1 });
                 }
-                let account = fresh_account(&mut names, &mut next_name, workspace)?;
+                let account = selection.fresh_account(ix, &mut names, &mut next_name)?;
                 let prepared = NewDotAccountReview::prepare(&account, line.as_bytes())
                     .map_err(|_| BatchPrepareError::Credential { entry: ix + 1 })?;
                 result.stage(prepared, credentials, ix + 1)?;
@@ -352,6 +430,139 @@ mod tests {
                 &keys,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn exact_mixed_workspaces_selected_before_paste() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let (mut state, mut keys) = empty();
+        let routes = vec!["workspace-a".into(), "workspace-b".into(), String::new()];
+        let input = br#"[
+            {"access_token":"fixture-alpha","account_id":"workspace-a"},
+            {"accessToken":"fixture-beta","chatgptAccountId":"workspace-b"},
+            "fixture-gamma"
+        ]"#;
+        let check = |route: &[String]| {
+            NewDotBatchReview::prepare_with_workspaces(input, route, &state, &keys)
+        };
+        assert!(NewDotBatchReview::prepare(input, "workspace-a", &state, &keys).is_err());
+        let review = check(&routes).unwrap();
+        let actual: Vec<_> = review
+            .accounts()
+            .iter()
+            .map(|row| row.account().dot_account_id.as_deref())
+            .collect();
+        assert_eq!(actual, vec![Some("workspace-a"), Some("workspace-b"), None]);
+        assert!(matches!(
+            check(&routes[..2]),
+            Err(BatchPrepareError::EntryCount {
+                selected: 2,
+                actual: 3
+            })
+        ));
+        let reversed = vec![routes[1].clone(), routes[0].clone(), String::new()];
+        assert!(matches!(
+            check(&reversed),
+            Err(BatchPrepareError::Credential { entry: 1 })
+        ));
+        let missing = vec![String::new(), routes[1].clone(), String::new()];
+        assert!(matches!(
+            check(&missing),
+            Err(BatchPrepareError::Credential { entry: 1 })
+        ));
+        let invalid = vec![routes[0].clone(), "invalid workspace".into(), String::new()];
+        assert!(matches!(
+            check(&invalid),
+            Err(BatchPrepareError::EntryWorkspace { entry: 2 })
+        ));
+
+        let raw = b"# note\nfixture-alpha\n\nfixture-beta\nfixture-gamma\n";
+        let raw_review =
+            NewDotBatchReview::prepare_with_workspaces(raw, &routes, &state, &keys).unwrap();
+        let actual: Vec<_> = raw_review
+            .accounts()
+            .iter()
+            .map(|row| row.account().dot_account_id.as_deref())
+            .collect();
+        assert_eq!(actual, vec![Some("workspace-a"), Some("workspace-b"), None]);
+        assert!(matches!(
+            NewDotBatchReview::prepare_with_workspaces(b"one", &routes, &state, &keys),
+            Err(BatchPrepareError::EntryCount {
+                selected: 3,
+                actual: 1
+            })
+        ));
+        assert!(NewDotBatchReview::prepare_with_workspaces(raw, &[], &state, &keys).is_err());
+        assert!(
+            NewDotBatchReview::prepare_with_workspaces(
+                raw,
+                &vec![String::new(); 17],
+                &state,
+                &keys
+            )
+            .is_err()
+        );
+
+        let jwt = format!(
+            "{}.{}.fixture",
+            URL_SAFE_NO_PAD.encode("{}"),
+            URL_SAFE_NO_PAD
+                .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"workspace-a"}}"#)
+        );
+        let conflicting = format!("fixture-alpha\n{jwt}\nfixture-gamma");
+        assert!(matches!(
+            NewDotBatchReview::prepare_with_workspaces(
+                conflicting.as_bytes(),
+                &routes,
+                &state,
+                &keys
+            ),
+            Err(BatchPrepareError::Credential { entry: 2 })
+        ));
+        let default = format!("fixture-alpha\nfixture-beta\n{jwt}");
+        let no_inference =
+            NewDotBatchReview::prepare_with_workspaces(default.as_bytes(), &routes, &state, &keys)
+                .unwrap();
+        assert!(
+            no_inference.accounts()[2]
+                .account()
+                .dot_account_id
+                .is_none()
+        );
+        assert!(matches!(
+            NewDotBatchReview::prepare_with_workspaces(
+                b"same-token\nsame-token\nother-token",
+                &routes,
+                &state,
+                &keys
+            ),
+            Err(BatchPrepareError::Duplicate { entry: 2 })
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+        assert!(check(&routes).is_ok());
+        assert!(keys.is_empty());
+        assert!(state.accounts.is_empty());
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        review.commit(&store, &mut state, &mut keys, true).unwrap();
+        let actual: Vec<_> = state
+            .accounts
+            .iter()
+            .map(|a| a.dot_account_id.as_deref())
+            .collect();
+        assert_eq!(actual, vec![Some("workspace-a"), Some("workspace-b"), None]);
+        assert_eq!(keys.len(), 3);
+        let disk = std::fs::read_to_string(store.path()).unwrap();
+        assert!(
+            !disk.contains("fixture-alpha")
+                && !disk.contains("fixture-beta")
+                && !disk.contains("fixture-gamma")
         );
     }
 
