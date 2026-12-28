@@ -379,10 +379,34 @@ fn exercise_chat_connect() {
                 "synthetic-b-installed"
             );
             assert_eq!(v.secret.read(cx).value().as_ref(), "synthetic-b-draft");
-            // Explicitly leave B's synthetic input before the normal
-            // navigation, which intentionally discards masked route drafts.
+            // The next step on an installed but unbound account is profile
+            // discovery. A replacement draft cannot be silently discarded.
+            let choose_b = v.dot_chat_connect_pin(b).unwrap();
+            assert!(choose_b.destination == DotPane::Profiles);
+            assert!(!v.open_chat_connect(&choose_b, w, cx));
+            assert_eq!(v.secret.read(cx).value().as_ref(), "synthetic-b-draft");
+            assert!(v.status.contains("credential draft"));
             v.secret.update(cx, |i, cx| i.set_value("", w, cx));
         });
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("dot-chat-connect").label(),
+            Some("Choose Dot profile")
+        );
+        w.click("dot-chat-connect", cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert!(
+            v.selection == Selection::Account(b) && v.dot_pane == DotPane::Profiles && v.inspector
+        );
+        assert!(w.find("list-dots").visible());
+        assert!(v.data.account(b).unwrap().remote_profile.is_none());
+        assert!(v.busy.is_empty() && v.dot_watch.is_none() && v.dot_live.is_none());
+        assert_eq!(
+            v.credentials.get(b).unwrap().as_str(),
+            "synthetic-b-installed"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
         w.click(SharedString::from(format!("account-{a}")), cx);
         let current = view.update(cx, |v, cx| {
             assert!(v.open_inspector_pane(a, DotPane::Chat, w, cx));

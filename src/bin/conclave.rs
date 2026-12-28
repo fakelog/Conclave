@@ -566,6 +566,7 @@ struct ProfileSwitchUiPin {
 struct DotChatConnectPin {
     account: Account,
     pane: DotPane,
+    destination: DotPane,
     credential_generation: Option<Id>,
     route_generation: Id,
     settings_generation: Id,
@@ -9584,7 +9585,7 @@ impl View {
             {
                 self.dot_pane = if !self.credentials.contains(id) {
                     DotPane::Settings
-                } else if a.remote_profile.is_none() {
+                } else if a.remote_profile.is_none() || a.remote_room.is_none() {
                     DotPane::Profiles
                 } else {
                     DotPane::Chat
@@ -12310,6 +12311,11 @@ impl View {
         Some(DotChatConnectPin {
             account: account.clone(),
             pane: self.dot_pane,
+            destination: if self.credentials.contains(id) {
+                DotPane::Profiles
+            } else {
+                DotPane::Settings
+            },
             credential_generation: self.credentials.generation(id),
             // Existing shared Dot inspector/navigation epoch: also changes
             // on pane/inspector changes and A→B→A navigation.
@@ -12331,9 +12337,19 @@ impl View {
         {
             return false;
         }
-        // Use the checked existing transition; never clear a masked input or
-        // reveal an inspector after a rejected Native/draft route transition.
-        if !self.open_inspector_pane(id, DotPane::Settings, w, cx) {
+        // A credential-ready but unbound account needs an explicit profile
+        // choice, not another credential form. Do not make a provider request
+        // here or silently discard a replacement token the user is editing.
+        if expected.destination == DotPane::Profiles && !self.secret.read(cx).value().is_empty() {
+            self.status =
+                "Review or clear the current credential draft before choosing a Dot profile."
+                    .into();
+            cx.notify();
+            return false;
+        }
+        // Use the checked existing transition; never reveal an inspector
+        // after a rejected Native/draft route transition.
+        if !self.open_inspector_pane(id, expected.destination, w, cx) {
             return false;
         }
         if !self.inspector {
@@ -12467,6 +12483,11 @@ impl View {
                     .account(id)
                     .is_ok_and(|a| a.remote_room.is_none() || a.remote_profile.is_none()));
         let connect_pin = dot_unready.then(|| self.dot_chat_connect_pin(id)).flatten();
+        let connect_title = if self.credentials.contains(id) {
+            "Choose Dot profile"
+        } else {
+            "Connect"
+        };
         let empty_history_account = (is_dot
             && !dot_unready
             && messages.is_empty()
@@ -12592,7 +12613,7 @@ impl View {
                             .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
                     } else {
                         Button::new("dot-chat-connect")
-                            .icon(IconName::Settings).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Connect").accessibility_label("Connect")
+                            .icon(IconName::Settings).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(connect_title).accessibility_label(connect_title)
                             .disabled(connect_pin.is_none())
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 if let Some(pin)=connect_pin.as_ref() {this.open_chat_connect(pin,w,cx);}
