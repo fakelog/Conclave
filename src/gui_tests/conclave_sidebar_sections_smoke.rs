@@ -286,18 +286,33 @@ fn exercise(width: f32, height: f32) {
     .unwrap();
     cx.run_until_parked();
     cx.update_window(window, |_, w, app| {
-        let command = view.read(app).command_palette.as_ref().unwrap().1.clone();
-        assert_eq!(command.read(app).matched_count(), 0);
-        w.press("escape", app);
-        w.press("escape", app);
-        assert!(view.read(app).command_palette.is_none());
+        let v = view.read(app);
+        let command = v.command_palette.as_ref().unwrap().1.clone();
+        // Public current member names now find their owning room, never the
+        // separately pinned but unavailable DM. Prove the exact route.
+        let entries = v.palette_entries();
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.target == Selection::Account(c))
+        );
+        assert_eq!(command.read(app).matched_count(), 1);
+        let selected = command.read(app).selected_index().unwrap();
+        assert_eq!((selected.section, selected.column), (0, 0));
+        assert!(entries[selected.row].target == Selection::Room(group));
+        assert_eq!(entries[selected.row].label, "Room: Pinned collaboration");
+        w.press("enter", app);
     })
     .unwrap();
-    // GPUI Kit retains closing Dialog instances during their exit motion.
-    // Complete that real transition before reopening the palette/target.
+    // GPUI Command defers confirmation; the closing Dialog also stays
+    // mounted during its exit motion. Observe navigation after both.
+    cx.run_until_parked();
     cx.advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
     cx.update_window(window, |_, w, app| {
+        assert!(view.read(app).selection == Selection::Room(group));
+        assert!(view.read(app).command_palette.is_none());
+        assert!(view.read(app).credentials.is_empty());
         view.update(app, |v, cx| {
             v.data.remove_owned_member(group, c).unwrap();
             v.store.save(&v.data).unwrap();
