@@ -51,6 +51,7 @@ pub mod group_dispatch_checklist;
 pub mod hark;
 pub mod hermes;
 pub mod local_drafts;
+pub mod local_sections;
 pub mod local_settings;
 pub mod mcp;
 pub mod mcp_import;

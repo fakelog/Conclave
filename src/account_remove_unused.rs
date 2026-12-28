@@ -132,6 +132,7 @@ fn candidate(state: &Snapshot, id: Id) -> Result<Snapshot> {
         .ok_or(Error::NotFound)?;
     next.accounts.remove(index);
     next.forget_account_pin(id);
+    next.forget_account_section(id);
     // Includes all historic message/member, group forward/projection,
     // tombstone, pending-observation, Native, saved-session and queue refs.
     // Do not reconcile/prune them so any orphaned dependency fails closed.

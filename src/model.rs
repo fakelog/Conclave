@@ -670,6 +670,12 @@ pub struct Snapshot {
     /// Local display preference, independent of Account's exact route identity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned_accounts: Vec<Id>,
+    /// Optional local display-only sections, not group ownership or routes.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::local_sections::LocalSections::is_default"
+    )]
+    pub(crate) local_sections: crate::local_sections::LocalSections,
     pub conversations: BTreeMap<Id, Conversation>,
     #[serde(default)]
     pub saved_sessions: BTreeMap<String, Conversation>,
@@ -722,6 +728,7 @@ impl Default for Snapshot {
             schema: SCHEMA,
             accounts: vec![],
             pinned_accounts: vec![],
+            local_sections: Default::default(),
             conversations: BTreeMap::new(),
             saved_sessions: BTreeMap::new(),
             local_sessions: vec![],
@@ -765,6 +772,7 @@ impl Snapshot {
                 return Err(Error::Conflict);
             }
         }
+        self.local_sections.validate(&ids)?;
         for (id, c) in &self.conversations {
             if id != &c.account || !ids.contains(id) || c.messages.len() > 10000 {
                 return Err(Error::Conflict);
