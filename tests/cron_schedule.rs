@@ -287,6 +287,7 @@ fn recurrence_history_bound_precedes_calendar_slot_validation() {
             .map(|i| Run {
                 id: Id::new_v4(),
                 slot_ms: before + i * 86_400_000,
+                decision_at_ms: None,
                 finished_ms: Some(before + i * 86_400_000),
                 outcome: Outcome::Missed,
                 manual: false,

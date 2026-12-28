@@ -203,6 +203,7 @@ fn exercise() {
             row.history.push(Run {
                 id: Id::new_v4(),
                 slot_ms: now,
+                decision_at_ms: None,
                 finished_ms: Some(now),
                 outcome: Outcome::Missed,
                 manual: false,

@@ -165,6 +165,7 @@ fn timing_edit_never_rearms_history_or_active_and_preserves_original_text() {
         used.schedules[0].history.push(Run {
             id: Id::new_v4(),
             slot_ms: now - 1,
+            decision_at_ms: None,
             finished_ms: if outcome == Outcome::Claimed {
                 None
             } else {

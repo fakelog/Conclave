@@ -76,6 +76,7 @@ fn retiming_terminal_rows_keeps_ids_outcomes_slot_and_previous_rule_across_revis
     let original = state.schedules[0].clone();
     let original_run = original.history[0].clone();
     assert_eq!(original_run.slot_ms, old_slot);
+    assert_eq!(original_run.decision_at_ms, Some(now));
     assert!(original_run.archived_rule.is_none());
     let bytes = std::fs::read(store.path()).unwrap();
     let form = ScheduleTimingForm {
@@ -248,6 +249,7 @@ fn archived_tzdb_is_history_only_and_retention_prunes_terminal_prefix() {
         .map(|i| Run {
             id: Id::new_v4(),
             slot_ms: first + i * 86_400_000,
+            decision_at_ms: None,
             finished_ms: Some(first + i * 86_400_000),
             outcome: Outcome::Missed,
             manual: false,

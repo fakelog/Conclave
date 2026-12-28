@@ -71,6 +71,12 @@ pub enum Outcome {
 pub struct Run {
     pub id: Id,
     pub slot_ms: u64,
+    /// Actual local claim/skip decision time from the scheduler's now
+    /// input. This is not a remote send, acceptance or reply timestamp.
+    /// Legacy records lack this observation; do not infer it from slot
+    /// or finish times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_at_ms: Option<u64>,
     pub finished_ms: Option<u64>,
     pub outcome: Outcome,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -93,6 +99,12 @@ impl Run {
                 "Scheduled slot"
             },
             slot_label(self.slot_ms),
+        )
+    }
+    pub fn history_decision_label(&self) -> String {
+        self.decision_at_ms.map_or_else(
+            || "Local decision time not recorded".into(),
+            |ms| format!("Local decision: {}", slot_label(ms)),
         )
     }
     pub fn history_finished_label(&self) -> String {
@@ -625,6 +637,17 @@ impl Schedule {
                 || previous.is_some_and(|s| s >= run.slot_ms)
                 || (run.outcome == Outcome::Claimed) != run.finished_ms.is_none()
                 || run.finished_ms.is_some_and(|t| t < run.slot_ms)
+                || run.decision_at_ms.is_some_and(|decision| {
+                    decision < run.slot_ms
+                        || (run.manual && decision != run.slot_ms)
+                        || (matches!(
+                            run.outcome,
+                            Outcome::Missed
+                                | Outcome::Busy
+                                | Outcome::MissingCredential
+                                | Outcome::TargetChanged
+                        ) && run.finished_ms != Some(decision))
+                })
             {
                 return Err(Error::Conflict);
             }
@@ -772,6 +795,7 @@ impl Schedule {
         let run = Run {
             id: Uuid::new_v4(),
             slot_ms: slot,
+            decision_at_ms: Some(now),
             finished_ms: if outcome == Outcome::Claimed {
                 None
             } else {
@@ -1505,6 +1529,7 @@ impl Store {
         let run = Run {
             id: Uuid::new_v4(),
             slot_ms: confirm.now_ms,
+            decision_at_ms: Some(confirm.now_ms),
             finished_ms: None,
             outcome: Outcome::Claimed,
             manual: true,
@@ -2027,6 +2052,7 @@ mod tests {
             assert_eq!(s.schedules[0].repeat_minutes, original.repeat_minutes);
             assert!(s.schedules[0].pending());
             assert!(s.schedules[0].history[0].manual);
+            assert_eq!(s.schedules[0].history[0].decision_at_ms, Some(MINUTE + 1));
             assert_eq!(s.messages(aid)[0].delivery, Delivery::Sending);
             let durable: Snapshot =
                 serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
@@ -2591,6 +2617,7 @@ mod tests {
         forged.history.push(Run {
             id: Id::new_v4(),
             slot_ms: friday + DAY,
+            decision_at_ms: None,
             finished_ms: Some(friday + DAY),
             outcome: Outcome::Missed,
             manual: false,
@@ -2773,6 +2800,127 @@ mod tests {
         assert!(s.messages(aid).is_empty());
     }
     #[test]
+    fn local_decision_timestamp_distinguishes_claim_grace_skip_and_reload() {
+        for (now, busy, credential, expected) in [
+            (MINUTE, false, true, Outcome::Claimed),
+            (2 * MINUTE, false, true, Outcome::Claimed),
+            (2 * MINUTE + 1, false, true, Outcome::Missed),
+            (MINUTE + 7, true, true, Outcome::Busy),
+            (MINUTE + 8, false, false, Outcome::MissingCredential),
+        ] {
+            let (mut state, sid, aid) = state(Some(10));
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::new(dir.path().join("workspace.json"))
+                .lock()
+                .unwrap();
+            store.save(&state).unwrap();
+            let dispatch = store
+                .claim_due(&mut state, sid, now, busy, credential)
+                .unwrap();
+            let run = &state.schedules[0].history[0];
+            assert_eq!(run.slot_ms, MINUTE);
+            assert_eq!(run.decision_at_ms, Some(now));
+            assert_eq!(run.outcome, expected);
+            assert_eq!(
+                run.finished_ms,
+                if expected == Outcome::Claimed {
+                    None
+                } else {
+                    Some(now)
+                }
+            );
+            assert_eq!(dispatch.is_some(), expected == Outcome::Claimed);
+            assert_eq!(
+                run.history_decision_label(),
+                format!("Local decision: {}", slot_label(now))
+            );
+            let stored: Snapshot =
+                serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+            assert_eq!(stored.schedules, state.schedules);
+            let recovered = store.load().unwrap();
+            let recovered_run = &recovered.schedules[0].history[0];
+            assert_eq!(recovered_run.id, run.id);
+            assert_eq!(recovered_run.decision_at_ms, Some(now));
+            assert_eq!(recovered_run.slot_ms, MINUTE);
+            assert_eq!(
+                recovered.schedules[0].next_at_ms,
+                state.schedules[0].next_at_ms
+            );
+            if expected == Outcome::Claimed {
+                assert_eq!(recovered_run.outcome, Outcome::Unknown);
+                assert_eq!(recovered.messages(aid)[0].delivery, Delivery::Unknown);
+                assert!(!recovered.schedules[0].due(now));
+            } else {
+                assert_eq!(recovered_run, run);
+                assert!(recovered.messages(aid).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn local_decision_legacy_and_clock_rollback_do_not_invent_timestamp_or_rearm() {
+        let (mut state, sid, _) = state(Some(10));
+        let decision = MINUTE + 10_000;
+        let dispatch = state
+            .claim_schedule(sid, decision, false, true)
+            .unwrap()
+            .unwrap();
+        let next = state.schedules[0].next_at_ms;
+        // Wall clock may move backwards between claim and completion. Keep
+        // the exact local decision rather than clamping it or changing the
+        // existing finish and future-slot behavior.
+        assert_eq!(
+            state
+                .finish_schedule(sid, dispatch.run, Err(Error::Cancelled), MINUTE - 1)
+                .unwrap(),
+            Outcome::Unknown
+        );
+        let run = &state.schedules[0].history[0];
+        assert_eq!(run.decision_at_ms, Some(decision));
+        assert_eq!(run.finished_ms, Some(MINUTE));
+        assert_eq!(state.schedules[0].next_at_ms, next);
+        state.validate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        assert_eq!(store.load().unwrap().schedules, state.schedules);
+
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        legacy["schedules"][0]["history"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("decision_at_ms");
+        let old: Snapshot = serde_json::from_value(legacy).unwrap();
+        old.validate().unwrap();
+        let historical = &old.schedules[0].history[0];
+        assert_eq!(historical.decision_at_ms, None);
+        assert_eq!(
+            historical.history_decision_label(),
+            "Local decision time not recorded"
+        );
+        assert_eq!(historical.slot_ms, run.slot_ms);
+        assert_eq!(historical.finished_ms, run.finished_ms);
+        assert!(
+            serde_json::to_value(historical)
+                .unwrap()
+                .get("decision_at_ms")
+                .is_none()
+        );
+
+        let mut malformed = state.schedules[0].clone();
+        malformed.history[0].decision_at_ms = Some(MINUTE - 1);
+        assert!(malformed.validate().is_err());
+        malformed = state.schedules[0].clone();
+        malformed.history[0].manual = true;
+        assert!(malformed.validate().is_err());
+        malformed = state.schedules[0].clone();
+        malformed.history[0].outcome = Outcome::Missed;
+        assert!(malformed.validate().is_err());
+    }
+
+    #[test]
     fn recorded_next_slot_label_observes_exact_persisted_utc_and_state() {
         let (mut recurring, id, _) = state(Some(10));
         let row = &recurring.schedules[0];
@@ -2850,6 +2998,7 @@ mod tests {
         s.schedules[0].next_at_ms = Some(10 * MINUTE);
         let first = s.claim_manual_schedule(id, MINUTE, false, true).unwrap();
         assert!(s.schedules[0].history[0].manual);
+        assert_eq!(s.schedules[0].history[0].decision_at_ms, Some(MINUTE));
         assert_eq!(s.schedules[0].next_at_ms, Some(10 * MINUTE));
         assert!(
             s.claim_manual_schedule(id, 2 * MINUTE, false, true)
