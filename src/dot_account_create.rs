@@ -57,6 +57,15 @@ impl NewDotAccountReview {
     pub fn kind(&self) -> NewDotCredentialKind {
         self.kind
     }
+    /// Stage an exact reviewed credential in a caller-owned scratch map.
+    /// No local metadata or live credential is changed.
+    pub(crate) fn stage(self, staged: &mut Credentials) -> Result<()> {
+        let account = self.account().clone();
+        if staged.contains(account.id) {
+            return Err(Error::Conflict);
+        }
+        self.import.install(&account, staged, true)
+    }
     /// Publish local metadata once through the locked Store, then install the
     /// staged in-memory session credential. On an error no credential is
     /// installed; no token is written to the store. Like all Store writes,
@@ -74,8 +83,7 @@ impl NewDotAccountReview {
             return Err(Error::Conflict);
         }
         let mut staged_credentials = Credentials::default();
-        self.import
-            .install(&account, &mut staged_credentials, true)?;
+        self.stage(&mut staged_credentials)?;
         let mut next = state.clone();
         next.add_account(account)?;
         store.save(&next)?;
