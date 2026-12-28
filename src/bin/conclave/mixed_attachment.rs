@@ -1,9 +1,12 @@
-//! Explicit mixed local attachment preparation. No network, send, claim or
-//! Store writes; old generic-only and single-image flows remain separate.
+//! Explicit mixed local preparation and one-shot reviewed Dot send. Old
+//! generic-only and single-image flows remain separate; no fallback/retry.
 use super::*;
 use conclave::{
     attachment::PreparedImage,
-    dot_upload::{FileSelection, MixedAttachment, MixedPreparedFiles, PreparedFiles},
+    dot_upload::{
+        FileReceipt, FileSelection, FileSendReport, MixedAttachment, MixedBatchReview,
+        MixedPreparedFiles, PreparedFiles,
+    },
     local_drafts::RoutePin,
 };
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
@@ -119,8 +122,44 @@ impl Drop for Pending {
     }
 }
 struct PreparedLocal {
+    id: Id,
     batch: MixedPreparedFiles,
     previews: BTreeMap<Id, Arc<Image>>,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct SendPin {
+    dialog: Id,
+    revision: Id,
+    prepared: Id,
+    receipts: Vec<FileReceipt>,
+}
+impl SendPin {
+    fn capture(state: &MixedDialog) -> Option<Self> {
+        let prepared = state.prepared.as_ref()?;
+        Some(Self {
+            dialog: state.id,
+            revision: state.revision,
+            prepared: prepared.id,
+            receipts: prepared.batch.receipts().to_vec(),
+        })
+    }
+}
+pub(super) struct MixedSendLease {
+    account: Account,
+    generation: Id,
+    message: Id,
+    nonce: Id,
+    flag: Arc<AtomicBool>,
+    invalidated: bool,
+}
+impl MixedSendLease {
+    fn current(&self, view: &View) -> bool {
+        view.credentials.generation(self.account.id) == Some(self.generation)
+            && view
+                .data
+                .active_account_for(&self.account, conclave::active_route::RouteUse::Direct)
+                .is_ok()
+    }
 }
 pub(super) struct MixedDialog {
     id: Id,
@@ -197,6 +236,7 @@ impl View {
             || self.app_settings_open
             || self.adding
             || self.room_creating
+            || self.mixed_send_lease.is_some()
             || self.dot_pane != DotPane::Media
             || !self.inspector
             || self.workbench_tool.is_some()
@@ -256,6 +296,14 @@ impl View {
         self.mixed_attachment_dialog.is_some() || self.mixed_attachment_worker.is_some()
     }
     pub(super) fn invalidate_mixed_picker(&mut self, account: Option<Id>) {
+        if let Some(lease) = self.mixed_send_lease.as_mut()
+            && account.is_none_or(|id| lease.account.id == id)
+        {
+            // Irreversible stale route/credential witness, distinct from
+            // user Stop. Signal only; lease remains until actual return.
+            lease.invalidated = true;
+            lease.flag.store(true, Ordering::Release);
+        }
         if let Some(state) = self.mixed_attachment_dialog.as_mut()
             && account.is_none_or(|id| state.pin.account.id == id)
         {
@@ -326,7 +374,7 @@ impl View {
                         )
                         .child(
                             Button::new("mixed-prepare")
-                                .primary()
+                                .when(state.prepared.is_none(), |button| button.primary())
                                 .label("Prepare selected files")
                                 .disabled(
                                     state.pending.is_some()
@@ -339,6 +387,17 @@ impl View {
                                     v.prepare_mixed_attachment(id, revision, w, cx)
                                 })),
                         )
+                        .when_some(SendPin::capture(state), |footer, pin| {
+                            footer.child(
+                                Button::new("mixed-send-reviewed")
+                                    .primary()
+                                    .label("Send reviewed batch")
+                                    .disabled(!v.mixed_send_ready(&pin, cx))
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.send_mixed_attachment(&pin, w, cx)
+                                    })),
+                            )
+                        })
                         .into_any_element()
                 })
             });
@@ -384,6 +443,15 @@ impl View {
         }
     }
     pub(super) fn invalidate_mixed_attachment(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .mixed_send_lease
+            .as_ref()
+            .is_some_and(|lease| !lease.current(self))
+            && let Some(lease) = self.mixed_send_lease.as_mut()
+        {
+            lease.invalidated = true;
+            lease.flag.store(true, Ordering::Release);
+        }
         if self
             .mixed_attachment_dialog
             .as_ref()
@@ -478,7 +546,7 @@ impl View {
                     if route_busy {return Err(Error::Conflict);}
                     let batch=MixedPreparedFiles::prepare(&v.data,&v.credentials,account_id,state.pin.caption.as_str(),data.parts,&blocked)?;
                     let previews=data.preview_pngs.into_iter().map(|(id,bytes)|(id,Arc::new(Image::from_bytes(ImageFormat::Png,bytes)))).collect();
-                    Ok(PreparedLocal{batch,previews})
+                    Ok(PreparedLocal{id:Id::new_v4(),batch,previews})
                 });
                 match result{
                     Ok(prepared)=>{state.prepared=Some(prepared);state.status="Exact ordered bytes prepared locally. Images are sanitized PNG; no upload or send.".into();}
@@ -487,6 +555,200 @@ impl View {
                 cx.notify();
             });
         }).detach();
+    }
+    fn mixed_send_ready(&self, pin: &SendPin, cx: &App) -> bool {
+        if !self.mixed_current(pin.dialog, cx)
+            || self.mixed_send_lease.is_some()
+            || self.mixed_attachment_worker.is_some()
+            || self.dot_watch.is_some()
+            || self.dot_live.is_some()
+        {
+            return false;
+        }
+        let Some(state) = self
+            .mixed_attachment_dialog
+            .as_ref()
+            .filter(|s| s.pending.is_none() && SendPin::capture(s).as_ref() == Some(pin))
+        else {
+            return false;
+        };
+        let Some(prepared) = state.prepared.as_ref() else {
+            return false;
+        };
+        let account = state.pin.account.id;
+        if self.direct_dot_send_blocked(account) {
+            return false;
+        }
+        let blocked = self.ownership_busy_ids();
+        let review = MixedBatchReview {
+            caption: state.pin.caption.as_str(),
+            receipts: &pin.receipts,
+            explicit_confirm: true,
+            blocked: &blocked,
+        };
+        prepared
+            .batch
+            .matches_current(&self.data, &self.credentials, &review)
+    }
+    fn send_mixed_attachment(&mut self, pin: &SendPin, w: &mut Window, cx: &mut Context<Self>) {
+        if !w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || !self.mixed_send_ready(pin, cx)
+            || !self.restored_draft_send_ok(cx)
+        {
+            return;
+        }
+        let blocked = self.ownership_busy_ids();
+        let Some(state) = self.mixed_attachment_dialog.as_mut() else {
+            return;
+        };
+        let account = state.pin.account.clone();
+        let Some(generation) = self.credentials.generation(account.id) else {
+            return;
+        };
+        let Some(prepared) = state.prepared.take() else {
+            return;
+        };
+        let review = MixedBatchReview {
+            caption: state.pin.caption.as_str(),
+            receipts: &pin.receipts,
+            explicit_confirm: true,
+            blocked: &blocked,
+        };
+        // Claim is a durable local transaction, before transport can escape.
+        let claim = match prepared.batch.claim(
+            &self.store,
+            &mut self.data,
+            &self.credentials,
+            &review,
+        ) {
+            Ok(claim) => claim,
+            Err(e) => {
+                // The durable outcome may be uncertain on a local I/O error.
+                // Preserve the caption and exact path selection, but never
+                // reuse the consumed review or silently re-claim.
+                state.revision = Id::new_v4();
+                state.status = format!(
+                    "Local claim not confirmed: {e}. No transport started. Draft preserved; inspect the workspace before preparing again."
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let id = account.id;
+        let expected = claim.message().clone();
+        let blocked = self.ownership_busy_ids();
+        let worker = claim.authorize(&self.data, &self.credentials, &blocked);
+        // The exact local claim succeeded. Clear only its own draft and
+        // modal; a subsequent authorization failure is an Unknown journal,
+        // not an ordinary composer retry.
+        self.close_mixed_attachment(pin.dialog, w, cx);
+        self.restored_draft = None;
+        self.composer
+            .update(cx, |input, cx| input.set_value("", w, cx));
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(_) => {
+                self.settle_mixed_unknown(
+                    id,
+                    &expected,
+                    "Local preflight authorization changed; no transport started.",
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let nonce = Id::new_v4();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.busy.insert(id, flag.clone());
+        self.mixed_send_lease = Some(MixedSendLease {
+            account,
+            generation,
+            message: expected.id,
+            nonce,
+            flag: flag.clone(),
+            invalidated: false,
+        });
+        self.status = "Sending exactly reviewed mixed attachments; no fallback or retry…".into();
+        cx.notify();
+        #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+        let fixture_cancel = self.mixed_fixture_cancel_send;
+        let task = cx.background_executor().spawn(async move {
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            if fixture_cancel {
+                return worker.cancelled_before_transport_fixture();
+            }
+            worker.send_report(&flag)
+        });
+        cx.spawn(async move |weak, cx| {
+            let report = task.await;
+            let _ = weak.update(cx, |v, cx| {
+                v.finish_mixed_send(id, nonce, &expected, report, cx)
+            });
+        })
+        .detach();
+    }
+    fn settle_mixed_unknown(&mut self, id: Id, expected: &Message, reason: &str) {
+        let result =
+            self.store
+                .finish_dot_file_message(&mut self.data, id, expected, Err(Error::Conflict));
+        debug_assert!(result.is_err());
+        self.status = if self
+            .data
+            .messages(id)
+            .iter()
+            .any(|m| m.id == expected.id && m.delivery == Delivery::Unknown)
+        {
+            format!("{reason} Delivery remains Unknown. Do not retry automatically.")
+        } else {
+            format!(
+                "{reason} Final journal could not be confirmed. Inspect workspace; do not resend."
+            )
+        };
+    }
+    fn finish_mixed_send(
+        &mut self,
+        id: Id,
+        nonce: Id,
+        expected: &Message,
+        report: FileSendReport,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.mixed_send_lease.as_ref().is_some_and(|lease| {
+            lease.account.id == id && lease.nonce == nonce && lease.message == expected.id
+        }) {
+            // Never remove a replacement worker or authorize a new claim.
+            return;
+        }
+        let lease = self.mixed_send_lease.take().unwrap();
+        let exact_busy = self
+            .busy
+            .get(&id)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &lease.flag));
+        if exact_busy {
+            self.busy.remove(&id);
+        }
+        if !exact_busy || lease.invalidated || !lease.current(self) {
+            self.settle_mixed_unknown(
+                id,
+                expected,
+                "Mixed send route, credential or worker identity changed.",
+            );
+        } else {
+            let outcome = self
+                .store
+                .finish_dot_file_report(&mut self.data, id, expected, report);
+            self.status=match outcome{
+                Ok(SendOutcome::Accepted{remote_id:Some(_)})=>"Dot accepted the exact reviewed mixed message. Refresh history for replies.".into(),
+                Ok(_)=>"Mixed delivery unconfirmed. Do not retry automatically.".into(),
+                Err(e) if self.data.messages(id).iter().any(|m|m.id==expected.id&&m.delivery==Delivery::Unknown)=>
+                    self.data.messages(id).iter().find(|m|m.id==expected.id)
+                        .and_then(|m|m.dot_file_upload.as_ref()).and_then(|j|j.last_failure.as_ref())
+                        .map_or_else(||format!("Mixed delivery unconfirmed: {e}. No retry; uploaded files may remain."),|d|d.label()),
+                Err(e)=>format!("Final mixed receipt could not be saved: {e}. Do not resend."),
+            };
+        }
+        cx.notify();
     }
     pub(super) fn mixed_attachment_summary(&self, cx: &App) -> impl IntoElement {
         let text = self.mixed_attachment_dialog.as_ref().map_or_else(
@@ -527,6 +789,17 @@ impl View {
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Existing caption (unchanged):"))
             .child(div().id("mixed-caption").max_h(px(88.)).overflow_y_scroll().child(caption.clone().test_text(caption)).test_support())
             .child(div().id("mixed-status").text_xs().child(state.status.clone().test_text(state.status.clone())).test_support())
+            .when_some(state.prepared.as_ref(),|p,prepared|{
+                let receipts=prepared.batch.receipts();
+                let size=receipts.iter().map(|r|r.bytes).sum::<u64>();
+                let summary=format!("Final reviewed batch: {} files · {size} bytes",receipts.len());
+                p.child(div().text_sm().child(summary.clone().test_text(summary)))
+                    .when_some(conclave::DotFileJournal::new(&state.pin.account,state.pin.caption.as_str(),receipts).ok(),|p,journal|{
+                        let digest=format!("Approval SHA-256: {}",journal.approval_sha256);
+                        p.child(div().text_xs().child(digest.clone().test_text(digest)))
+                    })
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Send reviewed batch uploads these exact bytes to the selected Dot room and sends one message. No automatic retry; partial uploads may remain."))
+            })
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Up to 8 files; 16 MiB each, 32 MiB total. PNG/JPEG sources use bounded sanitized PNG (8 MiB input, 4 MiB output). Size and SHA-256 checked only on Prepare."))
             .child(v_flex().id("mixed-rows").gap_2().max_h(height*0.50).overflow_y_scroll().children(state.rows.iter().enumerate().map(|(index,row)|{
                 let row_id=row.id;let path=row.path.display().to_string();
@@ -550,6 +823,17 @@ impl View {
 }
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 impl View {
+    pub(super) fn mixed_fixture_send_pin(&self) -> Option<SendPin> {
+        SendPin::capture(self.mixed_attachment_dialog.as_ref()?)
+    }
+    pub(super) fn mixed_fixture_stale_send(
+        &mut self,
+        pin: &SendPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_mixed_attachment(pin, w, cx);
+    }
     pub(super) fn mixed_fixture_rows(&self) -> Vec<Id> {
         self.mixed_attachment_dialog
             .as_ref()

@@ -1597,6 +1597,9 @@ struct View {
     dot_picker_request: Option<Id>,
     mixed_attachment_dialog: Option<mixed_attachment::MixedDialog>,
     mixed_attachment_worker: Option<(Id, Id)>,
+    mixed_send_lease: Option<mixed_attachment::MixedSendLease>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    mixed_fixture_cancel_send: bool,
     dot_saved_preview: Option<DotSavedPreview>,
     saved_document: Option<saved_document::SavedDocumentDialog>,
     #[cfg(target_os = "linux")]
@@ -2207,6 +2210,9 @@ impl View {
             dot_picker_request: None,
             mixed_attachment_dialog: None,
             mixed_attachment_worker: None,
+            mixed_send_lease: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            mixed_fixture_cancel_send: false,
             dot_saved_preview: None,
             saved_document: None,
             #[cfg(target_os = "linux")]

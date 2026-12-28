@@ -547,6 +547,14 @@ impl MixedFileWorker {
             cancel,
         )
     }
+    /// Desktop synthetic fixture only. Deterministically generates the
+    /// exact claimed worker's preflight cancellation report without calling
+    /// any transport or creating a client. Cannot produce successful ACK.
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    pub fn cancelled_before_transport_fixture(self) -> FileSendReport {
+        FileProgress::new(self.approved.prepared.receipts.len(), &self.message)
+            .finish(Err(Error::Cancelled))
+    }
     #[cfg(test)]
     fn send_fixture(self, cancel: &AtomicBool, root: Url) -> FileSendReport {
         self.approved.send_room_inner_report(

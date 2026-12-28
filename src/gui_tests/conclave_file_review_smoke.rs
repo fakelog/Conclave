@@ -763,6 +763,7 @@ fn exercise_composer_attachment_chips(width: f32, height: f32) {
         assert!(view.read(cx).picked_dot_files.is_none());
         assert_eq!(view.read(cx).mixed_fixture_rows().len(), 2);
         assert!(view.read(cx).mixed_fixture_receipts().is_empty());
+        w.render_frame(cx);
         assert!(w.find("mixed-dialog").visible());
         assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
         w.click("mixed-close", cx);
@@ -1753,6 +1754,9 @@ fn exercise_mixed_picker(cx: &mut gpui_kit::TestAppContext) {
             v.inspector = true;
             // No observation is active and no provider fixture is contacted.
             assert!(v.dot_watch.is_none() && v.dot_live.is_none());
+            // Every send attempt in this fixture, even a stale-action
+            // regression, is inert before any transport.
+            v.mixed_fixture_cancel_send = true;
             v.credentials
                 .set(id, "synthetic-mixed-local-only".into())
                 .unwrap();
@@ -1773,6 +1777,7 @@ fn exercise_mixed_picker(cx: &mut gpui_kit::TestAppContext) {
         assert!(w.find("mixed-dialog").visible());
         assert_eq!(view.read(cx).mixed_fixture_rows().len(), 2);
         assert!(view.read(cx).mixed_fixture_receipts().is_empty());
+        assert!(w.try_find("mixed-send-reviewed").is_none());
         assert!(!photo.exists() && !doc.exists());
         assert!(
             texts(w)
@@ -1802,48 +1807,176 @@ fn exercise_mixed_picker(cx: &mut gpui_kit::TestAppContext) {
     })
     .unwrap();
     cx.run_until_parked();
+    let stale = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let receipts = view.read(cx).mixed_fixture_receipts();
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(
+                receipts[0].sanitized_image.as_ref(),
+                Some(expected.receipt())
+            );
+            assert_eq!(receipts[0].name, "chosen.png");
+            assert_eq!(receipts[1].name, "chosen.txt");
+            assert!(receipts[1].sanitized_image.is_none());
+            let hash = ring::digest::digest(&ring::digest::SHA256, b"Exact reviewed mixed bytes")
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            assert_eq!(receipts[1].sha256, hash);
+            assert!(texts(w).iter().any(|t| t.text() == "Sanitized PNG · 3×2"));
+            assert!(view.read(cx).data.messages(id).is_empty());
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            std::fs::write(&doc, b"Replacement after prepare").unwrap();
+            assert_eq!(view.read(cx).mixed_fixture_receipts(), receipts);
+            let stale = view.read(cx).mixed_fixture_send_pin().unwrap();
+            assert!(w.find("mixed-send-reviewed").visible());
+            assert_ne!(w.find("mixed-send-reviewed").disabled(), Some(true));
+            let journal = conclave::DotFileJournal::new(
+                view.read(cx).data.account(id).unwrap(),
+                "Exact mixed caption",
+                &receipts,
+            )
+            .unwrap();
+            let approval = format!("Approval SHA-256: {}", journal.approval_sha256);
+            assert!(texts(w).iter().any(|t| t.text() == approval));
+            let ids = view.read(cx).mixed_fixture_rows();
+            w.click(SharedString::from(format!("mixed-remove-{}", ids[1])), cx);
+            assert_eq!(view.read(cx).mixed_fixture_rows(), vec![ids[0]]);
+            assert!(view.read(cx).mixed_fixture_receipts().is_empty());
+            assert!(w.try_find("mixed-send-reviewed").is_none());
+            view.update(cx, |v, cx| v.mixed_fixture_stale_send(&stale, w, cx));
+            assert!(view.read(cx).data.messages(id).is_empty());
+            assert!(texts(w).iter().any(|t| {
+                t.text()
+                    .contains("Explicitly Prepare remaining paths again")
+            }));
+            assert!(view.read(cx).mixed_attachment_worker.is_none());
+            view.update(cx, |v, cx| {
+                v.composer
+                    .update(cx, |i, cx| i.set_value("Changed caption", w, cx))
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).mixed_attachment_dialog.is_none());
+            assert_eq!(
+                view.read(cx).composer.read(cx).value().as_ref(),
+                "Changed caption"
+            );
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            stale
+        })
+        .unwrap();
+    // Fresh chooser and preparation are local; stale Send from prior dialog
+    // cannot consume the replacement review. No provider is ever called.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
-        w.render_frame(cx);
-        let receipts = view.read(cx).mixed_fixture_receipts();
-        assert_eq!(receipts.len(), 2);
-        assert_eq!(
-            receipts[0].sanitized_image.as_ref(),
-            Some(expected.receipt())
-        );
-        assert_eq!(receipts[0].name, "chosen.png");
-        assert_eq!(receipts[1].name, "chosen.txt");
-        assert!(receipts[1].sanitized_image.is_none());
-        let hash = ring::digest::digest(&ring::digest::SHA256, b"Exact reviewed mixed bytes")
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        assert_eq!(receipts[1].sha256, hash);
-        assert!(texts(w).iter().any(|t| t.text() == "Sanitized PNG · 3×2"));
-        assert!(view.read(cx).data.messages(id).is_empty());
-        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
-        std::fs::write(&doc, b"Replacement after prepare").unwrap();
-        assert_eq!(view.read(cx).mixed_fixture_receipts(), receipts);
-        let ids = view.read(cx).mixed_fixture_rows();
-        w.click(SharedString::from(format!("mixed-remove-{}", ids[1])), cx);
-        assert_eq!(view.read(cx).mixed_fixture_rows(), vec![ids[0]]);
-        assert!(view.read(cx).mixed_fixture_receipts().is_empty());
-        assert!(texts(w).iter().any(|t| {
-            t.text()
-                .contains("Explicitly Prepare remaining paths again")
-        }));
-        assert!(view.read(cx).mixed_attachment_worker.is_none());
         view.update(cx, |v, cx| {
             v.composer
-                .update(cx, |i, cx| i.set_value("Changed caption", w, cx))
+                .update(cx, |i, cx| i.set_value("Fresh exact caption", w, cx));
+            // Explicit inert test boundary: worker emits deterministic
+            // Cancelled preflight result without even constructing a client.
+            v.mixed_fixture_cancel_send = true;
+            v.choose_dot_files(id, w, cx);
         });
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![photo.clone(), doc.clone()]));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.click("mixed-prepare", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let manifest = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let manifest = view.read(cx).mixed_fixture_receipts();
+            assert_eq!(manifest.len(), 2);
+            assert!(w.find("mixed-send-reviewed").visible());
+            view.update(cx, |v, cx| v.mixed_fixture_stale_send(&stale, w, cx));
+            assert!(view.read(cx).data.messages(id).is_empty());
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            // Credential rotation invalidates even the exact current painted pin.
+            let prior = view.read(cx).mixed_fixture_send_pin().unwrap();
+            view.update(cx, |v, cx| {
+                v.credentials
+                    .set(id, "synthetic-mixed-rotated".into())
+                    .unwrap();
+                v.invalidate_picker_grant(Some(id));
+                v.mixed_fixture_stale_send(&prior, w, cx);
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).mixed_attachment_dialog.is_none());
+            assert!(view.read(cx).data.messages(id).is_empty());
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            manifest
+        })
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| v.choose_dot_files(id, w, cx))
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![photo.clone(), doc.clone()]));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.click("mixed-prepare", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        assert!(view.read(cx).mixed_attachment_dialog.is_none());
-        assert_eq!(
-            view.read(cx).composer.read(cx).value().as_ref(),
-            "Changed caption"
-        );
+        assert_eq!(view.read(cx).mixed_fixture_receipts(), manifest);
         assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        // Actual pointer confirmation, not direct invocation. The fixture
+        // worker can only return preflight Cancelled, never successful ACK.
+        w.click("mixed-send-reviewed", cx);
+        let v = view.read(cx);
+        assert!(v.mixed_attachment_dialog.is_none());
+        assert!(v.composer.read(cx).value().is_empty());
+        assert_eq!(v.data.messages(id).len(), 1);
+        let message = &v.data.messages(id)[0];
+        assert_eq!(message.text, "Fresh exact caption");
+        assert_eq!(message.dot_file_upload.as_ref().unwrap().files, manifest);
+        assert!(message.remote_id.is_none());
+        assert_ne!(std::fs::read(v.store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.mixed_send_lease.is_none() && v.busy.is_empty());
+        assert!(v.dot_watch.is_none() && v.dot_live.is_none());
+        assert_eq!(v.data.messages(id).len(), 1);
+        let message = &v.data.messages(id)[0];
+        assert_eq!(message.delivery, conclave::Delivery::Unknown);
+        assert!(message.remote_id.is_none());
+        let diagnostic = message
+            .dot_file_upload
+            .as_ref()
+            .unwrap()
+            .last_failure
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            diagnostic.phase,
+            conclave::dot_upload::FileSendPhase::Preflight
+        );
+        assert_eq!(
+            diagnostic.cause,
+            conclave::dot_upload::FileFailureCause::Cancelled
+        );
+        assert_eq!(diagnostic.confirmed_uploads, 0);
+        assert!(!diagnostic.message_may_have_been_attempted());
+        assert_eq!(v.store.load().unwrap().messages(id), v.data.messages(id));
     })
     .unwrap();
 }
