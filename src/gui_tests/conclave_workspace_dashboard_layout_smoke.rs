@@ -723,3 +723,172 @@ fn exercise_final_export(width: f32, height: f32) {
     })
     .unwrap();
 }
+
+#[test]
+fn workspace_upcoming_schedules_navigation_offscreen() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("workspace-schedule-preview-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_upcoming_schedules(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_upcoming_schedules(width: f32, height: f32) {
+    use conclave::{schedule::Schedule, workspace_status::upcoming_schedules};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let path = store.path().to_path_buf();
+    let mut data = Snapshot::default();
+    let mut account = Account::new(
+        "Fixture Dot",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some("schedule-preview-fixture".into());
+    account.remote_room = Some("schedule-preview-room".into());
+    let aid = account.id;
+    data.add_account(account.clone()).unwrap();
+    let now = conclave::now_ms();
+    for (name, delay) in [
+        ("Later", 20),
+        ("Paused", 1),
+        ("Stale", 5),
+        ("Tie", 5),
+        ("Third", 10),
+        ("Extra", 40),
+    ] {
+        data.add_schedule(
+            Schedule::new(
+                account.clone(),
+                name,
+                "Fixture prompt",
+                now,
+                delay,
+                Some(30),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let paused = data.schedules[1].id;
+    data.pause_schedule(paused).unwrap();
+    data.schedules[2].target.model = "old-local-model".into();
+    let expected_ids = upcoming_schedules(&data, now)
+        .iter()
+        .map(|row| row.id)
+        .collect::<Vec<_>>();
+    let excluded_ids = [
+        data.schedules[0].id,
+        data.schedules[1].id,
+        data.schedules[5].id,
+    ];
+    let expected_labels = upcoming_schedules(&data, now)
+        .iter()
+        .map(|row| format!("Recorded slot: {}", row.slot_label()))
+        .collect::<Vec<_>>();
+    assert_eq!(expected_ids.len(), 3);
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).selection == Selection::Workspace);
+        assert!(w.try_find("workspace-upcoming-schedules").is_some());
+        let row_id = |id| SharedString::from(format!("workspace-schedule-{id}"));
+        let ys = expected_ids
+            .iter()
+            .map(|id| w.find(row_id(*id)).bounds().origin.y)
+            .collect::<Vec<_>>();
+        assert!(ys.windows(2).all(|pair| pair[0] < pair[1]));
+        for id in excluded_ids {
+            assert!(w.try_find(row_id(id)).is_none());
+        }
+        let labels = gpui_kit::base::test_support::texts(w);
+        assert!(
+            expected_labels
+                .iter()
+                .all(|label| labels.iter().any(|t| t.text() == label))
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|t| t.text() == "Route or timezone needs review.")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        // The card is at the end of the existing scroll. Reveal actual
+        // Manage button center instead of clicking a potentially clipped
+        // element on differing compact font metrics.
+        for _ in 0..12 {
+            let scroll = w.find("workspace-overview-scroll").bounds();
+            let target = w.find("workspace-schedules-manage");
+            let center = target.bounds().center();
+            if target.visible()
+                && center.y >= scroll.origin.y + px(2.)
+                && center.y <= scroll.origin.y + scroll.size.height - px(2.)
+            {
+                break;
+            }
+            w.scroll(
+                "workspace-overview-scroll",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                    px(0.),
+                    scroll.center().y - center.y,
+                )),
+                cx,
+            );
+        }
+        let target = w.find("workspace-schedules-manage");
+        let scroll = w.find("workspace-overview-scroll").bounds();
+        assert!(
+            target.visible()
+                && target.bounds().center().y >= scroll.origin.y
+                && target.bounds().center().y <= scroll.origin.y + scroll.size.height
+        );
+        w.click("workspace-schedules-manage", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).selection == Selection::Schedules);
+        assert_eq!(view.read(cx).data.schedules.len(), 6);
+        assert!(view.read(cx).data.messages(aid).is_empty());
+        assert!(view.read(cx).credentials.is_empty());
+        assert!(view.read(cx).busy.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+    })
+    .unwrap();
+}
