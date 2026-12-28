@@ -3476,6 +3476,99 @@ fn exercise_schedule_review_scope(width: f32, height: f32) {
         assert_eq!(v.store.load().unwrap().schedules[0], expected);
         assert!(!v.data.schedules[0].due(conclave::now_ms()));
         assert!(v.data.messages(aid).is_empty() && v.credentials.is_empty() && v.busy.is_empty());
+
+        // Actual Pause/Resume pointer commands retain their painted direction.
+        // Replaying a stale Pause on a now-paused row used to arm a run.
+        let old_pause = v.schedule_toggle_pin(&v.data.schedules[0]).unwrap();
+        let toggle = SharedString::from(format!("toggle-schedule-{sid}"));
+        click_schedule_list_control(w, toggle.clone(), cx);
+        let paused = view.read(cx).data.schedules[0].clone();
+        assert!(paused.next_at_ms.is_none());
+        let paused_bytes = std::fs::read(&path).unwrap();
+        let resume = view.read(cx).schedule_toggle_pin(&paused).unwrap();
+        view.update(cx, |v, cx| v.execute_schedule_row_action(&old_pause, w, cx));
+        assert_eq!(std::fs::read(&path).unwrap(), paused_bytes);
+        // Navigation A→B→A does not reauthorize the old Resume.
+        click(w, "workspace".into(), cx);
+        click(w, "prompt-schedules".into(), cx);
+        view.update(cx, |v, cx| v.execute_schedule_row_action(&resume, w, cx));
+        assert_eq!(std::fs::read(&path).unwrap(), paused_bytes);
+        let resume = view.read(cx).schedule_toggle_pin(&paused).unwrap();
+        // A credential scope transition invalidates the pin even when the
+        // schedule itself remains byte-for-byte unchanged. No dispatch or
+        // watcher is started, and the credential is removed before resume.
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(aid, "synthetic-row-action-only".into())
+                .unwrap();
+            v.reconcile_local_drafts();
+            v.execute_schedule_row_action(&resume, w, cx);
+            assert_eq!(v.data.schedules[0], paused);
+            v.credentials.remove(aid);
+            v.reconcile_local_drafts();
+            v.execute_schedule_row_action(&resume, w, cx);
+            assert_eq!(v.data.schedules[0], paused);
+            cx.notify();
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), paused_bytes);
+
+        let fresh_resume = view.read(cx).schedule_toggle_pin(&paused).unwrap();
+        click_schedule_list_control(w, toggle.clone(), cx);
+        let enabled = view.read(cx).data.schedules[0].clone();
+        assert!(enabled.next_at_ms.is_some() && !enabled.due(conclave::now_ms()));
+        let enabled_bytes = std::fs::read(&path).unwrap();
+        view.update(cx, |v, cx| {
+            v.execute_schedule_row_action(&fresh_resume, w, cx)
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), enabled_bytes);
+        click_schedule_list_control(w, toggle, cx);
+        assert_eq!(view.read(cx).data.schedules[0], paused);
+        view.update(cx, |v, cx| {
+            v.execute_schedule_row_action(&fresh_resume, w, cx)
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), paused_bytes);
+
+        // A legacy paused relative-once row may still be explicitly rearmed,
+        // but only using the delay painted with that row's action.
+        let once = view.update(cx, |v, cx| {
+            let mut once = Schedule::new(
+                v.data.account(aid).unwrap().clone(),
+                "Paused relative once",
+                "Literal once prompt",
+                conclave::now_ms(),
+                1440,
+                None,
+            )
+            .unwrap();
+            once.pause();
+            v.data.add_schedule(once.clone()).unwrap();
+            v.store.save(&v.data).unwrap();
+            v.schedule_delay
+                .update(cx, |i, cx| i.set_value("1440", w, cx));
+            cx.notify();
+            once
+        });
+        w.render_frame(cx);
+        let old_rearm = view.read(cx).schedule_rearm_pin(&once, cx).unwrap();
+        let once_paused_bytes = std::fs::read(&path).unwrap();
+        view.update(cx, |v, cx| {
+            v.schedule_delay
+                .update(cx, |i, cx| i.set_value("1441", w, cx));
+            v.execute_schedule_row_action(&old_rearm, w, cx);
+            assert_eq!(v.data.schedules[1], once);
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), once_paused_bytes);
+        w.render_frame(cx);
+        let rearm = SharedString::from(format!("rearm-once-{}", once.id));
+        let before = conclave::now_ms();
+        click_schedule_list_control(w, rearm, cx);
+        let v = view.read(cx);
+        let slot = v.data.schedules[1].next_at_ms.unwrap();
+        assert!(slot >= before + 1441 * 60_000);
+        assert!(slot <= conclave::now_ms() + 1441 * 60_000);
+        assert!(v.data.schedules[1].history.is_empty());
+        assert_eq!(v.store.load().unwrap().schedules[1], v.data.schedules[1]);
+        assert!(v.data.messages(aid).is_empty() && v.credentials.is_empty() && v.busy.is_empty());
     })
     .unwrap();
 }

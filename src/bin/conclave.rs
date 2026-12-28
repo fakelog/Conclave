@@ -112,6 +112,8 @@ mod schedule_delete;
 mod schedule_name_edit;
 #[path = "conclave/schedule_paused_run.rs"]
 mod schedule_paused_run;
+#[path = "conclave/schedule_row_action.rs"]
+mod schedule_row_action;
 #[path = "conclave/selected_export.rs"]
 mod selected_export;
 #[path = "conclave/short_direct_jump.rs"]
@@ -1620,6 +1622,8 @@ struct View {
     schedule_calendar: Option<schedule_calendar::CalendarHelper>,
     schedule_edit: Option<schedule_name_edit::ScheduleNameEditSession>,
     schedule_name_edit_route_generation: Id,
+    schedule_row_action_generation: Id,
+    schedule_row_delay_observed: String,
     schedule_timing_edit: Option<Id>,
     schedule_timing_session: Option<Id>,
     schedule_timing_review: Option<conclave::schedule::ScheduleTimingEditReview>,
@@ -1980,6 +1984,15 @@ impl View {
                 .placeholder("First delay (minutes, relative only)")
                 .default_value("5")
         });
+        cx.observe(&schedule_delay, |this, _, cx| {
+            let delay = this.schedule_delay.read(cx).value().to_string();
+            if this.schedule_row_delay_observed != delay {
+                this.schedule_row_delay_observed = delay;
+                this.schedule_row_action_generation = Id::new_v4();
+            }
+            cx.notify();
+        })
+        .detach();
         let schedule_repeat = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Minutes or typed calendar/once/cron rule")
         });
@@ -2333,6 +2346,8 @@ impl View {
             schedule_calendar: None,
             schedule_edit: None,
             schedule_name_edit_route_generation: Id::new_v4(),
+            schedule_row_action_generation: Id::new_v4(),
+            schedule_row_delay_observed: "5".into(),
             schedule_timing_edit: None,
             schedule_timing_session: None,
             schedule_timing_review: None,
@@ -9147,65 +9162,6 @@ impl View {
             cx.notify();
         }
     }
-    fn toggle_schedule(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.schedule_timing_edit == Some(id)
-            && self
-                .data
-                .schedules
-                .iter()
-                .any(|s| s.id == id && s.next_at_ms.is_none())
-        {
-            return;
-        }
-        let result = (|| -> conclave::Result<()> {
-            let mut next = self.data.clone();
-            if next
-                .schedules
-                .iter()
-                .find(|s| s.id == id)
-                .ok_or(Error::NotFound)?
-                .next_at_ms
-                .is_some()
-            {
-                next.pause_schedule(id)?;
-            } else {
-                next.resume_schedule(id, conclave::now_ms())?;
-            }
-            self.store.save(&next)?;
-            self.data = next;
-            Ok(())
-        })();
-        self.reconcile_local_drafts();
-        self.status = match result {
-            Ok(()) => "Schedule updated".into(),
-            Err(e) => e.to_string(),
-        };
-        cx.notify();
-    }
-    fn rearm_schedule_once(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.schedule_timing_edit == Some(id) {
-            return;
-        }
-        let result = (|| -> conclave::Result<()> {
-            let delay = self
-                .schedule_delay
-                .read(cx)
-                .value()
-                .trim()
-                .parse()
-                .map_err(|_| Error::Invalid("delay minutes"))?;
-            let mut next = self.data.clone();
-            next.rearm_once_schedule(id, conclave::now_ms(), delay)?;
-            self.store.save(&next)?;
-            self.data = next;
-            Ok(())
-        })();
-        self.status = match result {
-            Ok(()) => "One-time schedule reauthorized for a new future slot.".into(),
-            Err(e) => e.to_string(),
-        };
-        cx.notify();
-    }
     fn begin_schedule_timing_edit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if !self.schedule_review_action_allowed(w, cx)
             || self.schedule_edit.is_some()
@@ -9374,6 +9330,7 @@ impl View {
         })();
         self.status = match result {
             Ok(()) => {
+                self.schedule_row_action_generation = Id::new_v4();
                 self.cancel_schedule_timing_edit(w, cx);
                 "Exact reviewed timing enabled on the same local schedule.".into()
             }
@@ -9471,6 +9428,8 @@ impl View {
                 let id=s.id;
                 let enabled=s.next_at_ms.is_some();
                 let expanded=self.schedule_history_expanded.contains(&id);
+                let toggle_pin=self.schedule_toggle_pin(s);
+                let rearm_pin=self.schedule_rearm_pin(s,cx);
                 v_flex().gap_1().p_3().border_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} → {}",s.name,s.target.name)))
                     .child(div().text_xs().child(format!("{} • {}",s.recurrence_label(),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
@@ -9482,10 +9441,10 @@ impl View {
                         .child(self.schedule_name_edit_button(s,cx))
                         .child(Button::new(SharedString::from(format!("timing-local-schedule-{id}"))).label("Change timing").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||!s.timing_edit_eligible()||self.vault_busy||self.schedule_calendar.is_some()||self.data.active_account_for(&s.target,conclave::active_route::RouteUse::Direct).is_err()).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_timing_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_delete_dialog.is_some()||!self.schedule_delete_scope_idle()||enabled||s.pending()).on_click(cx.listener(move |this,_,w,cx|this.open_schedule_delete(id,w,cx))))
-                        .when(!enabled&&!s.is_recurring()&&s.absolute_once.is_none()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit==Some(id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
+                        .when(!enabled&&!s.is_recurring()&&s.absolute_once.is_none()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(rearm_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=&rearm_pin{this.execute_schedule_row_action(pin,w,cx)})))))
                     .when(!enabled&&s.is_recurring(),|row| row.child(Button::new(SharedString::from(format!("review-run-paused-{id}"))).label("Run now (review)").disabled(!self.paused_schedule_run_available(s)).on_click(cx.listener(move|this,_,w,cx|this.open_paused_schedule_run(id,w,cx)))))
                     .when(enabled||!s.is_recurring(),|row| row.child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.absolute_once.is_some()||!s.calendar_available()||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx)))))
-                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else if s.absolute_once.is_some(){"Resume exact instant"}else{"Resume recurring"}).disabled((self.schedule_timing_edit==Some(id)&&!enabled)||!enabled&&((!s.is_recurring()&&!s.can_resume_absolute(now))||!s.calendar_available()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
+                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else if s.absolute_once.is_some(){"Resume exact instant"}else{"Resume recurring"}).disabled(toggle_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=&toggle_pin{this.execute_schedule_row_action(pin,w,cx)})))
                     .child(Button::new(SharedString::from(format!("schedule-history-toggle-{id}"))).small().ghost()
                         .label(if expanded{"Hide run history".into()}else{format!("Run history ({})",s.history.len())})
                         .accessibility_label(format!("{} run history for {}",if expanded{"Hide"}else{"Show"},s.name))
@@ -9518,6 +9477,7 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        self.schedule_row_action_generation = Id::new_v4();
         self.reconcile_goal_editor_scope();
         self.reconcile_page_editor_scope();
         self.reconcile_schedule_name_edit();
