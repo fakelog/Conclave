@@ -12679,6 +12679,11 @@ impl View {
         let group_reply_scope = room
             .then(|| conclave::artifact_gallery::GroupReplyScope::capture(&self.data, id))
             .flatten();
+        // Borrowed identity index only for this group paint; actual Save
+        // interactions still resolve the full immutable reviewed scope.
+        let group_attachment_paint_index = room
+            .then(|| self.group_attachment_paint_index(id))
+            .flatten();
         let busy = self.busy.contains_key(&id);
         let is_dot = !room
             && self
@@ -12979,7 +12984,7 @@ impl View {
                                             .as_deref()
                                             .or(att.attachment_id.as_deref())
                                             .unwrap_or("unidentified")
-                                    ))).when_some((!deleted).then(||self.group_attachment_save_button(id,m,att,cx)).flatten(),|row,button|row.child(button))
+                                    ))).when_some((!deleted).then(||self.group_attachment_save_button(id,m,att,group_attachment_paint_index.as_ref(),cx)).flatten(),|row,button|row.child(button))
                                 }))
                                 .when_some(m.dot_file_upload.as_ref(), |element, journal| {
                                     element.when(m.text.is_empty(), |p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Files only (no caption)"))).children(journal.files.iter().map(|file| div().text_xs().text_color(cx.theme().muted_foreground).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))

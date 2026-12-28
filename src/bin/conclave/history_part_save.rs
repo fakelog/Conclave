@@ -481,7 +481,10 @@ impl View {
         kind: SourceKind,
         attachment: &RemoteAttachment,
     ) -> Option<PartScope> {
-        if self.selection != Selection::Room(group)
+        self.group_history_part_scope_indexed(group, public_row, kind, attachment, None)
+    }
+    fn group_history_part_route_unavailable(&self, group: Id) -> bool {
+        self.selection != Selection::Room(group)
             || self.group_management
             || self.app_settings_open
             || self.adding
@@ -497,14 +500,38 @@ impl View {
             || self.room_note_prompt_dialog.is_some()
             || self.account_file_review.is_some()
             || self.remote_preview_review.is_some()
-        {
+    }
+    pub(super) fn group_attachment_paint_index(
+        &self,
+        group: Id,
+    ) -> Option<conclave::artifact_gallery::GroupAttachmentPaintIndex<'_>> {
+        if self.group_history_part_route_unavailable(group) {
+            return None;
+        }
+        conclave::artifact_gallery::GroupAttachmentPaintIndex::capture(&self.data, group)
+    }
+    fn group_history_part_scope_indexed(
+        &self,
+        group: Id,
+        public_row: Id,
+        kind: SourceKind,
+        attachment: &RemoteAttachment,
+        paint_index: Option<&conclave::artifact_gallery::GroupAttachmentPaintIndex<'_>>,
+    ) -> Option<PartScope> {
+        if self.group_history_part_route_unavailable(group) {
             return None;
         }
         let room = self.data.rooms.iter().find(|r| r.id == group)?;
-        let row = room.messages.iter().find(|m| m.id == public_row)?;
-        let pin =
-            conclave::artifact_gallery::GroupReplyScope::capture(&self.data, group)?.pin(row)?;
-        let row = pin.resolve(&self.data)?;
+        let (pin, row, indexed_revision) = if let Some(index) = paint_index {
+            let (pin, row, source_revision) = index.resolve(group, public_row)?;
+            (pin, row, Some(source_revision))
+        } else {
+            let row = room.messages.iter().find(|m| m.id == public_row)?;
+            let pin = conclave::artifact_gallery::GroupReplyScope::capture(&self.data, group)?
+                .pin(row)?;
+            let row = pin.resolve(&self.data)?;
+            (pin, row, None)
+        };
         let stamp = room.projection_provenance.get(&public_row)?;
         let account = self
             .data
@@ -524,23 +551,28 @@ impl View {
         {
             return None;
         }
-        let source = self
-            .data
-            .messages(stamp.member)
-            .iter()
-            .find(|m| m.id == stamp.source_id)?;
-        if !stamp.matches_source(source)
-            || source.text != row.text
-            || source.created_at_ms != row.created_at_ms
-            || source.dot_attachments != row.dot_attachments
-        {
-            return None;
-        }
+        let source_revision = if let Some(revision) = indexed_revision {
+            revision
+        } else {
+            let source = self
+                .data
+                .messages(stamp.member)
+                .iter()
+                .find(|m| m.id == stamp.source_id)?;
+            if !stamp.matches_source(source)
+                || source.text != row.text
+                || source.created_at_ms != row.created_at_ms
+                || source.dot_attachments != row.dot_attachments
+            {
+                return None;
+            }
+            super::direct_copy::revision(source)?
+        };
         Some(PartScope {
             origin: PartOrigin::GroupRow(Box::new(GroupPartScope {
                 pin,
                 stamp: stamp.clone(),
-                source_revision: super::direct_copy::revision(source)?,
+                source_revision,
             })),
             kind,
             account: account.clone(),
@@ -579,6 +611,7 @@ impl View {
         group: Id,
         message: &Message,
         attachment: &RemoteAttachment,
+        paint_index: Option<&conclave::artifact_gallery::GroupAttachmentPaintIndex<'_>>,
         cx: &mut Context<Self>,
     ) -> Option<Button> {
         let room = self.data.rooms.iter().find(|r| r.id == group)?;
@@ -602,7 +635,9 @@ impl View {
         let identity = kind
             .identity(attachment)
             .filter(|value| conclave::dot::valid_id(value))?;
-        let painted = self.group_history_part_scope(group, message.id, kind, attachment);
+        let painted = paint_index.and_then(|index| {
+            self.group_history_part_scope_indexed(group, message.id, kind, attachment, Some(index))
+        });
         let enabled = self.history_part_review.is_none()
             && painted
                 .as_ref()
@@ -1146,6 +1181,21 @@ mod tests {
                     .unwrap();
                 v.history_part_fixture_transport = Some(b"exact group fixture bytes".to_vec());
                 v.room_history_limits.insert(id, 20);
+                // The paint-only borrowed index must construct exactly the
+                // same scope as the full fresh callback revalidation.
+                let attachment = &v.data.rooms[0].messages[0].dot_attachments[0];
+                let index = v.group_attachment_paint_index(room).unwrap();
+                let indexed = v.group_history_part_scope_indexed(
+                    room,
+                    public,
+                    SourceKind::File,
+                    attachment,
+                    Some(&index),
+                );
+                let fresh = v.group_history_part_scope(room, public, SourceKind::File, attachment);
+                assert!(indexed.is_some() && indexed == fresh);
+                assert!(index.resolve(room, private).is_none());
+                assert!(index.resolve(room, source).is_none());
                 cx.notify();
             });
         })

@@ -146,6 +146,119 @@ impl GroupReplyScope {
         })
     }
 }
+/// Render-pass-only index for public group attachment actions. Borrowed
+/// canonical sources never escape this index: only an exact source revision
+/// digest is returned alongside the public row and pin. The interaction must
+/// independently resolve the pinned source from the then-current Snapshot.
+pub struct GroupAttachmentPaintIndex<'a> {
+    data: &'a Snapshot,
+    room: &'a crate::Room,
+    scope: GroupReplyScope,
+    public: BTreeMap<Id, Option<&'a Message>>,
+    canonical: BTreeMap<Id, BTreeMap<Id, Option<&'a Message>>>,
+}
+
+fn unique_message_index(messages: &[Message]) -> BTreeMap<Id, Option<&Message>> {
+    let mut index = BTreeMap::new();
+    for row in messages {
+        index
+            .entry(row.id)
+            .and_modify(|existing| *existing = None)
+            .or_insert(Some(row));
+    }
+    index
+}
+
+// Same SHA-256 over serde_json's canonical Message serialization as the
+// current exact history-save revalidation, without a temporary text buffer.
+fn source_revision(message: &Message) -> Option<[u8; 32]> {
+    struct DigestWriter(ring::digest::Context);
+    impl std::io::Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = DigestWriter(ring::digest::Context::new(&ring::digest::SHA256));
+    serde_json::to_writer(&mut writer, message).ok()?;
+    writer.0.finish().as_ref().try_into().ok()
+}
+
+impl<'a> GroupAttachmentPaintIndex<'a> {
+    pub fn capture(data: &'a Snapshot, group: Id) -> Option<Self> {
+        let room = data.rooms.iter().find(|r| r.id == group)?;
+        let members: std::collections::BTreeSet<_> = room
+            .messages
+            .iter()
+            .filter(|row| !row.dot_attachments.is_empty())
+            .filter_map(|row| {
+                let stamp = room.projection_provenance.get(&row.id)?;
+                (room.member_epochs.get(&stamp.member) == Some(&stamp.epoch))
+                    .then_some(stamp.member)
+            })
+            .collect();
+        if members.is_empty() {
+            return None;
+        }
+        let scope = GroupReplyScope::capture(data, group)?;
+        let public = unique_message_index(&room.messages);
+        let canonical = members
+            .into_iter()
+            .map(|member| (member, unique_message_index(data.messages(member))))
+            .collect();
+        Some(Self {
+            data,
+            room,
+            scope,
+            public,
+            canonical,
+        })
+    }
+
+    /// Same paint-time evidence as the full lookup, with duplicate local
+    /// IDs fail-closed. No private row or content is returned.
+    pub fn resolve(
+        &self,
+        group: Id,
+        public_row: Id,
+    ) -> Option<(GroupReplyPin, &'a Message, [u8; 32])> {
+        if self.room.id != group {
+            return None;
+        }
+        let row = self.public.get(&public_row)?.as_ref().copied()?;
+        if remote_deleted(self.data, Source::Group(group), row) {
+            return None;
+        }
+        let pin = self.scope.pin(row)?;
+        let stamp = self.room.projection_provenance.get(&public_row)?;
+        let account = self
+            .data
+            .active_account(stamp.member, crate::active_route::RouteUse::Group(group))
+            .ok()?
+            .account();
+        if !stamp.matches(account, self.room.member_epoch(stamp.member).ok()?) {
+            return None;
+        }
+        let source = self
+            .canonical
+            .get(&stamp.member)?
+            .get(&stamp.source_id)?
+            .as_ref()
+            .copied()?;
+        if !stamp.matches_source(source)
+            || source.text != row.text
+            || source.created_at_ms != row.created_at_ms
+            || source.dot_attachments != row.dot_attachments
+        {
+            return None;
+        }
+        Some((pin, row, source_revision(source)?))
+    }
+}
+
 fn accepted_group_reply(message: &Message) -> bool {
     message.role == Role::Assistant && message.delivery == crate::Delivery::Accepted
 }
@@ -685,6 +798,171 @@ mod followup_tests {
             )
             .unwrap()
     }
+    fn attachment_fixture() -> (Snapshot, Id, Id, Id) {
+        let (mut state, group, author, row) = fixture();
+        let attachment = crate::dot::RemoteAttachment {
+            attachment_id: Some("fixture-part".into()),
+            file_id: Some("fixture-file".into()),
+            name: Some("fixture.txt".into()),
+            mime_type: Some("text/plain".into()),
+        };
+        state.rooms[0].messages[0]
+            .dot_attachments
+            .push(attachment.clone());
+        state.conversations.get_mut(&author).unwrap().messages[0]
+            .dot_attachments
+            .push(attachment);
+        (state, group, author, row)
+    }
+
+    #[test]
+    fn group_attachment_index_10k_exact_rows_and_lookup_counts() {
+        let (mut state, group, author, _) = attachment_fixture();
+        let account = state.account(author).unwrap().clone();
+        let epoch = state.rooms[0].member_epoch(author).unwrap();
+        let sample = state.messages(author)[0].clone();
+        for i in 1..10_000 {
+            let mut source = sample.clone();
+            source.id = Id::new_v4();
+            source.remote_id = Some(format!("fixture-message-{i}"));
+            let stamp = crate::room_projected_provenance::ProjectionProvenance::new(
+                &account, epoch, &source,
+            )
+            .unwrap();
+            let mut row = source.clone();
+            row.id = Id::new_v4();
+            row.member = Some(author);
+            state
+                .conversations
+                .get_mut(&author)
+                .unwrap()
+                .messages
+                .push(source);
+            state.rooms[0].projection_provenance.insert(row.id, stamp);
+            state.rooms[0].messages.push(row);
+        }
+        state.validate().unwrap();
+        let index = GroupAttachmentPaintIndex::capture(&state, group).unwrap();
+        assert_eq!(index.public.len(), 10_000);
+        assert_eq!(index.canonical.len(), 1);
+        assert_eq!(index.canonical[&author].len(), 10_000);
+        let n = 10_000usize;
+        let mut legacy_uuid_checks = 0usize;
+        let mut indexed_uuid_lookups = 0usize;
+        for (i, (row, source)) in state.rooms[0]
+            .messages
+            .iter()
+            .zip(state.messages(author))
+            .enumerate()
+        {
+            let (pin, public, revision) = index.resolve(group, row.id).unwrap();
+            assert!(std::ptr::eq(row, public));
+            assert_eq!(revision, sha(source).unwrap());
+            // The old .find() stops at row i, resolve checks for a
+            // duplicate through the entire public list, and canonical
+            // .find() again stops at i. Count work, not wall-clock time.
+            legacy_uuid_checks += (i + 1) + n + (i + 1);
+            indexed_uuid_lookups += 2;
+            if i == 0 || i == n / 2 || i == n - 1 {
+                assert!(
+                    pin == GroupReplyScope::capture(&state, group)
+                        .unwrap()
+                        .pin(row)
+                        .unwrap()
+                );
+                assert!(std::ptr::eq(pin.resolve(&state).unwrap(), row));
+            }
+        }
+        assert_eq!(legacy_uuid_checks, 200_010_000);
+        assert_eq!(indexed_uuid_lookups, 20_000);
+        // One build of each identity index, 20k entries in total.
+        assert_eq!(index.public.len() + index.canonical[&author].len(), 20_000);
+    }
+
+    #[test]
+    fn group_attachment_index_rejects_missing_duplicate_changed_deleted_and_old_epoch() {
+        let (state, group, author, row) = attachment_fixture();
+        let index = GroupAttachmentPaintIndex::capture(&state, group).unwrap();
+        assert!(index.resolve(group, row).is_some());
+        assert!(index.resolve(Id::new_v4(), row).is_none());
+        let mut changed = state.clone();
+        let duplicate = changed.rooms[0].messages[0].clone();
+        changed.rooms[0].messages.push(duplicate);
+        assert!(
+            GroupAttachmentPaintIndex::capture(&changed, group)
+                .unwrap()
+                .resolve(group, row)
+                .is_none()
+        );
+        let mut changed = state.clone();
+        let source = changed.messages(author)[0].clone();
+        changed
+            .conversations
+            .get_mut(&author)
+            .unwrap()
+            .messages
+            .push(source);
+        assert!(
+            GroupAttachmentPaintIndex::capture(&changed, group)
+                .unwrap()
+                .resolve(group, row)
+                .is_none()
+        );
+        let mut changed = state.clone();
+        changed.conversations.get_mut(&author).unwrap().messages[0].text =
+            "changed private source".into();
+        assert!(
+            GroupAttachmentPaintIndex::capture(&changed, group)
+                .unwrap()
+                .resolve(group, row)
+                .is_none()
+        );
+        let mut changed = state.clone();
+        changed
+            .conversations
+            .get_mut(&author)
+            .unwrap()
+            .messages
+            .clear();
+        assert!(
+            GroupAttachmentPaintIndex::capture(&changed, group)
+                .unwrap()
+                .resolve(group, row)
+                .is_none()
+        );
+        let mut changed = state.clone();
+        changed.rooms[0].projection_provenance.clear();
+        assert!(GroupAttachmentPaintIndex::capture(&changed, group).is_none());
+        let mut changed = state.clone();
+        let account = changed.account(author).unwrap().clone();
+        let marker = crate::dot_tombstone::RemoteTombstone::from_wire(&account,
+            &serde_json::json!({"id":"observed-reply","room_id":"followup-room","deleted_at":"2026-01-01T00:00:00Z"}))
+            .unwrap().unwrap();
+        changed.dot_tombstones.insert(&account, marker).unwrap();
+        assert!(
+            GroupAttachmentPaintIndex::capture(&changed, group)
+                .unwrap()
+                .resolve(group, row)
+                .is_none()
+        );
+        let mut changed = state.clone();
+        changed
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == author)
+            .unwrap()
+            .remote_room = Some("changed-room".into());
+        assert!(
+            GroupAttachmentPaintIndex::capture(&changed, group)
+                .unwrap()
+                .resolve(group, row)
+                .is_none()
+        );
+        let mut changed = state.clone();
+        changed.rooms[0].member_epochs.get_mut(&author).unwrap().id = Id::new_v4();
+        assert!(GroupAttachmentPaintIndex::capture(&changed, group).is_none());
+    }
+
     #[test]
     fn exact_followup_author_never_remaps_legacy_rejoined_deleted_or_changed_row() {
         let (state, group, author, row) = fixture();
