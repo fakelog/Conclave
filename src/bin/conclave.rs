@@ -16846,6 +16846,10 @@ impl Render for View {
                     .when(
                         !self.app_settings_open
                             && !self.room_creating
+                            // Workspace (Overview and Artifacts) is its own
+                            // canvas, not a selected conversation. Preserve
+                            // the inspector preference for the next chat.
+                            && self.selection != Selection::Workspace
                             && (self.details_visible() || self.group_management),
                         |d| d.child(self.inspector_panel(workbench_narrow, cx)),
                     ),

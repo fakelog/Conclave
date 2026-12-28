@@ -155,6 +155,11 @@ fn exercise_dashboard(width: f32, height: f32, screenshot: &str) {
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Workspace);
+        assert!(
+            view.read(cx).inspector,
+            "initial details preference is retained"
+        );
+        assert!(w.try_find("workbench-container").is_none());
         view.update(cx, |v, cx| {
             // One actual worker may own both a room and a member lease;
             // several markers are not several active owner routes.
@@ -236,28 +241,52 @@ fn exercise_dashboard(width: f32, height: f32, screenshot: &str) {
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Room(owner));
         assert!(!view.read(cx).group_management);
+        assert!(view.read(cx).inspector);
+        assert!(w.find("workbench-container").visible());
+        // Close actual chat details, then enter Workspace with the preference
+        // off. The canvas cannot reset it or mount an unrelated aside.
+        w.click("toggle-inspector", cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).inspector);
+        assert!(w.try_find("workbench-container").is_none());
         if w.try_find("workspace").is_none() {
             w.click("advanced-navigation", cx);
         }
         w.click("workspace", cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Workspace);
+        assert!(!view.read(cx).inspector);
+        assert!(w.try_find("workbench-container").is_none());
         reveal_workspace_button(w, route_id(expected_direct), cx);
         w.click(route_id(expected_direct), cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Account(native));
         assert!(!view.read(cx).group_management);
+        assert!(
+            !view.read(cx).inspector,
+            "closed details preference restored"
+        );
+        assert!(w.try_find("workbench-container").is_none());
+        w.click("toggle-inspector", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).inspector);
+        assert!(w.find("workbench-container").visible());
         if w.try_find("workspace").is_none() {
             w.click("advanced-navigation", cx);
         }
         w.click("workspace", cx);
         w.render_frame(cx);
+        assert!(view.read(cx).selection == Selection::Workspace);
+        assert!(view.read(cx).inspector, "open details preference retained");
+        assert!(w.try_find("workbench-container").is_none());
         let final_button = SharedString::from(format!("workspace-final-{final_id}"));
         reveal_workspace_button(w, final_button.clone(), cx);
         w.click(final_button, cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Room(owner));
+        assert!(w.find("workbench-container").visible());
         let state = view.read(cx);
+        assert!(state.inspector);
         assert_eq!(
             state.data.native_journal.records()[0].state(),
             NativeState::Claimed
@@ -387,6 +416,8 @@ fn exercise_artifact_lens(width: f32, height: f32) {
     let private_card = artifact_id(Source::Direct(member), private_id, Kind::Final);
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
+        assert!(view.read(cx).inspector);
+        assert!(w.try_find("workbench-container").is_none());
         assert_eq!(
             w.within("workspace-lens-tabs")
                 .find_all_by_role(AxRole::Tab)
@@ -403,6 +434,8 @@ fn exercise_artifact_lens(width: f32, height: f32) {
             Some(true)
         );
         assert!(w.find("workspace-artifact-gallery").visible());
+        assert!(view.read(cx).inspector);
+        assert!(w.try_find("workbench-container").is_none());
         assert!(w.find(direct_card.clone()).visible());
         assert!(w.find(group_card.clone()).visible());
         assert!(w.try_find(private_card.clone()).is_none());
@@ -444,6 +477,8 @@ fn exercise_artifact_lens(width: f32, height: f32) {
         w.click(group_card.clone(), cx);
         w.click("artifact-open-conversation", cx);
         assert!(view.read(cx).selection == Selection::Room(room));
+        assert!(view.read(cx).inspector);
+        assert!(w.find("workbench-container").visible());
         assert!(view.read(cx).artifact_open.is_none());
         assert!(w.try_find("artifact-exact-source").is_none());
         assert!(
