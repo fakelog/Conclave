@@ -13038,7 +13038,7 @@ impl View {
                                                 cx.notify();
                                             }
                                         })),
-                                ).child(self.manual_attachment_path_button(id,cx))
+                                )
                             })
                             .child(Button::new("workbench-prompts").icon(IconName::BookOpen).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Prompt library").accessibility_label("Prompt library").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
                             .when(!room,|bar|bar.child(Button::new("workbench-context").icon(IconName::FolderOpen).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Workspace context").accessibility_label("Workspace context").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Context,w,cx)))))
@@ -15809,8 +15809,7 @@ impl View {
                                 .disabled(self.proxy_locked(id)||self.generic_files_pending(cx)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some())
                                 .on_click(cx.listener(move|this,_,w,cx|this.choose_dot_files(id,w,cx))))
                             .when_some(self.picked_dot_files.as_ref().filter(|p|!p.image),|p,picked|p.child(div().text_xs().child(if picked.paths.is_empty() {"Native selection invalidated. Discard it and choose again."} else {"Native selection: only the chosen paths can be reviewed. Edit upload name or MIME, not path. Discard to choose again."})))
-                            .child(div().text_xs().child("Manual paths: use the actual absolute virtual file/folder path already available to this app. Bundle document grants are read-only; this action does not grant host access or expand environment variables."))
-                            .child(div().id("dot-manual-attachment-root").child(Input::new(&self.workspace_root)).test_support())
+                            .child(Input::new(&self.workspace_root))
                             .child(Textarea::new(&self.dot_files_input).h(px(105.)))
                             .child(v_flex().gap_1()
                                 .child(Button::new("dot-files-review").label("Review selected files").disabled(self.picked_image().is_some()||self.dot_picker_request.is_some()||self.picked_dot_files.as_ref().is_some_and(|p|p.paths.is_empty())||self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()).on_click(cx.listener(move|this,_,_,cx|this.prepare_dot_files(id,cx))))
