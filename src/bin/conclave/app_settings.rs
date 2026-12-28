@@ -1219,6 +1219,12 @@ impl View {
             return None;
         }
         let scope = self.app_settings_scope_pin(cx);
+        // Kit updates selected_index immediately, but its notify observer
+        // advances our scope generation at the end of the App update. Do
+        // not admit a manager action from that transitional unobserved page.
+        if self.app_settings_scope_observed != (scope.page, scope.query.clone()) {
+            return None;
+        }
         let query = scope.query.to_lowercase();
         // Settings searches all pages by native title/description/keywords.
         // Match actual rendered item search semantics, never an unrelated row.
@@ -1431,23 +1437,56 @@ mod manager_navigation_tests {
         let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
         drop(opening);
         let view = cell.borrow_mut().take().unwrap();
+        // Every real native input event receives its own App update.
+        // Do not batch multiple synthetic pointer clicks in one update:
+        // GPUI coalesces notify effects until the outermost update ends.
         app.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             w.click("app-settings-open", cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             assert!(!view.read(cx).advanced_navigation);
             assert!(has_settings_page(w, "MCP & Workspace") && has_settings_page(w, "Schedules"));
             click_settings_page(w, "MCP & Workspace", cx);
+            // The native state changes immediately; the scope observer has
+            // not run yet. The manager must be unavailable in this interval.
             assert!(view.read(cx).app_settings_page(cx) == AppSettingsPage::McpWorkspace);
-            assert_ne!(w.find("settings-open-mcp-manager").disabled(), Some(true));
-            let old = view
-                .read(cx)
-                .settings_manager_pin(SettingsManager::Mcp, cx)
-                .unwrap();
-            click_settings_page(w, "Schedules", cx);
-            view.update(cx, |v, cx| assert!(!v.open_settings_manager(&old, w, cx)));
-            assert!(view.read(cx).app_settings_open);
+            assert!(
+                view.read(cx)
+                    .settings_manager_pin(SettingsManager::Mcp, cx)
+                    .is_none()
+            );
+        })
+        .unwrap();
+        app.run_until_parked();
+        let old = app
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                assert_ne!(w.find("settings-open-mcp-manager").disabled(), Some(true));
+                let old = view
+                    .read(cx)
+                    .settings_manager_pin(SettingsManager::Mcp, cx)
+                    .unwrap();
+                click_settings_page(w, "Schedules", cx);
+                view.update(cx, |v, cx| assert!(!v.open_settings_manager(&old, w, cx)));
+                assert!(view.read(cx).app_settings_open);
+                old
+            })
+            .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(view.read(cx).app_settings_page(cx) == AppSettingsPage::Schedules);
             click_settings_page(w, "MCP & Workspace", cx);
+            view.update(cx, |v, cx| assert!(!v.open_settings_manager(&old, w, cx)));
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
             view.update(cx, |v, cx| {
                 assert!(!v.open_settings_manager(&old, w, cx));
                 let fresh = v.settings_manager_pin(SettingsManager::Mcp, cx).unwrap();
@@ -1468,9 +1507,23 @@ mod manager_navigation_tests {
             assert!(view.read(cx).selection == Selection::Mcp && !view.read(cx).app_settings_open);
             assert!(w.find("mcp-add").visible());
             assert!(!view.read(cx).advanced_navigation);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
             w.click("app-settings-open", cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             click_settings_page(w, "Schedules", cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
             assert_ne!(
                 w.find("settings-open-schedule-manager").disabled(),
                 Some(true)
