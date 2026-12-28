@@ -33,6 +33,8 @@ mod group_brief;
 mod group_find;
 #[path = "conclave/group_reply.rs"]
 mod group_reply;
+#[path = "conclave/group_text_reference.rs"]
+mod group_text_reference;
 #[path = "conclave/mcp_import_dialog.rs"]
 mod mcp_import_dialog;
 #[path = "conclave/mcp_remove_dialog.rs"]
@@ -1594,6 +1596,8 @@ struct View {
     group_history_gaps: BTreeMap<Id, String>,
     group_forward: Option<group_reply::GroupForwardReview>,
     group_recipients: Option<GroupRecipients>,
+    group_text_dialog: Option<group_text_reference::GroupTextDialog>,
+    group_text_worker: Option<Id>,
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
     live_notice_gate: conclave::local_settings::LiveNoticeGate,
@@ -2195,6 +2199,8 @@ impl View {
             group_history_gaps: BTreeMap::new(),
             group_forward: None,
             group_recipients: None,
+            group_text_dialog: None,
+            group_text_worker: None,
             dot_live: None,
             dot_live_mode: DotLiveMode::Sse,
             live_notice_gate: Default::default(),
@@ -7144,6 +7150,12 @@ impl View {
         cx.notify();
     }
     fn send_room(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.group_text_dialog.is_some() {
+            self.status =
+                "Discard or close local text reference preparation before sending.".into();
+            cx.notify();
+            return;
+        }
         if self.prompt_fill.is_some() {
             self.status = "Finish or cancel the prompt review before sending.".into();
             cx.notify();
@@ -12411,6 +12423,7 @@ impl View {
                                     .drag_over::<ExternalPaths>(|style,_,_,cx|style.bg(cx.theme().tokens.drop_target))
                                     .on_drop(cx.listener(move |this,paths: &ExternalPaths,w,cx|this.drop_composer_paths(id,&pin,paths,w,cx)))
                             })
+                            .when(room,|bar|bar.child(self.group_text_reference_button(id,cx)))
                             .when(is_dot, |bar| {
                                 bar.child(
                                     Button::new("chat-attach-image")
@@ -12435,7 +12448,7 @@ impl View {
                             .child(
                                 Button::new("send")
                                     .primary().small().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")
-                                    .disabled(self.prompt_fill.is_some() || self.reply_intent_pending()||busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()||self.direct_dot_text_send_blocked(id))) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
+                                    .disabled(self.prompt_fill.is_some() || self.group_text_dialog.is_some() || self.reply_intent_pending()||busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()||self.direct_dot_text_send_blocked(id))) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)
@@ -13852,7 +13865,9 @@ impl View {
     // navigation fences as the sidebar. Choosing a grouped account never
     // opens a parallel direct chat; management shows settings only.
     fn app_settings_has_draft(&self, cx: &App) -> bool {
-        self.reply_intent_pending()
+        self.group_text_dialog.is_some()
+            || self.group_text_worker.is_some()
+            || self.reply_intent_pending()
             || !self.composer.read(cx).value().trim().is_empty()
             || self.native.has_draft(cx)
             || self.dot_image.is_some()
@@ -15855,6 +15870,7 @@ impl Render for View {
 
         self.invalidate_memory_migration(window, cx);
         self.invalidate_saved_document(window, cx);
+        self.invalidate_group_text_reference(window, cx);
         if self.group_forward.as_ref().is_some_and(|review| {
             self.data
                 .dot_group_message_deleted_at(review.draft().room(), review.draft().source().id)
@@ -16227,6 +16243,9 @@ mod desktop_smoke {
     }
 }
 
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_group_text_reference_smoke.rs"]
+mod desktop_group_text_reference_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_mcp_review_smoke.rs"]
 mod desktop_mcp_review_smoke;
