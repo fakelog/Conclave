@@ -351,6 +351,97 @@ impl SavedPdfSource {
     }
 }
 
+/// Saved-only closed BMP profile: BITMAPFILEHEADER + 40-byte
+/// BITMAPINFOHEADER, uncompressed 24-bit BGR, no palette or extra streams.
+/// Parse the fixed layout ourselves rather than enable broad image codecs
+/// or change the existing PNG/JPEG upload sanitizer.
+fn normalized_bmp24(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use crate::attachment::{MAX_DIMENSION, MAX_INPUT, MAX_OUTPUT, MAX_PIXELS};
+    use image::ImageEncoder as _;
+    const HEADER: usize = 54;
+    if bytes.len() < HEADER || bytes.len() as u64 > MAX_INPUT || &bytes[..2] != b"BM" {
+        return None;
+    }
+    let le16 = |at: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+    };
+    let le32 = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let signed = |at: usize| -> Option<i32> {
+        Some(i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    if usize::try_from(le32(2)?).ok()? != bytes.len()
+        || le32(6)? != 0
+        || le32(10)? != HEADER as u32
+        || le32(14)? != 40
+        || le16(26)? != 1
+        || le16(28)? != 24
+        || le32(30)? != 0
+        || le32(46)? != 0
+        || le32(50)? != 0
+    {
+        return None;
+    }
+    let width = u32::try_from(signed(18)?).ok()?;
+    let signed_height = signed(22)?;
+    let height = u32::try_from(signed_height.checked_abs()?).ok()?;
+    if width == 0
+        || height == 0
+        || width > MAX_DIMENSION
+        || height > MAX_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_PIXELS
+    {
+        return None;
+    }
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let row_bytes = w.checked_mul(3)?;
+    let stride = row_bytes.checked_add(3)? & !3;
+    let raster = stride.checked_mul(h)?;
+    // BI_RGB permits a zero biSizeImage. If present it must agree exactly.
+    let image_size = usize::try_from(le32(34)?).ok()?;
+    if (image_size != 0 && image_size != raster) || HEADER.checked_add(raster)? != bytes.len() {
+        return None;
+    }
+    let mut rgba = zeroize::Zeroizing::new(Vec::<u8>::new());
+    rgba.try_reserve_exact(w.checked_mul(h)?.checked_mul(4)?)
+        .ok()?;
+    for y in 0..h {
+        let source_y = if signed_height < 0 { y } else { h - 1 - y };
+        let start = HEADER.checked_add(source_y.checked_mul(stride)?)?;
+        let row = bytes.get(start..start.checked_add(row_bytes)?)?;
+        for bgr in row.chunks_exact(3) {
+            rgba.extend_from_slice(&[bgr[2], bgr[1], bgr[0], 255]);
+        }
+        // Source padding and resolution metadata are never rendered.
+    }
+    // Bound the encoded output during writes, not just after completion.
+    struct BoundedPng(Vec<u8>);
+    impl std::io::Write for BoundedPng {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self
+                .0
+                .len()
+                .checked_add(buf.len())
+                .is_none_or(|len| len > MAX_OUTPUT)
+            {
+                return Err(std::io::Error::other("PNG preview limit"));
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut png = BoundedPng(Vec::new());
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some((width, height, png.0))
+}
+
 /// Source digest is of the exact successfully saved bytes. Display bytes are
 /// separately normalized PNG with source metadata removed, and never expose
 /// the original path as a decoder input or a reusable upload object.
@@ -367,6 +458,29 @@ pub struct SavedImagePreview {
 impl SavedImagePreview {
     pub(crate) fn after_save(path: &Path, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
         let mime = receipt.mime_type.as_deref()?;
+        if mime == "image/bmp" {
+            if receipt.transport_mime_type.as_deref() != Some(mime)
+                || !exact_saved_source(path, receipt, bytes, crate::attachment::MAX_INPUT as usize)
+            {
+                return None;
+            }
+            let (width, height, png) = normalized_bmp24(bytes)?;
+            let png_sha256 = ring::digest::digest(&ring::digest::SHA256, &png)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            return Some(Self {
+                path: path.to_path_buf(),
+                sha256: receipt.sha256.clone(),
+                source_bytes: receipt.bytes,
+                mime_type: mime.into(),
+                width,
+                height,
+                png_sha256,
+                png: zeroize::Zeroizing::new(png),
+            });
+        }
         let expected = match mime {
             "image/png" => image::ImageFormat::Png,
             "image/jpeg" => image::ImageFormat::Jpeg,
@@ -491,6 +605,131 @@ mod tests {
             .unwrap();
         out.into_inner()
     }
+    fn bmp_fixture(top_down: bool) -> Vec<u8> {
+        // 2x2 BGR, row stride 8 (2 bytes padding). Different upper/lower
+        // colors establish correct orientation, alpha and row padding.
+        let mut out = vec![0; 54];
+        out[..2].copy_from_slice(b"BM");
+        out[2..6].copy_from_slice(&70u32.to_le_bytes());
+        out[10..14].copy_from_slice(&54u32.to_le_bytes());
+        out[14..18].copy_from_slice(&40u32.to_le_bytes());
+        out[18..22].copy_from_slice(&2i32.to_le_bytes());
+        out[22..26].copy_from_slice(&(if top_down { -2i32 } else { 2i32 }).to_le_bytes());
+        out[26..28].copy_from_slice(&1u16.to_le_bytes());
+        out[28..30].copy_from_slice(&24u16.to_le_bytes());
+        out[34..38].copy_from_slice(&16u32.to_le_bytes());
+        let top = [0, 0, 255, 0, 255, 0, 0xaa, 0xbb];
+        let bottom = [255, 0, 0, 255, 255, 255, 0xcc, 0xdd];
+        for row in if top_down {
+            [top, bottom]
+        } else {
+            [bottom, top]
+        } {
+            out.extend_from_slice(&row);
+        }
+        out
+    }
+    #[test]
+    fn saved_bmp24_top_down_bottom_up_normalized_immutable_and_exact_mime() {
+        let dir = tempfile::tempdir().unwrap();
+        for top_down in [true, false] {
+            let mut bytes = bmp_fixture(top_down);
+            if top_down {
+                bytes[34..38].fill(0);
+            } // valid BI_RGB omitted size
+            let path = dir
+                .path()
+                .join(if top_down { "top.bmp" } else { "bottom.bmp" });
+            std::fs::write(&path, &bytes).unwrap();
+            let receipt = receipt("image/bmp", &bytes);
+            let Some(SavedPreview::Image(preview)) =
+                SavedPreview::after_save(&path, &receipt, &bytes)
+            else {
+                panic!("exact BMP24 missing")
+            };
+            assert_eq!(preview.dimensions(), (2, 2));
+            assert_eq!(preview.sha256(), receipt.sha256);
+            assert_eq!(preview.mime_type(), "image/bmp");
+            assert_eq!(preview.source_bytes(), 70);
+            let decoded = image::load_from_memory(preview.png()).unwrap().to_rgba8();
+            assert_eq!(*decoded.get_pixel(0, 0), image::Rgba([255, 0, 0, 255]));
+            assert_eq!(*decoded.get_pixel(1, 0), image::Rgba([0, 255, 0, 255]));
+            assert_eq!(*decoded.get_pixel(0, 1), image::Rgba([0, 0, 255, 255]));
+            assert_eq!(*decoded.get_pixel(1, 1), image::Rgba([255, 255, 255, 255]));
+            std::fs::write(&path, b"replacement").unwrap();
+            assert_eq!(
+                image::load_from_memory(preview.png()).unwrap().to_rgba8(),
+                decoded
+            );
+            let mut wrong = receipt;
+            wrong.transport_mime_type = Some("application/octet-stream".into());
+            assert!(SavedPreview::after_save(&path, &wrong, &bytes).is_none());
+            wrong.transport_mime_type = Some("image/bmp".into());
+            wrong.sha256 = "0".repeat(64);
+            assert!(SavedPreview::after_save(&path, &wrong, &bytes).is_none());
+            // General PNG/JPEG upload path remains unchanged.
+            assert!(PreparedImage::decode(&bytes).is_err());
+        }
+    }
+    #[test]
+    fn saved_bmp24_closed_profile_rejects_malformed_headers_and_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.bmp");
+        let bytes = bmp_fixture(false);
+        for (offset, value) in [
+            (2, 69u32),
+            (6, 1),
+            (10, 55),
+            (14, 108),
+            (18, 0),
+            (18, u32::MAX),
+            (18, 4097),
+            (22, 0),
+            (22, i32::MIN as u32),
+            (22, 4097),
+            (30, 1),
+            (30, 3),
+            (34, 15),
+            (34, 17),
+            (46, 1),
+            (50, 1),
+        ] {
+            let mut bad = bytes.clone();
+            bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(
+                SavedPreview::after_save(&path, &receipt("image/bmp", &bad), &bad).is_none(),
+                "offset {offset} value {value}"
+            );
+        }
+        for (offset, value) in [(26, 2u16), (28, 8), (28, 16), (28, 32)] {
+            let mut bad = bytes.clone();
+            bad[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            assert!(SavedPreview::after_save(&path, &receipt("image/bmp", &bad), &bad).is_none());
+        }
+        for n in [0, 1, 13, 14, 53, 54, 69] {
+            let truncated = &bytes[..n];
+            assert!(
+                SavedPreview::after_save(&path, &receipt("image/bmp", truncated), truncated)
+                    .is_none()
+            );
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        trailing[2..6].copy_from_slice(&71u32.to_le_bytes());
+        assert!(
+            SavedPreview::after_save(&path, &receipt("image/bmp", &trailing), &trailing).is_none()
+        );
+        let mut wrong = bytes.clone();
+        wrong[0] = b'X';
+        assert!(SavedPreview::after_save(&path, &receipt("image/bmp", &wrong), &wrong).is_none());
+        let oversized = vec![0; crate::attachment::MAX_INPUT as usize + 1];
+        assert!(
+            SavedPreview::after_save(&path, &receipt("image/bmp", &oversized), &oversized)
+                .is_none()
+        );
+        assert!(SavedPreview::after_save(&path, &receipt("image/jpeg", &bytes), &bytes).is_none());
+    }
+
     #[test]
     fn image_snapshot_mime_digest_and_immutable_normalized_pixels() {
         let t = tempfile::tempdir().unwrap();
