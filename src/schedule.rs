@@ -882,13 +882,20 @@ pub(crate) fn slot_label(ms: u64) -> String {
         })
         .unwrap_or_else(|_| format!("{ms} ms since Unix epoch (UTC)"))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScheduleCreateDisposition {
+    Enabled,
+    Paused,
+}
+
 /// Session-only preview of the exact local automation. Captures current
 /// account ownership and opaque credential generation, never the secret.
-/// The absolute next slot is fixed now and is never silently moved on
-/// confirmation. A fresh review is required if it expires or inputs change.
+/// For enabled creation the next slot is fixed; for paused creation no
+/// slot is armed. A fresh review is required if scope or inputs change.
 pub struct ScheduleCreateReview {
     candidate: Schedule,
     mode: ScheduleMode,
+    disposition: ScheduleCreateDisposition,
     credential_generation: Option<Id>,
 }
 impl ScheduleCreateReview {
@@ -910,8 +917,33 @@ impl ScheduleCreateReview {
         Ok(Self {
             candidate,
             mode,
+            disposition: ScheduleCreateDisposition::Enabled,
             credential_generation: credentials.generation(form.target),
         })
+    }
+    /// A distinct local review for a recurring or future absolute-once
+    /// schedule that must remain paused. A relative once has no durable
+    /// instant/phase when paused, so it must be authored separately.
+    pub fn prepare_paused(
+        state: &Snapshot,
+        credentials: &Credentials,
+        form: &ScheduleForm<'_>,
+        now: u64,
+    ) -> Result<Self> {
+        let mut review = Self::prepare(state, credentials, form, now)?;
+        if !review.candidate.is_recurring() && review.candidate.absolute_once.is_none() {
+            return Err(Error::Invalid(
+                "paused creation requires recurring or absolute once",
+            ));
+        }
+        // No slot is ever armed in the reviewed or persisted snapshot.
+        review.candidate.pause();
+        review.candidate.validate()?;
+        review.disposition = ScheduleCreateDisposition::Paused;
+        Ok(review)
+    }
+    pub fn is_paused(&self) -> bool {
+        self.disposition == ScheduleCreateDisposition::Paused
     }
     pub fn candidate(&self) -> &Schedule {
         &self.candidate
@@ -920,13 +952,10 @@ impl ScheduleCreateReview {
         self.credential_generation.is_some()
     }
     pub fn first_slot_label(&self) -> String {
-        // The candidate is created with a future slot and its fields cannot
-        // be changed through the review API. Retain the exact millisecond.
-        let ms = self
-            .candidate
+        // The candidate's fields cannot be changed through the review API.
+        self.candidate
             .next_at_ms
-            .expect("review has an initial slot");
-        slot_label(ms)
+            .map_or_else(|| "No upcoming run (paused)".into(), slot_label)
     }
     /// The UI calls this after route/ownership/credential mutations and
     /// permanently drops a stale review, even if the route later returns.
@@ -946,7 +975,16 @@ impl ScheduleCreateReview {
             && form.name.trim() == self.candidate.name
             && form.prompt.trim() == self.candidate.prompt
             && ScheduleMode::parse(form.delay, form.repeat).is_ok_and(|mode| mode == self.mode)
-            && self.candidate.next_at_ms.is_some_and(|slot| slot > now)
+            && match self.disposition {
+                ScheduleCreateDisposition::Enabled => {
+                    self.candidate.next_at_ms.is_some_and(|slot| slot > now)
+                }
+                ScheduleCreateDisposition::Paused => {
+                    self.candidate.next_at_ms.is_none()
+                        && (self.candidate.is_recurring()
+                            || self.candidate.can_resume_absolute(now))
+                }
+            }
             && self.scope_current(state, credentials)
             && state.schedules.len() < MAX_SCHEDULES
             && !state.schedules.iter().any(|s| s.id == self.candidate.id)
@@ -965,9 +1003,38 @@ impl Store {
         now: u64,
         explicit_confirm: bool,
     ) -> Result<Id> {
-        if !explicit_confirm || !review.current(state, credentials, form, now) {
+        if !explicit_confirm || review.is_paused() || !review.current(state, credentials, form, now)
+        {
             return Err(Error::Conflict);
         }
+        self.persist_schedule_create(state, review)
+    }
+    /// Save a reviewed paused candidate in one durable local transaction.
+    /// The enabled confirmation API cannot accept this mode, and vice versa.
+    /// Resuming is a separate explicit action using the existing fresh-slot
+    /// rules; no reviewed relative interval phase/delay is persisted.
+    pub fn confirm_schedule_create_paused(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        review: ScheduleCreateReview,
+        form: &ScheduleForm<'_>,
+        now: u64,
+        explicit_confirm: bool,
+    ) -> Result<Id> {
+        if !explicit_confirm
+            || !review.is_paused()
+            || !review.current(state, credentials, form, now)
+        {
+            return Err(Error::Conflict);
+        }
+        self.persist_schedule_create(state, review)
+    }
+    fn persist_schedule_create(
+        &self,
+        state: &mut Snapshot,
+        review: ScheduleCreateReview,
+    ) -> Result<Id> {
         let mut candidate = state.clone();
         let id = candidate.add_schedule(review.candidate)?;
         self.save(&candidate)?;

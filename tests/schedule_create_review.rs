@@ -153,3 +153,130 @@ fn calendar_review_is_fixed_utc_and_absent_credential_generation_is_exact() {
         .unwrap();
     assert_eq!(store.load().unwrap().schedules[0].next_at_ms, Some(60_000));
 }
+
+#[test]
+fn paused_creation_preserves_exact_rule_without_arming_or_dispatching() {
+    for rule in [
+        "10",
+        "daily@00:01Z",
+        "weekdays@09:30[Europe/Berlin]",
+        "cron@*/15 * * * *[UTC]",
+        "once@2027-01-04T09:30:00+05:00",
+    ] {
+        let (_dir, store, mut s, credentials, id) = fixture();
+        let mut form = form(id);
+        form.repeat = rule;
+        let now = 1_000;
+        let enabled = ScheduleCreateReview::prepare(&s, &credentials, &form, now).unwrap();
+        let mut expected = enabled.candidate().clone();
+        expected.pause();
+        let bytes = std::fs::read(store.path()).unwrap();
+        let review = ScheduleCreateReview::prepare_paused(&s, &credentials, &form, now).unwrap();
+        expected.id = review.candidate().id;
+        assert!(review.is_paused());
+        assert_eq!(review.candidate(), &expected);
+        assert_eq!(review.first_slot_label(), "No upcoming run (paused)");
+        assert!(s.schedules.is_empty());
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+        let sid = store
+            .confirm_schedule_create_paused(&mut s, &credentials, review, &form, now + 1, true)
+            .unwrap();
+        assert_eq!(sid, expected.id);
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.schedules.as_slice(), std::slice::from_ref(&expected));
+        let saved_bytes = std::fs::read(store.path()).unwrap();
+        assert!(!loaded.schedules[0].due(u64::MAX));
+        assert!(matches!(
+            store.claim_due(&mut loaded, sid, now + 120_000, false, true),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            store.claim_manual(&mut loaded, sid, now + 120_000, false, true),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(loaded.schedules.as_slice(), &[expected]);
+        assert!(loaded.messages(id).is_empty());
+        assert_eq!(std::fs::read(store.path()).unwrap(), saved_bytes);
+        assert!(!String::from_utf8_lossy(&saved_bytes).contains("fixture-never-persisted"));
+    }
+}
+
+#[test]
+fn paused_creation_never_accepts_wrong_confirmation_or_stale_review() {
+    for scenario in 0..10 {
+        let (_dir, store, mut s, mut credentials, id) = fixture();
+        let mut form = form(id);
+        let prepared = if scenario == 0 {
+            ScheduleCreateReview::prepare(&s, &credentials, &form, 1_000).unwrap()
+        } else {
+            ScheduleCreateReview::prepare_paused(&s, &credentials, &form, 1_000).unwrap()
+        };
+        match scenario {
+            0..=2 => {}
+            3 => form.prompt = "changed",
+            4 => form.delay = "3",
+            5 => form.repeat = "11",
+            6 => form.target = Id::new_v4(),
+            7 => s.account_mut(id).unwrap().remote_room = Some("another-room".into()),
+            8 => {
+                credentials.set(id, "changed-fixture".into()).unwrap();
+                credentials
+                    .set(id, "fixture-never-persisted".into())
+                    .unwrap();
+            }
+            _ => {
+                s.create_owned_room("group", vec![id], RoomMode::Manual)
+                    .unwrap();
+            }
+        }
+        store.save(&s).unwrap();
+        let bytes = std::fs::read(store.path()).unwrap();
+        let result = if scenario == 1 {
+            store.confirm_schedule_create(&mut s, &credentials, prepared, &form, 2_000, true)
+        } else {
+            store.confirm_schedule_create_paused(
+                &mut s,
+                &credentials,
+                prepared,
+                &form,
+                2_000,
+                scenario != 2,
+            )
+        };
+        assert!(
+            matches!(result, Err(Error::Conflict)),
+            "scenario {scenario}"
+        );
+        assert!(s.schedules.is_empty() && s.messages(id).is_empty());
+        assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn paused_creation_relative_once_rejected_and_absolute_never_shifts() {
+    let (_dir, store, mut s, credentials, id) = fixture();
+    let mut form = form(id);
+    form.repeat = "";
+    assert!(ScheduleCreateReview::prepare_paused(&s, &credentials, &form, 1_000).is_err());
+    form.repeat = "once@1970-01-01T00:02:00Z";
+    assert!(ScheduleCreateReview::prepare_paused(&s, &credentials, &form, 120_000).is_err());
+    let bytes = std::fs::read(store.path()).unwrap();
+    let review = ScheduleCreateReview::prepare_paused(&s, &credentials, &form, 1_000).unwrap();
+    assert!(!review.current(&s, &credentials, &form, 120_000));
+    assert!(
+        store
+            .confirm_schedule_create_paused(&mut s, &credentials, review, &form, 120_000, true)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+
+    let review = ScheduleCreateReview::prepare_paused(&s, &credentials, &form, 1_000).unwrap();
+    let id = store
+        .confirm_schedule_create_paused(&mut s, &credentials, review, &form, 2_000, true)
+        .unwrap();
+    assert!(s.schedules[0].can_resume_absolute(119_999));
+    assert!(!s.schedules[0].can_resume_absolute(120_000));
+    assert!(s.resume_schedule(id, 120_000).is_err());
+    s.resume_schedule(id, 119_999).unwrap();
+    assert_eq!(s.schedules[0].next_at_ms, Some(120_000));
+}
