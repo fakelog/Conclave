@@ -368,6 +368,9 @@ impl CredentialImport {
         if record.workspace_id.as_deref() != account.dot_account_id.as_deref() {
             return Err(Error::Conflict);
         }
+        // Like the pasted-session path, reject an explicitly conflicting
+        // bounded JWT hint. Never infer workspace or establish identity.
+        crate::dot_room_proof::check_account_hint(account, &access_token)?;
 
         Ok(Self {
             account: account.clone(),
@@ -411,7 +414,8 @@ impl CredentialImport {
     }
 
     /// A single manually supplied raw access token, pinned to the explicit
-    /// account. This verifies only the bearer syntax, never the provider.
+    /// account. Check bearer syntax and reject conflicting unverified local
+    /// identity hints; never verify provider authentication or infer a route.
     pub fn prepare_access_token(account: &Account, raw: &[u8]) -> Result<Self> {
         validate_account(account)?;
         if raw.len() > MAX_DOT_ACCESS_TOKEN {
@@ -419,6 +423,7 @@ impl CredentialImport {
         }
         let token = std::str::from_utf8(raw).map_err(|_| Error::Invalid("Dot access token"))?;
         validate_access_token(token)?;
+        crate::dot_room_proof::check_account_hint(account, token)?;
         Ok(Self {
             account: account.clone(),
             access_token: Zeroizing::new(token.to_owned()),
@@ -916,6 +921,103 @@ mod tests {
             r#"{{"accessToken":"opaque-fixture","account":{{"id":"workspace-fixture"}},"user":{{{too_many}}}}}"#
         );
         assert!(CredentialImport::prepare_session_record(&account, many.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn raw_and_minimal_workspace_hints_reject_conflict_without_route_inference() {
+        use crate::{
+            Snapshot, credential_fence::InstallSessionReview,
+            dot_account_create::NewDotAccountReview,
+        };
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut account = dot();
+        account.set_dot_account_id("workspace-fixture").unwrap();
+        let mut state = Snapshot::default();
+        state.add_account(account.clone()).unwrap();
+        let mut current = Credentials::default();
+        current.set(account.id, "fixture-existing".into()).unwrap();
+        let generation = current.generation(account.id);
+        let token = |payload: &str| {
+            format!(
+                "{}.{}.fixture",
+                URL_SAFE_NO_PAD.encode("{}"),
+                URL_SAFE_NO_PAD.encode(payload)
+            )
+        };
+        let record = |token: &str| {
+            serde_json::to_vec(
+                &serde_json::json!({"accessToken":token,"chatgptAccountId":"workspace-fixture"}),
+            )
+            .unwrap()
+        };
+        for raw in [
+            token(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"workspace-fixture"}}"#),
+            token("{}"),
+            "opaque-fixture".into(),
+        ] {
+            let json = record(&raw);
+            assert!(CredentialImport::prepare_access_token(&account, raw.as_bytes()).is_ok());
+            assert!(CredentialImport::prepare(&account, &json).is_ok());
+            assert!(NewDotAccountReview::prepare(&account, raw.as_bytes()).is_ok());
+            assert!(NewDotAccountReview::prepare(&account, &json).is_ok());
+            assert!(
+                InstallSessionReview::prepare(&state, &current, account.id, raw.as_bytes(), false)
+                    .is_ok()
+            );
+            assert!(
+                InstallSessionReview::prepare(&state, &current, account.id, &json, true).is_ok()
+            );
+        }
+        let mismatch =
+            token(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"different"}}"#);
+        let duplicate = token(
+            r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"workspace-fixture","chatgpt_account_id":"different"}}"#,
+        );
+        let malformed = token(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":17}}"#);
+        for raw in [&mismatch, &duplicate, &malformed] {
+            let json = record(raw);
+            assert!(CredentialImport::prepare_access_token(&account, raw.as_bytes()).is_err());
+            assert!(CredentialImport::prepare(&account, &json).is_err());
+            assert!(NewDotAccountReview::prepare(&account, raw.as_bytes()).is_err());
+            assert!(NewDotAccountReview::prepare(&account, &json).is_err());
+            assert!(
+                InstallSessionReview::prepare(&state, &current, account.id, raw.as_bytes(), false)
+                    .is_err()
+            );
+            assert!(
+                InstallSessionReview::prepare(&state, &current, account.id, &json, true).is_err()
+            );
+        }
+        assert!(matches!(
+            CredentialImport::prepare_access_token(&account, mismatch.as_bytes()),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            CredentialImport::prepare(&account, &record(&mismatch)),
+            Err(Error::Conflict)
+        ));
+        // Default/unselected workspace remains unknown even when a local
+        // unsigned payload names an account. It is never selected from a hint.
+        let default = dot();
+        let default_record =
+            serde_json::to_vec(&serde_json::json!({"accessToken":mismatch})).unwrap();
+        assert_eq!(
+            CredentialImport::prepare_access_token(&default, mismatch.as_bytes())
+                .unwrap()
+                .target(),
+            &default
+        );
+        assert_eq!(
+            CredentialImport::prepare(&default, &default_record)
+                .unwrap()
+                .target(),
+            &default
+        );
+        assert_eq!(current.generation(account.id), generation);
+        assert_eq!(
+            current.get(account.id).unwrap().as_str(),
+            "fixture-existing"
+        );
     }
 
     #[test]
