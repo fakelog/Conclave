@@ -84,7 +84,7 @@ impl View {
               .width(window.rem_size()*32.)
               .description(v_flex().id("mcp-remove-review").gap_2()
                   .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name.clone().test_text(name.clone())))
-                  .child(div().max_h(rems(6.)).overflow_y_scroll().text_xs().child(endpoint.clone().test_text(endpoint.clone())))
+                  .child(div().id("mcp-remove-endpoint").max_h(rems(6.)).overflow_y_scroll().text_xs().child(endpoint.clone().test_text(endpoint.clone())))
                   .child(div().text_sm().child("Only this saved local configuration and its idle local session, tool list and review will be removed. Other servers remain unchanged. No request will be sent, and the server process will not be stopped."))
                   .test_support())
               .footer(footer.unwrap_or_else(||div().into_any_element()))
