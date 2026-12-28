@@ -3227,6 +3227,259 @@ fn native_schedule_creation_review_stale_form_guard() {
             .unwrap();
     }
 }
+#[test]
+fn native_paused_schedule_creation_exact_review() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("paused-schedule-review-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_paused_schedule_creation(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_paused_schedule_creation(width: f32, height: f32) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let path = store.path().to_path_buf();
+    let mut state = Snapshot::default();
+    let mut account = Account::new(
+        "Fixture Dot",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some("fixture-profile".into());
+    account.remote_room = Some("fixture-room".into());
+    let id = account.id;
+    state.add_account(account).unwrap();
+    store.save(&state).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, state, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        let click = |w: &mut gpui_kit::Window, id: SharedString, cx: &mut gpui_kit::App| {
+            w.render_frame(cx);
+            let e = w.find(id.clone());
+            let center = e.bounds().center();
+            assert!(
+                e.visible()
+                    && e.disabled() != Some(true)
+                    && center.x >= px(2.)
+                    && center.x <= px(width - 2.)
+                    && center.y >= px(2.)
+                    && center.y <= px(height - 2.),
+                "{id} not reachable at {width}x{height}: {:?}",
+                e.bounds()
+            );
+            w.click(id, cx);
+            w.render_frame(cx);
+        };
+        view.update(cx, |v, cx| {
+            v.navigate(Selection::Schedules, w, cx);
+            v.schedule_name
+                .update(cx, |i, cx| i.set_value("Paused fixture", w, cx));
+            v.schedule_prompt
+                .update(cx, |i, cx| i.set_value("Local fixture prompt", w, cx));
+            v.schedule_delay
+                .update(cx, |i, cx| i.set_value("1440", w, cx));
+            v.schedule_repeat.update(cx, |i, cx| i.set_value("", w, cx));
+            cx.notify();
+        });
+        click(w, format!("schedule-target-{id}").into(), cx);
+        assert_eq!(
+            w.find("review-schedule-create-paused").disabled(),
+            Some(true)
+        );
+        assert!(w.try_find("save-schedule-paused").is_none());
+        view.update(cx, |v, cx| {
+            v.schedule_repeat
+                .update(cx, |i, cx| i.set_value("60", w, cx));
+            cx.notify();
+        });
+        click(w, "review-schedule-create-paused".into(), cx);
+        let first = view
+            .read(cx)
+            .schedule_create_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .id;
+        assert!(
+            view.read(cx)
+                .schedule_create_review
+                .as_ref()
+                .unwrap()
+                .is_paused()
+        );
+        assert!(w.try_find("enable-schedule").is_none());
+        assert!(
+            gpui_kit::base::test_support::texts(w)
+                .iter()
+                .any(|t| t.text() == "No upcoming run (paused)")
+        );
+        click(w, "cancel-schedule-create".into(), cx);
+        assert!(view.read(cx).schedule_create_review.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+
+        // Replacing a preview with an opposite disposition: a stale
+        // callback from the previous paused candidate cannot enable it.
+        click(w, "review-schedule-create".into(), cx);
+        let enabled = view
+            .read(cx)
+            .schedule_create_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .id;
+        view.update(cx, |v, cx| {
+            v.create_schedule(first, true, w, cx);
+            assert_eq!(
+                v.schedule_create_review.as_ref().unwrap().candidate().id,
+                enabled
+            );
+        });
+        assert!(view.read(cx).data.schedules.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        click(w, "review-schedule-create-paused".into(), cx);
+        let old_paused = view
+            .read(cx)
+            .schedule_create_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .id;
+        click(w, "review-schedule-create-paused".into(), cx);
+        let fresh = view
+            .read(cx)
+            .schedule_create_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .id;
+        assert_ne!(old_paused, fresh);
+        view.update(cx, |v, cx| {
+            v.create_schedule(enabled, false, w, cx);
+            v.create_schedule(old_paused, true, w, cx);
+            v.cancel_schedule_create_review(old_paused, cx);
+            // Same UUID, wrong mode is also rejected.
+            v.create_schedule(fresh, false, w, cx);
+            assert_eq!(
+                v.schedule_create_review.as_ref().unwrap().candidate().id,
+                fresh
+            );
+            v.schedule_repeat
+                .update(cx, |i, cx| i.set_value("61", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("save-schedule-paused").disabled(), Some(true));
+        w.click("save-schedule-paused", cx);
+        assert!(view.read(cx).data.schedules.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        click(w, "review-schedule-create-paused".into(), cx);
+        let exact = view
+            .read(cx)
+            .schedule_create_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .clone();
+        assert!(exact.next_at_ms.is_none() && exact.history.is_empty());
+        assert_eq!(exact.repeat_minutes, Some(61));
+        assert_eq!(exact.target.id, id);
+        assert_ne!(w.find("save-schedule-paused").disabled(), Some(true));
+        assert!(w.try_find("enable-schedule").is_none());
+        click(w, "save-schedule-paused".into(), cx);
+        let v = view.read(cx);
+        assert_eq!(v.data.schedules.as_slice(), std::slice::from_ref(&exact));
+        assert_eq!(
+            v.store.load().unwrap().schedules.as_slice(),
+            std::slice::from_ref(&exact)
+        );
+        assert!(!v.data.schedules[0].due(u64::MAX));
+        assert_eq!(
+            w.find(SharedString::from(format!("run-schedule-{}", exact.id)))
+                .disabled(),
+            Some(true)
+        );
+        assert!(v.data.messages(id).is_empty() && v.busy.is_empty() && v.credentials.is_empty());
+        assert!(v.schedule_create_review.is_none());
+        let paused_bytes = std::fs::read(&path).unwrap();
+        // Future absolute once is saved as an exact unchanged instant,
+        // with no next slot; no implicit arming, send or retiming.
+        let instant = time::OffsetDateTime::from_unix_timestamp_nanos(
+            i128::from(conclave::now_ms() + 7_200_000) * 1_000_000,
+        )
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+        let rule = format!("once@{instant}");
+        let expected = conclave::schedule_once::AbsoluteOnce::parse(&rule).unwrap();
+        view.update(cx, |v, cx| {
+            v.schedule_name
+                .update(cx, |i, cx| i.set_value("Paused absolute", w, cx));
+            v.schedule_prompt
+                .update(cx, |i, cx| i.set_value("Local fixture once", w, cx));
+            v.schedule_repeat
+                .update(cx, |i, cx| i.set_value(rule, w, cx));
+            cx.notify();
+        });
+        click(w, "review-schedule-create-paused".into(), cx);
+        let absolute = view
+            .read(cx)
+            .schedule_create_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .clone();
+        assert_eq!(absolute.absolute_once, Some(expected));
+        assert!(absolute.next_at_ms.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), paused_bytes);
+        click(w, "save-schedule-paused".into(), cx);
+        let v = view.read(cx);
+        assert_eq!(v.data.schedules[1], absolute);
+        assert_eq!(v.store.load().unwrap().schedules[1], absolute);
+        assert!(!v.data.schedules[1].due(u64::MAX));
+        assert!(v.data.messages(id).is_empty() && v.busy.is_empty() && v.credentials.is_empty());
+        assert!(v.schedule_create_review.is_none());
+    })
+    .unwrap();
+}
+
 fn exercise_schedule_creation_review(width: f32, height: f32) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("workspace.json"))

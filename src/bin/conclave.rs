@@ -8748,6 +8748,9 @@ impl View {
         .detach();
     }
     fn preview_schedule_create(&mut self, cx: &mut Context<Self>) {
+        self.preview_schedule_create_mode(false, cx);
+    }
+    fn preview_schedule_create_mode(&mut self, paused: bool, cx: &mut Context<Self>) {
         self.schedule_create_review = None;
         if self.schedule_edit.is_some()
             || self.schedule_timing_edit.is_some()
@@ -8764,23 +8767,37 @@ impl View {
             let prompt = self.schedule_prompt.read(cx).value();
             let delay = self.schedule_delay.read(cx).value();
             let repeat = self.schedule_repeat.read(cx).value();
-            conclave::schedule::ScheduleCreateReview::prepare(
-                &self.data,
-                &self.credentials,
-                &conclave::schedule::ScheduleForm {
-                    target,
-                    name: &name,
-                    prompt: &prompt,
-                    delay: &delay,
-                    repeat: &repeat,
-                },
-                conclave::now_ms(),
-            )
+            let form = conclave::schedule::ScheduleForm {
+                target,
+                name: &name,
+                prompt: &prompt,
+                delay: &delay,
+                repeat: &repeat,
+            };
+            if paused {
+                conclave::schedule::ScheduleCreateReview::prepare_paused(
+                    &self.data,
+                    &self.credentials,
+                    &form,
+                    conclave::now_ms(),
+                )
+            } else {
+                conclave::schedule::ScheduleCreateReview::prepare(
+                    &self.data,
+                    &self.credentials,
+                    &form,
+                    conclave::now_ms(),
+                )
+            }
         })();
         self.status = match result {
             Ok(review) => {
                 self.schedule_create_review = Some(review);
-                "Review exact schedule and UTC first slot. Nothing enabled yet.".into()
+                if paused {
+                    "Review the exact paused schedule. No run will be armed.".into()
+                } else {
+                    "Review exact schedule and UTC first slot. Nothing enabled yet.".into()
+                }
             }
             Err(e) => e.to_string(),
         };
@@ -8816,7 +8833,24 @@ impl View {
             conclave::now_ms(),
         )
     }
-    fn create_schedule(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn create_schedule(
+        &mut self,
+        expected: Id,
+        paused: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Bind the visual action to exactly the candidate and disposition
+        // rendered, never consume a replacement review from a stale callback.
+        if self
+            .schedule_create_review
+            .as_ref()
+            .is_none_or(|review| review.candidate().id != expected || review.is_paused() != paused)
+        {
+            self.status = "Schedule review changed; confirm the current review.".into();
+            cx.notify();
+            return;
+        }
         if self.schedule_edit.is_some()
             || self.schedule_timing_edit.is_some()
             || self.vault_busy
@@ -8831,20 +8865,32 @@ impl View {
             let prompt = self.schedule_prompt.read(cx).value();
             let delay = self.schedule_delay.read(cx).value();
             let repeat = self.schedule_repeat.read(cx).value();
-            self.store.confirm_schedule_create(
-                &mut self.data,
-                &self.credentials,
-                review,
-                &conclave::schedule::ScheduleForm {
-                    target,
-                    name: &name,
-                    prompt: &prompt,
-                    delay: &delay,
-                    repeat: &repeat,
-                },
-                conclave::now_ms(),
-                true,
-            )?;
+            let form = conclave::schedule::ScheduleForm {
+                target,
+                name: &name,
+                prompt: &prompt,
+                delay: &delay,
+                repeat: &repeat,
+            };
+            if paused {
+                self.store.confirm_schedule_create_paused(
+                    &mut self.data,
+                    &self.credentials,
+                    review,
+                    &form,
+                    conclave::now_ms(),
+                    true,
+                )?;
+            } else {
+                self.store.confirm_schedule_create(
+                    &mut self.data,
+                    &self.credentials,
+                    review,
+                    &form,
+                    conclave::now_ms(),
+                    true,
+                )?;
+            }
             Ok(())
         })();
         self.status = match result {
@@ -8853,11 +8899,25 @@ impl View {
                     .update(cx, |i, cx| i.set_value("", w, cx));
                 self.schedule_prompt
                     .update(cx, |i, cx| i.set_value("", w, cx));
-                "Exact reviewed schedule enabled while Conclave is running".into()
+                if paused {
+                    "Exact reviewed schedule saved paused. No run is armed.".into()
+                } else {
+                    "Exact reviewed schedule enabled while Conclave is running".into()
+                }
             }
-            Err(e) => format!("Schedule not enabled: {e}. Review the current form again."),
+            Err(e) => format!("Schedule not saved: {e}. Review the current form again."),
         };
         cx.notify();
+    }
+    fn cancel_schedule_create_review(&mut self, expected: Id, cx: &mut Context<Self>) {
+        if self
+            .schedule_create_review
+            .as_ref()
+            .is_some_and(|review| review.candidate().id == expected)
+        {
+            self.schedule_create_review = None;
+            cx.notify();
+        }
     }
     fn toggle_schedule(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.schedule_timing_edit == Some(id)
@@ -9126,16 +9186,28 @@ impl View {
             .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.schedule_delay))).child(div().flex_1().child(Input::new(&self.schedule_repeat))))
             .child(self.schedule_calendar_panel(cx))
             .when(self.schedule_timing_edit.is_none(),|v|v.child(Textarea::new(&self.schedule_prompt).max_h(px(100.))))
-            .when(self.schedule_timing_edit.is_none(),|v|v.child(Button::new("review-schedule-create").label("Review schedule and next UTC run").primary().disabled(self.schedule_target.is_none()||self.schedule_edit.is_some()||self.vault_busy||self.schedule_calendar.is_some()).on_click(cx.listener(|this,_,_,cx|this.preview_schedule_create(cx)))))
+            .when(self.schedule_timing_edit.is_none(),|v|{
+                let blocked=self.schedule_target.is_none()||self.schedule_edit.is_some()||self.vault_busy||self.schedule_calendar.is_some();
+                let relative_once=self.schedule_repeat.read(cx).value().trim().is_empty();
+                v.child(h_flex().gap_2()
+                    .child(Button::new("review-schedule-create").label("Review schedule and next UTC run").primary().disabled(blocked).on_click(cx.listener(|this,_,_,cx|this.preview_schedule_create(cx))))
+                    .child(Button::new("review-schedule-create-paused").label("Review paused schedule").disabled(blocked||relative_once)
+                        .tooltip(if relative_once{"Relative once has no retained instant when paused. Choose an absolute once or recurrence."}else{"Save without arming a run"})
+                        .on_click(cx.listener(|this,_,_,cx|this.preview_schedule_create_mode(true,cx)))))
+                    .when(relative_once,|p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("To save paused, choose a recurrence or absolute once; relative once has no retained instant.")))
+            })
             .when_some(self.schedule_create_review.as_ref(),|v,review|{
                 let s=review.candidate();
                 let route=&s.target;
                 let current=self.schedule_create_review_current(cx);
+                let paused=review.is_paused();
+                let candidate_id=s.id;
                 v.child(v_flex().id("schedule-create-review").test_support().gap_1().p_3().border_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review {} → {} ({})",s.name,route.name,route.provider.label())))
                     .child(div().text_xs().child({let label=format!("Account {} • {}",route.id,s.recurrence_label());label.clone().test_text(label)}))
                     .when(route.provider==Provider::Dot,|p|p.child(div().text_xs().child(format!("Profile {} • Room {} • Workspace {}",route.remote_profile.as_deref().unwrap_or("unselected"),route.remote_room.as_deref().unwrap_or("unselected"),route.dot_account_id.as_deref().unwrap_or("default")))))
-                    .child(div().text_xs().child(format!("First run: {}",review.first_slot_label())))
+                    .child(div().text_xs().child({let label=if paused{review.first_slot_label()}else{format!("First run: {}",review.first_slot_label())};label.clone().test_text(label)}))
+                    .when(paused,|p|p.child(div().text_xs().child(if s.absolute_once.is_some(){"Save paused; resume only the unchanged future absolute instant."}else if s.repeat_minutes.is_some(){"Save paused; the initial delay is not retained. Resume separately to choose the next interval slot."}else{"Save paused; no next slot is retained. Resume separately to choose the next future calendar slot."})))
                     .when(s.zoned_calendar.is_some()||s.cron.is_some(),|p|p.child(div().text_xs().child("IANA civil time: first occurrence on clock rollback; nonexistent times run at the gap-end transition. Bundled TZDB version pinned.")))
                     .when(s.absolute_once.is_some(),|p|p.child(div().text_xs().child("Absolute once: only the reviewed UTC slot (one-minute local tick grace), no early Run now, repeat or delay rearm.")))
                     .when(!route.model.is_empty(),|p|p.child(div().text_xs().child(format!("Model {}",route.model))))
@@ -9143,8 +9215,8 @@ impl View {
                     .child(div().text_xs().child(if review.credential_available(){"Current session credential is pinned for confirmation."}else if route.provider==Provider::Hermes&&route.base_url.starts_with("http://127.0.0.1:"){"Local loopback Hermes can run without a session credential; changing credentials pauses schedules for review."}else{"No session credential loaded. Missing-credential slots skip; changing credentials pauses schedules for review."}))
                     .when(!current,|p|p.child(div().text_xs().child("Review expired: form, target, credential, or first slot changed.")))
                     .child(h_flex().gap_1()
-                        .child(Button::new("enable-schedule").label("Confirm & enable automatic prompt").primary().disabled(!current).on_click(cx.listener(|this,_,w,cx|this.create_schedule(w,cx))))
-                        .child(Button::new("cancel-schedule-create").label("Cancel review").on_click(cx.listener(|this,_,_,cx|{this.schedule_create_review=None;cx.notify();})))))
+                        .child(Button::new(if paused{"save-schedule-paused"}else{"enable-schedule"}).label(if paused{"Confirm save paused"}else{"Confirm & enable automatic prompt"}).primary().disabled(!current).on_click(cx.listener(move|this,_,w,cx|this.create_schedule(candidate_id,paused,w,cx))))
+                        .child(Button::new("cancel-schedule-create").label("Cancel review").on_click(cx.listener(move|this,_,_,cx|this.cancel_schedule_create_review(candidate_id,cx))))))
             })
             .when_some(self.schedule_timing_edit,|v,id|v
                 .child(div().text_xs().child(self.data.schedules.iter().find(|s|s.id==id).map_or("Original schedule unavailable".into(),|s|format!("Change timing: {} → {} • Current rule: {}. Name, prompt and target remain pinned.",s.name,s.target.name,s.recurrence_label()))))
