@@ -107,6 +107,8 @@ mod direct_article;
 mod direct_copy;
 #[path = "conclave/direct_reader.rs"]
 mod direct_reader;
+#[path = "conclave/group_queue_removal.rs"]
+mod group_queue_removal;
 #[path = "conclave/group_transcript_rows.rs"]
 mod group_transcript_rows;
 #[path = "conclave/history_part_save.rs"]
@@ -1722,6 +1724,7 @@ struct View {
     account_fact_scope_generation: Id,
     room_note_prompt_dialog: Option<room_note_prompt::RoomNotePromptDialog>,
     room_remove_empty_dialog: Option<room_remove_empty::RemoveEmptyRoomDialog>,
+    group_queue_removal_dialog: Option<group_queue_removal::GroupQueueRemovalDialog>,
     artifact_final_path: Entity<InputState>,
     artifact_final_target: Option<conclave::artifact_gallery::Key>,
     artifact_final_review: Option<conclave::artifact_gallery::FinalExportReview>,
@@ -2564,6 +2567,7 @@ impl View {
             account_fact_scope_generation: Id::new_v4(),
             room_note_prompt_dialog: None,
             room_remove_empty_dialog: None,
+            group_queue_removal_dialog: None,
             artifact_final_path,
             artifact_final_target: None,
             artifact_final_review: None,
@@ -2968,6 +2972,7 @@ impl View {
             || self.remove_unused_dialog.is_some()
             || self.sections_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
+            || self.group_queue_removal_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
             || self.account_file_review.is_some()
@@ -3825,6 +3830,7 @@ impl View {
             && self.account_facts_dialog.is_none()
             && self.room_note_prompt_dialog.is_none()
             && self.room_remove_empty_dialog.is_none()
+            && self.group_queue_removal_dialog.is_none()
             && self.schedule_delete_dialog.is_none()
             && self.mcp_import_dialog.is_none()
             && self.mcp_remove_dialog.is_none()
@@ -9835,6 +9841,7 @@ impl View {
         self.close_account_notes(w, cx);
         self.close_account_facts(w, cx);
         self.close_empty_room_removal(w, cx);
+        self.close_group_queue_removal(w, cx);
         self.close_current_group_text_reference(w, cx);
         self.direct_reader = None;
         self.direct_article_expanded.clear();
@@ -9901,6 +9908,7 @@ impl View {
             || self.remove_unused_dialog.is_some()
             || self.sections_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
+            || self.group_queue_removal_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
             || self.account_file_review.is_some()
@@ -12515,6 +12523,7 @@ impl View {
             self.cancel_remote_preview_scope(w, cx);
             self.close_room_note_prompt(w, cx);
             self.close_empty_room_removal(w, cx);
+            self.close_group_queue_removal(w, cx);
             self.discard_dot_credential_draft(w, cx);
         }
         self.invalidate_profile_switch_route();
@@ -14411,6 +14420,7 @@ impl View {
             || self.account_notes_dialog.is_some()
             || self.account_facts_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
+            || self.group_queue_removal_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
             || self.account_file_review.is_some()
@@ -14756,6 +14766,7 @@ impl View {
                             this.cancel_remote_preview_scope(w, cx);
                             this.close_room_note_prompt(w, cx);
                             this.close_empty_room_removal(w, cx);
+                            this.close_group_queue_removal(w, cx);
                             this.discard_dot_credential_draft(w, cx);
                             this.invalidate_profile_switch_route();
                             this.inspector = false;
@@ -14940,6 +14951,7 @@ impl View {
                     }
                     this.close_room_note_prompt(w, cx);
                     this.close_empty_room_removal(w, cx);
+                    this.close_group_queue_removal(w, cx);
                     this.workspace_context_generation = Id::new_v4();
                     this.workbench_page = WorkbenchPage::Context;
                     this.workbench_section_closed = None;
@@ -15127,7 +15139,7 @@ impl View {
                                 false,
                             )
                             .on_click(cx.listener(
-                                move |this, _, _, cx| {
+                                move |this, _, w, cx| {
                                     if this.selection != Selection::Room(id)
                                         || this.workbench_page != exact_page
                                         || this.app_settings_open
@@ -15137,6 +15149,7 @@ impl View {
                                     {
                                         return;
                                     }
+                                    this.close_group_queue_removal(w, cx);
                                     this.room_dispatch_closed =
                                         if dispatch_open { Some(id) } else { None };
                                     cx.notify();
@@ -15270,9 +15283,9 @@ impl View {
             });
         panel
     }
-    /// Passive queue presentation. The inspector owns scrolling and the
-    /// existing Next action remains the only explicit queue dispatch control.
-    fn group_dispatch_checklist(&self, id: Id, cx: &App) -> impl IntoElement {
+    /// The inspector owns scrolling. Next remains the only queue dispatch
+    /// control; removal affects one explicitly reviewed unclaimed local row.
+    fn group_dispatch_checklist(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
         use conclave::group_dispatch_checklist::{DispatchChecklist, DispatchState};
         use gpui_kit::component::tag::Tag;
         let panel = v_flex()
@@ -15330,7 +15343,10 @@ impl View {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(name.clone().test_text(name)),
                             )
-                            .child(tag.small().child(state.label().test_text(state.label()))),
+                            .child(tag.small().child(state.label().test_text(state.label())))
+                            .when(state == DispatchState::Queued, |line| {
+                                line.child(self.group_queue_remove_button(id, row.turn(), cx))
+                            }),
                     )
                     .child(
                         div()
