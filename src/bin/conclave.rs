@@ -16092,6 +16092,10 @@ mod desktop_navigation_smoke;
 mod desktop_room_pin_smoke;
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_sidebar_sections_smoke.rs"]
+mod sidebar_sections_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_schedule_alias_smoke.rs"]
 mod desktop_schedule_alias_smoke;
 
