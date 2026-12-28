@@ -5444,9 +5444,19 @@ fn exercise_group_forward_review() {
     drop(opening);
     let view = view_cell.borrow_mut().take().unwrap();
     let forward = |target| SharedString::from(format!("forward-{source}-{target}"));
+    let manual = |v: &View, target| {
+        let row = &v.data.rooms[0].messages[0];
+        let pin = conclave::artifact_gallery::GroupReplyScope::capture(&v.data, group)
+            .unwrap()
+            .pin(row)
+            .unwrap();
+        v.manual_forward_pin(&pin, row, target).unwrap()
+    };
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
         w.click(SharedString::from(format!("room-{group}")), cx);
+        view.update(cx, |v, _| v.set_group_watch(None));
+        let stale_empty = manual(view.read(cx), first);
         w.click(forward(first), cx);
         let one = view.read(cx).group_forward.as_ref().unwrap().id();
         assert_eq!(
@@ -5475,14 +5485,17 @@ fn exercise_group_forward_review() {
                 .unwrap()
                 .pin(row)
                 .unwrap();
-            super::group_reply::presented_handoffs(&v.data, &v.credentials, &pin, row)
+            let cue = super::group_reply::presented_handoffs(&v.data, &v.credentials, &pin, row)
                 .into_iter()
                 .next()
-                .unwrap()
+                .unwrap();
+            v.mentioned_forward_pin(cue, row).unwrap()
         };
         view.update(cx, |v, cx| {
+            v.prepare_painted_group_forward(&stale_empty, w, cx);
+            assert_eq!(v.group_forward.as_ref().unwrap().id(), one);
             v.credentials.set(second, "fixture-only".into()).unwrap();
-            v.prepare_mentioned_group_forward(&cue, w, cx);
+            v.prepare_painted_group_forward(&cue, w, cx);
             assert_eq!(v.group_forward.as_ref().unwrap().id(), one);
             assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
             v.credentials.remove(second);
@@ -5507,6 +5520,55 @@ fn exercise_group_forward_review() {
         );
         view.update(cx, |v, cx| {
             let watch = v.group_watch;
+            // The old cue still resolves the exact same current contribution,
+            // but was painted before the newer review. It cannot replace it.
+            v.prepare_painted_group_forward(&cue, w, cx);
+            assert_eq!(v.group_forward.as_ref().unwrap().id(), two);
+            let stale = manual(v, first);
+            let original = v.data.clone();
+            let account = v.data.account(author).unwrap().clone();
+            let projection = RoomProjection::capture(&v.data, author, group, joined).unwrap();
+            let mut changed = v.data.messages(author)[0].clone();
+            changed.text = "@Second_recipient revised synthetic contribution".into();
+            assert_eq!(
+                projection
+                    .merge_celsius(
+                        &mut v.data,
+                        CelsiusObservation {
+                            account: author,
+                            profile: account.remote_profile.unwrap(),
+                            room: account.remote_room.unwrap(),
+                            event: CelsiusEvent::Message {
+                                message: Box::new(changed),
+                                update: true
+                            },
+                        }
+                    )
+                    .unwrap()
+                    .group
+                    .updated,
+                1
+            );
+            assert!(v.data.rooms[0].messages[0].text.contains("revised"));
+            // Even a *valid* replacement source revision is not the painted
+            // action. Leave the existing review intact, not a new forward.
+            v.prepare_painted_group_forward(&stale, w, cx);
+            assert_eq!(v.group_forward.as_ref().unwrap().id(), two);
+            v.data = original.clone();
+            let epoch = v.data.rooms[0].member_epoch(first).unwrap();
+            v.data.remove_owned_member(group, first).unwrap();
+            v.data.add_owned_member(group, first).unwrap();
+            assert_ne!(v.data.rooms[0].member_epoch(first).unwrap(), epoch);
+            v.prepare_painted_group_forward(&stale, w, cx);
+            assert_eq!(v.group_forward.as_ref().unwrap().id(), two);
+            v.data = original;
+            v.credentials
+                .set(author, "synthetic-not-used".into())
+                .unwrap();
+            assert!(!v.group_forward.as_ref().unwrap().current_scope(v));
+            v.prepare_painted_group_forward(&stale, w, cx);
+            assert_eq!(v.group_forward.as_ref().unwrap().id(), two);
+            v.credentials.remove(author);
             let reviewed = v
                 .group_forward
                 .as_ref()
@@ -5548,6 +5610,19 @@ fn exercise_group_forward_review() {
         w.render_frame(cx);
         // Actual current Discard clears only the review, no send or queue.
         w.click("group-forward-discard", cx);
+        view.update(cx, |v, cx| {
+            assert!(v.group_forward.is_none());
+            // Empty review ABA: an old pre-open action cannot undo discard.
+            v.prepare_painted_group_forward(&stale_empty, w, cx);
+            assert!(v.group_forward.is_none());
+            let old_route = manual(v, first);
+            v.navigate(Selection::Workspace, w, cx);
+            v.navigate(Selection::Room(group), w, cx);
+            v.set_group_watch(None);
+            assert!(v.selection == Selection::Room(group));
+            v.prepare_painted_group_forward(&old_route, w, cx);
+            assert!(v.group_forward.is_none());
+        });
         let v = view.read(cx);
         assert!(v.group_forward.is_none());
         assert!(v.data.rooms[0].queue.is_empty() && v.data.rooms[0].active.is_none());

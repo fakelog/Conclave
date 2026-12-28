@@ -10,13 +10,28 @@ use gpui_kit::component::{ActiveTheme, WindowExt as _, dialog::DialogId};
 pub(super) struct GroupForwardReview {
     id: Id,
     draft: conclave::room_forward::ForwardDraft,
+    author_generation: Option<Id>,
+    target_generation: Option<Id>,
+    route_generation: Id,
+    settings_generation: Id,
 }
 impl GroupForwardReview {
-    pub(super) fn new(draft: conclave::room_forward::ForwardDraft) -> Self {
+    fn new(draft: conclave::room_forward::ForwardDraft, view: &View) -> Self {
         Self {
             id: Id::new_v4(),
+            author_generation: view.credentials.generation(draft.author().id),
+            target_generation: view.credentials.generation(draft.target().id),
+            route_generation: view.profile_switch_route_generation,
+            settings_generation: view.app_settings_scope_generation,
             draft,
         }
+    }
+    pub(super) fn current_scope(&self, view: &View) -> bool {
+        view.group_reply_route_ok(self.draft.room())
+            && self.route_generation == view.profile_switch_route_generation
+            && self.settings_generation == view.app_settings_scope_generation
+            && self.author_generation == view.credentials.generation(self.draft.author().id)
+            && self.target_generation == view.credentials.generation(self.draft.target().id)
     }
     pub(super) fn id(&self) -> Id {
         self.id
@@ -130,6 +145,112 @@ pub(super) fn presented_handoffs(
             })
         })
         .collect()
+}
+
+/// One exact painted opening for either manual Forward or a mentioned cue.
+/// Replacing an existing review is deliberate only when that exact previous
+/// review was presented at paint time. No new review is inferred from IDs.
+#[derive(Clone)]
+enum ForwardOpenKind {
+    Manual,
+    Mention(Box<MentionHandoffPin>),
+}
+#[derive(Clone)]
+pub(super) struct ForwardOpenPin {
+    source: GroupReplyPin,
+    author: Account,
+    author_epoch: conclave::MemberEpoch,
+    author_generation: Option<Id>,
+    target: Account,
+    target_epoch: conclave::MemberEpoch,
+    target_generation: Option<Id>,
+    route_generation: Id,
+    settings_generation: Id,
+    prior_review: Option<Id>,
+    // Distinguish an empty review before opening from an empty review after
+    // explicit discard. A pre-open callback cannot reopen a discarded review.
+    open_generation: Id,
+    kind: ForwardOpenKind,
+}
+impl ForwardOpenPin {
+    fn capture(
+        view: &View,
+        source: &GroupReplyPin,
+        row: &Message,
+        target: Id,
+        kind: ForwardOpenKind,
+    ) -> Option<Self> {
+        let group = source.group();
+        if !view.group_reply_route_ok(group) || row.id != source.message() {
+            return None;
+        }
+        let author = row.member?;
+        if author == target {
+            return None;
+        }
+        let room = view.data.rooms.iter().find(|room| room.id == group)?;
+        let account = |id| {
+            view.data
+                .active_account(id, conclave::active_route::RouteUse::Group(group))
+                .ok()
+                .map(|active| active.account().clone())
+        };
+        Some(Self {
+            source: source.clone(),
+            author: account(author)?,
+            author_epoch: room.member_epoch(author).ok()?,
+            author_generation: view.credentials.generation(author),
+            target: account(target)?,
+            target_epoch: room.member_epoch(target).ok()?,
+            target_generation: view.credentials.generation(target),
+            route_generation: view.profile_switch_route_generation,
+            settings_generation: view.app_settings_scope_generation,
+            prior_review: view.group_forward.as_ref().map(GroupForwardReview::id),
+            open_generation: view.group_forward_open_generation,
+            kind,
+        })
+    }
+    fn resolve(&self, view: &View) -> conclave::Result<conclave::room_forward::ForwardDraft> {
+        let group = self.source.group();
+        if self.route_generation != view.profile_switch_route_generation
+            || self.settings_generation != view.app_settings_scope_generation
+            || self.open_generation != view.group_forward_open_generation
+            || self.prior_review != view.group_forward.as_ref().map(GroupForwardReview::id)
+            || !view.group_reply_route_ok(group)
+        {
+            return Err(Error::Conflict);
+        }
+        let row = self.source.resolve(&view.data).ok_or(Error::Conflict)?;
+        let room = view
+            .data
+            .rooms
+            .iter()
+            .find(|room| room.id == group)
+            .ok_or(Error::Conflict)?;
+        if row.member != Some(self.author.id)
+            || self.author.id == self.target.id
+            || [&self.author, &self.target].into_iter().any(|a| {
+                view.data
+                    .active_account_for(a, conclave::active_route::RouteUse::Group(group))
+                    .is_err()
+            })
+            || room.member_epoch(self.author.id).ok() != Some(self.author_epoch)
+            || room.member_epoch(self.target.id).ok() != Some(self.target_epoch)
+            || view.credentials.generation(self.author.id) != self.author_generation
+            || view.credentials.generation(self.target.id) != self.target_generation
+        {
+            return Err(Error::Conflict);
+        }
+        match &self.kind {
+            ForwardOpenKind::Manual => conclave::room_forward::ForwardDraft::prepare(
+                &view.data,
+                group,
+                row.id,
+                self.target.id,
+            ),
+            ForwardOpenKind::Mention(cue) => cue.resolve(&view.data, &view.credentials),
+        }
+    }
 }
 
 pub(super) struct GroupFinalDialog {
@@ -287,28 +408,75 @@ impl View {
         }
         cx.notify();
     }
-    pub(super) fn prepare_mentioned_group_forward(
+    pub(super) fn manual_forward_pin(
+        &self,
+        source: &GroupReplyPin,
+        row: &Message,
+        target: Id,
+    ) -> Option<ForwardOpenPin> {
+        ForwardOpenPin::capture(self, source, row, target, ForwardOpenKind::Manual)
+    }
+    pub(super) fn mentioned_forward_pin(
+        &self,
+        cue: MentionHandoffPin,
+        row: &Message,
+    ) -> Option<ForwardOpenPin> {
+        let source = cue.source.clone();
+        ForwardOpenPin::capture(
+            self,
+            &source,
+            row,
+            cue.target.id,
+            ForwardOpenKind::Mention(Box::new(cue)),
+        )
+    }
+    pub(super) fn manual_group_forward_button(
+        &self,
+        pin: Option<&GroupReplyPin>,
+        row: &Message,
+        account: &Account,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let opening = pin.and_then(|pin| self.manual_forward_pin(pin, row, account.id));
+        Button::new(SharedString::from(format!(
+            "forward-{}-{}",
+            row.id, account.id
+        )))
+        .small()
+        .ghost()
+        .label(format!("Forward to {}", account.name))
+        .disabled(busy || opening.is_none())
+        .on_click(cx.listener(move |v, _, w, cx| {
+            if let Some(pin) = opening.as_ref() {
+                v.prepare_painted_group_forward(pin, w, cx)
+            }
+        }))
+    }
+    pub(super) fn prepare_painted_group_forward(
         &mut self,
-        cue: &MentionHandoffPin,
+        pin: &ForwardOpenPin,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let group = cue.source.group();
+        let group = pin.source.group();
         if !self.group_forward_action_visible(group, w, cx)
             || self.vault_busy
             || self.ownership_busy_ids().contains(&group)
         {
             return;
         }
-        match cue.resolve(&self.data, &self.credentials) {
+        match pin.resolve(self) {
             Ok(draft) => {
-                self.group_forward = Some(GroupForwardReview::new(draft));
-                self.status = "Review the exact mentioned handoff. Nothing queued or sent.".into();
+                let review = GroupForwardReview::new(draft, self);
+                self.group_forward_open_generation = review.id();
+                self.group_forward = Some(review);
+                self.status = "Review exact group contribution and recipient before forwarding. Nothing queued or sent.".into();
             }
             Err(e) => {
                 self.status = format!(
-                    "Mentioned handoff changed or unavailable: {e}. Existing review preserved; nothing sent."
-                )
+                    "Forward opening changed or unavailable: {e}. Existing review preserved; nothing sent."
+                );
             }
         }
         cx.notify();
@@ -376,11 +544,14 @@ impl View {
                 )
             })
             .children(handoffs.into_iter().map(|cue| {
-                Button::new(SharedString::from(format!("group-mentioned-handoff-{id}-{}",cue.target.id))).small().ghost()
-                    .label(format!("Review handoff to {}",cue.target.name))
+                let target = cue.target.id;
+                let name = cue.target.name.clone();
+                let opening = self.mentioned_forward_pin(cue, row);
+                Button::new(SharedString::from(format!("group-mentioned-handoff-{id}-{target}"))).small().ghost()
+                    .label(format!("Review handoff to {name}"))
                     .tooltip("Explicit @recipient in this contribution. Review before forwarding; nothing sent.")
-                    .disabled(!handoff_available)
-                    .on_click(cx.listener(move |v,_,w,cx| v.prepare_mentioned_group_forward(&cue,w,cx)))
+                    .disabled(!handoff_available || opening.is_none())
+                    .on_click(cx.listener(move |v,_,w,cx|if let Some(pin)=opening.as_ref(){v.prepare_painted_group_forward(pin,w,cx)}))
             }))
             .when(final_deliverable, |p| {
                 p.child(

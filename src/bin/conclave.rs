@@ -1767,6 +1767,7 @@ struct View {
     group_overlap: BTreeSet<Id>,
     group_history_gaps: BTreeMap<Id, String>,
     group_forward: Option<group_reply::GroupForwardReview>,
+    group_forward_open_generation: Id,
     group_recipients: Option<GroupRecipients>,
     group_text_dialog: Option<group_text_reference::GroupTextDialog>,
     group_text_worker: Option<Id>,
@@ -2530,6 +2531,7 @@ impl View {
             group_overlap: BTreeSet::new(),
             group_history_gaps: BTreeMap::new(),
             group_forward: None,
+            group_forward_open_generation: Id::new_v4(),
             group_recipients: None,
             group_text_dialog: None,
             group_text_worker: None,
@@ -6950,33 +6952,6 @@ impl View {
         };
         cx.notify();
     }
-    fn prepare_group_forward(
-        &mut self,
-        room: Id,
-        source: Id,
-        target: Id,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.group_forward_action_visible(room, w, cx)
-            || self.vault_busy
-            || self.ownership_busy_ids().contains(&room)
-        {
-            return;
-        }
-        match conclave::room_forward::ForwardDraft::prepare(&self.data, room, source, target) {
-            Ok(draft) => {
-                self.group_forward = Some(group_reply::GroupForwardReview::new(draft));
-                self.status =
-                    "Review exact group contribution and recipient before forwarding.".into();
-            }
-            Err(e) => {
-                self.group_forward = None;
-                self.status = format!("Group forward unavailable: {e}");
-            }
-        }
-        cx.notify();
-    }
     fn group_forward_action_visible(&self, room: Id, w: &mut Window, cx: &mut App) -> bool {
         use gpui_kit::component::WindowExt as _;
         self.selection == Selection::Room(room)
@@ -7002,7 +6977,7 @@ impl View {
         if !self
             .group_forward
             .as_ref()
-            .is_some_and(|review| review.matches(room, review_id))
+            .is_some_and(|review| review.matches(room, review_id) && review.current_scope(self))
         {
             self.status = "Forward review changed. Review again; nothing queued.".into();
             cx.notify();
@@ -12622,13 +12597,12 @@ impl View {
                                 .test_support())
                                 .when_some(group_reply_scope.as_ref().filter(|_|!deleted).and_then(|s|s.pin(m)), |column,pin|column.child(self.group_reply_actions(pin,m,cx)))
                                  .when(!deleted && room && m.role==Role::Assistant && m.delivery==Delivery::Accepted && m.member.is_some(),|column|{
-                                    let source=m.id;
+                                    let pin=group_reply_scope.as_ref().and_then(|scope|scope.pin(m));
                                     let author=m.member;
                                     column.child(h_flex().flex_wrap().gap_1().children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|target|{
                                         if Some(*target)==author{return None;}
                                         let account=self.data.account(*target).ok()?;
-                                        let target=*target;
-                                        Some(Button::new(SharedString::from(format!("forward-{source}-{target}"))).small().ghost().label(format!("Forward to {}",account.name)).disabled(busy||self.data.require_group_owner(id,target).is_err()).on_click(cx.listener(move|this,_,w,cx|this.prepare_group_forward(id,source,target,w,cx))))
+                                        Some(self.manual_group_forward_button(pin.as_ref(),m,account,busy,cx))
                                     })))
                                 })
                                 .child(div().px(px(6.)).mt_1().min_h(px(20.)).text_size(px(11.)).line_height(px(16.)).text_color(cx.theme().muted_foreground).child(format!("{:?}",m.delivery)))).into_any_element()
