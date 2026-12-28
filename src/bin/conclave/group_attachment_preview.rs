@@ -2,7 +2,7 @@
 //! group Save source/idle/lease gates without a path, picker, or private DM.
 use super::*;
 use conclave::{dot::GroupHistoryPreview, download_preview::SavedPreview};
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::ActiveTheme as _;
 
 enum Phase {
     Review(Plan),
