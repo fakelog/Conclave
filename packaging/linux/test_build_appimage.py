@@ -108,7 +108,7 @@ class PackageTests(unittest.TestCase):
                 self.assertFalse(output.exists())
             # Neither the optional layer nor explicit bundling may redistribute
             # the host PipeWire or SPA runtime.
-            for soname in ("libpipewire-0.3.so.0", "libspa-support.so"):
+            for soname in ("libpipewire-0.3.so.0", "libspa-support.so", "libspa.so"):
                 output = root / "Bundle.AppDir"
                 result = self.command("--bundle", soname, lib, source / "DEPENDENCY-LICENSES.txt",
                                       "--appdir", output)

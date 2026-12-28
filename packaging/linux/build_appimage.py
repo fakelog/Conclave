@@ -29,7 +29,7 @@ SHA256 = re.compile(r"^[0-9a-f]{64}$")
 # bundled by name, with their own licence notice.
 HOST_ONLY = re.compile(r"^(?:ld-linux.*|lib(?:c|m|mvec|dl|rt|pthread|resolv|nss_.*|"
                        r"GL.*|EGL.*|vulkan.*|drm.*|gbm|cuda.*|nvidia.*|wayland.*|"
-                       r"X11.*|Xau|Xdmcp|Xext.*|xcb.*|udev|pipewire.*|spa.*)\.so(?:\..*)?)$")
+                       r"X11.*|Xau|Xdmcp|Xext.*|xcb.*|udev|pipewire(?:-.*)?|spa(?:-.*)?)\.so(?:\..*)?)$")
 
 
 def digest(path):
@@ -130,7 +130,7 @@ def copy(src, dest, mode):
 
 
 def audio_soname(name):
-    return name.startswith(("libpipewire", "libspa-"))
+    return re.fullmatch(r"lib(?:pipewire(?:-.*)?|spa(?:-.*)?)\.so(?:\..*)?", name) is not None
 
 
 def merge_glibc_floor(first, second):
