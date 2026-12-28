@@ -195,7 +195,7 @@ impl View {
                 .width(window.rem_size()*36.).overlay_closable(false)
                 .child(v_flex().id("room-note-prompt-dialog").gap_2().test_support()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Recipient: {recipient}")))
-                    .child(div().text_sm().child("This exact text will become part of the local group transcript and queued outgoing journal. Only the selected bot can receive it via the later explicit Send next action. No automatic note injection or send."))
+                    .child(div().text_sm().child("Queueing saves this text in local group history and a pending turn. Send next separately dispatches it to the selected bot and records the outgoing journal. Restart clears pending turns and pauses the group; no automatic resend."))
                     .child(div().text_xs().child(format!("Exact outgoing text • {count} bytes. Review any private text or paths; nothing is read from files.")))
                     .child(div().id("room-note-prompt-preview").test_support().child(Textarea::new(&original_preview).readonly(true).h(rems(13.)).aria_label("Exact reviewed outgoing group prompt").accessibility_id("conclave.group.note-prompt.preview")))
                     .when(!current,|p|p.child(div().text_sm().child("Review changed or is no longer available. Cancel and reopen; original draft retained.")))
@@ -664,11 +664,28 @@ mod tests {
                     && v.group_observation_leases.is_empty()
                     && v.busy.is_empty()
             );
-            let persisted = v.store.load().unwrap();
+            // Verify the exact durable queue bytes before Store::load's
+            // intentional crash-recovery projection clears queued work.
+            let persisted_bytes = std::fs::read(&path).unwrap();
+            assert_eq!(persisted_bytes, serde_json::to_vec_pretty(&v.data).unwrap());
+            let persisted: Snapshot = serde_json::from_slice(&persisted_bytes).unwrap();
+            persisted.validate().unwrap();
             assert_eq!(
                 serde_json::to_value(persisted).unwrap(),
                 serde_json::to_value(&v.data).unwrap()
             );
+            // A restarted process must never implicitly dispatch this queue.
+            // Only queue/paused recovery changes; retained text and all other
+            // durable records still agree, and load itself does not rewrite.
+            let recovered = v.store.load().unwrap();
+            let mut expected_recovery = v.data.clone();
+            expected_recovery.rooms[0].queue.clear();
+            expected_recovery.rooms[0].paused = Some(conclave::room::PauseReason::DeliveryUnknown);
+            assert_eq!(
+                serde_json::to_value(recovered).unwrap(),
+                serde_json::to_value(expected_recovery).unwrap()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), persisted_bytes);
         })
         .unwrap();
         cx.advance_clock(std::time::Duration::from_secs(1));

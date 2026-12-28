@@ -851,7 +851,7 @@ impl View {
             .child(div().text_sm().child(recipient.clone().test_text(recipient)))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(route.clone().test_text(route)))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(bytes.clone().test_text(bytes)))
-            .child(div().text_sm().child("Queueing saves the full body in the local shared group transcript and queue. Send next later sends it and records the outgoing journal. Nothing is sent and observation remains stopped now."))
+            .child(div().text_sm().child("Queueing saves the full body in local group history and a pending turn. Send next separately dispatches it and records the outgoing journal. Restart clears pending turns and pauses the group; no automatic resend. Observation remains stopped."))
             .child(div().id("group-text-outbound-scroll").max_h(height*0.52).overflow_y_scroll()
                 .child(div().id("group-text-outbound-body").font_family("monospace").text_sm()
                     .child(body.clone().test_text(body)).test_support()).test_support())
