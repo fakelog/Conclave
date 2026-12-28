@@ -19,13 +19,38 @@ pub(super) struct DirectCopyPin {
     message: Id,
     revision: [u8; 32],
 }
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct DirectAttachmentPin {
+    row: DirectCopyPin,
+    credential_generation: Id,
+    navigation: Id,
+}
 #[derive(Clone)]
 pub(super) struct CopyRowAction {
     owner: WeakEntity<View>,
     scope: Rc<Scope>,
     expanded: Rc<BTreeMap<Id, DirectCopyPin>>,
+    attachment_generation: Option<Id>,
+    attachment_navigation: Id,
+    attachment_enabled: bool,
 }
 
+fn attachment_row(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message.delivery == Delivery::Accepted
+        && message.member.is_none()
+        && message
+            .remote_id
+            .as_deref()
+            .is_some_and(conclave::dot::valid_id)
+        && !message.dot_attachments.is_empty()
+        && message.text != conclave::export::REMOTE_DELETED_NOTICE
+}
+impl DirectAttachmentPin {
+    pub(super) fn account_id(&self) -> Id {
+        self.row.account_id()
+    }
+}
 fn copyable(message: &Message) -> bool {
     message.role == Role::Assistant
         && message.delivery == Delivery::Accepted
@@ -73,6 +98,49 @@ impl CopyRowAction {
         })
     }
 
+    pub(super) fn attachment_pin(&self, message: &Message) -> Option<DirectAttachmentPin> {
+        if !attachment_row(message) {
+            return None;
+        }
+        Some(DirectAttachmentPin {
+            row: DirectCopyPin {
+                scope: self.scope.clone(),
+                message: message.id,
+                revision: revision(message)?,
+            },
+            credential_generation: self.attachment_generation?,
+            navigation: self.attachment_navigation,
+        })
+    }
+    pub(super) fn attachment_button(
+        &self,
+        message: &Message,
+        attachment: &conclave::dot::RemoteAttachment,
+    ) -> Option<Button> {
+        if !attachment_row(message) {
+            return None;
+        }
+        let identity = attachment
+            .file_id
+            .as_deref()
+            .or(attachment.attachment_id.as_deref())
+            .filter(|id| conclave::dot::valid_id(id))?;
+        let painted = self.attachment_pin(message);
+        let owner = self.owner.clone();
+        let enabled = self.attachment_enabled && painted.is_some();
+        let button=Button::new(SharedString::from(format!("direct-attachment-save-{}-{identity}",message.id))).small().outline()
+            .label("Save attachment…").accessibility_label(format!("Save attachment {}",attachment.name.as_deref().unwrap_or("attachment")))
+            .tooltip("Choose a new local file, review the exact latest-history attachment, then explicitly download. Stop active observation first; no automatic fallback.")
+            .disabled(!enabled);
+        let attachment = attachment.clone();
+        Some(button.on_click(move |_, w, app| {
+            if let Some(pin) = painted.as_ref() {
+                let _ = owner.update(app, |view, cx| {
+                    view.choose_direct_attachment_destination(pin, &attachment, w, cx)
+                });
+            }
+        }))
+    }
     pub(super) fn code_button(&self, pin: &DirectCopyPin, range: std::ops::Range<usize>) -> Button {
         let owner = self.owner.clone();
         let pin = pin.clone();
@@ -222,6 +290,9 @@ impl View {
                 settings_generation: self.app_settings_scope_generation,
             }),
             expanded: Rc::new(self.direct_article_expanded.clone()),
+            attachment_generation: self.credentials.generation(id),
+            attachment_navigation: self.profile_switch_route_generation,
+            attachment_enabled: self.direct_attachment_button_enabled(id),
         })
     }
 
@@ -267,6 +338,21 @@ impl View {
         }
         let message = pin.resolve_with(&self.data, conclave::dot_reply_send::text_target)?;
         self.direct_row_visible(pin, message, cx).then_some(message)
+    }
+    pub(super) fn resolve_current_attachment_row<'a>(
+        &'a self,
+        pin: &DirectAttachmentPin,
+        cx: &App,
+    ) -> Option<&'a Message> {
+        if !self.direct_row_scope_current(&pin.row)
+            || self.profile_switch_route_generation != pin.navigation
+            || self.credentials.generation(pin.account_id()) != Some(pin.credential_generation)
+        {
+            return None;
+        }
+        let message = pin.row.resolve_with(&self.data, attachment_row)?;
+        self.direct_row_visible(&pin.row, message, cx)
+            .then_some(message)
     }
     fn copy_direct_code(
         &mut self,

@@ -1903,7 +1903,7 @@ struct View {
     library_url_worker: Option<library_url_save::LibraryUrlWorker>,
     account_file_review: Option<account_file_save::AccountFileReview>,
     history_part_review: Option<history_part_save::PartReview>,
-    group_history_save_picker: Option<Id>,
+    history_save_picker: Option<Id>,
     history_part_worker: Option<history_part_save::PartWorker>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     history_part_fixture_transport: Option<Vec<u8>>,
@@ -2729,7 +2729,7 @@ impl View {
             library_url_worker: None,
             account_file_review: None,
             history_part_review: None,
-            group_history_save_picker: None,
+            history_save_picker: None,
             history_part_worker: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             history_part_fixture_transport: None,

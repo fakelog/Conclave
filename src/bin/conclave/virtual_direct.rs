@@ -659,7 +659,7 @@ pub(super) fn render_row(
                             |p, card| p.child(render_elicitation(m.id, card, colors)),
                         )
                         .children(m.dot_attachments.iter().map(|att| {
-                            div()
+                            h_flex().gap_2().flex_wrap().items_center().child(div()
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
                                 .child(format!(
@@ -670,7 +670,8 @@ pub(super) fn render_row(
                                         .as_deref()
                                         .or(att.attachment_id.as_deref())
                                         .unwrap_or("unidentified")
-                                ))
+                                )))
+                                .when_some(copy_action.and_then(|action|action.attachment_button(m,att)),|row,button|row.child(button))
                         }))
                         .when_some(m.dot_file_upload.as_ref(), |p, journal| {
                             p.when(journal.reply_intent.is_some(), |p| {
