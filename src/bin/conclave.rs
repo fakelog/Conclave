@@ -80,6 +80,8 @@ mod saved_document;
 mod schedule_calendar;
 #[path = "conclave/schedule_delete.rs"]
 mod schedule_delete;
+#[path = "conclave/selected_export.rs"]
+mod selected_export;
 #[path = "conclave/short_direct_jump.rs"]
 mod short_direct_jump;
 #[path = "conclave/unsent.rs"]
@@ -1482,6 +1484,7 @@ struct View {
     direct_search_scroll: ScrollHandle,
     direct_scroll_generation: Id,
     direct_reader: Option<direct_reader::DirectReader>,
+    selected_export_dialog: Option<selected_export::SelectedExportDialog>,
     direct_reader_compact: bool,
     group_find_query: Entity<InputState>,
     group_find: Option<group_find::GroupFind>,
@@ -2092,6 +2095,7 @@ impl View {
             direct_search_scroll: ScrollHandle::new(),
             direct_scroll_generation: Id::new_v4(),
             direct_reader: None,
+            selected_export_dialog: None,
             direct_reader_compact: false,
             group_find_query,
             group_find: None,
@@ -9683,6 +9687,7 @@ impl View {
         }
         self.close_workbench_tool(w, cx);
         self.close_group_final_dialog(w, cx);
+        self.close_selected_export(w, cx);
         self.close_metadata_dialog(w, cx);
         self.close_mcp_import_dialog(w, cx);
         self.close_mcp_remove_dialog(w, cx);
@@ -15993,6 +15998,7 @@ impl Render for View {
 
         self.invalidate_memory_migration(window, cx);
         self.invalidate_saved_document(window, cx);
+        self.invalidate_selected_export(window, cx);
         self.invalidate_group_text_reference(window, cx);
         if self.group_forward.as_ref().is_some_and(|review| {
             self.data
@@ -16029,6 +16035,7 @@ impl Render for View {
         }
         self.sync_virtual_direct(cx);
         self.invalidate_direct_reader(window, cx);
+        self.invalidate_selected_export(window, cx);
         if self
             .prompt_fill
             .as_ref()

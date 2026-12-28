@@ -44,7 +44,7 @@ impl Write for DigestWriter {
         Ok(())
     }
 }
-fn revision(message: &Message) -> Option<[u8; 32]> {
+pub(super) fn revision(message: &Message) -> Option<[u8; 32]> {
     let mut writer = DigestWriter(DigestContext::new(&SHA256));
     serde_json::to_writer(&mut writer, message).ok()?;
     writer.0.finish().as_ref().try_into().ok()
@@ -64,6 +64,8 @@ impl CopyRowAction {
     pub(super) fn buttons(&self, message: &Message) -> Option<impl IntoElement> {
         let pin = self.pin(message)?;
         let copy_pin = pin.clone();
+        let share_pin = pin.clone();
+        let share_owner = self.owner.clone();
         let owner = self.owner.clone();
         let read_owner = self.owner.clone();
         Some(
@@ -87,6 +89,22 @@ impl CopyRowAction {
                 )
                 .child(
                     Button::new(SharedString::from(format!(
+                        "direct-share-message-{}",
+                        pin.message
+                    )))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .label("Share")
+                    .tooltip("Review local export of selected messages")
+                    .accessibility_label("Share selected message locally")
+                    .on_click(move |_, w, app| {
+                        let _ = share_owner
+                            .update(app, |view, cx| view.open_selected_export(&share_pin, w, cx));
+                    }),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
                         "direct-read-message-{}",
                         pin.message
                     )))
@@ -105,6 +123,12 @@ impl CopyRowAction {
     }
 }
 impl DirectCopyPin {
+    pub(super) fn account_id(&self) -> Id {
+        self.scope.account.id
+    }
+    pub(super) fn message_id(&self) -> Id {
+        self.message
+    }
     fn resolve<'a>(&self, state: &'a Snapshot) -> Option<&'a Message> {
         let id = self.scope.account.id;
         state

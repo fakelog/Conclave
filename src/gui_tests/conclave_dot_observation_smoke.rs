@@ -482,6 +482,7 @@ fn exercise_remote_deletion() {
         assert!(w.find(button("chat-message", mid)).visible());
         assert!(w.try_find(button("dot-elicitation", mid)).is_some());
         assert!(w.try_find(button("direct-copy-message", mid)).is_some());
+        assert!(w.try_find(button("direct-share-message", mid)).is_some());
         let copy_pin = view.update(cx, |v, cx| {
             let action = v.direct_copy_action(aid, cx).unwrap();
             action
@@ -529,6 +530,7 @@ fn exercise_remote_deletion() {
             }));
             assert!(w.try_find(button("dot-elicitation", mid)).is_none());
             assert!(w.try_find(button("direct-copy-message", mid)).is_none());
+            assert!(w.try_find(button("direct-share-message", mid)).is_none());
             assert!(
                 super::direct_message_hits(
                     &super::current_direct_rows(&view.read(cx).data, aid),

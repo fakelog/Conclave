@@ -123,26 +123,53 @@ fn selected_rows<'a>(
             all[start..=end].iter().collect()
         }
     };
-    let target = TranscriptTarget::DirectAccount(account.id);
     // Never silently skip an ineligible row in an explicitly selected range.
-    // Show the caller a review failure; a smaller, explicit selection is separate.
     for row in &selected {
-        if row.delivery != Delivery::Accepted
-            || !matches!(row.role, Role::User | Role::Assistant)
-            || row.member.is_some_and(|member| member != account.id)
-            || row.text == crate::export::REMOTE_DELETED_NOTICE
-            || crate::export::is_remote_deleted(state, target, row)
-            || (row.text.trim().is_empty()
-                && row.dot_attachments.is_empty()
-                && row.image.is_none()
-                && row.dot_file_upload.is_none())
-        {
+        if !row_eligible(state, account, row) {
             return Err(Error::Invalid(
                 "selected direct message is no longer eligible",
             ));
         }
     }
     Ok(selected)
+}
+
+fn row_eligible(state: &Snapshot, account: &Account, row: &Message) -> bool {
+    let target = TranscriptTarget::DirectAccount(account.id);
+    row.delivery == Delivery::Accepted
+        && matches!(row.role, Role::User | Role::Assistant)
+        && row.member.is_none_or(|member| member == account.id)
+        && row.text != crate::export::REMOTE_DELETED_NOTICE
+        && !crate::export::is_remote_deleted(state, target, row)
+        && (!row.text.trim().is_empty()
+            || !row.dot_attachments.is_empty()
+            || row.image.is_some()
+            || row.dot_file_upload.is_some())
+}
+
+/// Read-only boundary candidates for the exact current direct Dot transcript.
+/// The review still validates every row inside an explicitly selected range.
+pub fn eligible_rows(state: &Snapshot, id: Id) -> Result<Vec<&Message>> {
+    let active = state.active_account(id, RouteUse::Direct)?;
+    let account = active.account();
+    if account.provider != Provider::Dot {
+        return Err(Error::Unsupported);
+    }
+    let all = state.messages(id);
+    if all.len() > MAX_SELECTED_ROWS {
+        return Err(Error::Limit);
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut eligible = Vec::new();
+    for row in all {
+        if row.id.is_nil() || !ids.insert(row.id) {
+            return Err(Error::Conflict);
+        }
+        if row_eligible(state, account, row) {
+            eligible.push(row);
+        }
+    }
+    Ok(eligible)
 }
 
 struct DigestWriter(Context);
@@ -513,6 +540,14 @@ mod tests {
     #[test]
     fn exact_order_and_inclusive_range_no_silent_gaps() {
         let (mut state, account, ids) = fixture();
+        assert_eq!(
+            eligible_rows(&state, account.id)
+                .unwrap()
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec![ids[0], ids[1], ids[2], ids[3], ids[5]]
+        );
         let range = Selection::Range {
             first: ids[1],
             last: ids[3],
