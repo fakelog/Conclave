@@ -5,8 +5,9 @@ use conclave::{
     artifact_gallery::{GroupReplyPin, GroupReplyScope},
 };
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, WeakEntity, Window, WindowBounds, WindowOptions,
+    App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, WeakEntity, Window, WindowBounds,
+    WindowOptions,
     base::{TestSupportExt as _, TestTextExt as _},
     component::{
         Sizable as _,
