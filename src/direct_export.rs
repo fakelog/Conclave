@@ -1,12 +1,18 @@
 //! Explicit, inert selected direct Dot transcript review. Unlike a heuristic
 //! focus/previous-prompt export, this only includes exact chosen local rows
 //! or every row within an explicitly chosen local inclusive range.
-//! No writes, clipboard, transport, or external rendering occurs here.
+//! Source preview is inert. Only a separate consumed destination review can
+//! write its exact approved bytes to a new local file. No clipboard/transport
+//! or external rendering occurs here.
 use crate::{Account, Delivery, Error, Id, Message, Provider, Result, Role, Snapshot};
 use crate::{active_route::RouteUse, export_html::TranscriptTarget};
 use ring::digest::{Context, SHA256};
 use serde::Serialize;
-use std::{collections::BTreeMap, io::Write};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 pub const MAX_SELECTED_ROWS: usize = 10_000;
 
@@ -233,6 +239,128 @@ impl SelectedExportReview {
             return Err(Error::Conflict);
         }
         Ok(self.body())
+    }
+}
+
+/// Exact local destination review, separate from the source-only preview.
+/// The source review stays immutable and caller-owned; no second body copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DestinationSummary {
+    source: Summary,
+    destination: PathBuf,
+    approval_sha256: String,
+}
+impl DestinationSummary {
+    pub fn source(&self) -> &Summary {
+        &self.source
+    }
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+    pub fn approval_sha256(&self) -> &str {
+        &self.approval_sha256
+    }
+}
+
+/// The reviewed new file and its parent directory identity. Consumed on
+/// confirmation (including failure); dropping/cancelling never opens a file.
+pub struct DestinationReview {
+    summary: DestinationSummary,
+    output: crate::export::PinnedOutput,
+}
+
+fn exact_destination(format: Format, path: &Path) -> Result<crate::export::PinnedOutput> {
+    let extension = match format {
+        Format::Html => "html",
+        Format::Markdown => "md",
+    };
+    // Unlike download destinations, the selected export path is an explicit
+    // absolute spelling. Reject lexical aliases (embedded ".", repeated
+    // separators, trailing separator) rather than silently normalizing them.
+    // The shared PinnedOutput handles bounds, no-follow directory traversal,
+    // absence of the final entry and retained directory descriptor.
+    let normalized = path.components().collect::<PathBuf>();
+    if !path.is_absolute()
+        || path.extension().and_then(|value| value.to_str()) != Some(extension)
+        || normalized.as_os_str() != path.as_os_str()
+    {
+        return Err(Error::Invalid(
+            "new exact absolute export path with matching extension",
+        ));
+    }
+    crate::export::PinnedOutput::prepare(path)
+}
+
+fn destination_approval(
+    source: &SelectedExportReview,
+    output: &crate::export::PinnedOutput,
+) -> Result<String> {
+    let path = output
+        .path()
+        .to_str()
+        .ok_or(Error::Invalid("UTF-8 export path"))?;
+    Ok(digest_parts(&[
+        b"conclave.direct-selected-export-destination.v1",
+        source.summary.approval_sha256.as_bytes(),
+        source.summary.body_sha256.as_bytes(),
+        path.as_bytes(),
+        &output.parent_identity(),
+        source.body.as_bytes(),
+    ]))
+}
+
+impl DestinationReview {
+    /// Explicit source approval, followed by pinning a separately reviewed
+    /// destination. This only reads metadata; no file is created here.
+    pub fn prepare(
+        state: &Snapshot,
+        source: &SelectedExportReview,
+        approved_source_sha256: &str,
+        destination: &Path,
+    ) -> Result<Self> {
+        source.verify(state, approved_source_sha256)?;
+        let output = exact_destination(source.summary.format, destination)?;
+        let approval_sha256 = destination_approval(source, &output)?;
+        Ok(Self {
+            summary: DestinationSummary {
+                source: source.summary.clone(),
+                destination: output.path().to_owned(),
+                approval_sha256,
+            },
+            output,
+        })
+    }
+    pub fn summary(&self) -> &DestinationSummary {
+        &self.summary
+    }
+
+    /// Consume this exact destination review. The still-present source
+    /// preview, current input path, exact approval and current selected rows
+    /// must all agree. The shared writer rechecks the current parent identity
+    /// and exclusively creates a mode-0600 file through the reviewed fd.
+    pub fn confirm(
+        self,
+        state: &Snapshot,
+        current_source: &SelectedExportReview,
+        current_destination: &Path,
+        approved_sha256: &str,
+    ) -> Result<DestinationSummary> {
+        if approved_sha256 != self.summary.approval_sha256
+            || current_source.summary() != &self.summary.source
+            || current_destination.as_os_str() != self.summary.destination.as_os_str()
+            || destination_approval(current_source, &self.output)? != self.summary.approval_sha256
+        {
+            return Err(Error::Conflict);
+        }
+        let bytes = current_source.verify(state, self.summary.source.approval_sha256())?;
+        // Both serializers already enforce their output cap; require exactly
+        // the byte length reviewed, not a newly computed size or changed file.
+        if bytes.len() != self.summary.source.bytes() {
+            return Err(Error::Conflict);
+        }
+        self.output
+            .write(bytes.as_bytes(), self.summary.source.bytes())?;
+        Ok(self.summary)
     }
 }
 
@@ -585,5 +713,238 @@ mod tests {
         let rid = row.id;
         state.append(mid, row).unwrap();
         assert!(SelectedExportReview::prepare(&state, mid, choose(&[rid]), Format::Html).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reviewed_destination(
+        state: &Snapshot,
+        source: &SelectedExportReview,
+        path: &Path,
+    ) -> DestinationReview {
+        DestinationReview::prepare(state, source, source.summary().approval_sha256(), path).unwrap()
+    }
+    #[cfg(target_os = "linux")]
+    fn confirm_destination(
+        review: DestinationReview,
+        state: &Snapshot,
+        source: &SelectedExportReview,
+        path: &Path,
+    ) -> Result<DestinationSummary> {
+        let digest = review.summary().approval_sha256().to_owned();
+        review.confirm(state, source, path, &digest)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_destination_exact_bytes_mode_and_cancel() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let (state, account, ids) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        for (format, ext) in [(Format::Html, "html"), (Format::Markdown, "md")] {
+            let source = SelectedExportReview::prepare(
+                &state,
+                account.id,
+                choose(&[ids[1], ids[3]]),
+                format,
+            )
+            .unwrap();
+            let path = dir.path().join(format!("selected.{ext}"));
+            let cancelled = reviewed_destination(&state, &source, &path);
+            let expected = cancelled.summary().approval_sha256().to_owned();
+            assert_eq!(cancelled.summary().source(), source.summary());
+            assert_eq!(cancelled.summary().destination(), path);
+            assert_ne!(expected, source.summary().approval_sha256());
+            drop(cancelled);
+            assert!(
+                !path.exists(),
+                "dropping reviewed destination must not create output"
+            );
+            let review = reviewed_destination(&state, &source, &path);
+            assert_eq!(review.summary().approval_sha256(), expected);
+            assert!(!path.exists());
+            let receipt = confirm_destination(review, &state, &source, &path).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes, source.body().as_bytes());
+            assert_eq!(receipt.source().bytes(), bytes.len());
+            assert_eq!(
+                receipt.source().body_sha256(),
+                hex(ring::digest::digest(&SHA256, &bytes).as_ref())
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(
+                DestinationReview::prepare(
+                    &state,
+                    &source,
+                    source.summary().approval_sha256(),
+                    &path
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_destination_wrong_approval_source_path_and_stale_state_no_writes() {
+        let (state, account, ids) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let source =
+            SelectedExportReview::prepare(&state, account.id, choose(&[ids[1]]), Format::Markdown)
+                .unwrap();
+        let other =
+            SelectedExportReview::prepare(&state, account.id, choose(&[ids[3]]), Format::Markdown)
+                .unwrap();
+        let path = dir.path().join("reviewed.md");
+        let different_path = dir.path().join("different.md");
+        let alias = PathBuf::from(format!("{}/./reviewed.md", dir.path().display()));
+        assert!(
+            DestinationReview::prepare(&state, &source, "wrong source approval", &path).is_err()
+        );
+        assert!(
+            DestinationReview::prepare(&state, &source, source.summary().approval_sha256(), &alias)
+                .is_err()
+        );
+        assert!(
+            DestinationReview::prepare(
+                &state,
+                &source,
+                source.summary().approval_sha256(),
+                Path::new("relative.md")
+            )
+            .is_err()
+        );
+        assert!(
+            DestinationReview::prepare(
+                &state,
+                &source,
+                source.summary().approval_sha256(),
+                &dir.path().join("wrong.html")
+            )
+            .is_err()
+        );
+        let review = reviewed_destination(&state, &source, &path);
+        assert!(
+            review
+                .confirm(&state, &source, &path, "wrong destination approval")
+                .is_err()
+        );
+        for changed_path in [&different_path, &alias] {
+            let review = reviewed_destination(&state, &source, &path);
+            assert!(confirm_destination(review, &state, &source, changed_path).is_err());
+        }
+        let review = reviewed_destination(&state, &source, &path);
+        assert!(confirm_destination(review, &state, &other, &path).is_err());
+        let review = reviewed_destination(&state, &source, &path);
+        let mut changed = state.clone();
+        row_mut(&mut changed, account.id, ids[1]).created_at_ms += 1;
+        assert!(confirm_destination(review, &changed, &source, &path).is_err());
+        let review = reviewed_destination(&state, &source, &path);
+        let mut changed = state.clone();
+        changed
+            .create_owned_room(
+                "Group owner fixture",
+                vec![account.id],
+                crate::room::RoomMode::Manual,
+            )
+            .unwrap();
+        assert!(confirm_destination(review, &changed, &source, &path).is_err());
+        let review = reviewed_destination(&state, &source, &path);
+        let mut changed = state.clone();
+        let deleted = RemoteTombstone::from_wire(
+            &account,
+            &serde_json::json!({
+                "id":"fixture-row-1","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        changed.dot_tombstones.insert(&account, deleted).unwrap();
+        assert!(confirm_destination(review, &changed, &source, &path).is_err());
+        assert!(!path.exists() && !different_path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_destination_parent_replacement_symlink_and_existing_alias_reject() {
+        use std::{fs, os::unix::fs::symlink};
+        let (state, account, ids) = fixture();
+        let source =
+            SelectedExportReview::prepare(&state, account.id, choose(&[ids[1]]), Format::Html)
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let moved = dir.path().join("moved");
+        let other = dir.path().join("other");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&other).unwrap();
+        let path = parent.join("selected.html");
+        let review = reviewed_destination(&state, &source, &path);
+        fs::rename(&parent, &moved).unwrap();
+        fs::create_dir(&parent).unwrap();
+        assert!(confirm_destination(review, &state, &source, &path).is_err());
+        assert!(!path.exists() && !moved.join("selected.html").exists());
+        let second = parent.join("second.html");
+        let review = reviewed_destination(&state, &source, &second);
+        fs::remove_dir(&parent).unwrap();
+        symlink(&other, &parent).unwrap();
+        assert!(confirm_destination(review, &state, &source, &second).is_err());
+        assert!(
+            DestinationReview::prepare(&state, &source, source.summary().approval_sha256(), &path)
+                .is_err()
+        );
+        assert!(!other.join("second.html").exists() && !other.join("selected.html").exists());
+        fs::remove_file(&parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        let target = other.join("private-existing");
+        fs::write(&target, b"untouched").unwrap();
+        let review = reviewed_destination(&state, &source, &path);
+        symlink(&target, &path).unwrap();
+        assert!(confirm_destination(review, &state, &source, &path).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        assert!(
+            DestinationReview::prepare(&state, &source, source.summary().approval_sha256(), &path)
+                .is_err()
+        );
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&target, &path).unwrap();
+        assert!(
+            DestinationReview::prepare(&state, &source, source.summary().approval_sha256(), &path)
+                .is_err()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        fs::remove_file(&path).unwrap();
+        let review = reviewed_destination(&state, &source, &path);
+        fs::write(&path, b"new preexisting file").unwrap();
+        assert!(confirm_destination(review, &state, &source, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new preexisting file");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_destination_unwritable_parent_stays_closed() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        // Root can legitimately bypass ordinary DAC; other selected-output
+        // tests still assert private file permissions in every environment.
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let (state, account, ids) = fixture();
+        let source =
+            SelectedExportReview::prepare(&state, account.id, choose(&[ids[1]]), Format::Markdown)
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("readonly");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("selected.md");
+        let review = reviewed_destination(&state, &source, &path);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = confirm_destination(review, &state, &source, &path);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert!(!path.exists());
     }
 }

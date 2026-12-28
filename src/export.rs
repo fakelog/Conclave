@@ -46,6 +46,12 @@ impl PinnedOutput {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    /// Stable identity of the originally descriptor-pinned output directory.
+    /// Review digests can bind it without exposing the descriptor or changing
+    /// the existing shared create-new/no-follow write policy.
+    pub(crate) fn parent_identity(&self) -> [u8; 16] {
+        self.parent.identity()
+    }
     /// Reject directory replacement/symlinks before any write. Use the
     /// original pinned descriptor, not the fresh pathname lookup.
     pub(crate) fn write(&self, bytes: &[u8], max: usize) -> Result<()> {
