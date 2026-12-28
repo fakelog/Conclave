@@ -92,6 +92,7 @@ pub mod room_watch_cursor;
 pub mod schedule;
 pub mod schedule_cron;
 pub mod schedule_once;
+pub mod schedule_retarget;
 pub mod schedule_zone;
 pub mod search;
 pub mod sessions;
