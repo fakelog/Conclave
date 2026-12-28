@@ -139,6 +139,14 @@ impl View {
                 self.picked_dot_files = Some(picked);
                 "Image dropped. Preview the sanitized image before sending; nothing read or uploaded.".into()
             }
+            Ok(PickedDotSelection::Mixed(choice)) => {
+                if !self.open_inspector_pane(id, DotPane::Media, w, cx) {
+                    return;
+                }
+                self.inspector = true;
+                let pin = self.mixed_picker_pin(id, cx);
+                self.open_mixed_attachment(choice, pin.as_ref(), w, cx)
+            }
             Err(e) => format!("No files selected: {e}. Choose supported files and try again."),
         };
         cx.notify();

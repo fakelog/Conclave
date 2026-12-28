@@ -217,6 +217,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         if self.selected_export_dialog.is_some()
+            || self.mixed_attachment_active()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
             || self.resolve_current_direct_row(pin, cx).is_none()

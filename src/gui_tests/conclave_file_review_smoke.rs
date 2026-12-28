@@ -421,7 +421,11 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
     window
         .update(cx, |v, w, cx| {
             assert!(v.picked_dot_files.is_none());
-            assert!(v.status.contains("do not mix"));
+            assert!(v.mixed_attachment_dialog.is_none());
+            assert!(
+                v.status
+                    .contains("Mixed batch needs a current exact Dot credential")
+            );
             v.choose_dot_files(other, w, cx);
         })
         .unwrap();
@@ -753,10 +757,21 @@ fn exercise_composer_attachment_chips(width: f32, height: f32) {
             cx.notify();
         });
         w.render_frame(cx);
-        // Mixed image and generic path selection is rejected as a whole.
+        // Mixed image and generic paths open the exact local review only;
+        // no old generic or single-image grant is created.
         platform_composer_drop(w, cx, vec![p.clone(), photo.clone()]);
         assert!(view.read(cx).picked_dot_files.is_none());
-        assert!(view.read(cx).status.contains("do not mix"));
+        assert_eq!(view.read(cx).mixed_fixture_rows().len(), 2);
+        assert!(view.read(cx).mixed_fixture_receipts().is_empty());
+        assert!(w.find("mixed-dialog").visible());
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        w.click("mixed-close", cx);
+        assert!(view.read(cx).mixed_attachment_dialog.is_none());
+        view.update(cx, |v, cx| {
+            v.dot_pane = DotPane::Chat;
+            v.inspector = false;
+            cx.notify();
+        });
         w.render_frame(cx);
         // Drop is an explicit local grant only, not a read or send.
         platform_composer_drop(w, cx, vec![p.clone(), q.clone()]);
@@ -1665,4 +1680,170 @@ fn exercise_literal_slash_prompt(width: f32, height: f32) {
     println!(
         "Native literal + reviewed variable slash suggestions: exact direct/group caret replacement, cancel and stale blocked, no sends {width}x{height}"
     );
+}
+
+#[test]
+fn native_mixed_picker_exact_local_prepare_remove_and_stale_draft() {
+    std::thread::Builder::new()
+        .name("mixed-picker-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let dispatcher = gpui_kit::TestDispatcher::new(0);
+            let mut cx = gpui_kit::TestAppContext::build(dispatcher, Some("mixed-picker-fixture"));
+            exercise_mixed_picker(&mut cx);
+            cx.run_until_parked();
+            cx.quit();
+            cx.run_until_parked();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_mixed_picker(cx: &mut gpui_kit::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("chosen.jpeg");
+    let doc = dir.path().join("chosen.txt");
+    let mut data = Snapshot::default();
+    let mut a = Account::new(
+        "Mixed local fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    a.remote_profile = Some("profile-mixed-fixture".into());
+    a.remote_room = Some("room-mixed-fixture".into());
+    let id = a.id;
+    data.add_account(a).unwrap();
+    let store = Store::new(dir.path().join("mixed-workspace.json"))
+        .lock()
+        .unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|cx| cx.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate(Selection::Account(id), w, cx);
+            assert!(v.open_inspector_pane(id, DotPane::Media, w, cx));
+            v.inspector = true;
+            // No observation is active and no provider fixture is contacted.
+            assert!(v.dot_watch.is_none() && v.dot_live.is_none());
+            v.credentials
+                .set(id, "synthetic-mixed-local-only".into())
+                .unwrap();
+            v.composer
+                .update(cx, |i, cx| i.set_value("Exact mixed caption", w, cx));
+            v.choose_dot_files(id, w, cx);
+        });
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && options.multiple && !options.directories);
+        Some(vec![photo.clone(), doc.clone()])
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("mixed-dialog").visible());
+        assert_eq!(view.read(cx).mixed_fixture_rows().len(), 2);
+        assert!(view.read(cx).mixed_fixture_receipts().is_empty());
+        assert!(!photo.exists() && !doc.exists());
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.text() == "chosen.png · image/png · PNG sanitizer required")
+        );
+        assert!(
+            texts(w)
+                .iter()
+                .any(|t| t.text() == "chosen.txt · text/plain · declared MIME hint")
+        );
+        for path in [&photo, &doc] {
+            let path = path.display().to_string();
+            assert!(texts(w).iter().any(|t| t.text() == path));
+        }
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+    image::RgbImage::from_pixel(3, 2, image::Rgb([40, 50, 60]))
+        .save(&photo)
+        .unwrap();
+    std::fs::write(&doc, b"Exact reviewed mixed bytes").unwrap();
+    let expected =
+        conclave::attachment::PreparedImage::decode(&std::fs::read(&photo).unwrap()).unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.click("mixed-prepare", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let receipts = view.read(cx).mixed_fixture_receipts();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(
+            receipts[0].sanitized_image.as_ref(),
+            Some(expected.receipt())
+        );
+        assert_eq!(receipts[0].name, "chosen.png");
+        assert_eq!(receipts[1].name, "chosen.txt");
+        assert!(receipts[1].sanitized_image.is_none());
+        let hash = ring::digest::digest(&ring::digest::SHA256, b"Exact reviewed mixed bytes")
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(receipts[1].sha256, hash);
+        assert!(texts(w).iter().any(|t| t.text() == "Sanitized PNG · 3×2"));
+        assert!(view.read(cx).data.messages(id).is_empty());
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        std::fs::write(&doc, b"Replacement after prepare").unwrap();
+        assert_eq!(view.read(cx).mixed_fixture_receipts(), receipts);
+        let ids = view.read(cx).mixed_fixture_rows();
+        w.click(SharedString::from(format!("mixed-remove-{}", ids[1])), cx);
+        assert_eq!(view.read(cx).mixed_fixture_rows(), vec![ids[0]]);
+        assert!(view.read(cx).mixed_fixture_receipts().is_empty());
+        assert!(texts(w).iter().any(|t| {
+            t.text()
+                .contains("Explicitly Prepare remaining paths again")
+        }));
+        assert!(view.read(cx).mixed_attachment_worker.is_none());
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |i, cx| i.set_value("Changed caption", w, cx))
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).mixed_attachment_dialog.is_none());
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "Changed caption"
+        );
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+    })
+    .unwrap();
 }

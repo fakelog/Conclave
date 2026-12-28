@@ -41,6 +41,8 @@ mod mcp_import_dialog;
 mod mcp_remove_dialog;
 #[path = "conclave/memory_migration.rs"]
 mod memory_migration;
+#[path = "conclave/mixed_attachment.rs"]
+mod mixed_attachment;
 
 #[path = "conclave/markdown.rs"]
 mod conclave_markdown;
@@ -489,6 +491,7 @@ struct PickedDotFiles {
 enum PickedDotSelection {
     Generic(PickedDotFiles, String),
     Image(PickedDotFiles),
+    Mixed(mixed_attachment::Choice),
 }
 impl PickedDotFiles {
     fn classify(
@@ -519,9 +522,8 @@ impl PickedDotFiles {
         };
         if paths.iter().any(|p| is_image(p)) {
             if paths.len() != 1 {
-                return Err(Error::Invalid(
-                    "choose one PNG/JPEG image separately; do not mix images and other files",
-                ));
+                return mixed_attachment::Choice::from_paths(&target, paths)
+                    .map(PickedDotSelection::Mixed);
             }
             let path = &paths[0];
             let ext = path
@@ -1593,6 +1595,8 @@ struct View {
     dot_files: Option<DotFilesDraft>,
     picked_dot_files: Option<PickedDotFiles>,
     dot_picker_request: Option<Id>,
+    mixed_attachment_dialog: Option<mixed_attachment::MixedDialog>,
+    mixed_attachment_worker: Option<(Id, Id)>,
     dot_saved_preview: Option<DotSavedPreview>,
     saved_document: Option<saved_document::SavedDocumentDialog>,
     #[cfg(target_os = "linux")]
@@ -2201,6 +2205,8 @@ impl View {
             dot_files: None,
             picked_dot_files: None,
             dot_picker_request: None,
+            mixed_attachment_dialog: None,
+            mixed_attachment_worker: None,
             dot_saved_preview: None,
             saved_document: None,
             #[cfg(target_os = "linux")]
@@ -6115,6 +6121,7 @@ impl View {
     // An invalidated picker keeps only an empty-path marker until Discard
     // clears its rows. Never fall back to manual-root mode for those rows.
     fn invalidate_picker_grant(&mut self, account: Option<Id>) {
+        self.invalidate_mixed_picker(account);
         if account.is_none() || account.is_some_and(|id| self.selection == Selection::Account(id)) {
             self.dot_picker_request = None;
         }
@@ -6132,7 +6139,8 @@ impl View {
         self.picked_dot_files.as_ref().filter(|p| p.image)
     }
     fn nonimage_generic_files_pending(&self, cx: &App) -> bool {
-        self.dot_files.is_some()
+        self.mixed_attachment_active()
+            || self.dot_files.is_some()
             || self.picked_dot_files.as_ref().is_some_and(|p| !p.image)
             || self.dot_picker_request.is_some()
             || !self.dot_files_input.read(cx).value().trim().is_empty()
@@ -6144,7 +6152,8 @@ impl View {
     /// its invalidated marker), or reviewed bytes. A chooser-only request
     /// has no selected content and may still be cancelled by navigation.
     fn attachment_draft_pending(&self, cx: &App) -> bool {
-        self.dot_image.is_some()
+        self.mixed_attachment_active()
+            || self.dot_image.is_some()
             || self.dot_files.is_some()
             || self.picked_dot_files.is_some()
             || !self.dot_files_input.read(cx).value().trim().is_empty()
@@ -6196,6 +6205,7 @@ impl View {
             return;
         }
         self.inspector = true;
+        let mixed_pin = self.mixed_picker_pin(id, cx);
         let token = Id::new_v4();
         self.dot_picker_request = Some(token);
         let response = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
@@ -6233,6 +6243,7 @@ impl View {
                             this.picked_dot_files=Some(picked);
                             "Image chosen. Preview the sanitized image explicitly before sending; nothing read or uploaded.".into()
                         }
+                        Ok(PickedDotSelection::Mixed(choice))=>this.open_mixed_attachment(choice,mixed_pin.as_ref(),w,cx),
                         Err(e)=>format!("No files selected: {e}. Use manual entry or the image preview if needed."),
                     },
                     Ok(Ok(None))=>"File chooser cancelled. Nothing selected.".into(),
@@ -6243,6 +6254,9 @@ impl View {
         }).detach();
     }
     fn prepare_dot_files(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.mixed_attachment_active() {
+            return;
+        }
         if self.picked_image().is_some() {
             self.status = "Discard the chosen image before selecting generic files.".into();
             cx.notify();
@@ -6332,6 +6346,9 @@ impl View {
         .detach();
     }
     fn send_dot_files(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.mixed_attachment_active() {
+            return;
+        }
         if self.reply_intent_pending() {
             self.status =
                 "Cancel reply selection or use Send reply; no ordinary send or upload.".into();
@@ -6436,6 +6453,9 @@ impl View {
         }).detach();
     }
     fn prepare_dot_image(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.mixed_attachment_active() {
+            return;
+        }
         if self.data.require_direct_owner(id).is_err() {
             self.status = "Only a direct Dot chat can prepare an image.".into();
             cx.notify();
@@ -6526,6 +6546,9 @@ impl View {
         .detach();
     }
     fn send_dot_image(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.mixed_attachment_active() {
+            return;
+        }
         if self.reply_intent_pending() {
             self.status =
                 "Cancel reply selection or use Send reply; no ordinary send or upload.".into();
@@ -12534,7 +12557,8 @@ impl View {
                             .child(Button::new("group-recipient-clear").small().label("Clear").accessibility_label("Clear selected recipients").disabled(busy||count==0||clear_pin.is_none()).on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=clear_pin.as_deref(){this.choose_group_recipient(pin,None,false,w,cx)})))))
                     })
                     .when(is_dot&&self.reply_intent_pending(),|panel|panel.child(self.reply_panel(id,cx)))
-                    .when(is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()),|panel|panel.child(self.composer_attachments_panel(id,cx)))
+                    .when(is_dot && self.mixed_attachment_active(),|panel|panel.child(self.mixed_attachment_summary(cx)))
+                    .when(is_dot && !self.mixed_attachment_active() && (self.generic_files_pending(cx)||self.dot_image.is_some()),|panel|panel.child(self.composer_attachments_panel(id,cx)))
                     .when(is_dot || room || !self.kept_drafts.entries().is_empty(), |panel|panel.child(self.kept_drafts_panel(cx)))
                     .when_some(self.composer_slash_panel(cx), |panel,suggestions|panel.child(suggestions))
                     .child(
@@ -13880,6 +13904,7 @@ impl View {
             || self.room_remove_empty_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.group_text_reference_active()
+            || self.mixed_attachment_active()
             || self.memory_migration_dialog.is_some()
         {
             return;
@@ -16000,6 +16025,7 @@ impl Render for View {
         self.invalidate_saved_document(window, cx);
         self.invalidate_selected_export(window, cx);
         self.invalidate_group_text_reference(window, cx);
+        self.invalidate_mixed_attachment(window, cx);
         if self.group_forward.as_ref().is_some_and(|review| {
             self.data
                 .dot_group_message_deleted_at(review.draft().room(), review.draft().source().id)
