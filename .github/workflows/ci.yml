@@ -137,10 +137,14 @@ jobs:
             "$smoke/Conclave.AppDir/AppRun" --cli status > "$smoke/status.json"
           python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == {"accounts":0,"rooms":0,"messages":0}' "$smoke/status.json"
   audio:
-    # Development-only standalone helper; no release/AppImage dispatch or
-    # actual desktop sound server under test.
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    # Development-only standalone helper. Noble verifies the release ABI
+    # independently; neither matrix leg opens a real desktop sound server.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -189,7 +193,48 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo build --locked
-          readelf -d "$CARGO_TARGET_DIR/debug/conclave-audio-helper" | grep -F 'Shared library: [libpipewire-0.3.so.0]'
+          needed="$(readelf -W -d "$CARGO_TARGET_DIR/debug/conclave-audio-helper")"
+          grep -F 'Shared library: [libpipewire-0.3.so.0]' <<< "$needed"
+          if grep -E '\((RPATH|RUNPATH)\)' <<< "$needed"; then
+            echo "Unexpected helper runtime search path" >&2
+            exit 1
+          fi
+      - name: Build optimized Noble helper for the release ABI
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: crates/audio-helper
+        run: cargo build --locked --release
+      - name: Stage optional Noble helper without starting a sound server
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          python3 packaging/linux/test_build_appimage.py -v
+          smoke="$(mktemp -d "$RUNNER_TEMP/conclave-audio-appdir.XXXXXXXX")"
+          helper="$CARGO_TARGET_DIR/release/conclave-audio-helper"
+          python3 packaging/linux/build_appimage.py \
+            --gui /usr/bin/true --cli /usr/bin/false \
+            --audio-helper "$helper" --library-dir "$AUDIO_SDK/usr/lib/x86_64-linux-gnu" \
+            --arch x86_64 --appdir "$smoke/Fixture.AppDir"
+          appdir="$smoke/Fixture.AppDir"
+          cmp "$helper" "$appdir/usr/bin/conclave-audio-helper"
+          cmp crates/audio-helper/assets/conclave-audio.conf "$appdir/usr/bin/conclave-audio-config/conclave-audio.conf"
+          cmp crates/audio-helper/DEPENDENCY-LICENSES.txt "$appdir/usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt"
+          python3 - "$appdir" <<'PY'
+          import hashlib, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          report = json.loads((root / "usr/share/conclave/runtime-dependencies.json").read_text())
+          audio = report["optional_audio"]
+          assert "libpipewire-0.3.so.0" in audio["host_dt_needed"]
+          assert not any(name.startswith(("libpipewire", "libspa-")) for name in report["host_dt_needed"])
+          assert report["bundled_sonames"] == [] and not list((root / "usr/lib").iterdir())
+          assert tuple(map(int, report["minimum_detected_glibc"].split("."))) <= (2, 39)
+          for field, rel in [
+              ("helper_sha256", "usr/bin/conclave-audio-helper"),
+              ("config_sha256", "usr/bin/conclave-audio-config/conclave-audio.conf"),
+              ("licenses_sha256", "usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt"),
+          ]:
+              with (root / rel).open("rb") as stream:
+                  assert hashlib.file_digest(stream, "sha256").hexdigest() == audio[field]
+          PY
       - name: Synthetic private Unix and null-sink fixture only
         working-directory: crates/audio-helper
         shell: bash
