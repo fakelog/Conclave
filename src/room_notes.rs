@@ -1,6 +1,7 @@
 //! Local pinned group notes, adapted from BotArk RoomMemorySection.
 //! Deliberately not model-generated memory, transcript folding or outbound
-//! context. Notes are never included in room messages, exports or prompts.
+//! context. Stored notes are never automatically included in messages, exports
+//! or prompts; a separate explicit manual review may copy a note into one prompt.
 use crate::{Account, Error, Id, MemberEpoch, Result, Snapshot, Store, active_route::RouteUse};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -103,7 +104,7 @@ impl Snapshot {
 /// Captures the exact painted group identity, name, ordered member account
 /// records and continuous membership epochs, plus previous note revision.
 /// Busy work does not block display-only notes: no route, queue, credentials,
-/// transcript or schedule changes, and no note is ever sent with a turn.
+/// transcript or schedule changes, and no note is automatically sent with a turn.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RoomNoteScope {
     room: Id,

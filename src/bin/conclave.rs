@@ -66,6 +66,8 @@ mod reply_send;
 mod room_caps;
 #[path = "conclave/room_member_move.rs"]
 mod room_member_move;
+#[path = "conclave/room_note_prompt.rs"]
+mod room_note_prompt;
 #[path = "conclave/room_notes.rs"]
 mod room_notes;
 #[path = "conclave/room_remove_empty.rs"]
@@ -1470,6 +1472,7 @@ struct View {
     room_rename_dialog: Option<room_rename::RoomRenameDialog>,
     room_move_dialog: Option<room_member_move::RoomMoveDialog>,
     room_notes_dialog: Option<room_notes::RoomNotesDialog>,
+    room_note_prompt_dialog: Option<room_note_prompt::RoomNotePromptDialog>,
     room_remove_empty_dialog: Option<room_remove_empty::RemoveEmptyRoomDialog>,
     artifact_final_path: Entity<InputState>,
     artifact_final_target: Option<conclave::artifact_gallery::Key>,
@@ -1905,6 +1908,7 @@ impl View {
         });
         let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a message…"));
         cx.observe(&composer, |this, _, cx| {
+            this.invalidate_room_note_prompt_draft(cx);
             if this.composer.read(cx).value().is_empty() {
                 this.restored_draft = None;
             }
@@ -2078,6 +2082,7 @@ impl View {
             room_rename_dialog: None,
             room_move_dialog: None,
             room_notes_dialog: None,
+            room_note_prompt_dialog: None,
             room_remove_empty_dialog: None,
             artifact_final_path,
             artifact_final_target: None,
@@ -2350,6 +2355,7 @@ impl View {
             || self.remove_unused_dialog.is_some()
             || self.sections_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
+            || self.room_note_prompt_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.vault_busy
         {
@@ -6917,7 +6923,7 @@ impl View {
         )
     }
     fn create_room(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.group_text_reference_active() {
+        if self.group_text_reference_active() || self.room_note_prompt_dialog.is_some() {
             self.status = "Close local text reference preparation and wait for its read before creating a group.".into();
             cx.notify();
             return;
@@ -6962,7 +6968,7 @@ impl View {
         cx.notify();
     }
     fn change_group_member(&mut self, room: Id, member: Id, add: bool, cx: &mut Context<Self>) {
-        if self.group_text_reference_active() {
+        if self.group_text_reference_active() || self.room_note_prompt_dialog.is_some() {
             self.status = "Close local text reference preparation and wait for its read before changing membership.".into();
             cx.notify();
             return;
@@ -7168,6 +7174,11 @@ impl View {
         cx.notify();
     }
     fn send_room(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.room_note_prompt_dialog.is_some() {
+            self.status = "Finish or cancel the pinned note prompt review first.".into();
+            cx.notify();
+            return;
+        }
         if self.group_text_dialog.is_some() {
             self.status =
                 "Discard or close local text reference preparation before sending.".into();
@@ -7293,6 +7304,9 @@ impl View {
         }
     }
     fn toggle_group_watch(&mut self, room: Id, cx: &mut Context<Self>) {
+        if self.group_text_reference_active() || self.room_note_prompt_dialog.is_some() {
+            return;
+        }
         if self.group_watch.is_some_and(|(id, _, _, _)| id == room) {
             self.set_group_watch(None);
             self.status = "Group observation stopped (read only).".into();
@@ -9504,6 +9518,7 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_room_note_prompt(w, cx);
         if self.selection != selection || self.group_management != management {
             if self.reply_intent_pending()
                 || !self.composer.read(cx).value().trim().is_empty()
@@ -9692,6 +9707,7 @@ impl View {
             || self.remove_unused_dialog.is_some()
             || self.sections_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
+            || self.room_note_prompt_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.adding
             || self.room_creating
@@ -10701,7 +10717,7 @@ impl View {
                         .child(Button::new("new-room").ghost().small().icon(IconName::Plus)
                             .accessibility_label("New group").accessibility_id("conclave.sidebar.new-group").tooltip("New group")
                             .on_click(cx.listener(|this,_,w,cx|{
-                                if this.group_text_reference_active() || this.reply_intent_pending() || !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx) || this.attachment_draft_pending(cx) {
+                                if this.group_text_reference_active() || this.room_note_prompt_dialog.is_some() || this.reply_intent_pending() || !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx) || this.attachment_draft_pending(cx) {
                                     this.status="Finish or copy the current draft, cancel any reply, or explicitly discard selected attachments before creating a group.".into();cx.notify();return;
                                 }
                                 this.close_add_dialog(w,cx);
@@ -12003,6 +12019,7 @@ impl View {
             return;
         }
         if self.inspector {
+            self.close_room_note_prompt(w, cx);
             self.close_empty_room_removal(w, cx);
             self.discard_dot_credential_draft(w, cx);
         }
@@ -12477,7 +12494,7 @@ impl View {
                             .child(
                                 Button::new("send")
                                     .primary().small().icon(IconName::ArrowUp).rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Send").accessibility_label("Send")
-                                    .disabled(self.prompt_fill.is_some() || self.group_text_dialog.is_some() || self.reply_intent_pending()||busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()||self.direct_dot_text_send_blocked(id))) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
+                                    .disabled(self.prompt_fill.is_some() || self.group_text_dialog.is_some() || self.room_note_prompt_dialog.is_some() || self.reply_intent_pending()||busy || dot_unready || group_unready || self.restored_draft_stale() || (is_dot && (self.generic_files_pending(cx)||self.dot_image.is_some()||self.direct_dot_text_send_blocked(id))) || (room && composer_group_targets(&self.data,id,&self.composer.read(cx).value(),self.group_recipients.as_ref()).is_err()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if room {
                                             this.send_room(id, w, cx)
@@ -13784,6 +13801,7 @@ impl View {
             || self.room_move_dialog.is_some()
             || self.room_notes_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
+            || self.room_note_prompt_dialog.is_some()
             || self.group_text_reference_active()
             || self.memory_migration_dialog.is_some()
         {
@@ -14112,6 +14130,7 @@ impl View {
                         .accessibility_label("Close details")
                         .disabled(self.group_management)
                         .on_click(cx.listener(|this, _, w, cx| {
+                            this.close_room_note_prompt(w, cx);
                             this.close_empty_room_removal(w, cx);
                             this.discard_dot_credential_draft(w, cx);
                             this.inspector = false;
@@ -14294,6 +14313,7 @@ impl View {
                     if !matches!(this.selection, Selection::Room(_)) {
                         return;
                     }
+                    this.close_room_note_prompt(w, cx);
                     this.close_empty_room_removal(w, cx);
                     this.workbench_page = WorkbenchPage::Context;
                     this.workbench_section_closed = None;

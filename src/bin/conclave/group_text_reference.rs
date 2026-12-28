@@ -148,6 +148,7 @@ impl View {
             && self.room_rename_dialog.is_none()
             && self.room_move_dialog.is_none()
             && self.room_notes_dialog.is_none()
+            && self.room_note_prompt_dialog.is_none()
             && self.room_remove_empty_dialog.is_none()
             && self.memory_migration_dialog.is_none()
             && !self.vault_busy

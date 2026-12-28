@@ -41,6 +41,7 @@ impl View {
     ) -> impl IntoElement {
         let open = self.room_notes_closed != Some(id);
         let scope = RoomNoteScope::capture(&self.data, id).ok();
+        let prompt_scope = scope.clone();
         let note = self.data.room_note(id).ok().flatten();
         let count = note.map_or(0, |t| t.encode_utf16().count());
         let editable = self.room_notes_route_ok(id) && scope.is_some();
@@ -50,7 +51,7 @@ impl View {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Pinned local notes only. Never sent to bots or folded into prompts."),
+                    .child("Pinned notes stay local unless you explicitly review including them in one prompt."),
             )
             .when_some(note, |p, text| {
                 p.child(
@@ -97,7 +98,10 @@ impl View {
                                 }
                             })),
                     ),
-            );
+            )
+            .when(note.is_some(), |body| {
+                body.child(self.room_note_prompt_button(id, prompt_scope, cx))
+            });
         Collapsible::new()
             .w_full()
             .open(open)
@@ -108,12 +112,15 @@ impl View {
                     open,
                     false,
                 )
-                .on_click(cx.listener(move |v, _, _, cx| {
+                .on_click(cx.listener(move |v, _, w, cx| {
                     if v.selection != Selection::Room(id)
                         || v.workbench_page != page
                         || !v.room_notes_route_ok(id)
                     {
                         return;
+                    }
+                    if open {
+                        v.close_room_note_prompt(w, cx);
                     }
                     v.room_notes_closed = if open { Some(id) } else { None };
                     cx.notify();
