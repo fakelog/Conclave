@@ -411,7 +411,11 @@ fn normalized_bmp24(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let source_y = if signed_height < 0 { y } else { h - 1 - y };
         let start = HEADER.checked_add(source_y.checked_mul(stride)?)?;
         let row = bytes.get(start..start.checked_add(row_bytes)?)?;
-        for bgr in row.chunks_exact(3) {
+        let (pixels, remainder) = row.as_chunks::<3>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        for bgr in pixels {
             rgba.extend_from_slice(&[bgr[2], bgr[1], bgr[0], 255]);
         }
         // Source padding and resolution metadata are never rendered.
