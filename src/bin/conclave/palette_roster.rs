@@ -141,8 +141,8 @@ mod tests {
         let keys = Credentials::default();
         let before = entries(&state, &keys);
         assert_eq!(before.len(), 7);
-        assert_eq!(before[5].target, Selection::Account(direct));
-        assert_eq!(before[6].target, Selection::Room(group));
+        assert!(before[5].target == Selection::Account(direct));
+        assert!(before[6].target == Selection::Room(group));
         assert_eq!(before[6].label, "Room: Coordination room");
         assert_eq!(before[6].keywords, vec!["Unique palette member"]);
         assert!(

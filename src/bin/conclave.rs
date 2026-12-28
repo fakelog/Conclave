@@ -49,6 +49,8 @@ mod goal_editor;
 mod group_brief;
 #[path = "conclave/group_find.rs"]
 mod group_find;
+#[path = "conclave/group_mention.rs"]
+mod group_mention;
 #[path = "conclave/group_reply.rs"]
 mod group_reply;
 #[path = "conclave/group_text_reference.rs"]
@@ -1641,6 +1643,7 @@ struct View {
     prompt_delete_review: Option<prompt_actions::DeleteReview>,
     prompt_fill: Option<PromptFill>,
     slash_dismissed: Option<prompt_slash::SlashPin>,
+    mention_dismissed: Option<group_mention::MentionPin>,
     prompt_transfer_path: Entity<InputState>,
     prompt_transfer: Option<PromptTransfer>,
     schedule_name: Entity<InputState>,
@@ -2180,6 +2183,11 @@ impl View {
             {
                 this.slash_dismissed = None;
             }
+            if this.mention_dismissed.is_some()
+                && this.composer_mention_pin(cx).as_ref() != this.mention_dismissed.as_ref()
+            {
+                this.mention_dismissed = None;
+            }
             cx.notify();
         })
         .detach();
@@ -2424,6 +2432,7 @@ impl View {
             prompt_delete_review: None,
             prompt_fill: None,
             slash_dismissed: None,
+            mention_dismissed: None,
             prompt_transfer_path,
             prompt_transfer: None,
             schedule_name,
@@ -9459,6 +9468,7 @@ impl View {
             self.clear_primary_observation();
             self.prompt_fill = None;
             self.slash_dismissed = None;
+            self.mention_dismissed = None;
             self.workspace_artifacts = false;
             self.clear_artifact_source();
             self.artifact_kind = None;
@@ -12715,7 +12725,9 @@ impl View {
                 v_flex()
                     .id("conversation-composer")
                     .on_action(cx.listener(|this,_:&gpui_kit::component::input::Escape,_,cx|{
-                        if this.has_slash_suggestions(cx) {
+                        if this.has_mention_suggestions(cx) {
+                            this.dismiss_mention_suggestions(cx);
+                        } else if this.has_slash_suggestions(cx) {
                             this.dismiss_slash_suggestions(cx);
                         } else {
                             cx.propagate();
@@ -12760,7 +12772,7 @@ impl View {
                     .when(is_dot && self.mixed_attachment_active(),|panel|panel.child(self.mixed_attachment_summary(cx)))
                     .when(is_dot && !self.mixed_attachment_active() && (self.generic_files_pending(cx)||self.dot_image.is_some()),|panel|panel.child(self.composer_attachments_panel(id,cx)))
                     .when(is_dot || room || !self.kept_drafts.entries().is_empty(), |panel|panel.child(self.kept_drafts_panel(cx)))
-                    .when_some(self.composer_slash_panel(cx), |panel,suggestions|panel.child(suggestions))
+                    .when_some(self.composer_mention_panel(cx).or_else(||self.composer_slash_panel(cx)), |panel,suggestions|panel.child(suggestions))
                     .child(
                         h_flex().id("conversation-composer-frame")
                             .gap(px(4.)).p(px(7.)).rounded(px(22.)).border_1().border_color(cx.theme().border).shadow_sm()
