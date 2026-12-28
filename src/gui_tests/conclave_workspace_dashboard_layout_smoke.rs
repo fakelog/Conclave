@@ -625,22 +625,30 @@ fn exercise_final_export(width: f32, height: f32) {
     })
     .unwrap();
     cx.run_until_parked();
-    cx.update_window(handle, |_, w, cx| {
-        w.click("artifact-final-review", cx);
-        assert!(w.find("artifact-final-markdown-preview").visible());
-        assert_ne!(w.find("artifact-final-confirm").disabled(), Some(true));
-        let review = view.read(cx).artifact_final_review.as_ref().unwrap();
-        assert_eq!(review.summary().message, final_id);
-        assert_eq!(
-            review.markdown(),
-            "# Local group\n\nExact selected final\nSecond line\n"
-        );
-        assert!(!first.exists());
-        w.click("artifact-final-export-path", cx);
-        w.press("ctrl-a", cx);
-        w.input(second.to_str().unwrap(), cx);
-    })
-    .unwrap();
+    let stale_action = cx
+        .update_window(handle, |_, w, cx| {
+            w.click("artifact-final-review", cx);
+            assert!(w.find("artifact-final-markdown-preview").visible());
+            assert_ne!(w.find("artifact-final-confirm").disabled(), Some(true));
+            let review = view.read(cx).artifact_final_review.as_ref().unwrap();
+            assert_eq!(review.summary().message, final_id);
+            assert_eq!(
+                review.markdown(),
+                "# Local group\n\nExact selected final\nSecond line\n"
+            );
+            assert!(!first.exists());
+            let retained = {
+                let v = view.read(cx);
+                v.artifact_final_action_pin(v.artifact_final_target.as_ref().unwrap(), cx)
+                    .unwrap()
+            };
+            assert!(retained.approval.is_some());
+            w.click("artifact-final-export-path", cx);
+            w.press("ctrl-a", cx);
+            w.input(second.to_str().unwrap(), cx);
+            retained
+        })
+        .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
@@ -650,6 +658,23 @@ fn exercise_final_export(width: f32, height: f32) {
         w.click("artifact-final-review", cx);
         assert!(w.find("artifact-final-markdown-preview").visible());
         assert!(!second.exists());
+        // A held callback from reviewed path A cannot consume, replace,
+        // cancel, or confirm the newly reviewed path B of the same final.
+        view.update(cx, |v, cx| {
+            let current = v.artifact_final_action_pin(&stale_action.key, cx).unwrap();
+            assert!(current != stale_action);
+            assert_eq!(current.opening, stale_action.opening);
+            assert_eq!(current.path, second.to_str().unwrap());
+            v.prepare_artifact_final_export(&stale_action, w, cx);
+            v.confirm_artifact_final_export(&stale_action, w, cx);
+            v.cancel_artifact_final_export(&stale_action, w, cx);
+            assert!(v.artifact_final_action_pin(&stale_action.key, cx).as_ref() == Some(&current));
+            assert!(v.artifact_final_review.is_some());
+            assert!(!first.exists() && !second.exists());
+        });
+        // The same actual button freshly painted for B writes only B.
+        w.render_frame(cx);
+        assert_ne!(w.find("artifact-final-confirm").disabled(), Some(true));
         w.click("artifact-final-confirm", cx);
         assert_eq!(
             std::fs::read_to_string(&second).unwrap(),
@@ -669,6 +694,14 @@ fn exercise_final_export(width: f32, height: f32) {
         w.click("artifact-final-review", cx);
         assert!(w.find("artifact-final-markdown-preview").visible());
         assert!(!stale.exists());
+        view.update(cx, |v, cx| {
+            let current = v.artifact_final_action_pin(&stale_action.key, cx).unwrap();
+            assert_ne!(current.opening, stale_action.opening);
+            v.confirm_artifact_final_export(&stale_action, w, cx);
+            v.cancel_artifact_final_export(&stale_action, w, cx);
+            assert!(v.artifact_final_action_pin(&stale_action.key, cx).as_ref() == Some(&current));
+            assert!(!stale.exists() && !first.exists());
+        });
     })
     .unwrap();
     cx.run_until_parked();

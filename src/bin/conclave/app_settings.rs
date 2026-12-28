@@ -398,7 +398,7 @@ impl View {
         self.close_mcp_import_dialog(w, cx);
         self.close_mcp_remove_dialog(w, cx);
         self.stop_dot_watch();
-        self.artifact_open = None;
+        self.clear_artifact_source();
         if !self.app_settings_open {
             self.discard_dot_credential_draft(w, cx);
             self.discard_vault_passphrase(w, cx);

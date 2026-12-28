@@ -1461,6 +1461,17 @@ struct RoomlessRosterObservation {
     generation: Id,
     rows: Vec<conclave::dot::RoomlessProfile>,
 }
+/// One exact painted final export action. The opening and review revision
+/// exclude ABA even when a path or final is selected again.
+#[derive(Clone, PartialEq, Eq)]
+struct ArtifactFinalActionPin {
+    opening: Id,
+    revision: Id,
+    key: conclave::artifact_gallery::Key,
+    path: String,
+    approval: Option<String>,
+}
+
 struct View {
     // The application shortcut scope is focusable but not an extra Tab stop.
     shortcut_focus: FocusHandle,
@@ -1513,6 +1524,9 @@ struct View {
     artifact_final_path: Entity<InputState>,
     artifact_final_target: Option<conclave::artifact_gallery::Key>,
     artifact_final_review: Option<conclave::artifact_gallery::FinalExportReview>,
+    artifact_final_opening: Id,
+    artifact_final_revision: Id,
+    artifact_final_observed_path: String,
     direct_search_query: Entity<InputState>,
     direct_search: Option<DirectTranscriptSearch>,
     direct_search_scroll: ScrollHandle,
@@ -1916,10 +1930,10 @@ impl View {
         let artifact_final_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("/absolute/new-final.md"));
         cx.observe(&artifact_final_path, |this, _, cx| {
-            if this.artifact_final_review.as_ref().is_some_and(|review| {
-                review.summary().destination.to_str()
-                    != Some(this.artifact_final_path.read(cx).value().as_ref())
-            }) {
+            let path = this.artifact_final_path.read(cx).value().to_string();
+            if this.artifact_final_observed_path != path {
+                this.artifact_final_observed_path = path;
+                this.artifact_final_revision = Id::new_v4();
                 this.artifact_final_review = None;
             }
             cx.notify();
@@ -2170,6 +2184,9 @@ impl View {
             artifact_final_path,
             artifact_final_target: None,
             artifact_final_review: None,
+            artifact_final_opening: Id::new_v4(),
+            artifact_final_revision: Id::new_v4(),
+            artifact_final_observed_path: String::new(),
             direct_search_query,
             direct_search: None,
             direct_search_scroll: ScrollHandle::new(),
@@ -9914,7 +9931,7 @@ impl View {
             self.prompt_fill = None;
             self.slash_dismissed = None;
             self.workspace_artifacts = false;
-            self.artifact_open = None;
+            self.clear_artifact_source();
             self.artifact_kind = None;
             self.artifact_query
                 .update(cx, |input, cx| input.set_value("", w, cx));
@@ -11403,7 +11420,7 @@ impl View {
                                 return;
                             }
                             this.workspace_artifacts = *index == 1;
-                            this.artifact_open = None;
+                            this.clear_artifact_source();
                             cx.notify();
                         })),
                 ),
@@ -11426,17 +11443,68 @@ impl View {
             && self.artifact_open.as_ref() == Some(key)
             && conclave::artifact_gallery::can_export_group_final(&self.data, key)
     }
+    fn reset_artifact_final(&mut self) {
+        self.artifact_final_opening = Id::new_v4();
+        self.artifact_final_revision = Id::new_v4();
+        self.artifact_final_target = None;
+        self.artifact_final_review = None;
+    }
+    fn clear_artifact_source(&mut self) {
+        self.artifact_open = None;
+        self.reset_artifact_final();
+    }
+    fn artifact_final_action_pin(
+        &self,
+        key: &conclave::artifact_gallery::Key,
+        cx: &App,
+    ) -> Option<ArtifactFinalActionPin> {
+        if self.artifact_final_target.as_ref() != Some(key) || !self.artifact_final_target_ok(key) {
+            return None;
+        }
+        let path = self.artifact_final_path.read(cx).value().to_string();
+        let approval = self
+            .artifact_final_review
+            .as_ref()
+            .filter(|review| review.summary().destination.to_str() == Some(path.as_str()))
+            .map(|review| review.summary().approval_sha256.clone());
+        Some(ArtifactFinalActionPin {
+            opening: self.artifact_final_opening,
+            revision: self.artifact_final_revision,
+            key: key.clone(),
+            path,
+            approval,
+        })
+    }
+    fn artifact_final_action_current(
+        &self,
+        pin: &ArtifactFinalActionPin,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && self.artifact_final_action_pin(&pin.key, cx).as_ref() == Some(pin)
+    }
     fn begin_artifact_final_export(
         &mut self,
         key: conclave::artifact_gallery::Key,
+        opening: Id,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.artifact_final_target_ok(&key) {
+        use gpui_kit::component::WindowExt as _;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || opening != self.artifact_final_opening
+            || self.artifact_final_target.is_some()
+            || !self.artifact_final_target_ok(&key)
+        {
             return;
         }
-        self.artifact_final_review = None;
+        self.reset_artifact_final();
         self.artifact_final_target = Some(key);
+        self.artifact_final_observed_path.clear();
         self.artifact_final_path
             .update(cx, |input, cx| input.set_value("", w, cx));
         self.artifact_final_path
@@ -11445,17 +11513,20 @@ impl View {
             .focus(w, cx);
         cx.notify();
     }
-    fn prepare_artifact_final_export(&mut self, cx: &mut Context<Self>) {
-        self.artifact_final_review = None;
-        let Some(key) = self
-            .artifact_final_target
-            .as_ref()
-            .filter(|key| self.artifact_final_target_ok(key))
-        else {
+    fn prepare_artifact_final_export(
+        &mut self,
+        pin: &ArtifactFinalActionPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.artifact_final_action_current(pin, w, cx) {
             return;
-        };
-        let path = std::path::PathBuf::from(self.artifact_final_path.read(cx).value().as_ref());
-        match conclave::artifact_gallery::FinalExportReview::prepare(&self.data, key, &path) {
+        }
+        self.artifact_final_review = None;
+        self.artifact_final_revision = Id::new_v4();
+        self.artifact_final_observed_path = pin.path.clone();
+        let path = std::path::PathBuf::from(pin.path.as_str());
+        match conclave::artifact_gallery::FinalExportReview::prepare(&self.data, &pin.key, &path) {
             Ok(review) => {
                 self.artifact_final_review = Some(review);
                 self.status = "Review the exact final-only Markdown before saving.".into();
@@ -11464,35 +11535,43 @@ impl View {
         }
         cx.notify();
     }
-    fn confirm_artifact_final_export(&mut self, cx: &mut Context<Self>) {
+    fn confirm_artifact_final_export(
+        &mut self,
+        pin: &ArtifactFinalActionPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Never consume the current review or recompute its approval on
+        // behalf of an earlier painted button.
+        if !self.artifact_final_action_current(pin, w, cx) {
+            return;
+        }
+        let Some(approved) = pin.approval.as_deref() else {
+            return;
+        };
         let Some(review) = self.artifact_final_review.take() else {
             return;
         };
-        let Some(key) = self
-            .artifact_final_target
-            .as_ref()
-            .filter(|key| self.artifact_final_target_ok(key))
-        else {
-            self.artifact_final_target = None;
-            cx.notify();
-            return;
-        };
-        if review.summary().destination.to_str()
-            != Some(self.artifact_final_path.read(cx).value().as_ref())
-        {
-            self.status = "Output path changed. Review the final again.".into();
-            cx.notify();
-            return;
-        }
-        let approved = review.summary().approval_sha256.clone();
-        match review.confirm(&self.data, key, &approved) {
+        self.artifact_final_revision = Id::new_v4();
+        match review.confirm(&self.data, &pin.key, approved) {
             Ok(()) => {
-                self.artifact_final_target = None;
+                self.reset_artifact_final();
                 self.status = "Saved selected group final to a new local Markdown file.".into();
             }
             Err(error) => self.status = error.to_string(),
         }
         cx.notify();
+    }
+    fn cancel_artifact_final_export(
+        &mut self,
+        pin: &ArtifactFinalActionPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.artifact_final_action_current(pin, w, cx) {
+            self.reset_artifact_final();
+            cx.notify();
+        }
     }
     fn artifact_final_controls(
         &self,
@@ -11501,14 +11580,23 @@ impl View {
     ) -> impl IntoElement {
         let key = key.clone();
         let active = self.artifact_final_target.as_ref() == Some(&key);
+        let opening = self.artifact_final_opening;
+        let review_pin = self.artifact_final_action_pin(&key, cx);
+        let confirm_pin = review_pin.clone();
+        let cancel_pin = review_pin.clone();
+        let current_review = self.artifact_final_review.as_ref().filter(|_| {
+            confirm_pin
+                .as_ref()
+                .is_some_and(|pin| pin.approval.is_some())
+        });
         v_flex().gap_2()
             .when(!active,|panel|panel.child(h_flex().justify_end().child(Button::new("artifact-final-export").small().label("Export this final (.md)")
-                .on_click(cx.listener(move|this,_,w,cx|this.begin_artifact_final_export(key.clone(),w,cx))))))
+                .on_click(cx.listener(move|this,_,w,cx|this.begin_artifact_final_export(key.clone(),opening,w,cx))))))
             .when(active,|panel|panel.child(v_flex().id("artifact-final-export-review").test_support().gap_2().p_2().border_1().border_color(cx.theme().border).rounded_md()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Export only this group final"))
                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("New local absolute .md path. No adjacent messages, private retained history, attachment content, or remote share."))
                 .child(div().id("artifact-final-export-path").test_support().child(Input::new(&self.artifact_final_path)))
-                .when_some(self.artifact_final_review.as_ref(),|panel,review|{
+                .when_some(current_review,|panel,review|{
                     let summary=review.summary();
                     panel.child(v_flex().gap_1().text_xs().text_color(cx.theme().muted_foreground)
                         .child(format!("Group {} · Message {} · {} bytes",summary.group,summary.message,summary.bytes))
@@ -11519,14 +11607,14 @@ impl View {
                 })
                 .child(h_flex().items_center().flex_wrap().gap_2()
                     .child(Button::new("artifact-final-review").small().label("Review Markdown")
-                        .on_click(cx.listener(|this,_,_,cx|this.prepare_artifact_final_export(cx))))
+                        .disabled(review_pin.is_none())
+                        .on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=review_pin.as_ref(){this.prepare_artifact_final_export(pin,w,cx)})))
                     .child(Button::new("artifact-final-confirm").small().primary().label("Save reviewed final")
-                        .disabled(self.artifact_final_review.is_none())
-                        .on_click(cx.listener(|this,_,_,cx|this.confirm_artifact_final_export(cx))))
+                        .disabled(confirm_pin.as_ref().is_none_or(|pin|pin.approval.is_none()))
+                        .on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=confirm_pin.as_ref(){this.confirm_artifact_final_export(pin,w,cx)})))
                     .child(Button::new("artifact-final-cancel").small().label("Cancel")
-                        .on_click(cx.listener(|this,_,_,cx|{
-                            this.artifact_final_review=None;this.artifact_final_target=None;cx.notify();
-                        }))))))
+                        .disabled(cancel_pin.is_none())
+                        .on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=cancel_pin.as_ref(){this.cancel_artifact_final_export(pin,w,cx)}))))))
     }
     fn artifact_gallery(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use conclave::artifact_gallery::{self as gallery, Kind, Source};
@@ -11551,19 +11639,20 @@ impl View {
             let key = key.clone();
             let message = gallery::resolve(&self.data, &key);
             let route_key = key.clone();
-            let reviewed = self
-                .artifact_final_review
-                .as_ref()
-                .filter(|_| self.artifact_final_target.as_ref() == Some(&key));
+            let reviewed = self.artifact_final_review.as_ref().filter(|review| {
+                self.artifact_final_target.as_ref() == Some(&key)
+                    && review.summary().destination.to_str()
+                        == Some(self.artifact_final_path.read(cx).value().as_ref())
+            });
             return panel
                 .child(h_flex().items_center().gap_2()
                     .child(Button::new("artifact-back").small().label("Back to artifacts")
-                        .on_click(cx.listener(|this,_,_,cx|{this.artifact_open=None;cx.notify();})))
+                        .on_click(cx.listener(|this,_,_,cx|{this.clear_artifact_source();cx.notify();})))
                     .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child("Exact source message · read-only"))
                     .when(message.is_some(),|bar|bar.child(Button::new("artifact-open-conversation").small().label("Open conversation")
                         .on_click(cx.listener(move|this,_,w,cx|{
                             if !this.artifact_route_ok() || this.artifact_open.as_ref()!=Some(&route_key) || gallery::resolve(&this.data,&route_key).is_none(){
-                                this.artifact_open=None;
+                                this.clear_artifact_source();
                                 this.status="Artifact source changed; return to the gallery.".into();cx.notify();return;
                             }
                             let selection=match route_key.source{Source::Direct(id)=>Selection::Account(id),Source::Group(id)=>Selection::Room(id)};
@@ -11618,9 +11707,9 @@ impl View {
                         .child(Button::new(button_id).small().label("Read exact source")
                             .on_click(cx.listener(move|this,_,_,cx|{
                                 if !this.artifact_route_ok()||!this.workspace_artifacts||gallery::resolve(&this.data,&key).is_none(){
-                                    this.artifact_open=None;this.status="Artifact source changed; review the gallery again.".into();cx.notify();return;
+                                    this.clear_artifact_source();this.status="Artifact source changed; review the gallery again.".into();cx.notify();return;
                                 }
-                                this.artifact_open=Some(key.clone());cx.notify();
+                                this.reset_artifact_final();this.artifact_open=Some(key.clone());cx.notify();
                             }))))
                     .child(div().text_sm().child(row.preview.clone()))
             }))).into_any_element()
@@ -16308,13 +16397,15 @@ impl Render for View {
         self.invalidate_native_completion_watch(cx);
         self.invalidate_paused_schedule_run_review();
         if !self.workspace_artifacts || !self.artifact_route_ok() {
-            self.artifact_open = None;
+            if self.artifact_open.is_some() || self.artifact_final_target.is_some() {
+                self.clear_artifact_source();
+            }
         } else if self
             .artifact_open
             .as_ref()
             .is_some_and(|key| conclave::artifact_gallery::resolve(&self.data, key).is_none())
         {
-            self.artifact_open = None;
+            self.clear_artifact_source();
             self.status = "Artifact source changed; review the gallery again.".into();
         }
         if self
@@ -16322,8 +16413,7 @@ impl Render for View {
             .as_ref()
             .is_some_and(|key| !self.artifact_final_target_ok(key))
         {
-            self.artifact_final_target = None;
-            self.artifact_final_review = None;
+            self.reset_artifact_final();
         }
         if self.other_profile_runtime_draft.is_some()
             && !self.other_profile_runtime_review_current()
