@@ -87,6 +87,17 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Build native GUI and CLI
         run: cargo build --locked --bins
+      - name: Ensure optional audio is not linked into main GUI or CLI
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for binary in target/debug/conclave target/debug/conclavectl; do
+            needed="$(readelf -d "$binary")"
+            if grep -E '(NEEDED).*lib(pipewire|spa)-' <<< "$needed"; then
+              echo "Unexpected audio dependency in $binary" >&2
+              exit 1
+            fi
+          done
       - name: Render actual Linux desktop fixtures with Mesa lavapipe
         if: runner.os == 'Linux'
         shell: bash
@@ -125,3 +136,65 @@ jobs:
             XDG_RUNTIME_DIR="$smoke/runtime" \
             "$smoke/Conclave.AppDir/AppRun" --cli status > "$smoke/status.json"
           python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == {"accounts":0,"rooms":0,"messages":0}' "$smoke/status.json"
+  audio:
+    # Development-only standalone helper; no release/AppImage dispatch or
+    # actual desktop sound server under test.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustc --version
+      - name: Extract signed Ubuntu PipeWire SDK without installing audio services
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils pkg-config libclang-dev python3
+          work="$(mktemp -d "$RUNNER_TEMP/conclave-audio-sdk.XXXXXXXX")"
+          mkdir "$work/debs" "$work/root"
+          cd "$work/debs"
+          version="$(apt-cache policy libpipewire-0.3-dev | awk '/Candidate:/{print $2}')"
+          test -n "$version"
+          test "$version" != "(none)"
+          for package in libpipewire-0.3-dev libspa-0.2-dev libpipewire-0.3-0t64 libspa-0.2-modules libpipewire-0.3-modules pipewire-bin; do
+            # Exact single distro candidate version for the entire ABI family.
+            # apt verifies package SHA against the signed archive index.
+            apt-get download "$package=$version"
+          done
+          for archive in ./*.deb; do
+            dpkg-deb -f "$archive" Package Version
+            dpkg-deb -x "$archive" "$work/root"
+          done
+          sdk="$work/root"
+          libdir="$sdk/usr/lib/x86_64-linux-gnu"
+          test -x "$sdk/usr/bin/pipewire"
+          test -x "$sdk/usr/bin/pw-link"
+          test -f "$libdir/pkgconfig/libpipewire-0.3.pc"
+          echo "AUDIO_SDK=$sdk" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_SYSROOT_DIR=$sdk" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_LIBDIR=$libdir/pkgconfig:$sdk/usr/share/pkgconfig" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$libdir" >> "$GITHUB_ENV"
+          # Runtime search is passed only to the isolated tests and fixed
+          # fixture processes, never inherited from the user's session.
+          echo "AUDIO_LIBRARY_PATH=$libdir:$libdir/pipewire-0.3" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/conclave-audio-target" >> "$GITHUB_ENV"
+      - name: Build standalone production helper and inspect dependency boundary
+        working-directory: crates/audio-helper
+        shell: bash
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo build --locked
+          readelf -d "$CARGO_TARGET_DIR/debug/conclave-audio-helper" | grep -F 'Shared library: [libpipewire-0.3.so.0]'
+      - name: Synthetic private Unix and null-sink fixture only
+        working-directory: crates/audio-helper
+        shell: bash
+        run: |
+          cargo clippy --locked --all-targets --features fixture-null -- -D warnings
+          LD_LIBRARY_PATH="$AUDIO_LIBRARY_PATH" cargo test --locked --features fixture-null --lib
+          cargo build --locked --features fixture-null
+          timeout --signal=TERM --kill-after=5s 35s python3 tests/private_null_fixture.py "$CARGO_TARGET_DIR/debug/conclave-audio-helper" "$AUDIO_SDK"

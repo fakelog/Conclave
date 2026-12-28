@@ -6,6 +6,7 @@ pub mod active_route;
 pub mod antigravity;
 pub mod artifact_gallery;
 pub mod attachment;
+pub mod audio_pcm;
 pub mod credential_fence;
 pub mod cue;
 pub mod dot;

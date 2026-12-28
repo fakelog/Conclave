@@ -1317,6 +1317,19 @@ impl Downloaded {
             &self.bytes,
         ))
     }
+    /// Exclusive successful save, then optional bounded inert PCM candidate.
+    /// No playback, path reread, implicit media fetch or UI activation.
+    pub fn save_pinned_with_audio_candidate(
+        &self,
+        output: &crate::export::PinnedOutput,
+    ) -> Result<Option<crate::download_preview::SavedAudioCandidate>> {
+        self.save_pinned(output)?;
+        Ok(crate::download_preview::SavedAudioCandidate::after_save(
+            output.path(),
+            &self.receipt,
+            &self.bytes,
+        ))
+    }
     pub fn save_pinned_with_preview(
         &self,
         output: &crate::export::PinnedOutput,
@@ -3679,6 +3692,91 @@ impl Snapshot {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exact_saved_wav_candidate_no_path_reread_or_generic_mime() {
+        // One silent mono PCM16 frame at 8kHz; no audio is played/generated.
+        let bytes = [
+            b'R', b'I', b'F', b'F', 38, 0, 0, 0, b'W', b'A', b'V', b'E', b'f', b'm', b't', b' ',
+            16, 0, 0, 0, 1, 0, 1, 0, 64, 31, 0, 0, 128, 62, 0, 0, 2, 0, 16, 0, b'd', b'a', b't',
+            b'a', 2, 0, 0, 0, 0, 0,
+        ]
+        .to_vec();
+        let mut item = Downloaded {
+            source: None,
+            receipt: DownloadReceipt {
+                message_id: Some("fixture-message".into()),
+                library_node_id: None,
+                file_id: "fixture-audio".into(),
+                bytes: bytes.len(),
+                sha256: ring::digest::digest(&ring::digest::SHA256, &bytes)
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+                mime_type: Some("audio/wav".into()),
+                transport_mime_type: Some("audio/wav".into()),
+                room_declared_mime_type: None,
+            },
+            bytes,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.wav");
+        let output = crate::export::PinnedOutput::prepare(&path).unwrap();
+        let audio = item
+            .save_pinned_with_audio_candidate(&output)
+            .unwrap()
+            .unwrap();
+        assert_eq!(audio.path(), path);
+        assert_eq!(audio.sha256(), item.receipt.sha256);
+        assert_eq!(audio.source_bytes(), 46);
+        assert_eq!(audio.mime_type(), "audio/wav");
+        assert_eq!(
+            (
+                audio.rate(),
+                audio.channels(),
+                audio.frames(),
+                audio.duration_ms()
+            ),
+            (8000, 1, 1, 1)
+        );
+        assert_eq!(audio.pcm_le(), &[0, 0]);
+        assert_eq!(
+            audio.pcm_sha256(),
+            "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7"
+        );
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_eq!(audio.pcm_le(), &[0, 0]);
+        assert!(item.save_pinned_with_audio_candidate(&output).is_err());
+        for (i, (effective, transport)) in [
+            ("audio/wav", "application/octet-stream"),
+            ("text/plain", "audio/wav"),
+            ("audio/mpeg", "audio/mpeg"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            item.receipt.mime_type = Some(effective.into());
+            item.receipt.transport_mime_type = Some(transport.into());
+            let path = dir.path().join(format!("mismatch-{i}"));
+            let output = crate::export::PinnedOutput::prepare(&path).unwrap();
+            assert!(
+                item.save_pinned_with_audio_candidate(&output)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(std::fs::read(path).unwrap(), item.bytes);
+        }
+        item.receipt.mime_type = Some("audio/wav".into());
+        item.receipt.transport_mime_type = Some("audio/wav".into());
+        item.receipt.sha256 = "0".repeat(64);
+        let path = dir.path().join("digest-mismatch");
+        let output = crate::export::PinnedOutput::prepare(&path).unwrap();
+        assert!(
+            item.save_pinned_with_audio_candidate(&output)
+                .unwrap()
+                .is_none()
+        );
+    }
     use super::*;
     use serde_json::json;
     fn profile(id: &str, room: &str) -> Profile {

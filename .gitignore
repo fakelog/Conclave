@@ -10,3 +10,4 @@
 *.key
 *.pem
 .DS_Store
+/crates/audio-helper/target/

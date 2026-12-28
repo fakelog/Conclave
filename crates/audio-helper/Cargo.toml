@@ -1,0 +1,25 @@
+[package]
+name = "conclave-audio-helper"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[features]
+fixture-null = []
+
+[dependencies]
+pipewire = { version = "=0.10.1", default-features = false }
+rustix = { version = "=1.1.7", features = ["net", "process", "fs", "event", "thread"] }
+ring = "=0.17.14"
+libc = "=0.2.192"
+seccompiler = "=0.5.0"
+zeroize = "=1.8.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[profile.dev]
+debug = 0

@@ -67,6 +67,83 @@ fn exact_saved_source(path: &Path, receipt: &DownloadReceipt, bytes: &[u8], limi
         .collect();
     sha256 == receipt.sha256
 }
+/// Immutable PCM candidate derived only after an exact successful save. It
+/// exposes no playback or remote capability. A future player must separately
+/// pin the selected account/receipt/dialog and obtain an explicit Play action.
+pub struct SavedAudioCandidate {
+    path: PathBuf,
+    source_sha256: String,
+    source_bytes: usize,
+    mime_type: String,
+    rate: u32,
+    channels: u16,
+    frames: usize,
+    pcm_sha256: String,
+    pcm: zeroize::Zeroizing<Vec<u8>>,
+}
+impl SavedAudioCandidate {
+    pub(crate) fn after_save(path: &Path, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
+        let mime = receipt.mime_type.as_deref()?;
+        // First stage requires an explicit transport WAV MIME. No filename
+        // guessing or generic storage/room MIME fallback is added here.
+        if !matches!(mime, "audio/wav" | "audio/x-wav")
+            || receipt.transport_mime_type.as_deref() != Some(mime)
+            || !exact_saved_source(path, receipt, bytes, crate::audio_pcm::MAX_WAV_BYTES)
+        {
+            return None;
+        }
+        let parsed = crate::audio_pcm::parse_pcm16(bytes).ok()?;
+        let pcm_sha256 = ring::digest::digest(&ring::digest::SHA256, parsed.pcm_le())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Some(Self {
+            path: path.to_path_buf(),
+            source_sha256: receipt.sha256.clone(),
+            source_bytes: receipt.bytes,
+            mime_type: mime.to_owned(),
+            rate: parsed.rate(),
+            channels: parsed.channels(),
+            frames: parsed.frames(),
+            pcm_sha256,
+            pcm: zeroize::Zeroizing::new(parsed.pcm_le().to_vec()),
+        })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn sha256(&self) -> &str {
+        &self.source_sha256
+    }
+    pub fn source_bytes(&self) -> usize {
+        self.source_bytes
+    }
+    pub fn mime_type(&self) -> &str {
+        &self.mime_type
+    }
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+    pub fn duration_ms(&self) -> u64 {
+        (self.frames as u64 * 1000).div_ceil(u64::from(self.rate))
+    }
+    pub fn pcm_sha256(&self) -> &str {
+        &self.pcm_sha256
+    }
+    /// Exactly the validated interleaved signed PCM16-LE samples, excluding
+    /// the RIFF container and all opaque extra chunks.
+    pub fn pcm_le(&self) -> &[u8] {
+        &self.pcm
+    }
+}
+
 /// Inert PDF candidate only. There is deliberately no PDF parser, render,
 /// link/action support, file reread or automatic worker invocation here.
 pub const MAX_PDF_SOURCE_BYTES: usize = 16 * 1024 * 1024;

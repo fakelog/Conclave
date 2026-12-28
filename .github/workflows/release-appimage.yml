@@ -185,6 +185,16 @@ jobs:
           python3 packaging/linux/test_build_appimage.py -v
       - name: Build optimized native GUI and CLI
         run: cargo build --locked --release --bins
+      - name: Audit optimized main binaries for optional audio dependency
+        shell: bash
+        run: |
+          for binary in target/release/conclave target/release/conclavectl; do
+            needed="$(readelf -d "$binary")"
+            if grep -E '(NEEDED).*lib(pipewire|spa)-' <<< "$needed"; then
+              echo "Unexpected audio dependency in $binary" >&2
+              exit 1
+            fi
+          done
       - name: Obtain and verify pinned AppImage tooling
         shell: bash
         run: |
