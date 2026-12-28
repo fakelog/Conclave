@@ -352,6 +352,7 @@ impl DirectTimeline {
     pub(super) fn render(
         &self,
         reply_action: Option<super::reply_send::ReplyRowAction>,
+        copy_action: Option<super::direct_copy::CopyRowAction>,
     ) -> impl IntoElement {
         let messages = self.messages.clone();
         let indices = self.indices.clone();
@@ -397,6 +398,7 @@ impl DirectTimeline {
                                 cx.theme().color_tokens(),
                                 replies.get(&message.id),
                                 reply_action.as_ref(),
+                                copy_action.as_ref(),
                             ))
                             .into_any_element()
                     },
@@ -485,6 +487,7 @@ pub(super) fn render_row(
     colors: ColorTokens,
     reply: Option<&conclave::dot_reply::ReplyDisplay>,
     reply_action: Option<&super::reply_send::ReplyRowAction>,
+    copy_action: Option<&super::direct_copy::CopyRowAction>,
 ) -> impl IntoElement {
     let author = match m.role {
         Role::User => "You",
@@ -669,14 +672,19 @@ pub(super) fn render_row(
                             .test_support(),
                     )
                     .child(
-                        div()
+                        h_flex()
+                            .gap_1()
                             .px(px(6.))
                             .mt_1()
                             .min_h(px(20.))
                             .text_size(px(11.))
                             .line_height(px(16.))
                             .text_color(colors.muted_foreground)
-                            .child(format!("{:?}", m.delivery)),
+                            .child(div().child(format!("{:?}", m.delivery)))
+                            .when_some(
+                                copy_action.and_then(|action| action.button(m)),
+                                |footer, button| footer.child(button),
+                            ),
                     )
                     .when_some(
                         reply_action.filter(|_| {

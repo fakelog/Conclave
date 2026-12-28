@@ -1028,3 +1028,212 @@ fn exercise_short_direct_jump() {
     .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), baseline);
 }
+
+/// Actual native Copy footer in the ordinary and retained direct transcript.
+#[test]
+fn native_direct_copy_exact_row_short_and_retained() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_direct_copy)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_direct_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy-row.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let mut fixtures = Vec::new();
+    const EXACT: &str = "  Exact selected answer Ω\n**literal Markdown**  ";
+    for (name, count) in [
+        ("short", 4),
+        ("retained", super::virtual_direct::VIRTUAL_THRESHOLD + 1),
+    ] {
+        let mut account =
+            Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some(format!("fixture-profile-{name}"));
+        account.remote_room = Some(format!("fixture-room-{name}"));
+        let id = account.id;
+        data.add_account(account).unwrap();
+        let adjacent = Message::new(
+            Role::User,
+            "PRIVATE adjacent prompt".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        let adjacent_id = adjacent.id;
+        data.append(id, adjacent).unwrap();
+        let mut selected =
+            Message::new(Role::Assistant, EXACT.to_owned(), None, Delivery::Accepted).unwrap();
+        selected.remote_id = Some(format!("fixture-copy-{name}"));
+        selected
+            .dot_attachments
+            .push(conclave::dot::RemoteAttachment {
+                attachment_id: Some(format!("fixture-attachment-{name}")),
+                file_id: Some(format!("file_fixture-{name}")),
+                name: Some("PRIVATE-attachment.txt".into()),
+                mime_type: Some("text/plain".into()),
+            });
+        let selected_id = selected.id;
+        data.append(id, selected).unwrap();
+        let unknown = Message::new(
+            Role::Assistant,
+            "Unresolved text".into(),
+            None,
+            Delivery::Unknown,
+        )
+        .unwrap();
+        let unknown_id = unknown.id;
+        data.append(id, unknown).unwrap();
+        let redacted = Message::new(
+            Role::Assistant,
+            conclave::export::REMOTE_DELETED_NOTICE.into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        let redacted_id = redacted.id;
+        data.append(id, redacted).unwrap();
+        for i in 4..count {
+            data.append(
+                id,
+                Message::new(
+                    Role::Assistant,
+                    format!("Filler {i}"),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        fixtures.push((
+            id,
+            selected_id,
+            adjacent_id,
+            unknown_id,
+            redacted_id,
+            count > super::virtual_direct::VIRTUAL_THRESHOLD,
+        ));
+    }
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+
+    for (account, selected, adjacent, unknown, redacted, retained) in fixtures {
+        cx.update_window(handle, |_, w, cx| {
+            w.set_view_retention(false);
+            w.render_frame(cx);
+            w.click(button("account", account), cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+            let control = w.find(button("direct-copy-message", selected));
+            assert!(control.visible());
+            assert_eq!(control.role(), Some(gpui_kit::Role::Button));
+            assert_eq!(control.label(), Some("Copy message"));
+            for excluded in [adjacent, unknown, redacted] {
+                assert!(
+                    w.try_find(button("direct-copy-message", excluded))
+                        .is_none()
+                );
+            }
+            let pin = view.update(cx, |v, cx| {
+                let action = v.direct_copy_action(account, cx).unwrap();
+                action
+                    .pin(
+                        v.data
+                            .messages(account)
+                            .iter()
+                            .find(|m| m.id == selected)
+                            .unwrap(),
+                    )
+                    .unwrap()
+            });
+            // Explicit actual native pointer activation copies literal body
+            // only, never neighboring prompt / attachment name / rendered text.
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sentinel".into()));
+            w.click(button("direct-copy-message", selected), cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some(EXACT)
+            );
+            view.update(cx, |v, cx| {
+                let original = v.data.clone();
+                v.data
+                    .conversations
+                    .get_mut(&account)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == selected)
+                    .unwrap()
+                    .text = "Changed same UUID".into();
+                assert!(!v.copy_direct_message(&pin, w, cx));
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some(EXACT)
+                );
+                v.data = original.clone();
+                v.data
+                    .create_owned_room(
+                        "Synthetic ownership change",
+                        vec![account],
+                        conclave::room::RoomMode::Manual,
+                    )
+                    .unwrap();
+                assert!(!v.copy_direct_message(&pin, w, cx));
+                v.data = original;
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some(EXACT)
+                );
+                cx.notify();
+            });
+            w.click("workspace", cx);
+            view.update(cx, |v, cx| assert!(!v.copy_direct_message(&pin, w, cx)));
+            w.click(button("account", account), cx);
+            view.update(cx, |v, cx| assert!(!v.copy_direct_message(&pin, w, cx)));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some(EXACT)
+            );
+            assert!(view.read(cx).credentials.is_empty() && view.read(cx).busy.is_empty());
+        })
+        .unwrap();
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), baseline);
+}

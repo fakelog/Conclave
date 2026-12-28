@@ -46,6 +46,8 @@ mod memory_migration;
 mod conclave_markdown;
 #[path = "conclave/native.rs"]
 mod conclave_native;
+#[path = "conclave/direct_copy.rs"]
+mod direct_copy;
 #[path = "conclave/older_history.rs"]
 mod older_history;
 #[path = "conclave/prompt_actions.rs"]
@@ -12090,6 +12092,9 @@ impl View {
         } else {
             None
         };
+        let copy_action = (!room && is_dot)
+            .then(|| self.direct_copy_action(id, cx))
+            .flatten();
         let direct_replies = if !room && virtual_timeline.is_none() {
             conclave::dot_reply::direct_labels(&self.data, id)
         } else {
@@ -12211,7 +12216,7 @@ impl View {
                     .test_support()
             ))
             .when(room, |p|p.when_some(self.group_find_panel(id,cx),|p,find|p.child(find)))
-            .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone()).into_any_element()}else{
+            .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone(),copy_action.clone()).into_any_element()}else{
                 let list = v_flex()
                     .id("messages")
                     .gap(px(0.))
@@ -12252,7 +12257,7 @@ impl View {
                                 let author=m.member.and_then(|member|self.data.account(member).ok()).or_else(||self.data.account(id).ok()).map_or("Agent",|a|a.name.as_str());
                                 let chronology=conclave::direct_chronology::row(previous_direct,m);
                                 previous_direct=Some(m);
-                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),reply_action.as_ref()).into_any_element();
+                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),reply_action.as_ref(),copy_action.as_ref()).into_any_element();
                             }
                             let author = match m.role {
                                 Role::User => "You".into(),

@@ -1,0 +1,178 @@
+//! One explicit, local-only assistant-message Copy action. The same exact
+//! current-row pin is used by short and retained direct transcript renderers.
+use super::*;
+use gpui_kit::component::WindowExt as _;
+use ring::digest::{Context as DigestContext, SHA256};
+use std::{io::Write, rc::Rc};
+
+#[derive(Clone)]
+struct Scope {
+    account: Account,
+    scroll_generation: Id,
+    settings_generation: Id,
+}
+
+/// Retain a digest, not a second copy of the private message in the callback.
+#[derive(Clone)]
+pub(super) struct DirectCopyPin {
+    scope: Rc<Scope>,
+    message: Id,
+    revision: [u8; 32],
+}
+#[derive(Clone)]
+pub(super) struct CopyRowAction {
+    owner: WeakEntity<View>,
+    scope: Rc<Scope>,
+}
+
+fn copyable(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message.delivery == Delivery::Accepted
+        && !message.text.trim().is_empty()
+        && message.text != conclave::export::REMOTE_DELETED_NOTICE
+}
+
+/// Stream the exact serialized row into the digest rather than allocate a
+/// second serialized copy of long private message text during row rendering.
+struct DigestWriter(DigestContext);
+impl Write for DigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn revision(message: &Message) -> Option<[u8; 32]> {
+    let mut writer = DigestWriter(DigestContext::new(&SHA256));
+    serde_json::to_writer(&mut writer, message).ok()?;
+    writer.0.finish().as_ref().try_into().ok()
+}
+impl CopyRowAction {
+    pub(super) fn pin(&self, message: &Message) -> Option<DirectCopyPin> {
+        if !copyable(message) {
+            return None;
+        }
+        Some(DirectCopyPin {
+            scope: self.scope.clone(),
+            message: message.id,
+            revision: revision(message)?,
+        })
+    }
+
+    pub(super) fn button(&self, message: &Message) -> Option<Button> {
+        let pin = self.pin(message)?;
+        let owner = self.owner.clone();
+        Some(
+            Button::new(SharedString::from(format!(
+                "direct-copy-message-{}",
+                pin.message
+            )))
+            .small()
+            .ghost()
+            .icon(gpui_kit::assets::IconName::Copy)
+            .tooltip("Copy message")
+            .accessibility_label("Copy message")
+            .on_click(move |_, w, app| {
+                let _ = owner.update(app, |view, cx| {
+                    view.copy_direct_message(&pin, w, cx);
+                });
+            }),
+        )
+    }
+}
+impl DirectCopyPin {
+    fn resolve<'a>(&self, state: &'a Snapshot) -> Option<&'a Message> {
+        let id = self.scope.account.id;
+        state
+            .active_account_for(
+                &self.scope.account,
+                conclave::active_route::RouteUse::Direct,
+            )
+            .ok()?;
+        let mut exact = state.messages(id).iter().filter(|m| m.id == self.message);
+        let message = exact.next()?;
+        if exact.next().is_some()
+            || !copyable(message)
+            || conclave::export::is_remote_deleted(
+                state,
+                conclave::export_html::TranscriptTarget::DirectAccount(id),
+                message,
+            )
+            || revision(message)? != self.revision
+        {
+            return None;
+        }
+        Some(message)
+    }
+}
+impl View {
+    fn direct_copy_route(&self, id: Id) -> Option<&Account> {
+        if self.selection != Selection::Account(id)
+            || self.group_management
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.dot_pane == DotPane::Native
+        {
+            return None;
+        }
+        self.direct_search_account()
+            .filter(|account| account.id == id && account.provider == Provider::Dot)
+    }
+    pub(super) fn direct_copy_action(&self, id: Id, cx: &Context<Self>) -> Option<CopyRowAction> {
+        Some(CopyRowAction {
+            owner: cx.weak_entity(),
+            scope: Rc::new(Scope {
+                account: self.direct_copy_route(id)?.clone(),
+                scroll_generation: self.direct_scroll_generation,
+                settings_generation: self.app_settings_scope_generation,
+            }),
+        })
+    }
+
+    pub(super) fn copy_direct_message(
+        &mut self,
+        pin: &DirectCopyPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.direct_copy_route(pin.scope.account.id) != Some(&pin.scope.account)
+            || self.direct_scroll_generation != pin.scope.scroll_generation
+            || self.app_settings_scope_generation != pin.scope.settings_generation
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+        {
+            return false;
+        }
+        let Some(message) = pin.resolve(&self.data) else {
+            self.status = "Message changed; select it again. Nothing copied.".into();
+            cx.notify();
+            return false;
+        };
+        // A retained callback is not authority to copy a row which a newer
+        // Matches-only projection hides. Recheck the exact current local query.
+        if self
+            .direct_search
+            .as_ref()
+            .is_some_and(|search| search.account == pin.scope.account && search.filter)
+        {
+            let query = self.direct_search_query.read(cx).value();
+            if !query.trim().is_empty()
+                && direct_message_hits(std::slice::from_ref(message), &query).is_empty()
+            {
+                return false;
+            }
+        }
+        // Exactly the original selected message text (including whitespace),
+        // not a transcript, quote, rendered Markdown, or attachment metadata.
+        cx.write_to_clipboard(ClipboardItem::new_string(message.text.clone()));
+        self.status = "Message copied locally".into();
+        cx.notify();
+        true
+    }
+}

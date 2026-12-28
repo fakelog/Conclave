@@ -481,6 +481,13 @@ fn exercise_remote_deletion() {
         w.render_frame(cx);
         assert!(w.find(button("chat-message", mid)).visible());
         assert!(w.try_find(button("dot-elicitation", mid)).is_some());
+        assert!(w.try_find(button("direct-copy-message", mid)).is_some());
+        let copy_pin = view.update(cx, |v, cx| {
+            let action = v.direct_copy_action(aid, cx).unwrap();
+            action
+                .pin(v.data.messages(aid).iter().find(|m| m.id == mid).unwrap())
+                .unwrap()
+        });
         assert!(
             texts(w)
                 .iter()
@@ -490,6 +497,16 @@ fn exercise_remote_deletion() {
             v.data = updated;
             cx.notify();
         });
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "deletion-copy sentinel".into(),
+        ));
+        view.update(cx, |v, cx| {
+            assert!(!v.copy_direct_message(&copy_pin, w, cx))
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("deletion-copy sentinel")
+        );
         for disabled in [false, true] {
             view.update(cx, |v, cx| {
                 v.virtual_direct_disabled = disabled;
@@ -511,6 +528,7 @@ fn exercise_remote_deletion() {
                     || t.text().contains("Option: First label")
             }));
             assert!(w.try_find(button("dot-elicitation", mid)).is_none());
+            assert!(w.try_find(button("direct-copy-message", mid)).is_none());
             assert!(
                 super::direct_message_hits(
                     &super::current_direct_rows(&view.read(cx).data, aid),
