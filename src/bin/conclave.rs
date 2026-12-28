@@ -99,6 +99,22 @@ enum Selection {
     Schedules,
     Slack,
 }
+// A Dot receipt establishes user-message delivery only. It cannot prove
+// completion or authorize a bot-to-bot relay, even in autonomous mode.
+const DOT_GROUP_MODE_HINT: &str =
+    "Dot: reviewed handoffs only. Delivery is not a reply; no automatic relay.";
+fn group_has_dot(data: &Snapshot, members: impl IntoIterator<Item = Id>) -> bool {
+    members
+        .into_iter()
+        .any(|id| data.account(id).is_ok_and(|a| a.provider == Provider::Dot))
+}
+fn group_mode_label(mode: RoomMode, has_dot: bool) -> &'static str {
+    match (mode, has_dot) {
+        (RoomMode::Manual, _) => "Manual",
+        (RoomMode::Autonomous, true) => "Bounded relay (sync only)",
+        (RoomMode::Autonomous, false) => "Autonomous",
+    }
+}
 fn route_chat_selection(data: &Snapshot, selection: Selection) -> conclave::Result<Selection> {
     match selection {
         Selection::Account(account) => match data.room_owner(account)? {
@@ -10175,6 +10191,7 @@ impl View {
         let line = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let count = selected.len();
+        let has_dot = selected.iter().any(|a| a.provider == Provider::Dot);
         v_flex().id("room-form-page").size_full().min_h_0().min_w_0()
             .child(div().h(px(44.)).w_full().flex_shrink_0().border_b_1().border_color(line))
             .child(v_flex().id("room-form-scroll").flex_1().min_h_0().w_full().overflow_y_scroll().items_center().px_5().py_5()
@@ -10229,12 +10246,14 @@ impl View {
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Reply mode"))
                             .child(RadioGroup::horizontal("room-form-reply-mode")
                                 .child(Radio::new("manual").label("Manual @mentions"))
-                                .child(Radio::new("auto").label("Bounded autonomous"))
+                                .child(Radio::new("auto").label(if has_dot {group_mode_label(RoomMode::Autonomous, true)}else{"Bounded autonomous"}))
                                 .selected_index(Some(if self.room_mode == RoomMode::Manual {0} else {1}))
                                 .on_change(cx.listener(|this,index,_,cx|{
                                     this.room_mode=if *index==0 {RoomMode::Manual} else {RoomMode::Autonomous};
                                     cx.notify();
                                 })))
+                            .when(has_dot,|p|p.child(div().id("room-form-dot-hint").text_xs().text_color(muted)
+                                .child(DOT_GROUP_MODE_HINT.test_text(DOT_GROUP_MODE_HINT)).test_support()))
                             .child(div().id("room-form-limits").text_xs().text_color(muted)
                                 .child(format!("Relay limits: {} turns · {} hops · {} revisits",caps.max_turns,caps.max_hops,caps.max_revisits)).test_support())))
                         .test_support())
@@ -13730,12 +13749,23 @@ impl View {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = r.id;
+        let has_dot = group_has_dot(&self.data, r.members.iter().copied());
         panel = panel
-            .child(
-                div()
-                    .text_sm()
-                    .child(format!("{:?} • {} turns", r.mode, r.turns)),
-            )
+            .child(div().text_sm().child(format!(
+                "{} • {} turns",
+                group_mode_label(r.mode, has_dot),
+                r.turns
+            )))
+            .when(has_dot, |p| {
+                p.child(
+                    div()
+                        .id("room-dispatch-dot-hint")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(DOT_GROUP_MODE_HINT.test_text(DOT_GROUP_MODE_HINT))
+                        .test_support(),
+                )
+            })
             .child(div().text_sm().child(format!(
                 "{} queued • {} members",
                 r.queue.len(),

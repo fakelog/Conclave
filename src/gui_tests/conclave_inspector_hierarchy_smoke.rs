@@ -316,6 +316,12 @@ fn exercise(width: f32, height: f32, dark: bool) {
             Some(true)
         );
         assert!(w.find("observe-group").visible());
+        assert!(w.find("room-dispatch-dot-hint").visible());
+        assert!(
+            gpui_kit::base::test_support::texts(w)
+                .iter()
+                .any(|t| t.text() == super::DOT_GROUP_MODE_HINT)
+        );
         let dispatch = w.find("room-dispatch-section").bounds();
         let body = w.find("observe-group").bounds();
         let members = w.find("workbench-chat").bounds();

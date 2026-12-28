@@ -1,5 +1,5 @@
 //! Real GPUI synthetic CreateRoom checks. No credentials or network.
-use super::{Selection, View};
+use super::{DOT_GROUP_MODE_HINT, Selection, View};
 use conclave::{Account, Provider, RoomMode, Snapshot, Store, room_ownership::RoomOwner};
 use gpui_kit::{
     AppContext as _, Bounds, Entity, Focusable, Role, ScrollDelta, SharedString, WindowBounds,
@@ -120,6 +120,7 @@ fn exercise(width: f32, height: f32, empty: bool, long: bool, screenshot: &str) 
         w.render_frame(cx);
         assert!(view.read(cx).room_creating && view.read(cx).room_members.is_empty());
         assert_eq!(view.read(cx).room_mode, RoomMode::Manual);
+        assert!(w.try_find("room-form-dot-hint").is_none());
         for id in [
             "room-form-chorus",
             "room-form-name",
@@ -212,6 +213,7 @@ fn exercise(width: f32, height: f32, empty: bool, long: bool, screenshot: &str) 
             assert_eq!(w.find(element("pick-room", ids[0])).checked(), Some(true));
             w.press("space", cx);
             assert!(view.read(cx).room_members.is_empty());
+            assert!(w.try_find("room-form-dot-hint").is_none());
             w.click(element("pick-room", ids[2]), cx);
             w.render_frame(cx);
             assert!(view.read(cx).room_members.is_empty());
@@ -219,6 +221,13 @@ fn exercise(width: f32, height: f32, empty: bool, long: bool, screenshot: &str) 
             w.click(element("pick-room", ids[1]), cx);
             w.render_frame(cx);
             assert_eq!(view.read(cx).room_members.len(), 2);
+            assert!(w.find("room-form-dot-hint").visible());
+            assert_eq!(w.find("auto").label(), Some("Bounded relay (sync only)"));
+            assert!(
+                gpui_kit::base::test_support::texts(w)
+                    .iter()
+                    .any(|t| t.text() == DOT_GROUP_MODE_HINT)
+            );
             assert!(
                 w.find(element("room-form-preview", ids[0])).visible()
                     && w.find(element("room-form-preview", ids[1])).visible()
@@ -262,6 +271,18 @@ fn exercise(width: f32, height: f32, empty: bool, long: bool, screenshot: &str) 
             assert!(view.read(cx).adding && view.read(cx).add_dialog.is_some());
             assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
         } else {
+            // The truthful mode hint can wrap at compact width. Use the
+            // existing scroll owner to reveal the full submit hit target.
+            let submit = w.find("create-room").bounds();
+            let pane = w.find("room-form-scroll").bounds();
+            if submit.origin.y + submit.size.height > pane.origin.y + pane.size.height {
+                w.scroll(
+                    "room-form-scroll",
+                    ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                    cx,
+                );
+                w.render_frame(cx);
+            }
             w.click("create-room", cx);
             w.render_frame(cx);
             let v = view.read(cx);

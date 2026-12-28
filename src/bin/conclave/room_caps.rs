@@ -292,7 +292,15 @@ impl View {
             return p;
         };
         let available = self.room_caps_scope_ok(d, cx);
-        p=p.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} • {:?} mode (unchanged)",d.scope.name(),d.scope.mode())))
+        let has_dot = self
+            .data
+            .rooms
+            .iter()
+            .find(|room| room.id == d.scope.room())
+            .is_some_and(|room| group_has_dot(&self.data, room.members.iter().copied()));
+        p=p.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} • {} mode (unchanged)",d.scope.name(),group_mode_label(d.scope.mode(),has_dot))))
+            .when(has_dot, |p| p.child(div().id("room-caps-dot-hint").text_xs().text_color(cx.theme().muted_foreground)
+                .child(DOT_GROUP_MODE_HINT.test_text(DOT_GROUP_MODE_HINT)).test_support()))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Applies to future explicit submissions. Does not change coordination mode, resume a pause, or send any messages."))
             .child(div().text_xs().child(format!("Current pause preserved: {:?}",d.scope.paused())));
         for (id, label, range, state) in [
@@ -654,6 +662,12 @@ mod tests {
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.find("room-caps-dialog").visible());
+            assert!(w.find("room-caps-dot-hint").visible());
+            assert!(
+                gpui_kit::base::test_support::texts(w)
+                    .iter()
+                    .any(|t| t.text() == DOT_GROUP_MODE_HINT)
+            );
             assert_eq!(w.find("room-caps-confirm").disabled(), Some(true));
             assert_eq!(w.find("room-caps-review").disabled(), Some(true));
             // Actual native stepper interaction. Cancel must not write.
