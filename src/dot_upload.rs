@@ -1283,9 +1283,13 @@ impl ApprovedFiles {
                 .pointer("/reply_to/message_id")
                 .and_then(Value::as_str)
                 != target.remote_id.as_deref()
-                || result
-                    .pointer("/reply_to/room_id")
-                    .is_some_and(|v| v.as_str() != Some(room)))
+                || !matches!(
+                    crate::dot_reply::parse(&result, room, &remote),
+                    Some(crate::dot_reply::ReplyObservation::Reference {
+                        kind: crate::dot_reply::ReplyKind::Direct,
+                        ..
+                    })
+                ))
         {
             return Err(Error::Protocol);
         }

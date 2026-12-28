@@ -1328,6 +1328,9 @@ enum ReplyFilesFixture {
     DefaultStableScope,
     MissingReplyEcho,
     WrongReplyEcho,
+    SelfReplyRoot,
+    MalformedReplyRoot,
+    ExtraReplyField,
     WrongRequestEcho,
 }
 fn reply_files_fixture(
@@ -1521,6 +1524,15 @@ fn reply_files_fixture(
                         }
                         ReplyFilesFixture::WrongReplyEcho => {
                             ack["reply_to"]["message_id"] = json!("wrong-source");
+                        }
+                        ReplyFilesFixture::SelfReplyRoot => {
+                            ack["reply_root_message_id"] = json!("combined-reply-message");
+                        }
+                        ReplyFilesFixture::MalformedReplyRoot => {
+                            ack["reply_root_message_id"] = json!(42);
+                        }
+                        ReplyFilesFixture::ExtraReplyField => {
+                            ack["reply_to"]["quote"] = json!("unsupported");
                         }
                         ReplyFilesFixture::WrongRequestEcho => {
                             ack["request_id"] = json!("wrong-request");
@@ -1722,6 +1734,21 @@ fn combined_reply_files_rejects_stale_target_partial_upload_or_uncorrelated_ack_
         ),
         (
             ReplyFilesFixture::WrongReplyEcho,
+            FileSendPhase::MessageReceipt,
+            2,
+        ),
+        (
+            ReplyFilesFixture::SelfReplyRoot,
+            FileSendPhase::MessageReceipt,
+            2,
+        ),
+        (
+            ReplyFilesFixture::MalformedReplyRoot,
+            FileSendPhase::MessageReceipt,
+            2,
+        ),
+        (
+            ReplyFilesFixture::ExtraReplyField,
             FileSendPhase::MessageReceipt,
             2,
         ),
