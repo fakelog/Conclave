@@ -511,9 +511,11 @@ mod tests {
             "",
         )
         .unwrap();
+        // Workspace is selected before attaching any remote route, just
+        // as for a real new local Dot account.
+        account.set_dot_account_id("fixture-workspace").unwrap();
         account.remote_profile = Some("fixture-profile".into());
         account.remote_room = Some("fixture-room".into());
-        account.set_dot_account_id("fixture-workspace").unwrap();
         let id = account.id;
         snapshot.add_account(account).unwrap();
         store.save(&snapshot).unwrap();
