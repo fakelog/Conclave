@@ -769,6 +769,22 @@ pub fn verified_older_page_for_desktop_fixture(
     let page = parse_page_with_proof(account, None, MAX_PAGE, raw, Some(&proof))?;
     crate::dot_history_older::OlderHistoryPage::from_verified(scope, page)
 }
+/// Synthetic actorless tombstone page for actual native projection tests.
+/// Pure existing verified parser; no credentials or transport.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn tombstone_page_for_desktop_fixture(a: &Account, remote_id: &str) -> Result<HistoryPage> {
+    let proof = crate::dot_room_proof::live_fixture(a);
+    parse_page_with_proof(
+        a,
+        None,
+        MAX_PAGE,
+        &serde_json::json!({
+            "items": [{"id":remote_id, "room_id":proof.room(), "deleted_at":"2026-01-02T00:00:00Z"}]
+        }),
+        Some(&proof),
+    )
+}
 /// Session-only read watcher, fixed to one exact account and room. The UI
 /// stops on the first error or selection/identity change; no background POST.
 #[derive(Debug, Clone)]

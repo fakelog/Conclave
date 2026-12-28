@@ -88,16 +88,48 @@ pub fn current_transcript_row<'a>(
     if !is_remote_deleted(state, target, message) {
         return std::borrow::Cow::Borrowed(message);
     }
-    let mut redacted = message.clone();
-    redacted.text = REMOTE_DELETED_NOTICE.into();
-    redacted.dot_attachments.clear();
-    redacted.image = None;
-    redacted.dot_image_approval = None;
-    redacted.dot_file_upload = None;
-    redacted.dot_observation = None;
-    redacted.dot_reply_send = None;
-    redacted.final_deliverable = false;
-    std::borrow::Cow::Owned(redacted)
+    std::borrow::Cow::Owned(redacted_transcript_row(message))
+}
+
+/// Project a row using one ephemeral exact direct-route deletion index.
+/// Equivalent to current_transcript_row(DirectAccount); avoids per-row
+/// tombstone scans in long retained transcripts.
+pub fn current_direct_transcript_row<'a>(
+    index: &crate::dot_tombstone::DirectDeletionIndex<'_>,
+    message: &'a Message,
+) -> std::borrow::Cow<'a, Message> {
+    if message
+        .remote_id
+        .as_deref()
+        .is_some_and(|remote| index.contains(remote))
+    {
+        std::borrow::Cow::Owned(redacted_transcript_row(message))
+    } else {
+        std::borrow::Cow::Borrowed(message)
+    }
+}
+
+/// Construct the exact redacted projection without first cloning the private
+/// deleted text, attachments or journal. Explicit fields ensure a newly
+/// added Message field cannot silently bypass the redaction policy.
+fn redacted_transcript_row(message: &Message) -> Message {
+    Message {
+        id: message.id,
+        role: message.role,
+        text: REMOTE_DELETED_NOTICE.into(),
+        created_at_ms: message.created_at_ms,
+        delivery: message.delivery,
+        member: message.member,
+        remote_id: message.remote_id.clone(),
+        final_deliverable: false,
+        image: None,
+        dot_image_approval: None,
+        dot_attachments: Vec::new(),
+        dot_observation: None,
+        dot_file_upload: None,
+        dot_reply_send: None,
+        outbox_reviewed_at_ms: message.outbox_reviewed_at_ms,
+    }
 }
 /// Exact deleted local row IDs, for invalidating private preview material.
 pub(crate) fn deleted_row_ids(

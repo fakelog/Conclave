@@ -1237,3 +1237,189 @@ fn exercise_direct_copy() {
     }
     assert_eq!(std::fs::read(&path).unwrap(), baseline);
 }
+
+/// A real retained scroller with a fresh exact tombstone. Stable subsequent
+/// renders/searches must not rebuild an entire 10k-style projection merely
+/// because one row is deleted. Core test covers deterministic 10k counts;
+/// this native fixture uses 600 rows to keep actual offscreen paint bounded.
+#[test]
+fn native_virtual_direct_tombstone_projection_reused_and_redacted() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_tombstone_projection)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_tombstone_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut a = Account::new(
+        "Tombstone fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    a.remote_profile = Some("fixture-profile".into());
+    a.remote_room = Some("fixture-room".into());
+    let id = a.id;
+    data.add_account(a.clone()).unwrap();
+    let b = Account::new(
+        "Other fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let other = b.id;
+    data.add_account(b).unwrap();
+    let mut first = None;
+    for i in 0..600 {
+        let text = if i == 0 {
+            "PRIVATE-DELETED-EXACT-FIXTURE".into()
+        } else {
+            format!("Fixture {i} {}", "x ".repeat(300))
+        };
+        let mut m = Message::new(Role::Assistant, text, None, Delivery::Accepted).unwrap();
+        m.remote_id = Some(format!("fixture-row-{i}"));
+        if i == 0 {
+            first = Some(m.id);
+        }
+        data.append(id, m).unwrap();
+    }
+    let first = first.unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let window = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    let (before, count) = cx
+        .update_window(window, |_, w, cx| {
+            w.click(button("account", id), cx);
+            w.render_frame(cx);
+            assert!(w.find(button("chat-message", first)).visible());
+            assert!(w.try_find(button("direct-copy-message", first)).is_some());
+            let v = view.read(cx);
+            let timeline = v.virtual_direct.as_ref().unwrap();
+            (timeline.weak_messages(), timeline.full_projection_builds())
+        })
+        .unwrap();
+    cx.update_window(window, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            let page =
+                conclave::dot::tombstone_page_for_desktop_fixture(&a, "fixture-row-0").unwrap();
+            assert_eq!(v.data.merge_dot_page(id, page).unwrap().updated, 1);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let timeline = view.read(cx).virtual_direct.as_ref().unwrap();
+        assert_eq!(timeline.full_projection_builds(), count + 1);
+        assert_eq!(
+            timeline.projected_messages()[0].text,
+            conclave::export::REMOTE_DELETED_NOTICE
+        );
+        assert!(w.find(button("chat-message", first)).visible());
+        assert!(w.try_find(button("direct-copy-message", first)).is_none());
+        assert!(
+            super::current_direct_message_hits(
+                &view.read(cx).data,
+                id,
+                "PRIVATE-DELETED-EXACT-FIXTURE"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            super::current_direct_message_hits(&view.read(cx).data, id, "Remote message deleted"),
+            vec![first]
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            before.upgrade().is_none(),
+            "prior unredacted render projection retained"
+        );
+        let stable = view
+            .read(cx)
+            .virtual_direct
+            .as_ref()
+            .unwrap()
+            .weak_messages();
+        for _ in 0..3 {
+            view.update(cx, |_, cx| cx.notify());
+            w.render_frame(cx);
+            let timeline = view.read(cx).virtual_direct.as_ref().unwrap();
+            assert_eq!(timeline.full_projection_builds(), count + 1);
+            assert!(std::sync::Weak::ptr_eq(&stable, &timeline.weak_messages()));
+        }
+        w.click("direct-search-toggle", cx);
+        view.update(cx, |v, cx| {
+            v.direct_search_query
+                .update(cx, |i, cx| i.set_value("Remote message deleted", w, cx));
+        });
+        w.render_frame(cx);
+        let timeline = view.read(cx).virtual_direct.as_ref().unwrap();
+        assert_eq!(timeline.full_projection_builds(), count + 1);
+        assert_eq!(
+            timeline.search_hits("Remote message deleted"),
+            Some(&[first][..])
+        );
+        assert!(std::sync::Weak::ptr_eq(&stable, &timeline.weak_messages()));
+        view.update(cx, |v, cx| {
+            // Exact other visible source text change must rebuild once,
+            // while the deleted row still stays redacted.
+            v.data.conversations.get_mut(&id).unwrap().messages[1]
+                .text
+                .push_str(" changed");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let timeline = view.read(cx).virtual_direct.as_ref().unwrap();
+        assert_eq!(timeline.full_projection_builds(), count + 2);
+        assert_eq!(
+            timeline.projected_messages()[0].text,
+            conclave::export::REMOTE_DELETED_NOTICE
+        );
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        w.click(button("account", other), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).virtual_direct.is_none());
+        assert!(w.try_find(button("chat-message", first)).is_none());
+        assert!(view.read(cx).credentials.is_empty() && view.read(cx).busy.is_empty());
+    })
+    .unwrap();
+}

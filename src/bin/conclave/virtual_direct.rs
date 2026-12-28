@@ -75,6 +75,28 @@ pub(super) struct DirectTimeline {
     current: Option<Id>,
     rich_start: usize,
     reply_buttons: Option<bool>,
+    #[cfg(test)]
+    full_projection_builds: usize,
+}
+
+fn project_direct_rows(
+    index: &conclave::dot_tombstone::DirectDeletionIndex<'_>,
+    raw: &[Message],
+) -> Arc<[Message]> {
+    raw.iter()
+        .map(|m| conclave::export::current_direct_transcript_row(index, m).into_owned())
+        .collect::<Vec<_>>()
+        .into()
+}
+fn direct_projection_matches(
+    index: &conclave::dot_tombstone::DirectDeletionIndex<'_>,
+    raw: &[Message],
+    current: &[Message],
+) -> bool {
+    raw.len() == current.len()
+        && raw.iter().zip(current).all(|(raw, projected)| {
+            conclave::export::current_direct_transcript_row(index, raw).as_ref() == projected
+        })
 }
 
 fn index_of(messages: &[Message], indices: &[usize], id: Id) -> Option<usize> {
@@ -119,6 +141,9 @@ impl DirectTimeline {
             request,
             reply_buttons,
         } = projection;
+        let deletion_index = snapshot.dot_direct_deletion_index(account.id);
+        let projected = project_direct_rows(&deletion_index, messages);
+        let messages = projected.as_ref();
         let hits = direct_message_hits(messages, query);
         let current = requested_match(&hits, current);
         let indices = indices_for(messages, filter, &hits);
@@ -129,7 +154,7 @@ impl DirectTimeline {
         let result = Self {
             account,
             state,
-            messages: Arc::from(messages),
+            messages: projected,
             indices,
             chronology,
             authors: Arc::new(
@@ -145,6 +170,8 @@ impl DirectTimeline {
             current,
             rich_start,
             reply_buttons,
+            #[cfg(test)]
+            full_projection_builds: 1,
         };
         // Preserve the former direct transcript's initial top position; the
         // component provides an explicit jump to latest and then follows tail.
@@ -179,7 +206,18 @@ impl DirectTimeline {
             request,
             reply_buttons,
         } = projection;
-        let source_changed = self.messages.as_ref() != messages;
+        let deletion_index = snapshot.dot_direct_deletion_index(self.account.id);
+        let source_changed = !direct_projection_matches(&deletion_index, messages, &self.messages);
+        let next_messages = if source_changed {
+            #[cfg(test)]
+            {
+                self.full_projection_builds += 1;
+            }
+            project_direct_rows(&deletion_index, messages)
+        } else {
+            self.messages.clone()
+        };
+        let messages = next_messages.as_ref();
         let query_changed = self.query != query;
         let reply_buttons_changed = self.reply_buttons != reply_buttons;
         let filter_changed = self.filter != filter || (filter && query_changed);
@@ -209,11 +247,6 @@ impl DirectTimeline {
             self.apply_scroll(request, cx);
             return;
         }
-        let next_messages = if source_changed {
-            Arc::from(messages)
-        } else {
-            self.messages.clone()
-        };
         let next_replies = if source_changed {
             Arc::new(conclave::dot_reply::direct_labels(
                 snapshot,
@@ -353,6 +386,15 @@ impl DirectTimeline {
                 state.remeasure_items(index..index + 1, cx);
             });
         }
+    }
+    /// Already redacted coherent projection for the same render pass.
+    /// The owner syncs it from the current immutable snapshot before chat().
+    pub(super) fn projected_messages(&self) -> &[Message] {
+        &self.messages
+    }
+    #[cfg(test)]
+    pub(super) fn full_projection_builds(&self) -> usize {
+        self.full_projection_builds
     }
     pub(super) fn search_hits(&self, query: &str) -> Option<&[Id]> {
         (self.query == query).then_some(self.hits.as_slice())

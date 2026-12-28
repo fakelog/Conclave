@@ -1243,6 +1243,24 @@ fn current_chat_rows<'a>(
     target: conclave::export_html::TranscriptTarget,
     messages: &'a [Message],
 ) -> std::borrow::Cow<'a, [Message]> {
+    if let conclave::export_html::TranscriptTarget::DirectAccount(id) = target {
+        let index = data.dot_direct_deletion_index(id);
+        if messages.iter().any(|m| {
+            m.remote_id
+                .as_deref()
+                .is_some_and(|remote| index.contains(remote))
+        }) {
+            return std::borrow::Cow::Owned(
+                messages
+                    .iter()
+                    .map(|m| {
+                        conclave::export::current_direct_transcript_row(&index, m).into_owned()
+                    })
+                    .collect(),
+            );
+        }
+        return std::borrow::Cow::Borrowed(messages);
+    }
     if messages
         .iter()
         .any(|m| conclave::export::is_remote_deleted(data, target, m))
@@ -1257,26 +1275,48 @@ fn current_chat_rows<'a>(
         std::borrow::Cow::Borrowed(messages)
     }
 }
-fn current_direct_rows(data: &Snapshot, id: Id) -> std::borrow::Cow<'_, [Message]> {
-    current_chat_rows(
-        data,
-        conclave::export_html::TranscriptTarget::DirectAccount(id),
-        data.messages(id),
+fn direct_message_hits(messages: &[Message], query: &str) -> Vec<Id> {
+    direct_message_hits_from(
+        messages
+            .iter()
+            .map(|m| (m.id, m.created_at_ms, m.text.as_str())),
+        query,
     )
 }
-fn direct_message_hits(messages: &[Message], query: &str) -> Vec<Id> {
+fn current_direct_message_hits(data: &Snapshot, id: Id, query: &str) -> Vec<Id> {
+    let index = data.dot_direct_deletion_index(id);
+    direct_message_hits_from(
+        data.messages(id).iter().map(|m| {
+            let text = if m
+                .remote_id
+                .as_deref()
+                .is_some_and(|remote| index.contains(remote))
+            {
+                conclave::export::REMOTE_DELETED_NOTICE
+            } else {
+                &m.text
+            };
+            (m.id, m.created_at_ms, text)
+        }),
+        query,
+    )
+}
+fn direct_message_hits_from<'a>(
+    messages: impl Iterator<Item = (Id, u64, &'a str)>,
+    query: &str,
+) -> Vec<Id> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() || needle.len() > 4096 {
         return vec![];
     }
     let mut last_stamp = 0;
     let mut hits = Vec::new();
-    for m in messages {
-        if m.created_at_ms != 0 {
-            last_stamp = m.created_at_ms;
+    for (id, stamp, text) in messages {
+        if stamp != 0 {
+            last_stamp = stamp;
         }
-        if m.text.to_lowercase().contains(&needle) {
-            hits.push((last_stamp, m.id));
+        if text.to_lowercase().contains(&needle) {
+            hits.push((last_stamp, id));
         }
     }
     hits.sort_by_key(|(stamp, _)| *stamp);
@@ -12218,7 +12258,7 @@ impl View {
             cx.notify();
             return;
         }
-        let hits = direct_message_hits(&current_direct_rows(&self.data, account), &query);
+        let hits = current_direct_message_hits(&self.data, account, &query);
         if let Some(pin) = self.direct_search.as_mut() {
             pin.last_query = query;
             pin.selected = hits.first().copied();
@@ -12264,8 +12304,8 @@ impl View {
             return;
         }
         let query = self.direct_search_query.read(cx).value().to_string();
-        let messages = current_direct_rows(&self.data, pin.account.id);
-        let hits = direct_message_hits(&messages, &query);
+        let messages = self.data.messages(pin.account.id);
+        let hits = current_direct_message_hits(&self.data, pin.account.id, &query);
         let selected = pin
             .selected
             .filter(|id| hits.contains(id))
@@ -12305,8 +12345,9 @@ impl View {
             cx.notify();
             return;
         }
-        let hits = direct_message_hits(
-            &current_direct_rows(&self.data, pin.account.id),
+        let hits = current_direct_message_hits(
+            &self.data,
+            pin.account.id,
             &self.direct_search_query.read(cx).value(),
         );
         let next = direct_hit_step(&hits, pin.selected, direction);
@@ -12356,7 +12397,7 @@ impl View {
             self.virtual_direct_request = None;
             return;
         };
-        let messages = current_direct_rows(&self.data, account.id);
+        let messages = self.data.messages(account.id);
         let search = self
             .direct_search
             .as_ref()
@@ -12379,7 +12420,7 @@ impl View {
             .filter(|_| search.is_some());
         let projection = virtual_direct::DirectProjection::new(
             &self.data,
-            &messages,
+            messages,
             authors,
             &query,
             filter,
@@ -12622,7 +12663,17 @@ impl View {
         } else {
             conclave::export_html::TranscriptTarget::DirectAccount(id)
         };
-        let current_rows = current_chat_rows(&self.data, target, messages);
+        let virtual_timeline = self
+            .virtual_direct
+            .as_ref()
+            .filter(|timeline| !room && self.data.account(id).is_ok_and(|a| timeline.matches(a)));
+        // sync_virtual_direct ran against this snapshot in Render. Reuse the
+        // same redacted immutable projection already used by row painting.
+        let current_rows = if let Some(timeline) = virtual_timeline {
+            std::borrow::Cow::Borrowed(timeline.projected_messages())
+        } else {
+            current_chat_rows(&self.data, target, messages)
+        };
         let messages = current_rows.as_ref();
         let rich_start = conclave_markdown::rich_start(messages);
         let group_reply_scope = room
@@ -12680,10 +12731,6 @@ impl View {
         let query = search.map_or_else(SharedString::default, |_| {
             self.direct_search_query.read(cx).value()
         });
-        let virtual_timeline = self
-            .virtual_direct
-            .as_ref()
-            .filter(|timeline| !room && self.data.account(id).is_ok_and(|a| timeline.matches(a)));
         let reply_action = self
             .credentials
             .generation(id)

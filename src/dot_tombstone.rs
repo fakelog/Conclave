@@ -177,6 +177,37 @@ impl RemoteTombstones {
             .map(RemoteTombstone::deleted_at_ms)
     }
 }
+/// Ephemeral read-only membership index for one exact current direct
+/// route. Contains only borrowed remote deletion identities, never text or
+/// attachments; cannot outlive the immutable Snapshot it was built from.
+pub struct DirectDeletionIndex<'a> {
+    ids: BTreeSet<&'a str>,
+}
+impl DirectDeletionIndex<'_> {
+    pub fn contains(&self, remote: &str) -> bool {
+        self.ids.contains(remote)
+    }
+}
+impl Snapshot {
+    /// One scan of bounded tombstones per direct transcript projection,
+    /// rather than rebuilding the account scope and scanning them per row.
+    /// Uses exactly the same scope capture as dot_message_deleted_at.
+    pub fn dot_direct_deletion_index(&self, account: Id) -> DirectDeletionIndex<'_> {
+        let scope = self
+            .account(account)
+            .ok()
+            .and_then(|a| Scope::capture(a).ok());
+        let ids = scope.map_or_else(BTreeSet::new, |scope| {
+            self.dot_tombstones
+                .rows
+                .iter()
+                .filter(|row| row.scope == scope)
+                .map(|row| row.remote_id.as_str())
+                .collect()
+        });
+        DirectDeletionIndex { ids }
+    }
+}
 impl Snapshot {
     /// Current exact Dot route deletion marker. Absence does NOT certify
     /// the remote message exists; retained local history is not erased.
@@ -196,5 +227,109 @@ impl Snapshot {
             workspace: p.workspace.clone(),
         };
         self.dot_tombstones.lookup(&scope, &p.remote_id)
+    }
+}
+
+#[cfg(test)]
+mod projection_index_tests {
+    use super::*;
+    use crate::{Delivery, Message, Role};
+    use std::borrow::Cow;
+
+    #[test]
+    fn direct_index_10k_rows_exact_scope_and_projection_cost() {
+        let mut state = Snapshot::default();
+        let mut a = Account::new(
+            "Synthetic direct",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.remote_profile = Some("fixture-profile".into());
+        a.remote_room = Some("fixture-room".into());
+        state.add_account(a.clone()).unwrap();
+        let scope = Scope::capture(&a).unwrap();
+        // 4096 real, bounded tombstone records. Exactly one matches the
+        // visible 10k-row fixture; all remaining IDs are disjoint.
+        state.dot_tombstones.rows = (0..MAX_PER_ROUTE)
+            .map(|i| RemoteTombstone {
+                scope: scope.clone(),
+                remote_id: if i == 0 {
+                    "visible-5000".into()
+                } else {
+                    format!("other-{i}")
+                },
+                deleted_at_ms: 1,
+            })
+            .collect();
+        state.dot_tombstones.validate_for_snapshot(&state).unwrap();
+        let rows: Vec<_> = (0..10_000)
+            .map(|i| {
+                let mut m =
+                    Message::new(Role::Assistant, "x".repeat(1024), None, Delivery::Accepted)
+                        .unwrap();
+                m.remote_id = Some(format!("visible-{i}"));
+                m
+            })
+            .collect();
+        // Count the exact legacy linear scan positions on this fixture,
+        // not wall-clock timings. Old render did this full scan twice.
+        let old_comparisons: usize = rows
+            .iter()
+            .map(|m| {
+                state
+                    .dot_tombstones
+                    .rows
+                    .iter()
+                    .position(|row| {
+                        row.scope == scope
+                            && row.remote_id.as_str() == m.remote_id.as_deref().unwrap()
+                    })
+                    .map_or(MAX_PER_ROUTE, |i| i + 1)
+            })
+            .sum();
+        assert_eq!(old_comparisons, 9999 * MAX_PER_ROUTE + 1);
+        assert_eq!(old_comparisons * 2, 81_911_810);
+        let index = state.dot_direct_deletion_index(a.id);
+        assert_eq!(index.ids.len(), MAX_PER_ROUTE);
+        let (mut borrowed, mut owned) = (0, 0);
+        for (i, m) in rows.iter().enumerate() {
+            let projected = crate::export::current_direct_transcript_row(&index, m);
+            match projected {
+                Cow::Borrowed(row) => {
+                    borrowed += 1;
+                    assert_eq!(row.id, m.id);
+                    assert!(std::ptr::eq(row, m));
+                }
+                Cow::Owned(row) => {
+                    owned += 1;
+                    assert_eq!(i, 5000);
+                    assert_eq!(row.text, crate::export::REMOTE_DELETED_NOTICE);
+                    assert_eq!(row.id, m.id);
+                }
+            }
+        }
+        // One indexed membership probe per row, one bounded index build;
+        // no full-vector clone is necessary for a stable retained compare.
+        assert_eq!((borrowed, owned), (9999, 1));
+        assert_eq!(rows[5000].text.len(), 1024);
+        assert_eq!(state.dot_message_deleted_at(a.id, "visible-5000"), Some(1));
+        assert_eq!(state.dot_message_deleted_at(a.id, "visible-4999"), None);
+        let old = crate::export::current_transcript_row(
+            &state,
+            crate::export_html::TranscriptTarget::DirectAccount(a.id),
+            &rows[5000],
+        );
+        assert_eq!(
+            old,
+            crate::export::current_direct_transcript_row(&index, &rows[5000])
+        );
+        drop(index);
+        // No borrowing or matching a tombstone across profile/room/workspace.
+        state.account_mut(a.id).unwrap().remote_profile = Some("other-profile".into());
+        let changed = state.dot_direct_deletion_index(a.id);
+        assert!(!changed.contains("visible-5000"));
+        assert_eq!(state.dot_message_deleted_at(a.id, "visible-5000"), None);
     }
 }
