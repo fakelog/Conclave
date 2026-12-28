@@ -225,6 +225,13 @@ fn exercise(width: f32, height: f32) {
         w.press("escape", app);
         w.press("escape", app);
         assert!(view.read(app).command_palette.is_none());
+    })
+    .unwrap();
+    // GPUI Kit retains closing Dialog instances during their exit motion.
+    // Complete that real transition before reopening the palette/target.
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| {
         view.update(app, |v, cx| {
             v.data.remove_owned_member(group, c).unwrap();
             v.store.save(&v.data).unwrap();
@@ -272,6 +279,7 @@ fn exercise(width: f32, height: f32) {
         w.press("enter", app);
     })
     .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
     cx.update_window(window, |_, w, app| {
         assert!(view.read(app).selection == Selection::Account(c));

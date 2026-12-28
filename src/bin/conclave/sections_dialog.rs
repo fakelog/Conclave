@@ -759,6 +759,7 @@ mod tests {
             .find(|item| item.role() == Some(gpui_kit::Role::MenuItem))
             .expect("exact native section menu item");
         assert!(item.visible());
+        assert_ne!(item.disabled(), Some(true));
         w.within("popup-menu")
             .click(item.path().last().unwrap().clone(), app);
         w.render_frame(app);
@@ -851,6 +852,12 @@ mod tests {
             w.render_frame(app);
             w.click("sections-review-name", app);
             w.render_frame(app);
+            let d = view.read(app).sections_dialog.as_ref().unwrap();
+            let SectionScreen::Review(review) = &d.screen else {
+                panic!("cancel must follow the actual Create review, not an editor");
+            };
+            assert!(matches!(review.summary(), SectionChangeSummary::Create { section } if section.name()=="Discarded"));
+            assert!(view.read(app).data.local_sections().sections().is_empty());
             assert_eq!(std::fs::read(&path).unwrap(), baseline);
             w.click("sections-back", app);
             view.update(app, |v, cx| {
@@ -926,6 +933,41 @@ mod tests {
         }
         cx.update_window(window, |_, w, app| {
             query(&view, "Direct fixture", w, app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // Distinguish stale *revision* from changed Settings scope. Create
+        // and remove an unrelated local section via the exact core review
+        // while the same account row and query remain selected. A callback
+        // retained from the old menu must not move the account.
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let pin = Rc::new(v.settings_account_row_pin(direct, cx).unwrap());
+                let revision = v.data.local_sections().revision();
+                let create = SectionChangeReview::create(&v.data, "Revision probe").unwrap();
+                let probe = match create.summary() {
+                    SectionChangeSummary::Create { section } => section.id(),
+                    _ => panic!("expected Create"),
+                };
+                v.store
+                    .confirm_section_change(&mut v.data, create, true)
+                    .unwrap();
+                assert!(v.settings_account_row_pin(direct, cx).as_ref() == Some(pin.as_ref()));
+                assert_ne!(v.data.local_sections().revision(), revision);
+                let before = std::fs::read(v.store.path()).unwrap();
+                v.open_section_assignment(&pin, revision, None, w, cx);
+                assert!(v.sections_dialog.is_none());
+                assert_eq!(
+                    v.data.local_sections().assigned_section(direct),
+                    Some(section)
+                );
+                assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+                let remove = SectionChangeReview::remove(&v.data, probe).unwrap();
+                v.store
+                    .confirm_section_change(&mut v.data, remove, true)
+                    .unwrap();
+                cx.notify();
+            });
         })
         .unwrap();
         cx.run_until_parked();
