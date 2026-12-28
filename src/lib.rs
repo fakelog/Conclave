@@ -41,6 +41,7 @@ pub mod gemini_web;
 pub mod generation;
 pub mod grok;
 pub mod group_address;
+pub mod group_brief;
 pub mod hark;
 pub mod hermes;
 pub mod local_drafts;

@@ -3651,7 +3651,46 @@ fn exercise_recipient_action() {
             view.read(cx).group_recipients.as_ref().unwrap().selected,
             BTreeSet::from([b])
         );
+        let brief_pin = GroupRecipients::presented(
+            &view.read(cx).data,
+            group,
+            view.read(cx).group_recipients.as_ref(),
+        )
+        .unwrap();
+        let before = std::fs::read(view.read(cx).store.path()).unwrap();
+        w.click("group-prepare-brief", cx);
+        let text = view.read(cx).composer.read(cx).value().to_string();
+        assert_eq!(
+            text,
+            conclave::group_brief::prepare_group_brief(&view.read(cx).data, group).unwrap()
+        );
+        assert!(
+            text.contains("alias=@Alpha")
+                && text.contains("alias=@Beta")
+                && !text.contains("alias=@Gamma")
+        );
+        assert!(!super::group_text_has_explicit_recipient(&text));
+        assert_eq!(
+            super::composer_group_targets(
+                &view.read(cx).data,
+                group,
+                &text,
+                view.read(cx).group_recipients.as_ref()
+            )
+            .unwrap(),
+            vec![b]
+        );
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), before);
+        assert!(view.read(cx).data.rooms[0].queue.is_empty());
+        assert_eq!(w.find("group-prepare-brief").disabled(), Some(true));
         view.update(cx, |v, cx| {
+            v.prepare_group_brief(&brief_pin, w, cx);
+            assert_eq!(v.composer.read(cx).value().as_ref(), text);
+            assert_eq!(
+                v.group_recipients.as_ref().unwrap().selected,
+                BTreeSet::from([b])
+            );
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
             v.composer
                 .update(cx, |i, cx| i.set_value("Local draft remains", w, cx));
         });
@@ -3692,6 +3731,12 @@ fn exercise_recipient_action() {
             v.data.add_owned_member(group, c).unwrap();
             v.store.save(&v.data).unwrap();
             let after_add = std::fs::read(v.store.path()).unwrap();
+            v.composer.update(cx, |i, cx| i.set_value("", w, cx));
+            v.prepare_group_brief(&before_add, w, cx);
+            assert!(v.composer.read(cx).value().is_empty());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), after_add);
+            v.composer
+                .update(cx, |i, cx| i.set_value("Local draft remains", w, cx));
             v.choose_group_recipient(&before_add, None, true, w, cx);
             assert!(v.status.contains("choices changed"));
             assert_eq!(

@@ -21,6 +21,8 @@ mod account_rename;
 
 #[path = "conclave/composer_attachments.rs"]
 mod composer_attachments;
+#[path = "conclave/group_brief.rs"]
+mod group_brief;
 #[path = "conclave/group_reply.rs"]
 mod group_reply;
 #[path = "conclave/memory_migration.rs"]
@@ -11624,9 +11626,11 @@ impl View {
                         let effective=composer_group_targets(&self.data,id,&self.composer.read(cx).value(),chosen);
                         let all_pin=presented.clone();
                         let clear_pin=presented.clone();
-                        panel.child(v_flex().gap_1().child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(if explicit{
+                        let brief_pin=presented.clone();
+                        panel.child(v_flex().gap_1().child(h_flex().gap_1().items_center().child(div().flex_1().min_w_0().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(if explicit{
                             match effective {Ok(ids)=>format!("Explicit @aliases address {} recipient(s); chips ignored",ids.len()),Err(_)=>"Invalid or ambiguous @recipient; send blocked".into()}
                         }else{format!("Recipients: {count} selected • @aliases override chips")}))
+                        .child(Button::new("group-prepare-brief").small().ghost().label("Prepare collaboration brief").tooltip("Insert current participant aliases into an empty local draft; no recipient change or send").disabled(brief_pin.is_none()||r.members.len()<2||!self.group_brief_ready(id,cx)).on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=brief_pin.as_deref(){this.prepare_group_brief(pin,w,cx)}))))
                         .child(h_flex().min_w_0().gap_1().child(div().id("group-recipient-chips").flex_1().min_w_0().max_h(px(32.)).overflow_x_scroll().child(h_flex().gap_1()
                             .children(r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|{
                                 let member=a.id;
