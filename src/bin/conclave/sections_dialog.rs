@@ -723,3 +723,273 @@ impl View {
         body.into_any_element()
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use std::{cell::RefCell, time::Duration};
+
+    #[::core::prelude::v1::test]
+    fn native_sections_settings_review_and_assignment() {
+        std::thread::Builder::new()
+            .name("native-local-sections-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn other_state(state: &Snapshot) -> serde_json::Value {
+        let mut value = serde_json::to_value(state).unwrap();
+        value.as_object_mut().unwrap().remove("local_sections");
+        value
+    }
+    fn query(view: &Entity<View>, text: &str, w: &mut Window, app: &mut App) {
+        let state = view.read(app).app_settings_state.clone();
+        state.update(app, |s, cx| s.set_query(text, w, cx));
+    }
+    fn choose_section(w: &mut Window, app: &mut App, id: Id, name: &str) {
+        w.render_frame(app);
+        w.click(SharedString::from(format!("app-account-section-{id}")), app);
+        w.render_frame(app);
+        let item = w
+            .find_all_by_label(name)
+            .into_iter()
+            .find(|item| item.role() == Some(gpui_kit::Role::MenuItem))
+            .expect("exact native section menu item");
+        assert!(item.visible());
+        w.within("popup-menu")
+            .click(item.path().last().unwrap().clone(), app);
+        w.render_frame(app);
+    }
+    fn exercise() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut ids = vec![];
+        for name in ["Direct fixture", "Grouped fixture", "Pinned fixture"] {
+            let a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            ids.push(a.id);
+            data.add_account(a).unwrap();
+        }
+        let (direct, grouped, pinned) = (ids[0], ids[1], ids[2]);
+        let room = data
+            .create_owned_room("Fixture group", vec![grouped], RoomMode::Manual)
+            .unwrap();
+        data.set_account_pinned(pinned, true).unwrap();
+        data.append(
+            direct,
+            Message::new(
+                Role::Assistant,
+                "Retained local message".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let unchanged = other_state(&data);
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1024.), px(768.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("app-settings-open", app);
+            crate::app_settings::click_settings_page(w, "ChatGPT Dot accounts", app);
+            query(&view, "Configure sections", w, app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (handle, old_screen) = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                w.click("app-settings-configure-sections", app);
+                let d = view.read(app).sections_dialog.as_ref().unwrap();
+                (d.handle, d.screen_id)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("sections-new", app);
+            w.render_frame(app);
+            assert_eq!(w.find("sections-name").label(), Some("Section name"));
+            w.click("sections-name", app);
+            w.input("Discarded", app);
+            w.render_frame(app);
+            w.click("sections-review-name", app);
+            w.render_frame(app);
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+            w.click("sections-back", app);
+            view.update(app, |v, cx| {
+                v.begin_section_editor(handle, old_screen, EditSection::Create, w, cx)
+            });
+            assert!(matches!(
+                view.read(app).sections_dialog.as_ref().unwrap().screen,
+                SectionScreen::List
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let section = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                w.click("sections-new", app);
+                w.render_frame(app);
+                w.click("sections-name", app);
+                w.input("Research", app);
+                w.render_frame(app);
+                w.click("sections-review-name", app);
+                w.render_frame(app);
+                assert!(view.read(app).data.local_sections().sections().is_empty());
+                w.click("sections-confirm", app);
+                let v = view.read(app);
+                assert_eq!(v.data.local_sections().sections().len(), 1);
+                assert_eq!(other_state(&v.data), unchanged);
+                v.data.local_sections().sections()[0].id()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click(SharedString::from(format!("section-rename-{section}")), app);
+            w.render_frame(app);
+            w.click("sections-name", app);
+            w.press("ctrl-a", app);
+            w.input("Work", app);
+            w.render_frame(app);
+            w.click("sections-review-name", app);
+            w.render_frame(app);
+            w.click("sections-confirm", app);
+            assert_eq!(
+                view.read(app)
+                    .data
+                    .local_sections()
+                    .section(section)
+                    .unwrap()
+                    .name(),
+                "Work"
+            );
+            w.click("sections-cancel", app);
+        })
+        .unwrap();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        for (id, label) in [(direct, "Direct fixture"), (grouped, "Grouped fixture")] {
+            cx.update_window(window, |_, w, app| query(&view, label, w, app))
+                .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window,|_,w,app|{
+                choose_section(w,app,id,"Work");
+                let d=view.read(app).sections_dialog.as_ref().unwrap();
+                let SectionScreen::Review(review)=&d.screen else{panic!("expected assignment review");};
+                assert!(matches!(review.summary(),SectionChangeSummary::Assign{account,..} if *account==id));
+                assert!(view.read(app).data.local_sections().assigned_section(id).is_none());
+                w.click("sections-confirm",app);
+                assert_eq!(view.read(app).data.local_sections().assigned_section(id),Some(section));
+            }).unwrap();
+            cx.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        cx.update_window(window, |_, w, app| {
+            query(&view, "Direct fixture", w, app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let old_pin = cx.update(|app| {
+            let v = view.read(app);
+            (
+                Rc::new(v.settings_account_row_pin(direct, app).unwrap()),
+                v.data.local_sections().revision(),
+            )
+        });
+        cx.update_window(window, |_, w, app| {
+            query(&view, "Configure sections", w, app)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let old_review=cx.update_window(window,|_,w,app|{
+            w.render_frame(app);w.click("app-settings-configure-sections",app);
+            w.render_frame(app);w.click(SharedString::from(format!("section-remove-{section}")),app);
+            let d=view.read(app).sections_dialog.as_ref().unwrap();
+            let SectionScreen::Review(review)=&d.screen else{panic!("expected remove review");};
+            assert!(matches!(review.summary(),SectionChangeSummary::Remove{moved_to_default,..} if moved_to_default.len()==2));
+            (d.handle,review.id())
+        }).unwrap();
+        let before_cancel = std::fs::read(&path).unwrap();
+        // Canonical native settings query change closes this review. A
+        // retained modal/menu callback cannot act on a later scope.
+        cx.update_window(window, |_, w, app| query(&view, "Direct fixture", w, app))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            assert!(view.read(app).sections_dialog.is_none());
+            view.update(app, |v, cx| {
+                v.confirm_section_dialog(old_review.0, old_review.1, w, cx);
+                v.open_section_assignment(&old_pin.0, old_pin.1, None, w, cx);
+            });
+            assert!(view.read(app).sections_dialog.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), before_cancel);
+            query(&view, "Configure sections", w, app);
+        })
+        .unwrap();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("app-settings-configure-sections", app);
+            w.render_frame(app);
+            w.click(SharedString::from(format!("section-remove-{section}")), app);
+            w.render_frame(app);
+            w.click("sections-confirm", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(v.data.local_sections().sections().is_empty());
+            assert!(v.data.local_sections().assigned_section(direct).is_none());
+            assert!(v.data.local_sections().assigned_section(grouped).is_none());
+            assert_eq!(
+                v.data.room_owner(grouped).unwrap(),
+                conclave::room_ownership::RoomOwner::Group(room)
+            );
+            assert!(v.data.is_account_pinned(pinned));
+            assert_eq!(other_state(&v.data), unchanged);
+            assert!(v.credentials.is_empty() && v.busy.is_empty());
+        });
+    }
+}
