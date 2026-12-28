@@ -394,6 +394,8 @@ enum AppSettingsPage {
     DotAccounts,
     Vault,
     General,
+    McpWorkspace,
+    Schedules,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkbenchPage {

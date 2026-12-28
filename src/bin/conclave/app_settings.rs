@@ -13,12 +13,14 @@ use gpui_kit::component::{
 };
 
 impl AppSettingsPage {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Overview,
         Self::Connections,
         Self::DotAccounts,
         Self::Vault,
         Self::General,
+        Self::McpWorkspace,
+        Self::Schedules,
     ];
     pub(super) fn from_index(index: usize) -> Self {
         Self::ALL.get(index).copied().unwrap_or(Self::Overview)
@@ -36,6 +38,8 @@ impl AppSettingsPage {
             Self::DotAccounts => "ChatGPT Dot accounts",
             Self::Vault => "Password Vault",
             Self::General => "General & Security",
+            Self::McpWorkspace => "MCP & Workspace",
+            Self::Schedules => "Schedules",
         }
     }
     fn slug(self) -> &'static str {
@@ -45,6 +49,8 @@ impl AppSettingsPage {
             Self::DotAccounts => "dot",
             Self::Vault => "vault",
             Self::General => "general",
+            Self::McpWorkspace => "mcp-workspace",
+            Self::Schedules => "schedules",
         }
     }
 }
@@ -54,6 +60,63 @@ pub(super) struct SettingsScopePin {
     page: AppSettingsPage,
     query: SharedString,
     generation: Id,
+}
+
+/// The native Settings row opens an existing manager; it never embeds
+/// transport controls or implicitly starts a session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsManager {
+    Mcp,
+    Schedules,
+}
+impl SettingsManager {
+    fn page(self) -> AppSettingsPage {
+        match self {
+            Self::Mcp => AppSettingsPage::McpWorkspace,
+            Self::Schedules => AppSettingsPage::Schedules,
+        }
+    }
+    fn target(self) -> Selection {
+        match self {
+            Self::Mcp => Selection::Mcp,
+            Self::Schedules => Selection::Schedules,
+        }
+    }
+    fn button(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Mcp => ("settings-open-mcp-manager", "Open MCP manager"),
+            Self::Schedules => ("settings-open-schedule-manager", "Open schedules"),
+        }
+    }
+    fn title(self) -> &'static str {
+        match self {
+            Self::Mcp => "Configured MCP servers",
+            Self::Schedules => "Saved schedules",
+        }
+    }
+    fn description(self) -> &'static str {
+        match self {
+            Self::Mcp => {
+                "Open the existing local MCP manager to configure loopback servers. Connecting and invoking tools remain separate explicit actions."
+            }
+            Self::Schedules => {
+                "Open the existing schedules manager to create, review or pause saved prompts. Opening it never runs a schedule."
+            }
+        }
+    }
+    fn keywords(self) -> [&'static str; 4] {
+        match self {
+            Self::Mcp => ["MCP & Workspace", "MCP manager", "servers", "tools"],
+            Self::Schedules => ["Schedules", "scheduled prompts", "recurrence", "timing"],
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+struct SettingsManagerPin {
+    scope: SettingsScopePin,
+    selection: Selection,
+    navigation: Id,
+    manager: SettingsManager,
 }
 
 /// Exact ephemeral target shown by one native Settings account row. Never
@@ -1138,6 +1201,109 @@ impl View {
                     .keywords(["General & Security","credential security","metadata","export","JSON"])))
     }
 
+    fn settings_manager_pin(
+        &self,
+        manager: SettingsManager,
+        cx: &App,
+    ) -> Option<SettingsManagerPin> {
+        if !self.app_settings_open
+            || self.vault_busy
+            || self.adding
+            || self.room_creating
+            || self.command_palette.is_some()
+            || self.workbench_tool.is_some()
+            || self.saved_document.is_some()
+            || self.app_settings_has_draft(cx)
+            || self.attachment_draft_pending(cx)
+        {
+            return None;
+        }
+        let scope = self.app_settings_scope_pin(cx);
+        let query = scope.query.to_lowercase();
+        // Settings searches all pages by native title/description/keywords.
+        // Match actual rendered item search semantics, never an unrelated row.
+        let visible = if query.is_empty() {
+            scope.page == manager.page()
+        } else {
+            manager.title().to_lowercase().contains(&query)
+                || manager.description().to_lowercase().contains(&query)
+                || manager
+                    .keywords()
+                    .iter()
+                    .any(|word| word.to_lowercase().contains(&query))
+        };
+        visible.then_some(SettingsManagerPin {
+            scope,
+            selection: self.selection,
+            navigation: self.profile_switch_route_generation,
+            manager,
+        })
+    }
+    fn open_settings_manager(
+        &mut self,
+        pin: &SettingsManagerPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self.settings_manager_pin(pin.manager, cx).as_ref() != Some(pin)
+        {
+            return false;
+        }
+        // Existing navigation owns all route, draft, review and cancellation
+        // guards. Do not toggle Advanced or directly change selected state.
+        self.navigate(pin.manager.target(), w, cx);
+        !self.app_settings_open && self.selection == pin.manager.target()
+    }
+    fn settings_manager_page(
+        &self,
+        manager: SettingsManager,
+        weak: &WeakEntity<View>,
+    ) -> SettingPage {
+        let weak = weak.clone();
+        let count = match manager {
+            SettingsManager::Mcp => self.data.mcp_servers.len(),
+            SettingsManager::Schedules => self.data.schedules.len(),
+        };
+        let (id, label) = manager.button();
+        SettingPage::new(manager.page().title())
+            .resettable(false)
+            .description("Local management. Opening the manager makes no provider or tool request.")
+            .group(
+                SettingGroup::new().title("Management").item(
+                    SettingItem::new(
+                        manager.title(),
+                        SettingField::render(move |_, _, app| {
+                            let pin = weak.upgrade().and_then(|entity| {
+                                entity.read(app).settings_manager_pin(manager, app)
+                            });
+                            let disabled = pin.is_none();
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(div().text_sm().child(count.to_string()))
+                                .child(
+                                    Button::new(id)
+                                        .small()
+                                        .label(label)
+                                        .disabled(disabled)
+                                        .on_click(settings_click(&weak, move |view, w, cx| {
+                                            if let Some(pin) = pin.as_ref() {
+                                                view.open_settings_manager(pin, w, cx);
+                                            }
+                                        })),
+                                )
+                        }),
+                    )
+                    .id(format!("settings-manager-{}", manager.page().slug()))
+                    .description(manager.description())
+                    .keywords(manager.keywords()),
+                ),
+            )
+    }
+
     pub(super) fn app_settings_view(
         &self,
         narrow: bool,
@@ -1167,6 +1333,11 @@ impl View {
                 SettingSection::new("Preferences")
                     .page(self.settings_vault_page(&weak))
                     .page(self.settings_general_page(&weak)),
+            )
+            .section(
+                SettingSection::new("Workspace tools")
+                    .page(self.settings_manager_page(SettingsManager::Mcp, &weak))
+                    .page(self.settings_manager_page(SettingsManager::Schedules, &weak)),
             );
         v_flex().id("app-settings-page").size_full().min_h_0().min_w_0().gap_0()
             .child(h_flex().flex_shrink_0().px_4().py_3().gap_3().items_center().border_b_1().border_color(cx.theme().border)
@@ -1201,4 +1372,124 @@ pub(super) fn click_settings_page(window: &mut Window, label: &str, cx: &mut App
     let path = row.path();
     window.click(path[path.len() - 2].clone(), cx);
     window.render_frame(cx);
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod manager_navigation_tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use std::{cell::RefCell, rc::Rc};
+    #[::core::prelude::v1::test]
+    fn native_settings_manager_navigation_standard_and_compact() {
+        std::thread::Builder::new()
+            .name("settings-manager-navigation".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                exercise(1440., 900.);
+                exercise(1024., 768.);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise(width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let data = Snapshot::default();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(store.path()).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("app-settings-open", cx);
+            w.render_frame(cx);
+            assert!(!view.read(cx).advanced_navigation);
+            assert!(has_settings_page(w, "MCP & Workspace") && has_settings_page(w, "Schedules"));
+            click_settings_page(w, "MCP & Workspace", cx);
+            assert!(view.read(cx).app_settings_page(cx) == AppSettingsPage::McpWorkspace);
+            assert_ne!(w.find("settings-open-mcp-manager").disabled(), Some(true));
+            let old = view
+                .read(cx)
+                .settings_manager_pin(SettingsManager::Mcp, cx)
+                .unwrap();
+            click_settings_page(w, "Schedules", cx);
+            view.update(cx, |v, cx| assert!(!v.open_settings_manager(&old, w, cx)));
+            assert!(view.read(cx).app_settings_open);
+            click_settings_page(w, "MCP & Workspace", cx);
+            view.update(cx, |v, cx| {
+                assert!(!v.open_settings_manager(&old, w, cx));
+                let fresh = v.settings_manager_pin(SettingsManager::Mcp, cx).unwrap();
+                v.composer
+                    .update(cx, |i, cx| i.set_value("Unsent local draft", w, cx));
+                assert!(!v.open_settings_manager(&fresh, w, cx));
+                assert_eq!(v.composer.read(cx).value().as_ref(), "Unsent local draft");
+                v.composer.update(cx, |i, cx| i.set_value("", w, cx));
+                v.dot_files_input
+                    .update(cx, |i, cx| i.set_value("/nonexistent/fixture.txt", w, cx));
+                assert!(!v.open_settings_manager(&fresh, w, cx));
+                assert!(!v.dot_files_input.read(cx).value().is_empty());
+                v.dot_files_input.update(cx, |i, cx| i.set_value("", w, cx));
+            });
+            w.render_frame(cx);
+            w.click("settings-open-mcp-manager", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).selection == Selection::Mcp && !view.read(cx).app_settings_open);
+            assert!(w.find("mcp-add").visible());
+            assert!(!view.read(cx).advanced_navigation);
+            w.click("app-settings-open", cx);
+            w.render_frame(cx);
+            click_settings_page(w, "Schedules", cx);
+            assert_ne!(
+                w.find("settings-open-schedule-manager").disabled(),
+                Some(true)
+            );
+            w.click("settings-open-schedule-manager", cx);
+            w.render_frame(cx);
+            assert!(
+                view.read(cx).selection == Selection::Schedules && !view.read(cx).app_settings_open
+            );
+            assert!(w.find("schedule-list").visible());
+            let v = view.read(cx);
+            assert!(
+                !v.advanced_navigation
+                    && v.busy.is_empty()
+                    && v.mcp_sessions.is_empty()
+                    && v.mcp_preview.is_none()
+            );
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        })
+        .unwrap();
+    }
 }
