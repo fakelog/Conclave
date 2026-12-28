@@ -1192,6 +1192,32 @@ pub struct Downloaded {
     // Synthetic generic preview fixtures need no authority to create a PDF.
     source: Option<(Account, ring::digest::Digest)>,
 }
+/// Successful URL-only library object receipt, distinct from typed file_id
+/// receipts. No unobserved file identity, URL, storage hint or credential.
+#[derive(Debug, Serialize)]
+pub struct LibraryUrlOnlyReceipt {
+    pub library_node_id: String,
+    pub bytes: usize,
+    pub sha256: String,
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_mime_type: Option<String>,
+}
+pub struct LibraryUrlOnlyDownloaded {
+    receipt: LibraryUrlOnlyReceipt,
+    bytes: Vec<u8>,
+}
+impl LibraryUrlOnlyDownloaded {
+    pub fn receipt(&self) -> &LibraryUrlOnlyReceipt {
+        &self.receipt
+    }
+    pub fn save_new(&self, path: &std::path::Path) -> Result<()> {
+        self.save_pinned(&crate::export::PinnedOutput::prepare(path)?)
+    }
+    pub fn save_pinned(&self, output: &crate::export::PinnedOutput) -> Result<()> {
+        output.write(&self.bytes, MAX_DOWNLOAD as usize)
+    }
+}
 /// Test-only synthetic saved-text bridge. It cannot contact a provider; the
 /// desktop smoke must still use the real exclusive pinned save operation.
 #[cfg(feature = "desktop-smoke")]
@@ -1394,16 +1420,25 @@ impl Downloaded {
         ))
     }
 }
-fn fetch_file(
+struct FetchedFileBody {
+    bytes: Vec<u8>,
+    sha256: String,
+    mime_type: Option<String>,
+    transport_mime_type: Option<String>,
+    room_declared_mime_type: Option<String>,
+}
+/// Shared exact full-object fetch. Callers must supply a privately validated
+/// URL capability from their own authenticated metadata route. No redirects,
+/// arbitrary caller URLs, partial bodies, over-limit receipts or file writes.
+fn fetch_file_body(
     http: &DotHttp<'_>,
-    target: &DownloadTarget,
     url: DownloadUrl,
     cancel: &AtomicBool,
-) -> Result<Downloaded> {
+) -> Result<FetchedFileBody> {
     use std::io::Read;
     http.adapter.check_route(http.account)?;
-    if http.account != &target.account || cancel.load(Ordering::Acquire) {
-        return Err(Error::Conflict);
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
     }
     let mut req = http.adapter.client.get(url.url);
     if url.send_bearer {
@@ -1465,19 +1500,37 @@ fn fetch_file(
         url.room_declared_mime.as_deref(),
         &bytes,
     );
-    let receipt = DownloadReceipt {
-        message_id: target.message_id.clone(),
-        library_node_id: target.library_node_id.clone(),
-        file_id: target.file_id.clone(),
-        bytes: bytes.len(),
+    Ok(FetchedFileBody {
+        bytes,
         sha256,
         mime_type,
         transport_mime_type,
         room_declared_mime_type: url.room_declared_mime,
+    })
+}
+fn fetch_file(
+    http: &DotHttp<'_>,
+    target: &DownloadTarget,
+    url: DownloadUrl,
+    cancel: &AtomicBool,
+) -> Result<Downloaded> {
+    if http.account != &target.account || cancel.load(Ordering::Acquire) {
+        return Err(Error::Conflict);
+    }
+    let body = fetch_file_body(http, url, cancel)?;
+    let receipt = DownloadReceipt {
+        message_id: target.message_id.clone(),
+        library_node_id: target.library_node_id.clone(),
+        file_id: target.file_id.clone(),
+        bytes: body.bytes.len(),
+        sha256: body.sha256,
+        mime_type: body.mime_type,
+        transport_mime_type: body.transport_mime_type,
+        room_declared_mime_type: body.room_declared_mime_type,
     };
     Ok(Downloaded {
         receipt,
-        bytes,
+        bytes: body.bytes,
         source: http.secret.map(|secret| {
             (
                 target.account.clone(),
@@ -1486,6 +1539,33 @@ fn fetch_file(
         }),
     })
 }
+
+fn finish_library_url_only(
+    http: &DotHttp<'_>,
+    target: &LibraryUrlOnlyTarget,
+    url: DownloadUrl,
+    cancel: &AtomicBool,
+) -> Result<LibraryUrlOnlyDownloaded> {
+    if http.account != &target.account
+        || url.send_bearer
+        || url.room_declared_mime.is_some()
+        || target.credential_pin.0.as_ref() != http.library_credential_pin()?.0.as_ref()
+    {
+        return Err(Error::Conflict);
+    }
+    let body = fetch_file_body(http, url, cancel)?;
+    Ok(LibraryUrlOnlyDownloaded {
+        receipt: LibraryUrlOnlyReceipt {
+            library_node_id: target.node.id.clone(),
+            bytes: body.bytes.len(),
+            sha256: body.sha256,
+            mime_type: body.mime_type,
+            transport_mime_type: body.transport_mime_type,
+        },
+        bytes: body.bytes,
+    })
+}
+
 /// Live observation is not proof of turn completion. Message pages carry
 /// the same exact history scope; activity is ephemeral.
 #[derive(Debug, Clone)]
@@ -1860,11 +1940,27 @@ pub struct LibraryNode {
     pub kind: Option<String>,
     pub file_id: Option<String>,
     pub updated_at_ms: Option<u64>,
+    /// Only a candidate flag; no URL or file ID is fabricated or retained.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub url_only_downloadable: bool,
+}
+#[derive(Clone)]
+struct LibraryCredentialPin(ring::digest::Digest);
+impl std::fmt::Debug for LibraryCredentialPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LibraryCredentialPin(<redacted>)")
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryRoster {
     #[serde(skip_serializing)]
     account: Account,
+    #[serde(skip_serializing)]
+    credential_pin: Option<LibraryCredentialPin>,
+    // Private exact observation witness; public display rows cannot mint an
+    // unobserved capability by being edited or copied by a caller.
+    #[serde(skip_serializing)]
+    url_only_observed: Vec<LibraryUrlObservation>,
     pub items: Vec<LibraryNode>,
     pub has_more: bool,
 }
@@ -1905,6 +2001,162 @@ impl LibraryRoster {
         })
     }
 }
+#[derive(Clone)]
+struct LibraryUrlObservation {
+    node: LibraryNode,
+    // Scope evidence is never a routing selector. In the default workspace,
+    // a changed or newly appearing/disappearing reported scope requires a
+    // fresh explicit observation instead of silently downloading.
+    workspace_pin: Option<String>,
+}
+impl std::fmt::Debug for LibraryUrlObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LibraryUrlObservation(<redacted>)")
+    }
+}
+/// Exact authenticated library node with no server file_id. The capability
+/// contains only scoped display/identity metadata and a redacted credential
+/// pin, never a signed URL. Revalidation must fetch a fresh exact roster.
+pub struct LibraryUrlOnlyTarget {
+    account: Account,
+    node: LibraryNode,
+    workspace_pin: Option<String>,
+    credential_pin: LibraryCredentialPin,
+}
+impl LibraryUrlOnlyTarget {
+    pub fn node_id(&self) -> &str {
+        &self.node.id
+    }
+    pub fn title(&self) -> &str {
+        &self.node.title
+    }
+}
+impl LibraryRoster {
+    pub fn url_only_target(&self, a: &Account, node: &str) -> Result<LibraryUrlOnlyTarget> {
+        if !self.matches(a) || !library_url_node_id(node) {
+            return Err(Error::Conflict);
+        }
+        let mut rows = self.items.iter().filter(|n| n.id == node);
+        let row = rows.next().ok_or(Error::NotFound)?;
+        if rows.next().is_some()
+            || !row.url_only_downloadable
+            || row.file_id.is_some()
+            || row.kind.as_deref() != Some("file")
+        {
+            return Err(Error::Conflict);
+        }
+        let observed = self
+            .url_only_observed
+            .iter()
+            .find(|observed| &observed.node == row)
+            .ok_or(Error::Conflict)?;
+        Ok(LibraryUrlOnlyTarget {
+            account: a.clone(),
+            node: row.clone(),
+            workspace_pin: observed.workspace_pin.clone(),
+            credential_pin: self.credential_pin.clone().ok_or(Error::Conflict)?,
+        })
+    }
+}
+fn library_url_node_id(id: &str) -> bool {
+    valid_id(id)
+        && id
+            .strip_prefix("libfile_")
+            .is_some_and(|suffix| !suffix.is_empty())
+}
+/// Narrower than ordinary typed file metadata: without an independent
+/// server file_id, only explicit HTTPS storage URLs are supported. Never
+/// send the bearer to storage or grant a generic same-origin API path.
+struct ResolvedLibraryNodeUrl {
+    download: DownloadUrl,
+    workspace_pin: Option<String>,
+}
+fn resolve_library_node_url(
+    a: &Account,
+    value: &Value,
+    node: &str,
+) -> Result<ResolvedLibraryNodeUrl> {
+    if !library_url_node_id(node) {
+        return Err(Error::Conflict);
+    }
+    let rows = match (value.get("items"), value.get("nodes")) {
+        (Some(v), None) | (None, Some(v)) => v.as_array().ok_or(Error::Protocol)?,
+        _ => return Err(Error::Protocol),
+    };
+    if rows.len() > 25 {
+        return Err(Error::Limit);
+    }
+    // A conflicting secondary identity in another row must not disappear
+    // behind the general roster's primary-field normalization.
+    let mut matches = rows.iter().filter(|row| {
+        ["id", "node_id", "page_id", "file_id"]
+            .iter()
+            .any(|key| row.get(key).and_then(Value::as_str) == Some(node))
+    });
+    let row = matches.next().ok_or(Error::NotFound)?;
+    if matches.next().is_some()
+        || !row.is_object()
+        || !["id", "node_id"]
+            .iter()
+            .any(|key| row.get(key).and_then(Value::as_str) == Some(node))
+        || ["id", "node_id"].iter().any(|key| {
+            row.get(key)
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(node))
+        })
+        || ["page_id", "file_id", "layout"]
+            .iter()
+            .any(|key| row.get(key).is_some_and(|v| !v.is_null()))
+        || !["node_type", "type"]
+            .iter()
+            .any(|key| row.get(key).and_then(Value::as_str) == Some("file"))
+        || ["node_type", "type"].iter().any(|key| {
+            row.get(key)
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some("file"))
+        })
+    {
+        return Err(Error::Conflict);
+    }
+    // Omitted account_id is allowed on the authenticated fixed route. Any
+    // supplied scope must be well-formed and agree with explicit workspace
+    // and with the other envelope/row scope; never infer a default workspace.
+    let envelope_scope = value
+        .get("account_id")
+        .map(|v| v.as_str().filter(|s| valid_id(s)).ok_or(Error::Protocol))
+        .transpose()?;
+    let row_scope = row
+        .get("account_id")
+        .map(|v| v.as_str().filter(|s| valid_id(s)).ok_or(Error::Protocol))
+        .transpose()?;
+    if envelope_scope
+        .zip(row_scope)
+        .is_some_and(|(left, right)| left != right)
+        || a.dot_account_id.as_deref().is_some_and(|expected| {
+            [envelope_scope, row_scope]
+                .into_iter()
+                .flatten()
+                .any(|s| s != expected)
+        })
+    {
+        return Err(Error::Conflict);
+    }
+    let url = download_url(
+        row.get("download_url")
+            .and_then(Value::as_str)
+            .ok_or(Error::Protocol)?,
+    )?;
+    if url.send_bearer {
+        return Err(Error::Protocol);
+    }
+    Ok(ResolvedLibraryNodeUrl {
+        download: url,
+        workspace_pin: a
+            .dot_account_id
+            .as_deref()
+            .or(envelope_scope)
+            .or(row_scope)
+            .map(str::to_owned),
+    })
+}
 fn parse_library(a: &Account, limit: usize, v: &Value) -> Result<LibraryRoster> {
     base(a)?;
     if !(1..=25).contains(&limit) {
@@ -1926,6 +2178,7 @@ fn parse_library(a: &Account, limit: usize, v: &Value) -> Result<LibraryRoster> 
         return Err(Error::Conflict);
     }
     let mut items = Vec::new();
+    let mut url_only_observed = Vec::new();
     let mut seen = BTreeSet::new();
     for row in rows {
         let id = string(row, &["/id", "/page_id", "/node_id"])
@@ -1948,13 +2201,22 @@ fn parse_library(a: &Account, limit: usize, v: &Value) -> Result<LibraryRoster> 
         let updated_at_ms = string(row, &["/updated_at"])
             .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
             .and_then(|t| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok());
-        items.push(LibraryNode {
+        let resolved = resolve_library_node_url(a, v, id).ok();
+        let item = LibraryNode {
             id: id.into(),
             title,
             kind,
             file_id,
             updated_at_ms,
-        });
+            url_only_downloadable: resolved.is_some(),
+        };
+        if let Some(resolved) = resolved {
+            url_only_observed.push(LibraryUrlObservation {
+                node: item.clone(),
+                workspace_pin: resolved.workspace_pin,
+            });
+        }
+        items.push(item);
     }
     let has_more = match v.get("has_more") {
         Some(v) => v.as_bool().ok_or(Error::Protocol)?,
@@ -1962,6 +2224,8 @@ fn parse_library(a: &Account, limit: usize, v: &Value) -> Result<LibraryRoster> 
     };
     Ok(LibraryRoster {
         account: a.clone(),
+        credential_pin: None,
+        url_only_observed,
         items,
         has_more,
     })
@@ -2942,7 +3206,7 @@ impl<'a> DotHttp<'a> {
         }
         Ok(observed)
     }
-    fn library(&self, limit: usize) -> Result<LibraryRoster> {
+    fn library_value(&self, limit: usize) -> Result<Value> {
         if !(1..=25).contains(&limit) {
             return Err(Error::Invalid("library limit"));
         }
@@ -2950,14 +3214,62 @@ impl<'a> DotHttp<'a> {
         u.query_pairs_mut()
             .append_pair("limit", &limit.to_string())
             .append_pair("include_pages", "true");
-        let value = Adapter::json(self.adapter.request(
+        Adapter::json(self.adapter.request(
             self.account,
             self.secret,
             u,
             reqwest::Method::GET,
             None,
-        )?)?;
-        parse_library(self.account, limit, &value)
+        )?)
+    }
+    fn library_credential_pin(&self) -> Result<LibraryCredentialPin> {
+        Ok(LibraryCredentialPin(ring::digest::digest(
+            &ring::digest::SHA256,
+            Adapter::cred(self.account, self.secret)?.as_bytes(),
+        )))
+    }
+    fn library_observation(&self, limit: usize, value: &Value) -> Result<LibraryRoster> {
+        let mut roster = parse_library(self.account, limit, value)?;
+        roster.credential_pin = Some(self.library_credential_pin()?);
+        Ok(roster)
+    }
+    fn library(&self, limit: usize) -> Result<LibraryRoster> {
+        self.library_observation(limit, &self.library_value(limit)?)
+    }
+    fn resolve_library_url_only(
+        &self,
+        target: &LibraryUrlOnlyTarget,
+        cancel: &AtomicBool,
+    ) -> Result<DownloadUrl> {
+        if &target.account != self.account
+            || target.credential_pin.0.as_ref() != self.library_credential_pin()?.0.as_ref()
+        {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        // One fresh authenticated roster on the currently exact account,
+        // workspace, proxy and credential. No history/name/file-id fallback.
+        let value = self.library_value(25)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let fresh = self
+            .library_observation(25, &value)?
+            .url_only_target(self.account, target.node_id())?;
+        if fresh.node != target.node || fresh.workspace_pin != target.workspace_pin {
+            return Err(Error::Conflict);
+        }
+        Ok(resolve_library_node_url(self.account, &value, target.node_id())?.download)
+    }
+    fn download_library_url_only(
+        &self,
+        target: &LibraryUrlOnlyTarget,
+        cancel: &AtomicBool,
+    ) -> Result<LibraryUrlOnlyDownloaded> {
+        let resolved = self.resolve_library_url_only(target, cancel)?;
+        finish_library_url_only(self, target, resolved, cancel)
     }
     fn create_page(&self, draft: PageDraft, cancel: &AtomicBool) -> Result<PageReceipt> {
         if !draft.matches(self.account) {
@@ -3341,6 +3653,17 @@ impl Adapter {
         }
         let account = state.account(draft.account_id())?;
         DotHttp::new(self, account, Some(secret))?.change_other_profile_runtime(draft, cancel)
+    }
+    /// Explicit URL-only library node save capability. Fresh authenticated
+    /// roster resolution, then one bounded storage GET without bearer.
+    pub fn dot_download_library_url_only(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        target: &LibraryUrlOnlyTarget,
+        cancel: &AtomicBool,
+    ) -> Result<LibraryUrlOnlyDownloaded> {
+        DotHttp::new(self, a, secret)?.download_library_url_only(target, cancel)
     }
     pub fn dot_library(
         &self,
@@ -10741,6 +11064,376 @@ mod reply_send_tests {
                 .is_err()
             );
             assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        }
+    }
+}
+
+#[cfg(test)]
+mod library_url_only_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    const NODE: &str = "libfile_fixture";
+    const SECRET: &str = "local-synthetic-library-key";
+    const WORKSPACE: &str = "fixture-workspace";
+    const OLD: &str = "https://files.oaiusercontent.com/object?sig=old-synthetic";
+    const FRESH: &str = "https://sdmnt-fixture.oaiusercontent.com/object?sig=fresh-synthetic";
+    fn account() -> Account {
+        let mut a = Account::new(
+            "URL-only fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.set_dot_account_id(WORKSPACE).unwrap();
+        a
+    }
+    fn row(url: &str) -> Value {
+        json!({"id":NODE,"node_id":NODE,"title":"Report","node_type":"file","type":"file","account_id":WORKSPACE,"file_id":null,"download_url":url})
+    }
+    fn roster(url: &str) -> Value {
+        json!({"account_id":WORKSPACE,"items":[row(url)],"has_more":false})
+    }
+    fn server(replies: Vec<(bool, String, String, String)>) -> (url::Url, thread::JoinHandle<()>) {
+        server_with_workspace(replies, Some(WORKSPACE))
+    }
+    fn server_with_workspace(
+        replies: Vec<(bool, String, String, String)>,
+        workspace: Option<&'static str>,
+    ) -> (url::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let worker = thread::spawn(move || {
+            for (authenticated, expected, status, body) in replies {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let mut tcp = loop {
+                    match listener.accept() {
+                        Ok((tcp, _)) => break tcp,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut tcp);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), expected);
+                let mut headers = BTreeMap::new();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.is_empty());
+                    let (k, v) = line.split_once(':').unwrap();
+                    headers.insert(k.to_ascii_lowercase(), v.trim().to_owned());
+                }
+                if authenticated {
+                    assert_eq!(
+                        headers.get("authorization"),
+                        Some(&format!("Bearer {SECRET}"))
+                    );
+                    assert_eq!(
+                        headers.get("chatgpt-account-id").map(String::as_str),
+                        workspace
+                    );
+                    assert_eq!(
+                        headers
+                            .get("x-openai-expected-account-id")
+                            .map(String::as_str),
+                        workspace
+                    );
+                } else {
+                    for name in [
+                        "authorization",
+                        "chatgpt-account-id",
+                        "x-openai-expected-account-id",
+                        "origin",
+                        "referer",
+                        "cookie",
+                    ] {
+                        assert!(
+                            !headers.contains_key(name),
+                            "unexpected storage header: {name}"
+                        );
+                    }
+                    assert!(!headers.contains_key("range"));
+                }
+                let mime = if authenticated {
+                    "application/json"
+                } else {
+                    "text/plain"
+                };
+                write!(tcp,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    _ => panic!("unexpected fallback request"),
+                }
+            }
+        });
+        (base, worker)
+    }
+    fn library_route() -> String {
+        "GET /backend-api/files/library/nodes?limit=25&include_pages=true HTTP/1.1".into()
+    }
+    fn json_reply(value: &Value) -> (bool, String, String, String) {
+        (true, library_route(), "200 OK".into(), value.to_string())
+    }
+    #[test]
+    fn exact_url_only_identity_scope_collisions_and_storage_hosts() {
+        let a = account();
+        let value = roster(OLD);
+        let metadata = parse_library(&a, 25, &value).unwrap();
+        assert!(metadata.items[0].url_only_downloadable && metadata.items[0].file_id.is_none());
+        // A parser result alone is not proof of an authenticated read.
+        assert!(metadata.url_only_target(&a, NODE).is_err());
+        assert!(!serde_json::to_string(&metadata).unwrap().contains("sig="));
+        assert!(!format!("{metadata:?}").contains("old-synthetic"));
+        let url = resolve_library_node_url(&a, &value, NODE).unwrap();
+        assert!(!url.download.send_bearer);
+        assert_eq!(url.download.url.as_str(), OLD);
+        for (key, field) in [
+            ("id", json!("other")),
+            ("node_id", json!("other")),
+            ("page_id", json!(NODE)),
+            ("file_id", json!("file-x")),
+            ("file_id", json!("bad-file")),
+            ("node_type", json!("document")),
+            ("type", json!("page")),
+            ("layout", json!("document")),
+            ("account_id", json!("foreign")),
+        ] {
+            let mut bad = value.clone();
+            bad["items"][0][key] = field;
+            assert!(resolve_library_node_url(&a, &bad, NODE).is_err(), "{key}");
+            if let Ok(parsed) = parse_library(&a, 25, &bad) {
+                assert!(!parsed.items.iter().any(|n| n.url_only_downloadable));
+            }
+        }
+        let mut duplicate = value.clone();
+        duplicate["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"other","node_id":NODE,"type":"file","download_url":OLD}));
+        assert!(resolve_library_node_url(&a, &duplicate, NODE).is_err());
+        assert!(!parse_library(&a, 25, &duplicate).unwrap().items[0].url_only_downloadable);
+        let mut dual = value.clone();
+        dual["nodes"] = dual["items"].clone();
+        assert!(resolve_library_node_url(&a, &dual, NODE).is_err());
+        let mut no_kind = value.clone();
+        no_kind["items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("node_type");
+        no_kind["items"][0].as_object_mut().unwrap().remove("type");
+        assert!(resolve_library_node_url(&a, &no_kind, NODE).is_err());
+        let mut foreign = value.clone();
+        foreign["account_id"] = json!("different");
+        assert!(resolve_library_node_url(&a, &foreign, NODE).is_err());
+        let mut default = a.clone();
+        default.dot_account_id = None;
+        assert!(resolve_library_node_url(&default, &foreign, NODE).is_err());
+        assert!(resolve_library_node_url(&a, &value, "libfile_").is_err());
+        assert!(resolve_library_node_url(&a, &value, "Report").is_err());
+        for unsafe_url in [
+            "http://files.oaiusercontent.com/object",
+            "https://user:pass@files.oaiusercontent.com/object",
+            "https://files.oaiusercontent.com:444/object",
+            "https://files.oaiusercontent.com/object#fragment",
+            "https://files.oaiusercontent.com.attacker.invalid/object",
+            "https://chatgpt.com/backend-api/files/file-unknown",
+            "https://chatgpt.com/backend-api/estuary/content?id=unknown",
+            "https://attacker.invalid/?sig=secret",
+        ] {
+            assert!(resolve_library_node_url(&a, &roster(unsafe_url), NODE).is_err());
+            assert!(
+                !parse_library(&a, 25, &roster(unsafe_url)).unwrap().items[0].url_only_downloadable
+            );
+        }
+    }
+    #[test]
+    fn authenticated_fresh_url_only_resolution_and_shared_storage_save() {
+        let a = account();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let (base, handle) = server(vec![
+            json_reply(&roster(OLD)),
+            json_reply(&roster(FRESH)),
+            (
+                false,
+                "GET /object HTTP/1.1".into(),
+                "200 OK".into(),
+                "fixture bytes".into(),
+            ),
+            (
+                false,
+                "GET /partial HTTP/1.1".into(),
+                "206 Partial Content".into(),
+                "part".into(),
+            ),
+        ]);
+        let root = base.join("backend-api").unwrap();
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(SECRET),
+            root: root.clone(),
+        };
+        let roster = http.library(25).unwrap();
+        let target = roster.url_only_target(&a, NODE).unwrap();
+        assert_eq!(target.node_id(), NODE);
+        assert_eq!(target.title(), "Report");
+        assert!(!serde_json::to_string(&roster).unwrap().contains("sig="));
+        assert!(!format!("{roster:?}").contains(SECRET));
+        let mut forged = roster.clone();
+        forged.items[0].id = "libfile_unobserved".into();
+        assert!(forged.url_only_target(&a, "libfile_unobserved").is_err());
+        let changed = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("replacement synthetic key"),
+            root: root.clone(),
+        };
+        assert!(
+            changed
+                .resolve_library_url_only(&target, &AtomicBool::new(false))
+                .is_err()
+        );
+        let mut moved = a.clone();
+        moved.set_dot_account_id("another-workspace").unwrap();
+        let changed = DotHttp {
+            adapter: &adapter,
+            account: &moved,
+            secret: Some(SECRET),
+            root,
+        };
+        assert!(
+            changed
+                .resolve_library_url_only(&target, &AtomicBool::new(false))
+                .is_err()
+        );
+        assert!(
+            http.resolve_library_url_only(&target, &AtomicBool::new(true))
+                .is_err()
+        );
+        let mut resolved = http
+            .resolve_library_url_only(&target, &AtomicBool::new(false))
+            .unwrap();
+        assert!(!resolved.send_bearer);
+        assert_eq!(resolved.url.as_str(), FRESH);
+        // Test-only substitution AFTER exact HTTPS URL validation; no network
+        // to a provider or storage domain. Exercise the real shared body GET.
+        resolved.url = base.join("object").unwrap();
+        let downloaded =
+            finish_library_url_only(&http, &target, resolved, &AtomicBool::new(false)).unwrap();
+        let receipt = downloaded.receipt();
+        assert_eq!(receipt.library_node_id, NODE);
+        assert_eq!(receipt.bytes, b"fixture bytes".len());
+        assert_eq!(receipt.mime_type.as_deref(), Some("text/plain"));
+        let hash: String = ring::digest::digest(&ring::digest::SHA256, b"fixture bytes")
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(receipt.sha256, hash);
+        let serialized = serde_json::to_value(receipt).unwrap();
+        assert!(serialized.get("file_id").is_none());
+        assert!(!serialized.to_string().contains("sig="));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("explicit-file");
+        let output = crate::export::PinnedOutput::prepare(&path).unwrap();
+        downloaded.save_pinned(&output).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"fixture bytes");
+        assert!(downloaded.save_pinned(&output).is_err());
+        let mut partial = download_url(FRESH).unwrap();
+        partial.url = base.join("partial").unwrap();
+        assert!(finish_library_url_only(&http, &target, partial, &AtomicBool::new(false)).is_err());
+        handle.join().unwrap();
+    }
+    #[test]
+    fn fresh_node_change_fails_without_file_history_or_name_fallback() {
+        let a = account();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let mut changed_title = roster(FRESH);
+        changed_title["items"][0]["title"] = json!("Changed");
+        let mut became_file = roster(FRESH);
+        became_file["items"][0]["file_id"] = json!("file-new");
+        let mut duplicate = roster(FRESH);
+        duplicate["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"other","node_id":NODE,"node_type":"file","download_url":FRESH}));
+        for fresh in [
+            json!({"items":[]}),
+            changed_title,
+            became_file,
+            duplicate,
+            roster("https://attacker.invalid/object"),
+        ] {
+            let (base, worker) = server(vec![json_reply(&roster(OLD)), json_reply(&fresh)]);
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(SECRET),
+                root: base.join("backend-api").unwrap(),
+            };
+            let target = http.library(25).unwrap().url_only_target(&a, NODE).unwrap();
+            // Even on a hypothetical regression, this negative metadata
+            // fixture must never contact the resolved external URL.
+            assert!(
+                http.resolve_library_url_only(&target, &AtomicBool::new(false))
+                    .is_err()
+            );
+            worker.join().unwrap();
+        }
+    }
+    #[test]
+    fn default_workspace_reported_scope_change_requires_new_observation() {
+        let mut a = account();
+        a.dot_account_id = None;
+        let adapter = Adapter::for_account(&a).unwrap();
+        let mut changed = roster(FRESH);
+        changed["account_id"] = json!("different-default-workspace");
+        changed["items"][0]["account_id"] = json!("different-default-workspace");
+        let mut missing = roster(FRESH);
+        missing.as_object_mut().unwrap().remove("account_id");
+        missing["items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("account_id");
+        for fresh in [changed, missing] {
+            let (base, worker) =
+                server_with_workspace(vec![json_reply(&roster(OLD)), json_reply(&fresh)], None);
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(SECRET),
+                root: base.join("backend-api").unwrap(),
+            };
+            let target = http.library(25).unwrap().url_only_target(&a, NODE).unwrap();
+            // Even on a hypothetical regression, this negative metadata
+            // fixture must never contact the resolved external URL.
+            assert!(
+                http.resolve_library_url_only(&target, &AtomicBool::new(false))
+                    .is_err()
+            );
+            worker.join().unwrap();
         }
     }
 }
