@@ -51,10 +51,6 @@ impl ArchivedEmptyRoomRemovalReview {
         if id.is_nil() || busy_rooms.contains(&id) || draft_rooms.contains(&id) {
             return Err(Error::Conflict);
         }
-        // Validates all current durable references, including group pending
-        // entries (which require an existing owner and member epoch). Do not
-        // repair or reconcile an inconsistent snapshot to enable deletion.
-        state.validate()?;
         let mut rooms = state.rooms.iter().filter(|r| r.id == id);
         let room = rooms.next().ok_or(Error::NotFound)?;
         if rooms.next().is_some()
@@ -102,12 +98,28 @@ impl ArchivedEmptyRoomRemovalReview {
         })
     }
 
+    /// Cheap display-only availability. This is not a review or authority
+    /// to remove. Full original and successor validation is mandatory on
+    /// the actual prepare/confirm path, never during UI rendering.
+    pub fn availability(
+        state: &Snapshot,
+        id: Id,
+        busy_rooms: &BTreeSet<Id>,
+        draft_rooms: &BTreeSet<Id>,
+    ) -> Result<()> {
+        Self::capture(state, id, busy_rooms, draft_rooms).map(|_| ())
+    }
+
     pub fn prepare(
         state: &Snapshot,
         id: Id,
         busy_rooms: &BTreeSet<Id>,
         draft_rooms: &BTreeSet<Id>,
     ) -> Result<Self> {
+        // Validate all current durable references, including group pending
+        // owner/member epochs. Never repair a malformed snapshot to enable
+        // deletion, regardless of local availability presentation.
+        state.validate()?;
         let summary = Self::capture(state, id, busy_rooms, draft_rooms)?;
         Ok(Self {
             id: Id::new_v4(),
@@ -116,6 +128,17 @@ impl ArchivedEmptyRoomRemovalReview {
     }
 
     pub fn current(
+        &self,
+        state: &Snapshot,
+        busy_rooms: &BTreeSet<Id>,
+        draft_rooms: &BTreeSet<Id>,
+    ) -> bool {
+        state.validate().is_ok() && self.display_current(state, busy_rooms, draft_rooms)
+    }
+
+    /// A cheap presentation check for the already-open review. The actual
+    /// confirmation still invokes current() with full model validation.
+    pub fn display_current(
         &self,
         state: &Snapshot,
         busy_rooms: &BTreeSet<Id>,
