@@ -388,6 +388,7 @@ impl View {
     }
     pub(super) fn open_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.cancel_library_url_scope(w, cx);
+        self.cancel_account_file_scope(w, cx);
         self.close_room_note_prompt(w, cx);
         if self.group_text_reference_active() {
             self.status = "Close local text reference preparation and wait for its read before opening Settings.".into();

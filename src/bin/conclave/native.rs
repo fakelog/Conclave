@@ -673,6 +673,7 @@ impl View {
             self.native.clear_tool_roster();
             if self.dot_pane == DotPane::Library {
                 self.cancel_library_url_scope(w, cx);
+                self.cancel_account_file_scope(w, cx);
             }
             if self.dot_pane == DotPane::Settings {
                 self.discard_dot_credential_draft(w, cx);

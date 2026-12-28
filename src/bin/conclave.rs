@@ -52,6 +52,8 @@ mod memory_verified_export;
 #[path = "conclave/mixed_attachment.rs"]
 mod mixed_attachment;
 
+#[path = "conclave/account_file_save.rs"]
+mod account_file_save;
 #[path = "conclave/markdown.rs"]
 mod conclave_markdown;
 #[path = "conclave/native.rs"]
@@ -1743,6 +1745,12 @@ struct View {
     dot_library_observed: Option<conclave::dot::LibraryRoster>,
     library_url_review_dialog: Option<library_url_save::LibraryUrlReviewDialog>,
     library_url_worker: Option<library_url_save::LibraryUrlWorker>,
+    account_file_review: Option<account_file_save::AccountFileReview>,
+    account_file_worker: Option<account_file_save::AccountFileWorker>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    account_file_test_transport: Option<Vec<u8>>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    account_file_test_pending: Option<account_file_save::AccountFileTestCompletion>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     library_url_test_transport: Option<Vec<u8>>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -2116,6 +2124,7 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Explicit new output file path"));
         cx.observe(&dot_download_path, |this, _, cx| {
             this.invalidate_library_url_path(cx);
+            this.invalidate_account_file_path(cx);
             cx.notify();
         })
         .detach();
@@ -2412,6 +2421,12 @@ impl View {
             dot_library_observed: None,
             library_url_review_dialog: None,
             library_url_worker: None,
+            account_file_review: None,
+            account_file_worker: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            account_file_test_transport: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            account_file_test_pending: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             library_url_test_transport: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -2541,6 +2556,7 @@ impl View {
             || self.room_remove_empty_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
+            || self.account_file_review.is_some()
             || self.install_account_dialog.is_some()
             || self.vault_busy
         {
@@ -4579,6 +4595,7 @@ impl View {
     }
     fn read_dot_library(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.library_url_review_dialog.is_some()
+            || self.account_file_review.is_some()
             || self.selection != Selection::Account(id)
             || self.proxy_locked(id)
             || self.vault_busy
@@ -6221,6 +6238,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         if self.library_url_review_dialog.is_some()
+            || self.account_file_review.is_some()
             || self.selection != Selection::Account(id)
             || self.proxy_locked(id)
             || self.vault_busy
@@ -6348,7 +6366,8 @@ impl View {
         .detach();
     }
     fn download_dot_file(&mut self, id: Id, message: String, file: String, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id)
+        if self.account_file_review.is_some()
+            || self.selection != Selection::Account(id)
             || self.proxy_locked(id)
             || self.vault_busy
             || self.busy.contains_key(&id)
@@ -10021,6 +10040,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         self.cancel_library_url_scope(w, cx);
+        self.cancel_account_file_scope(w, cx);
         self.close_room_note_prompt(w, cx);
         if self.selection != selection || self.group_management != management {
             if self.reply_intent_pending()
@@ -10214,6 +10234,7 @@ impl View {
             || self.room_remove_empty_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
+            || self.account_file_review.is_some()
             || self.install_account_dialog.is_some()
             || self.adding
             || self.room_creating
@@ -12688,6 +12709,7 @@ impl View {
         }
         if self.inspector {
             self.cancel_library_url_scope(w, cx);
+            self.cancel_account_file_scope(w, cx);
             self.close_room_note_prompt(w, cx);
             self.close_empty_room_removal(w, cx);
             self.discard_dot_credential_draft(w, cx);
@@ -14617,6 +14639,7 @@ impl View {
             || self.room_remove_empty_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
+            || self.account_file_review.is_some()
             || self.group_text_reference_active()
             || self.mixed_attachment_active()
             || self.memory_migration_dialog.is_some()
@@ -14951,6 +14974,7 @@ impl View {
                         .disabled(self.group_management)
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.cancel_library_url_scope(w, cx);
+                            this.cancel_account_file_scope(w, cx);
                             this.close_room_note_prompt(w, cx);
                             this.close_empty_room_removal(w, cx);
                             this.discard_dot_credential_draft(w, cx);
@@ -15270,6 +15294,7 @@ impl View {
                         }
                         if pane == DotPane::Library {
                             this.cancel_library_url_scope(w, cx);
+                            this.cancel_account_file_scope(w, cx);
                         }
                         this.invalidate_profile_switch_route();
                         this.workbench_section_closed = Some((this.selection, this.dot_pane, page));
@@ -16017,9 +16042,12 @@ impl View {
                             .child(Input::new(&self.dot_download_path))
                             .child(div().text_xs().child("Choose an exact new output filename, then click the observed file below. No overwrite or auto-open."))
                             .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
-                                self.data.messages(id).iter().rev().filter_map(|m|m.remote_id.as_ref().filter(|remote|self.data.dot_message_deleted_at(id,remote).is_none()).map(|remote|(remote,m))).flat_map(|(remote,m)|m.dot_attachments.iter().filter_map(move|att|att.file_id.as_ref().filter(|file|conclave::dot::valid_id(file)).map(|file|(remote,file,att)))).take(32).enumerate().map(|(n,(remote,file,att))|{
+                                self.data.messages(id).iter().rev().filter_map(|m|m.remote_id.as_ref().filter(|remote|self.data.dot_message_deleted_at(id,remote).is_none()).map(|remote|(remote,m))).flat_map(|(remote,m)|m.dot_attachments.iter().filter_map(move|att|att.file_id.as_ref().filter(|file|conclave::dot::valid_id(file)).map(|file|(remote,file,att,m.id)))).take(32).enumerate().map(|(n,(remote,file,att,local_message))|{
+                                    let alternative=conclave::dot::account_file_id(file).then(||self.account_file_save_button(id,local_message,remote,file,att,cx));
                                     let remote=remote.clone();let file=file.clone();
-                                    Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx)))
+                                    v_flex().gap_1()
+                                        .child(Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx))))
+                                        .when_some(alternative,|row,button|row.child(button))
                                 })
                             )))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
@@ -16770,6 +16798,7 @@ impl Render for View {
         self.invalidate_saved_document(window, cx);
         self.invalidate_selected_export(window, cx);
         self.invalidate_library_url_scope(window, cx);
+        self.invalidate_account_file_scope(window, cx);
         self.invalidate_group_text_reference(window, cx);
         self.invalidate_mixed_attachment(window, cx);
         if self.group_forward.as_ref().is_some_and(|review| {

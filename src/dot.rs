@@ -1652,6 +1652,42 @@ pub fn library_url_only_downloaded_for_desktop_fixture(
         bytes,
     })
 }
+/// Synthetic native account-file result. The actual transport path is
+/// separately tested over loopback; this cannot grant a real credential
+/// or bypass the exact local review/lease/save fences.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn account_file_downloaded_for_desktop_fixture(
+    plan: &AccountFileDownloadPlan,
+    secret: &str,
+    bytes: Vec<u8>,
+) -> Result<Downloaded> {
+    if secret != "synthetic-account-file-native-only"
+        || !plan.matches_transport(plan.account(), secret)
+        || bytes.len() as u64 > MAX_DOWNLOAD
+    {
+        return Err(Error::Conflict);
+    }
+    let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(Downloaded {
+        receipt: DownloadReceipt {
+            message_id: Some(plan.message_id().into()),
+            library_node_id: None,
+            file_id: plan.file_id().into(),
+            bytes: bytes.len(),
+            sha256,
+            mime_type: Some("text/plain".into()),
+            transport_mime_type: Some("text/plain".into()),
+            room_declared_mime_type: None,
+        },
+        bytes,
+        source: None,
+    })
+}
 /// Test-only synthetic saved-text bridge. It cannot contact a provider; the
 /// desktop smoke must still use the real exclusive pinned save operation.
 #[cfg(feature = "desktop-smoke")]
