@@ -380,6 +380,13 @@ fn exercise_reviewed_dot_creation(
         w.input(value, app);
         assert!(!input.read(app).value().is_empty());
     };
+    let paste_secret = |w: &mut gpui_kit::Window, app: &mut gpui_kit::App, value: &str| {
+        let input = view.read(app).add_secret.clone();
+        input.read(app).focus_handle(app).focus(w, app);
+        app.write_to_clipboard(gpui_kit::ClipboardItem::new_string(value.into()));
+        w.press("ctrl-v", app);
+        w.render_frame(app);
+    };
     enter(cx);
     cx.update_window(handle, |_, w, app| {
         type_secret(w, app, "rt_fixture-refresh-not-real");
@@ -407,7 +414,41 @@ fn exercise_reviewed_dot_creation(
             std::fs::read(view.read(app).store.path()).unwrap(),
             baseline
         );
-        type_secret(w, app, r#"{"accessToken":"fixture-minimal-not-real"}"#);
+        // The actual single-line Paste event must not silently normalize
+        // invalid credential bytes into a different valid token/JSON.
+        for invalid in [
+            "Bearer\nfixture-token",
+            "fixture-\ttoken",
+            "{\"accessToken\":\"fixture-\ttoken\"}",
+        ] {
+            paste_secret(w, app, invalid);
+            assert!(view.read(app).add_secret.read(app).value().is_empty());
+            assert!(view.read(app).add_error.is_some());
+            assert!(view.read(app).add_review.is_none());
+            assert_eq!(
+                std::fs::read(view.read(app).store.path()).unwrap(),
+                baseline
+            );
+        }
+        type_secret(w, app, "partial");
+        paste_secret(w, app, "fixture-token\n");
+        assert_eq!(
+            view.read(app).add_secret.read(app).value().as_ref(),
+            "partial"
+        );
+        w.press("ctrl-a", app);
+        paste_secret(
+            w,
+            app,
+            "{\n\t\"accessToken\":\"fixture-minimal-not-real\"\n}",
+        );
+        assert!(
+            view.read(app)
+                .add_secret
+                .read(app)
+                .value()
+                .contains("fixture-minimal-not-real")
+        );
         w.click("save-account", app);
         assert!(w.find("add-dot-review").visible());
         assert!(
@@ -417,7 +458,11 @@ fn exercise_reviewed_dot_creation(
         );
         w.click("back-add-dot-review", app);
         assert!(view.read(app).add_secret.read(app).value().is_empty());
-        type_secret(w, app, "  Bearer fixture-raw-not-real  ");
+        paste_secret(w, app, " \tBearer fixture-raw-not-real\r\n");
+        assert_eq!(
+            view.read(app).add_secret.read(app).value().as_ref(),
+            "Bearer fixture-raw-not-real"
+        );
         w.click("save-account", app);
         assert!(w.find("add-dot-review").visible());
         assert_eq!(w.find("back-add-dot-review").focused(), Some(true));
@@ -535,7 +580,7 @@ fn exercise_reviewed_dot_creation(
         let input = view.read(app).add_dot_workspace.clone();
         input.read(app).focus_handle(app).focus(w, app);
         w.input("wrong-workspace", app);
-        type_secret(w, app, SESSION);
+        paste_secret(w, app, SESSION);
         w.click("save-account", app);
         assert!(view.read(app).add_review.is_none());
         assert!(view.read(app).add_error.as_deref().unwrap().contains("conflicts"));
@@ -551,7 +596,7 @@ fn exercise_reviewed_dot_creation(
         w.click("add-dot-advanced", app);
         w.render_frame(app);
         assert!(w.try_find("add-dot-workspace").is_none());
-        type_secret(w, app, SESSION);
+        paste_secret(w, app, SESSION);
         w.click("save-account", app);
         assert!(w.find("add-dot-review").visible());
         let labels = gpui_kit::base::test_support::texts(w);

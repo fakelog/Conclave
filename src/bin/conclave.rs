@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 
 #[path = "conclave/account_create.rs"]
 mod account_create;
+mod credential_paste;
 
 #[path = "conclave/account_install.rs"]
 mod account_install;
@@ -10833,7 +10834,14 @@ impl View {
                     .description(if dot {"Paste accessToken (Bearer optional) or ChatGPT session JSON. No refresh tokens."} else {"Masked, session-only. Saved only on explicit Save."})
                     .child(Input::new(&self.add_secret).id("add-account-credential")
                         .accessibility_id("conclave.add-bot.credential").aria_label("New account session credential (optional)")
-                        .content_type(InputContentType::Password))))
+                        .content_type(InputContentType::Password)
+                        .when(dot, |input| {
+                            let weak = cx.weak_entity();
+                            input.on_paste(move |clipboard, w, app| {
+                                let _ = weak.update(app, |this, cx| this.paste_new_dot_credential(dialog, clipboard, w, cx));
+                                true
+                            })
+                        }))))
             .when_some(self.add_error.as_ref(), |panel, error| panel.child(
                 div().id("add-account-error").text_sm().text_color(cx.theme().danger).child(error.clone().test_text(error.clone())).test_support()
             ))
@@ -15156,7 +15164,13 @@ impl View {
                                 div().text_xs().text_color(cx.theme().muted_foreground)
                                     .child("Paste accessToken (Bearer optional) or ChatGPT session JSON. Existing workspace must match.")
                             ))
-                            .child(Input::new(&self.secret))
+                            .child(Input::new(&self.secret).when(a.provider == Provider::Dot, |input| {
+                                let weak = cx.weak_entity();
+                                input.on_paste(move |clipboard, w, app| {
+                                    let _ = weak.update(app, |this, cx| this.paste_existing_dot_credential(id, clipboard, w, cx));
+                                    true
+                                })
+                            }))
                             .child(
                                 Button::new("unlock")
                                     .label(if a.provider == Provider::Dot {

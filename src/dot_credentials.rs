@@ -363,6 +363,42 @@ pub(crate) fn json_is_session_record(json: &[u8]) -> Result<bool> {
     Ok(session)
 }
 
+/// Preserve the meaning of explicit clipboard text before a single-line
+/// masked UI input can silently strip tabs or map line breaks to spaces.
+/// This is not credential approval or an import. The original strict
+/// destination/parser checks still run on explicit Review.
+pub fn normalize_single_line_dot_credential_paste(
+    raw: &str,
+    whole_field: bool,
+) -> Result<Zeroizing<String>> {
+    if raw.len() > MAX_DOT_CREDENTIAL_JSON {
+        return Err(Error::Limit);
+    }
+    if !raw.contains(['\r', '\n', '\t']) {
+        return Ok(Zeroizing::new(raw.to_owned()));
+    }
+    if !whole_field {
+        return Err(Error::Invalid(
+            "replace entire credential before multiline paste",
+        ));
+    }
+    let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.starts_with('{') {
+        // Only normalize whitespace in an already valid, bounded object.
+        // Literal tabs/newlines inside JSON strings are invalid in the
+        // original and must not become valid by the input's transformation.
+        json_is_session_record(raw.as_bytes())?;
+        return Ok(Zeroizing::new(raw.replace(['\r', '\n', '\t'], " ")));
+    }
+    if trimmed.contains(['\r', '\n', '\t']) {
+        return Err(Error::Invalid(
+            "embedded whitespace in raw credential paste",
+        ));
+    }
+    // Outer ASCII whitespace alone is harmless in the pasted raw envelope.
+    Ok(Zeroizing::new(trimmed.to_owned()))
+}
+
 /// A non-cloneable, one-use import preview, pinned to an exact local account.
 /// Nothing about it proves an access token is current or valid on the server.
 pub struct CredentialImport {
@@ -1211,5 +1247,41 @@ mod tests {
             CredentialImport::prepare(&account, br#"{"accessToken":"Bearer fixture-token"}"#)
                 .is_err()
         );
+    }
+    #[test]
+    fn masked_single_line_clipboard_preserves_original_raw_and_json_meaning() {
+        let account = dot();
+        let normal =
+            normalize_single_line_dot_credential_paste(" \tBearer fixture-token\r\n", true)
+                .unwrap();
+        assert_eq!(normal.as_str(), "Bearer fixture-token");
+        assert!(CredentialImport::prepare_pasted_access_token(&account, normal.as_bytes()).is_ok());
+        let json = "{\n\t\"accessToken\": \"fixture-token\"\n}";
+        let normal = normalize_single_line_dot_credential_paste(json, true).unwrap();
+        assert!(!normal.contains(['\r', '\n', '\t']));
+        assert!(CredentialImport::prepare(&account, normal.as_bytes()).is_ok());
+        for invalid in [
+            "Bearer\nfixture-token",
+            "fixture-\ttoken",
+            "{\"accessToken\":\"fixture-\ttoken\"}",
+            "{\"accessToken\":\"fixture-\ntoken\"}",
+            "{\n\"accessToken\":\"fixture-token\",\"accessToken\":\"other\"}",
+        ] {
+            assert!(normalize_single_line_dot_credential_paste(invalid, true).is_err());
+        }
+        assert!(normalize_single_line_dot_credential_paste("fixture-token\n", false).is_err());
+        assert_eq!(
+            normalize_single_line_dot_credential_paste("part", false)
+                .unwrap()
+                .as_str(),
+            "part"
+        );
+        assert!(matches!(
+            normalize_single_line_dot_credential_paste(
+                &" ".repeat(MAX_DOT_CREDENTIAL_JSON + 1),
+                true
+            ),
+            Err(Error::Limit)
+        ));
     }
 }

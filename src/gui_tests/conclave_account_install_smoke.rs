@@ -81,6 +81,13 @@ fn exercise() {
         });
         w.render_frame(cx);
     };
+    let paste_input = |w: &mut gpui_kit::Window, cx: &mut gpui_kit::App, value: &str| {
+        let input = view.read(cx).secret.clone();
+        input.read(cx).focus_handle(cx).focus(w, cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(value.into()));
+        w.press("ctrl-v", cx);
+        w.render_frame(cx);
+    };
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
         w.click(SharedString::from(format!("account-{a}")), cx);
@@ -101,7 +108,25 @@ fn exercise() {
             view.read(cx).credentials.get(a).unwrap().as_str(),
             "synthetic-old-A"
         );
-        set_input(w, cx, "  Bearer synthetic-new-A  ");
+        for invalid in [
+            "Bearer\nsynthetic-new-A",
+            "synthetic-\tnew-A",
+            "{\"accessToken\":\"synthetic-\tnew-A\"}",
+        ] {
+            paste_input(w, cx, invalid);
+            assert!(view.read(cx).secret.read(cx).value().is_empty());
+            assert!(view.read(cx).install_account_dialog.is_none());
+            assert_eq!(
+                view.read(cx).credentials.get(a).unwrap().as_str(),
+                "synthetic-old-A"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        }
+        paste_input(w, cx, " \tBearer synthetic-new-A\r\n");
+        assert_eq!(
+            view.read(cx).secret.read(cx).value().as_ref(),
+            "Bearer synthetic-new-A"
+        );
         w.click("unlock", cx);
         w.render_frame(cx);
         assert!(w.find("account-install-confirm").visible());
@@ -133,10 +158,10 @@ fn exercise() {
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        set_input(
+        paste_input(
             w,
             cx,
-            r#"{"accessToken":"synthetic-json-A","chatgptAccountId":"fixture-workspace"}"#,
+            "{\n\t\"accessToken\":\"synthetic-json-A\",\n\t\"chatgptAccountId\":\"fixture-workspace\"\n}",
         );
         super::reveal_inspector_section(w, "unlock", cx);
         w.click("unlock", cx);
