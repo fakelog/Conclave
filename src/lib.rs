@@ -12,6 +12,7 @@ pub mod audio_pcm;
 pub mod audio_supervisor;
 pub mod credential_fence;
 pub mod cue;
+pub mod direct_chronology;
 pub mod dot;
 pub mod dot_account_batch;
 pub mod dot_account_create;
