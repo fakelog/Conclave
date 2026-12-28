@@ -239,10 +239,10 @@ impl View {
         cx.notify();
     }
     pub(super) fn invalidate_reply_files_caption(&mut self, cx: &App) {
-        if let Some(d) = self.reply_files_dialog.as_mut() {
-            if d.pin.caption != self.composer.read(cx).value() {
-                d.invalidated = true;
-            }
+        if let Some(d) = self.reply_files_dialog.as_mut()
+            && d.pin.caption != self.composer.read(cx).value()
+        {
+            d.invalidated = true;
         }
     }
     fn cancel_reply_files_read(&self, id: Id) {
