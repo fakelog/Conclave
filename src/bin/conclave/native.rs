@@ -329,8 +329,21 @@ struct ToolRosterAction {
 struct NativeItemReadPin {
     row: NativeJournalRowPin,
     view_nonce: Id,
+    item_page: usize,
     item_id: String,
 }
+#[derive(Clone)]
+struct NativeItemPage {
+    row: NativeJournalRowPin,
+    page: usize,
+}
+#[derive(Clone)]
+struct NativeItemPageAction {
+    row: NativeJournalRowPin,
+    nonce: Id,
+    expected_page: usize,
+}
+const NATIVE_ITEM_PAGE_SIZE: usize = 16;
 const NATIVE_ITEM_PREVIEW_CHARS: usize = 4096;
 fn native_journal_row_revision(row: &NativeRecord) -> Option<[u8; 32]> {
     struct DigestWriter(ring::digest::Context);
@@ -421,6 +434,8 @@ pub(super) struct NativeViewState {
     watch_nonce: Id,
     expanded_tool_roster: Option<NativeJournalRowPin>,
     tool_roster_nonce: Id,
+    item_page: Option<NativeItemPage>,
+    item_page_nonce: Id,
 }
 impl NativeViewState {
     pub(super) fn new(w: &mut Window, cx: &mut Context<View>) -> Self {
@@ -434,6 +449,7 @@ impl NativeViewState {
             }) {
                 this.native.clear_completion_watch();
                 this.native.clear_tool_roster();
+                this.native.clear_item_page();
             }
             cx.notify();
         })
@@ -473,6 +489,8 @@ impl NativeViewState {
             watch_nonce: Id::new_v4(),
             expanded_tool_roster: None,
             tool_roster_nonce: Id::new_v4(),
+            item_page: None,
+            item_page_nonce: Id::new_v4(),
         }
     }
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -506,9 +524,14 @@ impl NativeViewState {
         self.expanded_tool_roster = None;
         self.tool_roster_nonce = Id::new_v4();
     }
+    fn clear_item_page(&mut self) {
+        self.item_page = None;
+        self.item_page_nonce = Id::new_v4();
+    }
     pub(super) fn invalidate_all(&mut self) {
         self.clear_completion_watch();
         self.clear_tool_roster();
+        self.clear_item_page();
         self.selected = None;
         self.observed = None;
         self.review = None;
@@ -679,6 +702,7 @@ impl View {
             self.invalidate_profile_switch_route();
             self.native.clear_completion_watch();
             self.native.clear_tool_roster();
+            self.native.clear_item_page();
             if self.dot_pane == DotPane::Library {
                 self.cancel_library_url_scope(w, cx);
                 self.cancel_account_file_scope(w, cx);
@@ -733,6 +757,7 @@ impl View {
                 .update(cx, |i, cx| i.set_value(raw, w, cx));
             self.native.clear_completion_watch();
             self.native.clear_tool_roster();
+            self.native.clear_item_page();
             self.native.selected = Some((a, target));
             self.native.review = None;
             self.native.removal_review = None;
@@ -1372,6 +1397,7 @@ impl View {
     }
     fn native_set_journal_filter(&mut self, filter: JournalFilter, cx: &mut Context<Self>) {
         self.native.clear_tool_roster();
+        self.native.clear_item_page();
         self.native.journal_filter = filter;
         self.native.journal_page = 0;
         self.native.removal_review = None;
@@ -1379,6 +1405,7 @@ impl View {
     }
     fn native_set_journal_page(&mut self, page: usize, cx: &mut Context<Self>) {
         self.native.clear_tool_roster();
+        self.native.clear_item_page();
         self.native.journal_page = page;
         self.native.removal_review = None;
         cx.notify();
@@ -1427,6 +1454,7 @@ impl View {
                 .update(cx, |i, cx| i.set_value(thread, w, cx));
             self.native.clear_completion_watch();
             self.native.clear_tool_roster();
+            self.native.clear_item_page();
             self.native.selected = Some((a, target));
             // A local journal view change must fence any older read/start/
             // resume result; durable native turns keep their own exact lease.
@@ -1526,37 +1554,87 @@ impl View {
                     == Some(pin)
             })
     }
+    fn resolve_native_journal_row<'a>(
+        &'a self,
+        pin: &NativeJournalRowPin,
+        cx: &App,
+    ) -> Option<&'a NativeRecord> {
+        let page = journal_page(
+            &self.data,
+            pin.account.id,
+            pin.target.thread(),
+            self.native.journal_filter,
+            self.native.journal_page,
+        );
+        let row = page.rows.into_iter().find(|row| row.id() == pin.record)?;
+        (self
+            .native_journal_row_pin(pin.account.id, row, page.page, cx)
+            .as_ref()
+            == Some(pin))
+        .then_some(row)
+    }
+    fn native_visible_item_page(&self, row: &NativeJournalRowPin) -> usize {
+        self.native
+            .item_page
+            .as_ref()
+            .filter(|selection| &selection.row == row)
+            .map_or(0, |selection| selection.page)
+    }
+    fn native_change_item_page(
+        &mut self,
+        action: &NativeItemPageAction,
+        next: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || action.nonce != self.native.item_page_nonce
+            || action.expected_page != self.native_visible_item_page(&action.row)
+            || action.expected_page.abs_diff(next) != 1
+        {
+            return false;
+        }
+        let Some(row) = self.resolve_native_journal_row(&action.row, cx) else {
+            return false;
+        };
+        if row.state() != NativeState::Completed
+            || next >= row.messages().len().div_ceil(NATIVE_ITEM_PAGE_SIZE)
+        {
+            return false;
+        }
+        self.native.clear_item_page();
+        if next > 0 {
+            self.native.item_page = Some(NativeItemPage {
+                row: action.row.clone(),
+                page: next,
+            });
+        }
+        cx.notify();
+        true
+    }
     fn native_current_item_text<'a>(
         &'a self,
         pin: &NativeItemReadPin,
         cx: &App,
     ) -> Option<&'a str> {
-        if pin.view_nonce != self.native.tool_roster_nonce {
-            return None;
-        }
-        let route = &pin.row;
-        let page = journal_page(
-            &self.data,
-            route.account.id,
-            route.target.thread(),
-            self.native.journal_filter,
-            self.native.journal_page,
-        );
-        let row = page.rows.into_iter().find(|row| row.id() == route.record)?;
-        if row.state() != NativeState::Completed
-            || self
-                .native_journal_row_pin(route.account.id, row, page.page, cx)
-                .as_ref()
-                != Some(route)
+        if pin.view_nonce != self.native.item_page_nonce
+            || pin.item_page != self.native_visible_item_page(&pin.row)
         {
             return None;
         }
-        // Only an exactly painted item within the existing bounded preview
-        // roster. No access to the prompt, adjacent items, or other threads.
+        let row = self.resolve_native_journal_row(&pin.row, cx)?;
+        if row.state() != NativeState::Completed {
+            return None;
+        }
+        // Only an exactly painted item within this explicit, bounded page.
+        // No adjacent items, hidden pages, prompt, or other threads.
         let mut exact = row
             .messages()
             .iter()
-            .take(16)
+            .skip(pin.item_page.saturating_mul(NATIVE_ITEM_PAGE_SIZE))
+            .take(NATIVE_ITEM_PAGE_SIZE)
             .filter(|m| m.item_id == pin.item_id);
         let item = exact.next()?;
         if exact.next().is_some() || item.text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_none() {
@@ -1672,6 +1750,18 @@ impl View {
         {
             self.native.clear_tool_roster();
         }
+        if !self.native_item_page_current(cx) {
+            self.native.clear_item_page();
+        }
+    }
+    fn native_item_page_current(&self, cx: &App) -> bool {
+        self.native.item_page.as_ref().is_none_or(|selection| {
+            self.resolve_native_journal_row(&selection.row, cx)
+                .is_some_and(|row| {
+                    row.state() == NativeState::Completed
+                        && selection.page < row.messages().len().div_ceil(NATIVE_ITEM_PAGE_SIZE)
+                })
+        })
     }
     fn native_journal_panel(
         &self,
@@ -1833,8 +1923,14 @@ impl View {
             let rid = r.id();
             let final_items = r.state() == NativeState::Completed;
             let messages = r.messages();
-            let reader_scope= (final_items && messages.iter().take(16).any(|m|m.text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_some()))
+            let reader_scope= (final_items && (messages.len()>NATIVE_ITEM_PAGE_SIZE || messages.iter().any(|m|m.text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_some())))
                 .then(||self.native_journal_row_pin(id,r,painted_page,cx)).flatten();
+            let item_page=reader_scope.as_ref().map_or(0,|row|self.native_visible_item_page(row));
+            let item_start=item_page.saturating_mul(NATIVE_ITEM_PAGE_SIZE);
+            let item_end=(item_start+NATIVE_ITEM_PAGE_SIZE).min(messages.len());
+            let item_action=reader_scope.as_ref().filter(|_|messages.len()>NATIVE_ITEM_PAGE_SIZE).map(|row|NativeItemPageAction{
+                row:row.clone(),nonce:self.native.item_page_nonce,expected_page:item_page,
+            });
             let tools = r.tools();
             let tools_action=self.native_tool_roster_pin(id,r,painted_page,cx).map(|pin|ToolRosterAction{
                 expected_expanded:self.native.expanded_tool_roster.as_ref()==Some(&pin),
@@ -1964,8 +2060,20 @@ impl View {
                             .child("No assistant text item observed."),
                     )
                 })
-                .children(messages.iter().take(16).map(|m| {
+                .when_some(item_action,|panel,action|{
+                    let previous=action.clone();
+                    panel.child(h_flex().gap_1().items_center().flex_wrap()
+                        .child(Button::new(SharedString::from(format!("native-item-prev-{rid}"))).small().ghost().label("Previous items")
+                            .disabled(item_page==0)
+                            .on_click(cx.listener(move|this,_,w,cx|{this.native_change_item_page(&previous,item_page.saturating_sub(1),w,cx);})))
+                        .child(div().id(SharedString::from(format!("native-item-page-{rid}"))).text_xs().child(format!("{}–{} of {} items",item_start+1,item_end,messages.len())).test_support())
+                        .child(Button::new(SharedString::from(format!("native-item-next-{rid}"))).small().ghost().label("Next items")
+                            .disabled(item_end>=messages.len())
+                            .on_click(cx.listener(move|this,_,w,cx|{this.native_change_item_page(&action,item_page+1,w,cx);}))))
+                })
+                .children(messages.iter().skip(item_start).take(NATIVE_ITEM_PAGE_SIZE).map(|m| {
                     h_flex()
+                        .id(SharedString::from(format!("native-item-row-{rid}-{}",m.item_id)))
                         .w_full()
                         .min_w_0()
                         .gap(px(10.))
@@ -1995,7 +2103,7 @@ impl View {
                                         .child(format!("Native · item {}", m.item_id)),
                                 )
                                 .when_some(reader_scope.as_ref().filter(|_|m.text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_some()), |item,row|{
-                                    let pin=NativeItemReadPin{row:row.clone(),view_nonce:self.native.tool_roster_nonce,item_id:m.item_id.clone()};
+                                    let pin=NativeItemReadPin{row:row.clone(),view_nonce:self.native.item_page_nonce,item_page,item_id:m.item_id.clone()};
                                     item.child(Button::new(SharedString::from(format!("native-item-read-{rid}-{}",m.item_id)))
                                         .small().ghost().label("Read full item").tooltip("Read the complete exact local observed assistant item")
                                         .on_click(cx.listener(move|this,_,w,cx|{this.native_open_item_reader(&pin,w,cx);})))
@@ -2013,12 +2121,12 @@ impl View {
                                         .text_sm()
                                         .child(preview_text(&m.text, NATIVE_ITEM_PREVIEW_CHARS)),
                                 ),
-                        )
+                        ).test_support()
                 }))
-                .when(messages.len() > 16, |p| {
+                .when(messages.len() > NATIVE_ITEM_PAGE_SIZE && reader_scope.is_none(), |p| {
                     p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
                         "{} more assistant items retained in local journal (CLI exact view).",
-                        messages.len() - 16
+                        messages.len() - NATIVE_ITEM_PAGE_SIZE
                     )))
                 })
                 .when(!tools.is_empty(), |p| {
@@ -3162,7 +3270,8 @@ mod tests {
                     row: v
                         .native_journal_row_pin(one, v.data.native_journal.get(rid).unwrap(), 0, cx)
                         .unwrap(),
-                    view_nonce: v.native.tool_roster_nonce,
+                    view_nonce: v.native.item_page_nonce,
+                    item_page: 0,
                     item_id: "fixture-full".into(),
                 });
                 assert_eq!(
@@ -3185,7 +3294,7 @@ mod tests {
                 v.native_set_journal_filter(JournalFilter::All, cx);
                 assert!(!v.native_open_item_reader(&old, w, cx));
                 let fresh = super::NativeItemReadPin {
-                    view_nonce: v.native.tool_roster_nonce,
+                    view_nonce: v.native.item_page_nonce,
                     ..old.clone()
                 };
                 assert_eq!(v.native_current_item_text(&fresh, cx), Some(text.as_str()));
@@ -3195,6 +3304,227 @@ mod tests {
             });
             w.render_frame(cx);
             assert!(w.try_find("native-item-reader").is_none());
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[::core::prelude::v1::test]
+    fn native_completed_item_pages_are_explicit_and_reader_pinned() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_native_item_pages)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_native_item_pages() {
+        use gpui_kit::{ScrollDelta, base::test_support::texts, point, test::TestWindowExt};
+        use std::{cell::RefCell, rc::Rc};
+        let (mut data, one, _) = fixture();
+        let account = data.account(one).unwrap().clone();
+        let first = format!("{} FIRST", "Fixture first. ".repeat(320));
+        let last = format!("{} LAST Ω", "Fixture last. ".repeat(320));
+        let claim = data
+            .native_journal
+            .claim(
+                &account,
+                "fixture-item-pages",
+                NativeMode::ExistingThread,
+                "fixture-model",
+                "medium",
+                "local prompt",
+                10,
+            )
+            .unwrap();
+        let rid = claim.id();
+        let target = claim.draft().target();
+        let turn = rid.to_string();
+        data.native_journal
+            .event(
+                rid,
+                target,
+                NativeTurnEvent::Accepted {
+                    turn_id: turn.clone(),
+                },
+                11,
+            )
+            .unwrap();
+        let messages = (0..18)
+            .map(|index| NativeMessageObservation {
+                item_id: format!("fixture-{index}"),
+                text: match index {
+                    0 => first.clone(),
+                    16 => last.clone(),
+                    _ => format!("Item {index}"),
+                },
+            })
+            .collect();
+        data.native_journal
+            .finish(
+                rid,
+                target,
+                Ok(NativeTurnObservation {
+                    target: target.clone(),
+                    turn_id: turn,
+                    messages,
+                    tools: vec![],
+                }),
+                12,
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1024.), px(768.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Account(one), w, cx);
+                assert!(v.open_inspector_pane(one, DotPane::Native, w, cx));
+            });
+            w.render_frame(cx);
+            w.click("native-index-select-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (old, action) = cx
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                let next = SharedString::from(format!("native-item-next-{rid}"));
+                let previous = SharedString::from(format!("native-item-prev-{rid}"));
+                let row = |i| SharedString::from(format!("native-item-row-{rid}-fixture-{i}"));
+                for _ in 0..12 {
+                    if w.try_find(next.clone()).is_some_and(|r| r.visible()) {
+                        break;
+                    }
+                    w.scroll(
+                        "native-journal",
+                        ScrollDelta::Pixels(point(px(0.), px(-160.))),
+                        cx,
+                    );
+                }
+                assert!(w.find(next.clone()).visible());
+                assert_eq!(w.find(previous.clone()).disabled(), Some(true));
+                assert!(w.try_find(row(0)).is_some() && w.try_find(row(15)).is_some());
+                assert!(w.try_find(row(16)).is_none());
+                let pin = view.update(cx, |v, cx| {
+                    v.native_journal_row_pin(one, v.data.native_journal.get(rid).unwrap(), 0, cx)
+                        .unwrap()
+                });
+                let old = super::NativeItemReadPin {
+                    row: pin.clone(),
+                    view_nonce: view.read(cx).native.item_page_nonce,
+                    item_page: 0,
+                    item_id: "fixture-0".into(),
+                };
+                let action = super::NativeItemPageAction {
+                    row: pin,
+                    nonce: old.view_nonce,
+                    expected_page: 0,
+                };
+                assert_eq!(
+                    view.read(cx).native_current_item_text(&old, cx),
+                    Some(first.as_str())
+                );
+                w.click(next.clone(), cx);
+                w.render_frame(cx);
+                assert!(w.try_find(row(0)).is_none() && w.try_find(row(15)).is_none());
+                assert!(w.try_find(row(16)).is_some() && w.try_find(row(17)).is_some());
+                assert_eq!(w.find(next.clone()).disabled(), Some(true));
+                assert_eq!(w.find(previous).disabled(), Some(false));
+                view.update(cx, |v, cx| {
+                    assert!(!v.native_change_item_page(&action, 1, w, cx));
+                    assert!(!v.native_open_item_reader(&old, w, cx));
+                });
+                let read = SharedString::from(format!("native-item-read-{rid}-fixture-16"));
+                for _ in 0..12 {
+                    if w.try_find(read.clone()).is_some_and(|r| r.visible()) {
+                        break;
+                    }
+                    w.scroll(
+                        "native-journal",
+                        ScrollDelta::Pixels(point(px(0.), px(-160.))),
+                        cx,
+                    );
+                }
+                assert!(w.find(read.clone()).visible());
+                w.click(read, cx);
+                w.render_frame(cx);
+                assert!(w.find("native-item-reader").visible());
+                assert!(texts(w).iter().any(|t| t.text() == last.as_str()));
+                w.click("native-item-reader-close", cx);
+                (old, action)
+            })
+            .unwrap();
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let previous = SharedString::from(format!("native-item-prev-{rid}"));
+            for _ in 0..12 {
+                if w.try_find(previous.clone()).is_some_and(|r| r.visible()) {
+                    break;
+                }
+                w.scroll(
+                    "native-journal",
+                    ScrollDelta::Pixels(point(px(0.), px(160.))),
+                    cx,
+                );
+            }
+            assert!(w.find(previous.clone()).visible());
+            w.click(previous, cx);
+            w.render_frame(cx);
+            assert!(
+                w.try_find(SharedString::from(format!(
+                    "native-item-row-{rid}-fixture-0"
+                )))
+                .is_some()
+            );
+            assert!(
+                w.try_find(SharedString::from(format!(
+                    "native-item-row-{rid}-fixture-16"
+                )))
+                .is_none()
+            );
+            view.update(cx, |v, cx| {
+                assert!(!v.native_change_item_page(&action, 1, w, cx));
+                assert!(!v.native_open_item_reader(&old, w, cx));
+                assert!(v.native.item_page.is_none());
+                assert!(v.credentials.is_empty() && v.native.jobs.is_empty());
+            });
         })
         .unwrap();
         assert_eq!(std::fs::read(path).unwrap(), baseline);
