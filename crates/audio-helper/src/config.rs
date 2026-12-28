@@ -1,4 +1,4 @@
-//! Worker entry accepts ONLY the packaged exact client config and sanitized environment.
+//! Verify the packaged client config and sanitized environment at worker entry.
 use std::{fs, io, path::PathBuf};
 const CONFIG: &[u8] = include_bytes!("../assets/conclave-audio.conf");
 fn err() -> io::Error {
@@ -20,6 +20,8 @@ pub fn validate() -> io::Result<PathBuf> {
     if entries.len() != 1 || entries[0].file_name() != "conclave-audio.conf" {
         return Err(err());
     }
+    // PipeWire later opens this named config; the checked bytes are not a
+    // sealed descriptor. The package directory and its owner are trusted.
     let path = dir.join("conclave-audio.conf");
     let m = fs::symlink_metadata(&path)?;
     if !m.is_file() || m.len() != CONFIG.len() as u64 || fs::read(&path)? != CONFIG {

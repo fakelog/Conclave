@@ -1,6 +1,7 @@
 //! Explicit parent supervisor for the optional, separate Linux audio helper.
 //! No PipeWire linkage, file reopen of saved media, account data or automatic
 //! device selection. Only the fixed packaged sibling may receive reviewed PCM.
+//! The package owner/current UID is trusted, including an extracted AppDir.
 use crate::{audio_pcm, download_preview::SavedAudioCandidate};
 use rustix::{
     fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl, open},
@@ -277,7 +278,8 @@ impl Environment {
     }
     fn spawn(&self, arg: &str) -> Result<Child> {
         // Linux resolves this to the opened inode when execve occurs, before
-        // CLOEXEC closes the descriptor. Never execute a later path replacement.
+        // CLOEXEC closes the descriptor. This pins the inode across renames,
+        // not its bytes against in-place writes by the trusted package owner.
         let mut cmd = pinned_command(&self.executable);
         cmd.arg(arg)
             .env_clear()
