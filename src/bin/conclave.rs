@@ -10092,7 +10092,7 @@ impl View {
     // semantic icon scale. Sizable custom pixels also enlarge the glyph;
     // stock Small content stays compact without reducing the click target.
     fn collapsed_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_kit::component::{IconName, avatar::Avatar};
+        use gpui_kit::component::IconName;
         let (pinned_rooms, rooms): (Vec<_>, Vec<_>) = self
             .data
             .rooms
