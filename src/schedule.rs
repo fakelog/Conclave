@@ -784,7 +784,13 @@ impl Schedule {
         ) {
             return Err(Error::Invalid("schedule claim"));
         }
-        let outcome = if now - slot > GRACE {
+        let outcome = if decision == Outcome::TargetChanged {
+            // An exact changed route must retire its authorization even
+            // when this slot is late or another old claim is pending.
+            // Otherwise Missed/Busy would advance an invalid route and
+            // mask the reason that it requires explicit review.
+            Outcome::TargetChanged
+        } else if now - slot > GRACE {
             Outcome::Missed
         } else if self.pending() {
             Outcome::Busy
@@ -2799,6 +2805,79 @@ mod tests {
         assert_eq!(s.schedules[0].next_at_ms, None);
         assert!(s.messages(aid).is_empty());
     }
+    #[test]
+    fn stale_exact_target_retires_due_slot_even_when_late_or_pending() {
+        // More than the finite one-minute grace: a valid route skips as
+        // Missed, while a changed exact route must pause, not retain an
+        // armed future slot.
+        for (busy, credential) in [(false, true), (true, false)] {
+            let (mut s, sid, aid) = state(Some(2));
+            let now = MINUTE + GRACE + 1;
+            s.account_mut(aid).unwrap().model = "replacement model".into();
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::new(dir.path().join("workspace.json"))
+                .lock()
+                .unwrap();
+            store.save(&s).unwrap();
+            assert!(
+                store
+                    .claim_due(&mut s, sid, now, busy, credential)
+                    .unwrap()
+                    .is_none()
+            );
+            let row = &s.schedules[0];
+            assert_eq!(row.next_at_ms, None);
+            assert_eq!(row.history.len(), 1);
+            assert_eq!(row.history[0].outcome, Outcome::TargetChanged);
+            assert_eq!(row.history[0].slot_ms, MINUTE);
+            assert_eq!(row.history[0].decision_at_ms, Some(now));
+            assert!(s.messages(aid).is_empty());
+            assert_eq!(store.load().unwrap().schedules, s.schedules);
+            let bytes = std::fs::read(store.path()).unwrap();
+            assert!(!s.schedules[0].due(u64::MAX));
+            assert!(s.resume_schedule(sid, now).is_err());
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+        }
+
+        let (mut current, sid, _) = state(Some(2));
+        assert!(
+            current
+                .claim_schedule(sid, MINUTE + GRACE + 1, false, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(current.schedules[0].history[0].outcome, Outcome::Missed);
+        assert_eq!(current.schedules[0].next_at_ms, Some(3 * MINUTE));
+
+        // An earlier exact dispatch may already be in flight. Target drift
+        // must still pause all future slots and retain the original claim;
+        // it must not cancel it by changing its history or add a new send.
+        let (mut s, sid, aid) = state(Some(2));
+        let first = s.claim_schedule(sid, MINUTE, false, true).unwrap().unwrap();
+        let prior = s.schedules[0].history[0].clone();
+        s.account_mut(aid).unwrap().model = "replacement model".into();
+        let slot = s.schedules[0].next_at_ms.unwrap();
+        assert!(s.claim_schedule(sid, slot, true, true).unwrap().is_none());
+        assert_eq!(s.schedules[0].next_at_ms, None);
+        assert_eq!(s.schedules[0].history.len(), 2);
+        assert_eq!(s.schedules[0].history[0], prior);
+        assert_eq!(s.schedules[0].history[1].outcome, Outcome::TargetChanged);
+        assert_eq!(s.messages(aid).len(), 1);
+        assert_eq!(s.messages(aid)[0].id, first.run);
+        assert_eq!(s.messages(aid)[0].delivery, Delivery::Sending);
+        assert_eq!(
+            s.finish_schedule(sid, first.run, Err(Error::Cancelled), slot)
+                .unwrap(),
+            Outcome::Unknown
+        );
+        assert_eq!(s.schedules[0].history[0].outcome, Outcome::Unknown);
+        assert_eq!(s.schedules[0].history[1].outcome, Outcome::TargetChanged);
+        assert_eq!(s.schedules[0].next_at_ms, None);
+        assert_eq!(s.messages(aid).len(), 1);
+        assert_eq!(s.messages(aid)[0].delivery, Delivery::Unknown);
+        s.validate().unwrap();
+    }
+
     #[test]
     fn local_decision_timestamp_distinguishes_claim_grace_skip_and_reload() {
         for (now, busy, credential, expected) in [
