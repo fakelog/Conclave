@@ -12684,10 +12684,13 @@ impl View {
                                 .text_color(if user {colors.secondary_foreground}else{colors.surface_foreground})
                                 .gap_1()
                                 .child(
-                                    if !room && m.role == Role::Assistant && index >= rich_start {
-                                        conclave_markdown::render(&m.text, colors, colors.surface_foreground)
-                                    } else {
-                                        {let body=conclave::artifact_gallery::group_reply_text(m).to_owned();div().text_size(px(14.)).line_height(px(if room {22.} else {24.})).child(body.clone().test_text(body))}
+                                    {
+                                        let body=conclave::artifact_gallery::group_reply_text(m);
+                                        let code_body=(!deleted && m.role == Role::Assistant && index >= rich_start && body.contains("```"))
+                                            .then(||group_reply_scope.as_ref()?.pin(m))
+                                            .flatten()
+                                            .and_then(|pin|self.render_group_code_body(pin,body,colors,cx));
+                                        code_body.unwrap_or_else(||{let body=body.to_owned();div().text_size(px(14.)).line_height(px(22.)).child(body.clone().test_text(body))})
                                     },
                                 )
                                 .when_some(m.dot_observation.as_ref().filter(|_|!room),|p,metadata|

@@ -328,7 +328,79 @@ mod followup_recipient_tests {
         assert!(followup_recipients(&state, group, other, "draft", Some(&selection)).is_err());
     }
 }
+#[derive(Clone)]
+struct GroupCodePin {
+    row: GroupReplyPin,
+    route_generation: Id,
+    settings_generation: Id,
+}
+
 impl View {
+    pub(super) fn render_group_code_body(
+        &self,
+        row: GroupReplyPin,
+        source: &str,
+        colors: gpui_kit::base::ColorTokens,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        if !self.group_reply_route_ok(row.group()) || self.group_final_dialog.is_some() {
+            return None;
+        }
+        let pin = GroupCodePin {
+            row,
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+        };
+        let owner = cx.weak_entity();
+        conclave_markdown::render_group_code(source, colors, colors.surface_foreground, &|range| {
+            let expected = pin.clone();
+            let weak = owner.clone();
+            Button::new(SharedString::from(format!(
+                "group-copy-code-{}-{}",
+                pin.row.message(),
+                range.start
+            )))
+            .small()
+            .ghost()
+            .compact()
+            .icon(gpui_kit::assets::IconName::Copy)
+            .label("Copy code")
+            .accessibility_label("Copy this group code block")
+            .tooltip("Copy only this public group code block locally; never execute or send")
+            .on_click(move |_, w, app| {
+                let _ = weak.update(app, |view, cx| {
+                    view.copy_group_code(&expected, range.clone(), w, cx)
+                });
+            })
+        })
+    }
+    fn copy_group_code(
+        &mut self,
+        pin: &GroupCodePin,
+        range: std::ops::Range<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if pin.route_generation != self.profile_switch_route_generation
+            || pin.settings_generation != self.app_settings_scope_generation
+            || !self.group_reply_route_ok(pin.row.group())
+            || self.group_final_dialog.is_some()
+            || !self.group_forward_action_visible(pin.row.group(), w, cx)
+        {
+            return false;
+        }
+        // Resolve only the group public transcript; never the member DM
+        // history, even if it is locally expanded above these rows.
+        let Some(code) = pin.row.resolve(&self.data).and_then(|row| {
+            conclave_markdown::resolve_fenced_code(gallery::group_reply_text(row), range)
+        }) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.status = "Group code block copied locally".into();
+        cx.notify();
+        true
+    }
     fn group_reply_route_ok(&self, group: Id) -> bool {
         self.selection == Selection::Room(group)
             && !self.group_management
@@ -1143,5 +1215,191 @@ mod mentioned_handoff_tests {
             .unwrap();
         assert!(presented_handoffs(&data, &credentials, &pin, row).is_empty());
         assert!(data.rooms[0].queue.is_empty() && data.rooms[0].active.is_none());
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod group_code_copy_tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn native_public_group_code_copy_does_not_expose_retained_dm() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(width, height))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let a = Account::new(
+            "Code author",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let b = Account::new(
+            "Second member",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let (member, other) = (a.id, b.id);
+        data.add_account(a).unwrap();
+        data.add_account(b).unwrap();
+        let private = data
+            .append(
+                member,
+                Message::new(
+                    Role::Assistant,
+                    "```txt\nPRIVATE RETAINED DM\n```".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let group = data
+            .create_owned_room("Code group", vec![member, other], RoomMode::Manual)
+            .unwrap();
+        let source = "Public prefix.\n\n```txt\nAnother block\n```\n\n```rust\nlet text = \"日本語\";\n  // indented\n```";
+        let start = source.find("```rust").unwrap();
+        let range = start..source.len();
+        let expected = "let text = \"日本語\";\n  // indented";
+        let public = Message::new(
+            Role::Assistant,
+            source.into(),
+            Some(member),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        let id = public.id;
+        let unknown = Message::new(
+            Role::Assistant,
+            "```txt\nUnknown delivery\n```".into(),
+            Some(other),
+            Delivery::Unknown,
+        )
+        .unwrap();
+        let unknown_id = unknown.id;
+        data.rooms[0].messages.extend([public, unknown]);
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Room(group), w, cx);
+                // Synthetic no-credential fixture: no group watch/request.
+                v.group_watch = None;
+                v.room_history_limits.insert(member, 20);
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            let capture = |v: &View| GroupCodePin {
+                row: gallery::GroupReplyScope::capture(&v.data, group)
+                    .unwrap()
+                    .pin(&v.data.rooms[0].messages[0])
+                    .unwrap(),
+                route_generation: v.profile_switch_route_generation,
+                settings_generation: v.app_settings_scope_generation,
+            };
+            w.render_frame(cx);
+            assert!(
+                w.try_find(SharedString::from(format!("group-retained-row-{private}")))
+                    .is_some()
+            );
+            assert!(
+                w.try_find(SharedString::from(format!("group-copy-code-{private}-0")))
+                    .is_none()
+            );
+            assert!(
+                w.try_find(SharedString::from(format!(
+                    "group-copy-code-{unknown_id}-0"
+                )))
+                .is_none()
+            );
+            let button = SharedString::from(format!("group-copy-code-{id}-{start}"));
+            for _ in 0..12 {
+                if w.try_find(button.clone()).is_some_and(|r| r.visible()) {
+                    break;
+                }
+                w.scroll(
+                    "messages",
+                    ScrollDelta::Pixels(point(px(0.), px(-180.))),
+                    cx,
+                );
+            }
+            assert!(w.find(button.clone()).visible());
+            let old = capture(view.read(cx));
+            w.click(button, cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some(expected)
+            );
+            view.update(cx, |v, cx| {
+                assert!(!v.copy_group_code(&old, start + 1..source.len(), w, cx));
+                v.navigate(Selection::Workspace, w, cx);
+                v.navigate(Selection::Room(group), w, cx);
+                v.group_watch = None;
+                assert!(!v.copy_group_code(&old, range.clone(), w, cx));
+                let epoch_pin = capture(v);
+                v.data.remove_owned_member(group, other).unwrap();
+                v.data.add_owned_member(group, other).unwrap();
+                assert!(!v.copy_group_code(&epoch_pin, range.clone(), w, cx));
+                let fresh = capture(v);
+                v.data.rooms[0].messages[0].text.push_str("\nChanged");
+                assert!(!v.copy_group_code(&fresh, range.clone(), w, cx));
+                assert!(v.credentials.is_empty() && v.busy.is_empty() && v.group_watch.is_none());
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some(expected)
+            );
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
     }
 }

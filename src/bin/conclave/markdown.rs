@@ -6,7 +6,7 @@ use gpui_kit::{
     Div, FontStyle, FontWeight, HighlightStyle, Hsla, ParentElement, SharedString,
     StrikethroughStyle, Styled, StyledText,
     base::ColorTokens,
-    component::{h_flex, v_flex},
+    component::{button::Button, h_flex, v_flex},
     div,
     prelude::FluentBuilder as _,
     px,
@@ -215,12 +215,9 @@ pub(super) fn resolve_fenced_code(source: &str, expected: Range<usize>) -> Optio
     None
 }
 
-fn block(
-    node: &Node,
-    source: &str,
-    p: MarkdownColors,
-    action: Option<DirectCodeAction<'_>>,
-) -> Div {
+type CodeButton<'a> = &'a dyn Fn(Range<usize>) -> Button;
+
+fn block(node: &Node, source: &str, p: MarkdownColors, action: Option<CodeButton<'_>>) -> Div {
     let base = div().w_full().min_w_0().text_color(p.foreground);
     match node {
         Node::Root(n) => base.child(
@@ -255,7 +252,7 @@ fn block(
                     .gap_1()
                     .when_some(
                         action.zip(fenced_range(node, source)),
-                        |el, ((action, pin), range)| {
+                        |el, (action, range)| {
                             el.child(
                                 h_flex()
                                     .justify_between()
@@ -269,7 +266,7 @@ fn block(
                                             .text_color(p.muted)
                                             .child(n.lang.clone().unwrap_or_else(|| "code".into())),
                                     )
-                                    .child(action.code_button(pin, range)),
+                                    .child(action(range)),
                             )
                         },
                     )
@@ -372,9 +369,15 @@ pub(super) fn render_direct(
     foreground: Hsla,
     action: Option<DirectCodeAction<'_>>,
 ) -> Div {
+    let build = action.map(|(action, pin)| move |range| action.code_button(pin, range));
     let palette = MarkdownColors::new(colors, foreground);
     match parse(source) {
-        Some(tree) => block(&tree, source, palette, action),
+        Some(tree) => block(
+            &tree,
+            source,
+            palette,
+            build.as_ref().map(|f| f as CodeButton<'_>),
+        ),
         // Rendering budget exceeded or invalid input: retain exact plain text.
         // There is no HTML/browser fallback.
         None => div()
@@ -382,6 +385,32 @@ pub(super) fn render_direct(
             .text_color(palette.foreground)
             .child(source.to_owned()),
     }
+}
+
+/// Keep ordinary group body presentation unchanged. Only upgrade a bounded
+/// public contribution containing an actual renderable fenced-code card.
+pub(super) fn render_group_code(
+    source: &str,
+    colors: ColorTokens,
+    foreground: Hsla,
+    button: CodeButton<'_>,
+) -> Option<Div> {
+    let tree = parse(source)?;
+    let mut stack = vec![&tree];
+    while let Some(node) = stack.pop() {
+        if fenced_range(node, source).is_some() {
+            return Some(block(
+                &tree,
+                source,
+                MarkdownColors::new(colors, foreground),
+                Some(button),
+            ));
+        }
+        if let Some(children) = node.children() {
+            stack.extend(children);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
