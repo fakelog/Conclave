@@ -13847,7 +13847,7 @@ impl View {
     }
     /// Passive queue presentation. The inspector owns scrolling and the
     /// existing Next action remains the only explicit queue dispatch control.
-    fn group_dispatch_checklist(&self, id: Id, cx: &App) -> Stateful<Div> {
+    fn group_dispatch_checklist(&self, id: Id, cx: &App) -> impl IntoElement {
         use conclave::group_dispatch_checklist::{DispatchChecklist, DispatchState};
         use gpui_kit::component::tag::Tag;
         let panel = v_flex()
