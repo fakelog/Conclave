@@ -30,7 +30,7 @@ impl Vault {
     pub fn exists(&self) -> bool {
         self.path.is_file()
     }
-    fn key(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    pub(crate) fn key(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
         if password.chars().count() < 12 || password.len() > 1024 {
             return Err(Error::Invalid(
                 "vault passphrase must contain at least 12 characters",

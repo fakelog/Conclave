@@ -956,6 +956,14 @@ impl LocalMemorySaveReview {
     }
 }
 
+// Separate encrypted local-editor draft; no credential vault mutation.
+#[path = "dot_memory_sealed.rs"]
+mod sealed_draft;
+pub use sealed_draft::{
+    MemoryDraftSealForm, MemoryDraftSealReview, MemoryDraftUnlockPlan, SealedMemoryDraftArtifact,
+    UnlockedMemoryDraftReview,
+};
+
 // BotArk MIT dotClient.ts importDotMemorySnapshot (2060+) performs
 // an optional thread/goal/set and a distinct text send. This module models
 // those operations as two independent *offline* plans. It deliberately
