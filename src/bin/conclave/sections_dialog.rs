@@ -1,7 +1,9 @@
 //! Native local-only sidebar section manager and account assignment review.
 //! Section preferences do not change any Account, room owner or credential.
 use super::*;
-use conclave::local_sections::{MAX_LOCAL_SECTIONS, SectionChangeReview, SectionChangeSummary};
+use conclave::local_sections::{
+    MAX_LOCAL_SECTIONS, SectionAccountRow, SectionChangeReview, SectionChangeSummary,
+};
 use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
     dialog::DialogId,
@@ -16,6 +18,10 @@ enum EditSection {
 }
 enum SectionScreen {
     List,
+    Accounts {
+        section: Id,
+        rows: Vec<SectionAccountRow>,
+    },
     Editor {
         kind: EditSection,
         name: Entity<InputState>,
@@ -31,6 +37,26 @@ pub(super) struct SectionsDialog {
     screen: SectionScreen,
     cancel_focus: FocusHandle,
     error: Option<String>,
+}
+fn section_account_label(row: &SectionAccountRow, peers: &[SectionAccountRow]) -> String {
+    use conclave::room_ownership::RoomOwner;
+    let status = match row.owner {
+        Some(RoomOwner::Group(_)) => " · group-owned (hidden DM)",
+        None => " · ownership conflict (hidden DM)",
+        Some(RoomOwner::Direct) if row.pinned => " · pinned",
+        Some(RoomOwner::Direct) => "",
+    };
+    if peers
+        .iter()
+        .filter(|peer| peer.name == row.name)
+        .take(2)
+        .count()
+        > 1
+    {
+        format!("{} ({}){status}", row.name, row.account)
+    } else {
+        format!("{}{status}", row.name)
+    }
 }
 impl View {
     fn sections_route_open(&self, cx: &App) -> bool {
@@ -221,6 +247,13 @@ impl View {
                                         )
                                     })),
                             ),
+                            SectionScreen::Accounts { .. } => {
+                                row.child(Button::new("sections-back").label("Back").on_click(
+                                    cx.listener(move |v, _, w, cx| {
+                                        v.back_sections_dialog(handle, screen_id, w, cx)
+                                    }),
+                                ))
+                            }
                             SectionScreen::Editor { name, .. } => {
                                 let expected = name.read(cx).value();
                                 row.child(Button::new("sections-back").label("Back").on_click(
@@ -431,6 +464,64 @@ impl View {
             return;
         }
         let review = SectionChangeReview::remove(&self.data, section);
+        self.set_section_review(review, w, cx);
+    }
+    fn begin_section_accounts(
+        &mut self,
+        handle: DialogId,
+        screen_id: Id,
+        section: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sections_screen_current(handle, screen_id, cx)
+            || !self
+                .sections_dialog
+                .as_ref()
+                .is_some_and(|d| d.row.is_none() && matches!(d.screen, SectionScreen::List))
+        {
+            return;
+        }
+        let Ok(rows) = self.data.local_section_account_rows(section) else {
+            return;
+        };
+        if rows.len() < 2 {
+            return;
+        }
+        let d = self.sections_dialog.as_mut().unwrap();
+        d.screen = SectionScreen::Accounts { section, rows };
+        d.screen_id = Id::new_v4();
+        d.error = None;
+        d.cancel_focus.focus(w, cx);
+        cx.notify();
+    }
+    fn review_section_account_reorder(
+        &mut self,
+        handle: DialogId,
+        screen_id: Id,
+        account: Id,
+        before: Option<Id>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sections_screen_current(handle, screen_id, cx) {
+            return;
+        }
+        let Some(d) = self.sections_dialog.as_ref() else {
+            return;
+        };
+        let SectionScreen::Accounts { section, rows } = &d.screen else {
+            return;
+        };
+        if !self
+            .data
+            .local_section_account_rows(*section)
+            .is_ok_and(|current| current == *rows)
+        {
+            cx.notify();
+            return;
+        }
+        let review = SectionChangeReview::reorder_account(&self.data, *section, account, before);
         self.set_section_review(review, w, cx);
     }
     fn review_section_reorder(
@@ -707,6 +798,28 @@ impl View {
                                                 ),
                                         )
                                     })
+                                    .when(count > 1, |row| {
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "section-accounts-{id}"
+                                            )))
+                                            .small()
+                                            .ghost()
+                                            .label("Order accounts")
+                                            .accessibility_label(format!(
+                                                "Order accounts in {}",
+                                                section.name()
+                                            ))
+                                            .on_click(app_settings::settings_click(
+                                                weak,
+                                                move |v, w, cx| {
+                                                    v.begin_section_accounts(
+                                                        handle, screen, id, w, cx,
+                                                    )
+                                                },
+                                            )),
+                                        )
+                                    })
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "section-rename-{id}"
@@ -748,6 +861,101 @@ impl View {
                                     )
                             }),
                     );
+            }
+            SectionScreen::Accounts { section, rows } => {
+                let name = self
+                    .data
+                    .local_sections()
+                    .section(*section)
+                    .map_or("Named section", |s| s.name());
+                body = body.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Order accounts in {name}")))
+                    .child(div().text_xs().text_color(muted).child("This is the display order in this named section only. Pinned or group-owned accounts retain their position for when they return."));
+                let current = self
+                    .data
+                    .local_section_account_rows(*section)
+                    .is_ok_and(|fresh| fresh == *rows);
+                if !current {
+                    body = body.child(
+                        div()
+                            .text_sm()
+                            .child("The account list changed. Go back and reopen it."),
+                    );
+                } else {
+                    let screen = d.screen_id;
+                    body = body.children(rows.iter().enumerate().map(|(position, row)| {
+                        let id = row.account;
+                        let previous = position
+                            .checked_sub(1)
+                            .and_then(|i| rows.get(i))
+                            .map(|r| r.account);
+                        let down_before = rows.get(position + 2).map(|r| r.account);
+                        let can_down = position + 1 < rows.len();
+                        let label = section_account_label(row, rows);
+                        let up_label = format!("Move account {label} up");
+                        let down_label = format!("Move account {label} down");
+                        h_flex()
+                            .id(SharedString::from(format!("section-account-row-{id}")))
+                            .test_support()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child(label.clone().test_text(label)),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("section-account-up-{id}")))
+                                    .small()
+                                    .ghost()
+                                    .icon(gpui_kit::assets::IconName::ArrowUp)
+                                    .accessibility_label(up_label)
+                                    .tooltip("Move account up")
+                                    .disabled(previous.is_none())
+                                    .on_click(app_settings::settings_click(
+                                        weak,
+                                        move |v, w, cx| {
+                                            if let Some(previous) = previous {
+                                                v.review_section_account_reorder(
+                                                    handle,
+                                                    screen,
+                                                    id,
+                                                    Some(previous),
+                                                    w,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "section-account-down-{id}"
+                                )))
+                                .small()
+                                .ghost()
+                                .icon(gpui_kit::assets::IconName::ArrowDown)
+                                .accessibility_label(down_label)
+                                .tooltip("Move account down")
+                                .disabled(!can_down)
+                                .on_click(
+                                    app_settings::settings_click(weak, move |v, w, cx| {
+                                        if can_down {
+                                            v.review_section_account_reorder(
+                                                handle,
+                                                screen,
+                                                id,
+                                                down_before,
+                                                w,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                ),
+                            )
+                    }));
+                }
             }
             SectionScreen::Editor { kind, name } => {
                 body=body
@@ -826,6 +1034,51 @@ impl View {
                                 body.child(div().text_sm().child(order.clone().test_text(order)));
                         }
                         body = body.child(div().text_xs().text_color(muted).child("Only named section order changes. Account assignments, collapsed sections, Bots, Pinned and Group chats stay unchanged."));
+                    }
+                    SectionChangeSummary::ReorderAccount {
+                        section,
+                        moved,
+                        before,
+                        original_order,
+                        successor_order,
+                    } => {
+                        let description = before.as_ref().map_or_else(
+                            || {
+                                format!(
+                                    "Move {} to the end of {}.",
+                                    section_account_label(moved, original_order),
+                                    section.name()
+                                )
+                            },
+                            |target| {
+                                format!(
+                                    "Move {} before {} in {}.",
+                                    section_account_label(moved, original_order),
+                                    section_account_label(target, original_order),
+                                    section.name()
+                                )
+                            },
+                        );
+                        body = body.child(
+                            div()
+                                .text_sm()
+                                .child(description.clone().test_text(description)),
+                        );
+                        for (heading, order) in [
+                            ("Current order", original_order),
+                            ("New order", successor_order),
+                        ] {
+                            let text = format!(
+                                "{heading}: {}",
+                                order
+                                    .iter()
+                                    .map(|row| section_account_label(row, order))
+                                    .collect::<Vec<_>>()
+                                    .join(" → ")
+                            );
+                            body = body.child(div().text_sm().child(text.clone().test_text(text)));
+                        }
+                        body=body.child(div().text_xs().text_color(muted).child("Only account display order inside this named section changes. Pinned tiles, group ownership, routes and history stay unchanged."));
                     }
                     SectionChangeSummary::Assign {
                         account,
@@ -1111,6 +1364,207 @@ mod tests {
                 v.data.local_sections().assigned_section(grouped),
                 Some(research)
             );
+            assert!(v.data.require_group_owner(room, grouped).is_ok());
+            assert!(v.credentials.is_empty() && v.busy.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_named_section_account_order_exact_review_and_sidebar() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .name(format!("section-account-order-{width}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_account_order(width, height))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    fn exercise_account_order(width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut ids = Vec::new();
+        for name in ["Alpha", "Beta", "Grouped", "Pinned", "Default"] {
+            let account =
+                Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            ids.push(account.id);
+            data.add_account(account).unwrap();
+        }
+        let [a, b, grouped, pinned, default]: [Id; 5] = ids.try_into().unwrap();
+        let room = data
+            .create_owned_room("Owned group", vec![grouped], RoomMode::Manual)
+            .unwrap();
+        data.set_account_pinned(pinned, true).unwrap();
+        store.save(&data).unwrap();
+        let unchanged = other_state(&data);
+        let create = SectionChangeReview::create(&data, "Work").unwrap();
+        let SectionChangeSummary::Create { section } = create.summary() else {
+            panic!("create section")
+        };
+        let section = section.id();
+        store
+            .confirm_section_change(&mut data, create, true)
+            .unwrap();
+        for id in [a, b, grouped, pinned] {
+            let assign = SectionChangeReview::assign(&data, id, Some(section)).unwrap();
+            store
+                .confirm_section_change(&mut data, assign, true)
+                .unwrap();
+        }
+        let baseline = std::fs::read(&path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                app,
+                move |w, app| {
+                    let view = app.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let node = |prefix: &str, id: Id| SharedString::from(format!("{prefix}-{id}"));
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let by = |id| {
+                w.within(node("sidebar-section", section))
+                    .find(node("account", id))
+                    .bounds()
+                    .origin
+                    .y
+            };
+            assert!(by(a) < by(b));
+            w.click("app-settings-open", cx);
+            crate::app_settings::click_settings_page(w, "ChatGPT Dot accounts", cx);
+            query(&view, "Configure sections", w, cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(window,|_,w,cx|{
+            w.render_frame(cx);
+            w.click("app-settings-configure-sections",cx);
+            w.render_frame(cx);
+            let entry=node("section-accounts",section);
+            assert!(w.find(entry.clone()).visible());
+            w.click(entry.clone(),cx);
+            w.render_frame(cx);
+            let d=view.read(cx).sections_dialog.as_ref().unwrap();
+            assert!(matches!(&d.screen,SectionScreen::Accounts{section:s,rows} if *s==section && rows.iter().map(|r|r.account).collect::<Vec<_>>()==vec![a,b,grouped,pinned]));
+            let (handle,screen)=(d.handle,d.screen_id);
+            assert_eq!(w.find(node("section-account-up",a)).disabled(),Some(true));
+            assert_eq!(w.find(node("section-account-down",pinned)).disabled(),Some(true));
+            let texts=gpui_kit::base::test_support::texts(w);
+            assert!(texts.iter().any(|t|t.visible()&&t.text()=="Grouped · group-owned (hidden DM)"));
+            assert!(texts.iter().any(|t|t.visible()&&t.text()=="Pinned · pinned"));
+            let up=node("section-account-up",b);
+            assert!(w.find(up.clone()).visible());
+            assert_ne!(w.find(up.clone()).disabled(),Some(true));
+            assert_eq!(w.find(up.clone()).label(),Some("Move account Beta up"));
+            w.click(up.clone(),cx);
+            w.render_frame(cx);
+            let d=view.read(cx).sections_dialog.as_ref().unwrap();
+            let SectionScreen::Review(r)=&d.screen else {panic!("account order review")};
+            let old=r.id();
+            assert!(matches!(r.summary(),SectionChangeSummary::ReorderAccount{moved,before,..} if moved.account==b && before.as_ref().map(|r|r.account)==Some(a)));
+            let texts=gpui_kit::base::test_support::texts(w);
+            assert!(texts.iter().any(|t|t.visible() && t.text().starts_with("Current order: Alpha → Beta")));
+            assert!(texts.iter().any(|t|t.visible() && t.text().starts_with("New order: Beta → Alpha")));
+            assert_eq!(std::fs::read(&path).unwrap(),baseline);
+            w.click("sections-back",cx);
+            view.update(cx,|v,cx|{
+                v.review_section_account_reorder(handle,screen,b,Some(a),w,cx);
+                v.confirm_section_dialog(handle,old,w,cx);
+            });
+            assert!(matches!(view.read(cx).sections_dialog.as_ref().unwrap().screen,SectionScreen::List));
+            assert_eq!(std::fs::read(&path).unwrap(),baseline);
+            w.render_frame(cx);
+            w.click(entry,cx);
+            w.render_frame(cx);
+            w.click(up,cx);
+            w.render_frame(cx);
+            let d=view.read(cx).sections_dialog.as_ref().unwrap();
+            let SectionScreen::Review(r)=&d.screen else {panic!("fresh order review")};
+            let fresh=r.id();
+            assert_ne!(fresh,old);
+            view.update(cx,|v,cx|v.confirm_section_dialog(handle,old,w,cx));
+            assert!(matches!(&view.read(cx).sections_dialog.as_ref().unwrap().screen,SectionScreen::Review(r) if r.id()==fresh));
+            assert_eq!(std::fs::read(&path).unwrap(),baseline);
+            w.render_frame(cx);
+            w.click("sections-confirm",cx);
+            assert_eq!(view.read(cx).data.local_section_account_order(section).unwrap(),vec![b,a,grouped,pinned]);
+            assert_eq!(other_state(&view.read(cx).data),unchanged);
+        }).unwrap();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            // The manager may remain in its list view after a successful commit.
+            w.render_frame(cx);
+            if view.read(cx).sections_dialog.is_some() {
+                w.click("sections-cancel", cx);
+            }
+        })
+        .unwrap();
+        app.advance_clock(Duration::from_secs(1));
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("app-settings-back", cx);
+            view.update(cx, |v, cx| {
+                let saved = v.store.load().unwrap();
+                assert_eq!(
+                    saved.local_section_account_order(section).unwrap(),
+                    vec![b, a, grouped, pinned]
+                );
+                assert_eq!(other_state(&saved), unchanged);
+                v.data = saved;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let by = |id| {
+                w.within(node("sidebar-section", section))
+                    .find(node("account", id))
+                    .bounds()
+                    .origin
+                    .y
+            };
+            assert!(by(b) < by(a));
+            assert!(
+                w.within("sidebar-section-default")
+                    .find(node("account", default))
+                    .visible()
+            );
+            assert!(w.try_find(node("account", grouped)).is_none());
+            assert!(
+                w.within("sidebar-pinned-grid")
+                    .find(node("account", pinned))
+                    .visible()
+            );
+            let v = view.read(cx);
             assert!(v.data.require_group_owner(room, grouped).is_ok());
             assert!(v.credentials.is_empty() && v.busy.is_empty());
         })

@@ -10842,7 +10842,18 @@ impl View {
                 rows.push(render_section(None, "Bots", false, accounts));
             }
             for section in sections.sections() {
-                if let Some(accounts) = by_section.remove(&Some(section.id())) {
+                if let Some(mut accounts) = by_section.remove(&Some(section.id())) {
+                    // Only already-visible regular rows are reordered. The
+                    // persistent order also includes hidden/pinned preferences,
+                    // without giving them a second direct sidebar route.
+                    if let Ok(order) = self.data.local_section_account_order(section.id()) {
+                        let ranks: BTreeMap<_, _> = order
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, id)| (id, i))
+                            .collect();
+                        accounts.sort_by_key(|a| ranks.get(&a.id).copied().unwrap_or(usize::MAX));
+                    }
                     rows.push(render_section(
                         Some(section.id()),
                         section.name(),

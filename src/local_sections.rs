@@ -2,7 +2,7 @@
 //! Adapted from BotArk's local BotGroup/ConfigureSectionsDialog semantics.
 //! These display preferences never change Account, provider routing, room
 //! membership, credentials, schedule pins, history or transport.
-use crate::{Account, Error, Id, Result, Snapshot, Store};
+use crate::{Account, Error, Id, MemberEpoch, Result, Snapshot, Store, room_ownership::RoomOwner};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -39,6 +39,16 @@ struct Assignment {
     section: Id,
 }
 
+/// Only an explicitly reordered named section gets a persisted complete
+/// order. Legacy/default sections continue to follow Snapshot.accounts
+/// order, which this preference never changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SectionAccountOrder {
+    section: Id,
+    accounts: Vec<Id>,
+}
+
 /// Omitted from untouched legacy/default snapshots. A nonempty revision
 /// survives deleting the last named section so an old empty-state review
 /// cannot be resurrected by create/remove roundtrips. The actual UI still
@@ -54,6 +64,8 @@ pub struct LocalSections {
     /// accepting a serde map whose repeated key silently overwrites a row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     assignments: Vec<Assignment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    account_orders: Vec<SectionAccountOrder>,
 }
 impl LocalSections {
     pub fn is_default(&self) -> bool {
@@ -84,12 +96,17 @@ impl LocalSections {
     }
 
     pub(crate) fn validate(&self, known: &BTreeSet<Id>) -> Result<()> {
-        if self.sections.len() > MAX_LOCAL_SECTIONS || self.assignments.len() > 512 {
+        if self.sections.len() > MAX_LOCAL_SECTIONS
+            || self.assignments.len() > 512
+            || self.account_orders.len() > MAX_LOCAL_SECTIONS
+        {
             return Err(Error::Limit);
         }
         if self.revision.is_some_and(|id| id.is_nil())
             || (self.revision.is_none()
-                && (!self.sections.is_empty() || !self.assignments.is_empty()))
+                && (!self.sections.is_empty()
+                    || !self.assignments.is_empty()
+                    || !self.account_orders.is_empty()))
         {
             return Err(Error::Conflict);
         }
@@ -114,7 +131,49 @@ impl LocalSections {
                 return Err(Error::Conflict);
             }
         }
+        let mut ordered_sections = BTreeSet::new();
+        for order in &self.account_orders {
+            let members: BTreeSet<_> = self.members(order.section).collect();
+            let exact: BTreeSet<_> = order.accounts.iter().copied().collect();
+            if !section_ids.contains(&order.section)
+                || !ordered_sections.insert(order.section)
+                || order.accounts.is_empty()
+                || order.accounts.len() > 512
+                || exact.len() != order.accounts.len()
+                || exact != members
+            {
+                return Err(Error::Conflict);
+            }
+        }
         Ok(())
+    }
+    fn detach_ordered_account(&mut self, id: Id) {
+        for order in &mut self.account_orders {
+            order.accounts.retain(|account| *account != id);
+        }
+        self.account_orders
+            .retain(|order| !order.accounts.is_empty());
+    }
+    fn append_ordered_account(&mut self, section: Id, account: Id) {
+        if let Some(order) = self
+            .account_orders
+            .iter_mut()
+            .find(|order| order.section == section)
+        {
+            order.accounts.push(account);
+        }
+    }
+    fn set_account_order(&mut self, section: Id, accounts: Vec<Id>) {
+        if let Some(order) = self
+            .account_orders
+            .iter_mut()
+            .find(|order| order.section == section)
+        {
+            order.accounts = accounts;
+        } else {
+            self.account_orders
+                .push(SectionAccountOrder { section, accounts });
+        }
     }
     fn changed(&mut self) {
         self.revision = Some(Id::new_v4());
@@ -123,6 +182,7 @@ impl LocalSections {
         let before = self.assignments.len();
         self.assignments.retain(|a| a.account != id);
         if self.assignments.len() != before {
+            self.detach_ordered_account(id);
             self.changed();
         }
     }
@@ -148,10 +208,144 @@ impl Snapshot {
         &self.local_sections
     }
 
+    /// Exact display order of all assigned accounts, including grouped,
+    /// pinned and ownership-conflicted rows that must remain hidden from the
+    /// regular direct sidebar. Untouched sections follow the existing global
+    /// account order without writing a preference or changing that array.
+    pub fn local_section_account_order(&self, section: Id) -> Result<Vec<Id>> {
+        let known: BTreeSet<_> = self.accounts.iter().map(|a| a.id).collect();
+        if known.len() != self.accounts.len() {
+            return Err(Error::Conflict);
+        }
+        self.local_sections.validate(&known)?;
+        self.local_sections
+            .section(section)
+            .ok_or(Error::NotFound)?;
+        if let Some(order) = self
+            .local_sections
+            .account_orders
+            .iter()
+            .find(|order| order.section == section)
+        {
+            return Ok(order.accounts.clone());
+        }
+        let members: BTreeSet<_> = self.local_sections.members(section).collect();
+        Ok(self
+            .accounts
+            .iter()
+            .filter_map(|account| members.contains(&account.id).then_some(account.id))
+            .collect())
+    }
+
+    pub fn local_section_account_rows(&self, section: Id) -> Result<Vec<SectionAccountRow>> {
+        self.local_section_account_order(section)?
+            .into_iter()
+            .map(|id| section_account_row(self, id).map(|(row, _)| row))
+            .collect()
+    }
+
     /// Used only within the same reviewed local account removal transaction.
     /// No other assignments or empty sections are pruned.
     pub(crate) fn forget_account_section(&mut self, id: Id) {
         self.local_sections.forget_account(id);
+    }
+}
+
+/// Visible local organizer row; never a provider route or credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionAccountRow {
+    pub account: Id,
+    pub name: String,
+    pub owner: Option<RoomOwner>,
+    pub pinned: bool,
+}
+
+fn section_account_row(
+    state: &Snapshot,
+    id: Id,
+) -> Result<(SectionAccountRow, Option<MemberEpoch>)> {
+    let account = state.account(id)?;
+    account.validate()?;
+    let owner = state.room_owner(id).ok();
+    let epoch = match owner {
+        Some(RoomOwner::Group(group)) => Some(
+            state
+                .rooms
+                .iter()
+                .find(|r| r.id == group)
+                .ok_or(Error::Conflict)?
+                .member_epoch(id)?,
+        ),
+        _ => None,
+    };
+    Ok((
+        SectionAccountRow {
+            account: id,
+            name: account.name.clone(),
+            owner,
+            pinned: state.is_account_pinned(id),
+        },
+        epoch,
+    ))
+}
+
+/// Exact account revision without storing a second copy of route fields or
+/// potentially large user-supplied system instructions in a display review.
+fn account_revision(account: &Account) -> Result<[u8; 32]> {
+    struct DigestWriter(ring::digest::Context);
+    impl std::io::Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = DigestWriter(ring::digest::Context::new(&ring::digest::SHA256));
+    serde_json::to_writer(&mut writer, account).map_err(|_| Error::Local)?;
+    writer
+        .0
+        .finish()
+        .as_ref()
+        .try_into()
+        .map_err(|_| Error::Local)
+}
+#[derive(PartialEq, Eq)]
+struct SectionAccountOrderWitness {
+    row: SectionAccountRow,
+    revision: [u8; 32],
+    epoch: Option<MemberEpoch>,
+}
+#[derive(PartialEq, Eq)]
+struct SectionAccountOrderPin {
+    section: Id,
+    accounts: Vec<SectionAccountOrderWitness>,
+}
+impl SectionAccountOrderPin {
+    fn capture(state: &Snapshot, section: Id) -> Result<Self> {
+        let accounts = state
+            .local_section_account_order(section)?
+            .into_iter()
+            .map(|id| {
+                let (row, epoch) = section_account_row(state, id)?;
+                Ok(SectionAccountOrderWitness {
+                    row,
+                    epoch,
+                    revision: account_revision(state.account(id)?)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { section, accounts })
+    }
+    fn rows(&self) -> Vec<SectionAccountRow> {
+        self.accounts
+            .iter()
+            .map(|witness| witness.row.clone())
+            .collect()
+    }
+    fn current(&self, state: &Snapshot) -> bool {
+        Self::capture(state, self.section).is_ok_and(|fresh| fresh == *self)
     }
 }
 
@@ -183,6 +377,13 @@ pub enum SectionChangeSummary {
         original_order: Vec<LocalSection>,
         successor_order: Vec<LocalSection>,
     },
+    ReorderAccount {
+        section: LocalSection,
+        moved: SectionAccountRow,
+        before: Option<SectionAccountRow>,
+        original_order: Vec<SectionAccountRow>,
+        successor_order: Vec<SectionAccountRow>,
+    },
 }
 
 /// Session-only immutable review of one local display preference change.
@@ -193,6 +394,7 @@ pub struct SectionChangeReview {
     original: LocalSections,
     successor: LocalSections,
     assigned_account: Option<Account>,
+    account_order_pin: Option<SectionAccountOrderPin>,
     summary: SectionChangeSummary,
 }
 impl SectionChangeReview {
@@ -220,6 +422,7 @@ impl SectionChangeReview {
             original: state.local_sections.clone(),
             successor,
             assigned_account,
+            account_order_pin: None,
             summary,
         })
     }
@@ -264,6 +467,8 @@ impl SectionChangeReview {
         let moved_to_default = next.members(section_id).collect();
         next.sections.retain(|s| s.id != section_id);
         next.assignments.retain(|a| a.section != section_id);
+        next.account_orders
+            .retain(|order| order.section != section_id);
         Self::prepare(
             state,
             next,
@@ -317,6 +522,67 @@ impl SectionChangeReview {
             },
         )
     }
+    /// Move one account's display position within its exact named section.
+    /// Hidden group-owned/pinned assignments retain their slots without ever
+    /// creating a direct conversation or reordering global account records.
+    pub fn reorder_account(
+        state: &Snapshot,
+        section: Id,
+        account: Id,
+        before: Option<Id>,
+    ) -> Result<Self> {
+        if before == Some(account) {
+            return Err(Error::Invalid("same local account reorder target"));
+        }
+        let pin = SectionAccountOrderPin::capture(state, section)?;
+        let mut next = state.local_sections.clone();
+        let section = next.section(section).cloned().ok_or(Error::NotFound)?;
+        let original_order = pin.rows();
+        let mut successor_order = original_order.clone();
+        let from = successor_order
+            .iter()
+            .position(|row| row.account == account)
+            .ok_or(Error::NotFound)?;
+        let moved = successor_order.remove(from);
+        let target = before
+            .map(|id| {
+                successor_order
+                    .iter()
+                    .find(|row| row.account == id)
+                    .cloned()
+                    .ok_or(Error::NotFound)
+            })
+            .transpose()?;
+        let at = match before {
+            Some(id) => successor_order
+                .iter()
+                .position(|row| row.account == id)
+                .ok_or(Error::NotFound)?,
+            None => successor_order.len(),
+        };
+        successor_order.insert(at, moved.clone());
+        if successor_order == original_order {
+            return Err(Error::Invalid("unchanged local account order"));
+        }
+        next.set_account_order(
+            section.id(),
+            successor_order.iter().map(|row| row.account).collect(),
+        );
+        let mut review = Self::prepare(
+            state,
+            next,
+            None,
+            SectionChangeSummary::ReorderAccount {
+                section,
+                moved,
+                before: target,
+                original_order,
+                successor_order,
+            },
+        )?;
+        review.account_order_pin = Some(pin);
+        Ok(review)
+    }
     pub fn assign(state: &Snapshot, account: Id, to: Option<Id>) -> Result<Self> {
         let current = state.account(account)?.clone();
         current.validate()?;
@@ -332,8 +598,10 @@ impl SectionChangeReview {
             .map(|id| next.section(id).cloned().ok_or(Error::NotFound))
             .transpose()?;
         next.assignments.retain(|a| a.account != account);
+        next.detach_ordered_account(account);
         if let Some(section) = to {
             next.assignments.push(Assignment { account, section });
+            next.append_ordered_account(section, account);
         }
         let summary = SectionChangeSummary::Assign {
             account,
@@ -349,6 +617,10 @@ impl SectionChangeReview {
                 .assigned_account
                 .as_ref()
                 .is_none_or(|a| state.account(a.id).ok() == Some(a))
+            && self
+                .account_order_pin
+                .as_ref()
+                .is_none_or(|pin| pin.current(state))
     }
 }
 impl Store {
@@ -652,6 +924,281 @@ mod tests {
         );
         assert_ne!(state.local_sections().revision(), before_section);
         state.validate().unwrap();
+    }
+
+    #[test]
+    fn section_account_order_default_compat_and_strict_complete_membership() {
+        let (mut state, a, b, c) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let create = SectionChangeReview::create(&state, "Work").unwrap();
+        let section = created_id(&create);
+        store
+            .confirm_section_change(&mut state, create, true)
+            .unwrap();
+        // Assignment sequence is deliberately unlike global account order.
+        for id in [c.id, a.id, b.id] {
+            let review = SectionChangeReview::assign(&state, id, Some(section)).unwrap();
+            store
+                .confirm_section_change(&mut state, review, true)
+                .unwrap();
+        }
+        let legacy = serde_json::to_value(&state).unwrap();
+        assert!(legacy["local_sections"].get("account_orders").is_none());
+        let old: Snapshot = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&old).unwrap(), legacy);
+        assert_eq!(
+            old.local_section_account_order(section).unwrap(),
+            vec![a.id, b.id, c.id]
+        );
+        for orders in [
+            json!([{"section":section,"accounts":[]}]),
+            json!([{"section":section,"accounts":[a.id,b.id]}]),
+            json!([{"section":section,"accounts":[a.id,b.id,b.id]}]),
+            json!([{"section":section,"accounts":[a.id,b.id,Id::new_v4()]}]),
+            json!([{"section":Id::new_v4(),"accounts":[a.id,b.id,c.id]}]),
+            json!([{"section":section,"accounts":[a.id,b.id,c.id]},{"section":section,"accounts":[c.id,b.id,a.id]}]),
+        ] {
+            let mut value = legacy.clone();
+            value["local_sections"]["account_orders"] = orders;
+            assert!(
+                serde_json::from_value::<Snapshot>(value)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+        let mut value = legacy;
+        value["local_sections"]["account_orders"] =
+            json!([{"section":section,"accounts":[c.id,a.id,b.id]}]);
+        let loaded: Snapshot = serde_json::from_value(value).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(
+            loaded.local_section_account_order(section).unwrap(),
+            vec![c.id, a.id, b.id]
+        );
+        assert_eq!(loaded.accounts, state.accounts);
+    }
+
+    #[test]
+    fn section_account_order_exact_review_hidden_routes_and_store_lifecycle() {
+        let (mut state, a, b, c) = fixture();
+        let d = account("Other direct D");
+        let e = account("Other direct E");
+        state.add_account(d.clone()).unwrap();
+        state.add_account(e.clone()).unwrap();
+        let room = state
+            .create_owned_room("Group", vec![b.id], RoomMode::Manual)
+            .unwrap();
+        state.set_account_pinned(c.id, true).unwrap();
+        state
+            .append(
+                c.id,
+                Message::new(
+                    Role::Assistant,
+                    "Retained direct fixture".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state
+            .schedules
+            .push(Schedule::new(c.clone(), "Task", "fixture prompt", 1, 10, None).unwrap());
+        let mut credentials = Credentials::default();
+        credentials
+            .set(c.id, "synthetic-section-account-order-only".into())
+            .unwrap();
+        let generation = credentials.generation(c.id);
+        let baseline = other_state(&state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let create = SectionChangeReview::create(&state, "Work").unwrap();
+        let work = created_id(&create);
+        store
+            .confirm_section_change(&mut state, create, true)
+            .unwrap();
+        let create = SectionChangeReview::create(&state, "Other").unwrap();
+        let other = created_id(&create);
+        store
+            .confirm_section_change(&mut state, create, true)
+            .unwrap();
+        for (id, section) in [
+            (a.id, work),
+            (b.id, work),
+            (c.id, work),
+            (d.id, other),
+            (e.id, other),
+        ] {
+            let review = SectionChangeReview::assign(&state, id, Some(section)).unwrap();
+            store
+                .confirm_section_change(&mut state, review, true)
+                .unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        for (source, before) in [
+            (a.id, Some(a.id)),
+            (a.id, Some(b.id)),
+            (c.id, None),
+            (a.id, Some(d.id)),
+            (d.id, None),
+            (Id::new_v4(), None),
+        ] {
+            assert!(SectionChangeReview::reorder_account(&state, work, source, before).is_err());
+        }
+        let reviewed =
+            SectionChangeReview::reorder_account(&state, work, c.id, Some(a.id)).unwrap();
+        let row_ids =
+            |rows: &[SectionAccountRow]| rows.iter().map(|r| r.account).collect::<Vec<_>>();
+        match reviewed.summary() {
+            SectionChangeSummary::ReorderAccount {
+                section,
+                moved,
+                before,
+                original_order,
+                successor_order,
+            } => {
+                assert_eq!(section.id(), work);
+                assert_eq!(moved.account, c.id);
+                assert!(moved.pinned && moved.owner == Some(RoomOwner::Direct));
+                assert_eq!(before.as_ref().map(|r| r.account), Some(a.id));
+                assert_eq!(row_ids(original_order), vec![a.id, b.id, c.id]);
+                assert_eq!(row_ids(successor_order), vec![c.id, a.id, b.id]);
+                assert_eq!(original_order[1].owner, Some(RoomOwner::Group(room)));
+            }
+            _ => panic!("account order review"),
+        }
+        assert!(
+            store
+                .confirm_section_change(&mut state, reviewed, false)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let stale = SectionChangeReview::reorder_account(&state, work, c.id, Some(a.id)).unwrap();
+        let mut changed = state.clone();
+        changed.accounts.swap(0, 1);
+        assert!(!stale.current(&changed));
+        let mut changed = state.clone();
+        changed
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == c.id)
+            .unwrap()
+            .name = "Rename fixture".into();
+        assert!(!stale.current(&changed));
+        let mut changed = state.clone();
+        changed.set_account_pinned(c.id, false).unwrap();
+        assert!(!stale.current(&changed));
+        let mut changed = state.clone();
+        changed.remove_owned_member(room, b.id).unwrap();
+        changed.add_owned_member(room, b.id).unwrap();
+        assert!(!stale.current(&changed));
+        let fresh = SectionChangeReview::reorder_account(&state, work, c.id, Some(a.id)).unwrap();
+        store
+            .confirm_section_change(&mut state, fresh, true)
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .confirm_section_change(&mut state, stale, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            state.local_section_account_order(work).unwrap(),
+            vec![c.id, a.id, b.id]
+        );
+        assert_eq!(other_state(&state), baseline);
+        assert_eq!(credentials.generation(c.id), generation);
+        assert!(state.require_direct_owner(b.id).is_err());
+        assert!(state.is_account_pinned(c.id));
+        let stale_roundtrip =
+            SectionChangeReview::reorder_account(&state, work, b.id, Some(c.id)).unwrap();
+        let restore = SectionChangeReview::reorder_account(&state, work, c.id, None).unwrap();
+        store
+            .confirm_section_change(&mut state, restore, true)
+            .unwrap();
+        let restore = SectionChangeReview::reorder_account(&state, work, c.id, Some(a.id)).unwrap();
+        store
+            .confirm_section_change(&mut state, restore, true)
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .confirm_section_change(&mut state, stale_roundtrip, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(other_state(&state), baseline);
+
+        let reorder =
+            SectionChangeReview::reorder_account(&state, other, e.id, Some(d.id)).unwrap();
+        store
+            .confirm_section_change(&mut state, reorder, true)
+            .unwrap();
+        let move_account = SectionChangeReview::assign(&state, b.id, Some(other)).unwrap();
+        store
+            .confirm_section_change(&mut state, move_account, true)
+            .unwrap();
+        assert_eq!(
+            state.local_section_account_order(work).unwrap(),
+            vec![c.id, a.id]
+        );
+        assert_eq!(
+            state.local_section_account_order(other).unwrap(),
+            vec![e.id, d.id, b.id]
+        );
+        assert_eq!(other_state(&state), baseline);
+        let saved = state.local_sections().clone();
+        drop(store);
+        let store = Store::new(path).lock().unwrap();
+        let mut reopened = store.load().unwrap();
+        assert_eq!(reopened.local_sections(), &saved);
+        assert_eq!(other_state(&reopened), baseline);
+        let remove =
+            UnusedDotRemovalReview::prepare(&reopened, &credentials, a.id, &BTreeSet::new())
+                .unwrap();
+        remove
+            .confirm(
+                &store,
+                &mut reopened,
+                &mut credentials,
+                &BTreeSet::new(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            reopened.local_section_account_order(work).unwrap(),
+            vec![c.id]
+        );
+        let remove = SectionChangeReview::remove(&reopened, work).unwrap();
+        store
+            .confirm_section_change(&mut reopened, remove, true)
+            .unwrap();
+        assert!(reopened.local_sections().assigned_section(c.id).is_none());
+        assert!(
+            reopened
+                .local_sections()
+                .account_orders
+                .iter()
+                .all(|order| order.section != work)
+        );
+        assert_eq!(
+            reopened.local_section_account_order(other).unwrap(),
+            vec![e.id, d.id, b.id]
+        );
+        assert!(reopened.require_direct_owner(b.id).is_err());
+        assert!(reopened.is_account_pinned(c.id));
+        assert_eq!(credentials.generation(c.id), generation);
+        reopened.validate().unwrap();
+        assert_eq!(
+            store.load().unwrap().local_sections(),
+            reopened.local_sections()
+        );
     }
 
     #[test]
