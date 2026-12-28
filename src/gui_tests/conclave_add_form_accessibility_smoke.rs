@@ -1,6 +1,6 @@
 //! Native AddBot accessibility integration. Synthetic local fixtures only.
 use super::{Selection, View};
-use conclave::{Provider, Snapshot, Store};
+use conclave::{Provider, Snapshot, Store, dot_account_create::NewDotCredentialKind as Kind};
 use gpui_kit::{
     AppContext as _, Bounds, Entity, Focusable as _, Role, ScrollDelta, WindowBounds,
     WindowOptions, point, px, size,
@@ -76,36 +76,22 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert_eq!(dot.role(), Some(Role::Button));
         assert_eq!(dot.selected(), Some(true));
         assert_eq!(dot.author_id(), Some("conclave.add-bot.provider.Dot"));
-        // All fields have stable author identities and exact semantic names.
+        // Default Dot form contains name, format and masked credential only.
+        for id in [
+            "add-account-endpoint",
+            "add-account-model",
+            "add-account-proxy",
+            "add-dot-workspace",
+        ] {
+            assert!(w.try_find(id).is_none(), "unexpected default field {id}");
+        }
+        assert_eq!(w.find("add-dot-format-raw").selected(), Some(true));
+        assert_eq!(w.find("add-dot-format-session").selected(), Some(false));
         for (id, author, label, role) in [
             (
                 "add-account-name",
                 "conclave.add-bot.name",
                 "Account label",
-                Role::TextInput,
-            ),
-            (
-                "add-account-endpoint",
-                "conclave.add-bot.endpoint",
-                "Endpoint",
-                Role::UrlInput,
-            ),
-            (
-                "add-account-model",
-                "conclave.add-bot.model",
-                "Model (not applicable for Dot)",
-                Role::TextInput,
-            ),
-            (
-                "add-account-proxy",
-                "conclave.add-bot.proxy",
-                "Per-account proxy (optional)",
-                Role::TextInput,
-            ),
-            (
-                "add-dot-workspace",
-                "conclave.add-bot.dot-workspace",
-                "ChatGPT workspace ID (optional)",
                 Role::TextInput,
             ),
             (
@@ -120,6 +106,38 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
             assert_eq!(snap.author_id(), Some(author), "author {id}");
             assert_eq!(snap.label(), Some(label), "label {id}");
         }
+        // Advanced network configuration remains explicit; Dot never needs Model.
+        w.click("add-dot-advanced", cx);
+        w.render_frame(cx);
+        for (id, author, label, role) in [
+            (
+                "add-account-endpoint",
+                "conclave.add-bot.endpoint",
+                "Endpoint",
+                Role::UrlInput,
+            ),
+            (
+                "add-account-proxy",
+                "conclave.add-bot.proxy",
+                "Per-account proxy (optional)",
+                Role::TextInput,
+            ),
+            (
+                "add-dot-workspace",
+                "conclave.add-bot.dot-workspace",
+                "ChatGPT workspace ID (optional)",
+                Role::TextInput,
+            ),
+        ] {
+            let snap = w.find(id);
+            assert_eq!(snap.role(), Some(role), "role {id}");
+            assert_eq!(snap.author_id(), Some(author), "author {id}");
+            assert_eq!(snap.label(), Some(label), "label {id}");
+        }
+        assert!(w.try_find("add-account-model").is_none());
+        w.click("add-dot-advanced", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("add-account-endpoint").is_none());
         // Actual pointer focus on first input then sequential keyboard
         // traversal; the modal's sole body scroll reveals lower fields.
         if !w.find("add-account-name").visible() {
@@ -132,17 +150,18 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         w.click("add-account-name", cx);
         assert_eq!(w.find("add-account-name").focused(), Some(true));
         w.input("Synthetic bot", cx);
-        for id in [
-            "add-account-endpoint",
-            "add-account-model",
-            "add-account-proxy",
-            "add-dot-workspace",
-            "add-account-credential",
-        ] {
+        for _ in 0..8 {
             w.press("tab", cx);
             w.render_frame(cx);
-            assert_eq!(w.find(id).focused(), Some(true), "Tab focus {id}");
+            if w.find("add-account-credential").focused() == Some(true) {
+                break;
+            }
         }
+        assert_eq!(
+            w.find("add-account-credential").focused(),
+            Some(true),
+            "keyboard reaches masked credential"
+        );
         w.input(MOCK_A, cx);
         assert_eq!(view.read(cx).add_secret.read(cx).value().as_ref(), MOCK_A);
         assert!(view.read(cx).add_secret.read(cx).presentation().is_masked());
@@ -281,10 +300,15 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         w.click("add", cx);
         w.render_frame(cx);
         // Provider choice explicitly updates scratch fields as before.
+        w.click(Provider::Dot.label(), cx);
+        w.render_frame(cx);
         w.click(Provider::Qwen.label(), cx);
         w.render_frame(cx);
         assert_eq!(view.read(cx).new_provider, Provider::Qwen);
         assert_eq!(w.find(Provider::Qwen.label()).selected(), Some(true));
+        assert!(w.try_find(Provider::Dot.label()).is_none());
+        w.click(Provider::Qwen.label(), cx);
+        w.render_frame(cx);
         assert_eq!(w.find(Provider::Dot.label()).selected(), Some(false));
         assert!(view.read(cx).add_secret.read(cx).value().is_empty());
         view.update(cx, |v, cx| {
@@ -357,12 +381,14 @@ fn exercise_reviewed_dot_creation(
         assert!(view.read(app).add_secret.read(app).value().is_empty());
         let handle = view.read(app).add_dialog.unwrap();
         view.update(app, |v, cx| {
-            v.add_account(handle, Provider::Dot, true, w, cx)
+            v.add_account(handle, Provider::Dot, true, Kind::AccessToken, w, cx)
         });
         assert_eq!(
             std::fs::read(view.read(app).store.path()).unwrap(),
             baseline
         );
+        w.click("add-dot-format-minimal", app);
+        w.render_frame(app);
         type_secret(
             w,
             app,
@@ -375,6 +401,8 @@ fn exercise_reviewed_dot_creation(
             std::fs::read(view.read(app).store.path()).unwrap(),
             baseline
         );
+        w.click("add-dot-format-raw", app);
+        w.render_frame(app);
         type_secret(w, app, "fixture-raw-not-real");
         w.click("save-account", app);
         assert!(w.find("add-dot-review").visible());
@@ -484,14 +512,34 @@ fn exercise_reviewed_dot_creation(
     cx.run_until_parked();
     enter(cx);
     cx.update_window(handle, |_, w, app| {
+        const SESSION: &str = r#"{"accessToken":"fixture-json-not-real","account":{"id":"fixture-workspace","planType":"plus"},"user":{"name":"Fixture discarded user"},"expires":"Fixture discarded expiry","authProvider":"fixture"}"#;
+        assert!(w.try_find("add-dot-workspace").is_none());
+        w.click("add-dot-format-session", app);
+        w.render_frame(app);
+        assert_eq!(w.find("add-dot-format-session").selected(), Some(true));
+        assert_eq!(w.find("add-dot-workspace").label(), Some("ChatGPT workspace ID (required for session JSON)"));
+        type_secret(w, app, SESSION);
+        let dialog = view.read(app).add_dialog.unwrap();
+        // Delayed raw-format Save cannot reinterpret the current JSON.
+        view.update(app, |v, cx| v.add_account(dialog, Provider::Dot, true, Kind::AccessToken, w, cx));
+        assert_eq!(view.read(app).add_secret.read(app).value().as_ref(), SESSION);
+        w.click("save-account", app);
+        assert!(view.read(app).add_review.is_none());
+        assert!(view.read(app).add_error.as_deref().unwrap().contains("Workspace required"));
+        assert!(view.read(app).add_secret.read(app).value().is_empty());
+        assert_eq!(std::fs::read(view.read(app).store.path()).unwrap(), baseline);
         let input = view.read(app).add_dot_workspace.clone();
         input.read(app).focus_handle(app).focus(w, app);
-        w.input("fixture-workspace", app);
-        type_secret(
-            w,
-            app,
-            r#"{"accessToken":"fixture-json-not-real","chatgptAccountId":"fixture-workspace"}"#,
-        );
+        w.input("wrong-workspace", app);
+        type_secret(w, app, SESSION);
+        w.click("save-account", app);
+        assert!(view.read(app).add_review.is_none());
+        assert!(view.read(app).add_error.as_deref().unwrap().contains("conflicts"));
+        assert!(view.read(app).add_secret.read(app).value().is_empty());
+        view.update(app, |v, cx| {
+            v.add_dot_workspace.update(cx, |i, cx| i.set_value("fixture-workspace", w, cx));
+        });
+        type_secret(w, app, SESSION);
         w.click("save-account", app);
         assert!(w.find("add-dot-review").visible());
         assert_ne!(w.find("confirm-add-dot").disabled(), Some(true));
@@ -517,6 +565,8 @@ fn exercise_reviewed_dot_creation(
         assert!(v.busy.is_empty() && v.dot_live.is_none());
         let saved = std::fs::read_to_string(v.store.path()).unwrap();
         assert!(!saved.contains("fixture-json-not-real"));
+        assert!(!saved.contains("Fixture discarded user"));
+        assert!(!saved.contains("Fixture discarded expiry"));
         assert_eq!(v.store.load().unwrap().account(id).unwrap(), account);
     })
     .unwrap();

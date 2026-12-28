@@ -9,12 +9,14 @@ use crate::{
 pub enum NewDotCredentialKind {
     AccessToken,
     MinimalJson,
+    SessionJson,
 }
 impl NewDotCredentialKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::AccessToken => "Raw access-token syntax",
             Self::MinimalJson => "Single access-token JSON record",
+            Self::SessionJson => "Pasted ChatGPT session JSON (access token only)",
         }
     }
 }
@@ -26,7 +28,19 @@ pub struct NewDotAccountReview {
     kind: NewDotCredentialKind,
 }
 impl NewDotAccountReview {
+    /// Existing minimal-only entry point retained for bounded batch import.
+    /// No parser fallback or automatic detection of full session records.
     pub fn prepare(account: &Account, raw: &[u8]) -> Result<Self> {
+        let kind = if raw.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{') {
+            NewDotCredentialKind::MinimalJson
+        } else {
+            NewDotCredentialKind::AccessToken
+        };
+        Self::prepare_kind(account, raw, kind)
+    }
+    /// The New bot form explicitly selects one parser. Full session JSON
+    /// requires the already configured workspace to match account.id exactly.
+    pub fn prepare_kind(account: &Account, raw: &[u8], kind: NewDotCredentialKind) -> Result<Self> {
         if account.provider != Provider::Dot
             || account.remote_profile.is_some()
             || account.remote_room.is_some()
@@ -34,20 +48,14 @@ impl NewDotAccountReview {
         {
             return Err(Error::Conflict);
         }
-        // A JSON record is never silently retried as a raw bearer. The full
-        // session shape, arrays, refresh tokens and unsupported extras remain
-        // rejected; an explicit configured workspace must match the record.
-        let (import, kind) = if raw.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{')
-        {
-            (
-                CredentialImport::prepare(account, raw)?,
-                NewDotCredentialKind::MinimalJson,
-            )
-        } else {
-            (
-                CredentialImport::prepare_access_token(account, raw)?,
-                NewDotCredentialKind::AccessToken,
-            )
+        let import = match kind {
+            NewDotCredentialKind::AccessToken => {
+                CredentialImport::prepare_access_token(account, raw)?
+            }
+            NewDotCredentialKind::MinimalJson => CredentialImport::prepare(account, raw)?,
+            NewDotCredentialKind::SessionJson => {
+                CredentialImport::prepare_session_record(account, raw)?
+            }
         };
         Ok(Self { import, kind })
     }
@@ -130,6 +138,68 @@ mod tests {
             .is_ok()
         );
         assert!(NewDotAccountReview::prepare(&explicit, br#"{"accessToken":"fixture"}"#).is_err());
+    }
+    #[test]
+    fn explicitly_selected_session_json_never_infers_workspace_or_falls_back() {
+        let raw = br#"{"accessToken":"fixture-pasted-access","account":{"id":"fixture-workspace","planType":"plus"},"user":{"name":"Discarded fixture user"},"expires":"Discarded expiry","authProvider":"fixture-provider","isNewUser":false}"#;
+        let mut a = account();
+        assert!(matches!(
+            NewDotAccountReview::prepare_kind(&a, raw, NewDotCredentialKind::SessionJson),
+            Err(Error::Invalid(
+                "select matching workspace before session JSON import"
+            ))
+        ));
+        assert!(
+            NewDotAccountReview::prepare_kind(&a, raw, NewDotCredentialKind::MinimalJson).is_err()
+        );
+        assert!(
+            NewDotAccountReview::prepare_kind(&a, raw, NewDotCredentialKind::AccessToken).is_err()
+        );
+        a.set_dot_account_id("wrong-workspace").unwrap();
+        assert!(matches!(
+            NewDotAccountReview::prepare_kind(&a, raw, NewDotCredentialKind::SessionJson),
+            Err(Error::Conflict)
+        ));
+        a.set_dot_account_id("fixture-workspace").unwrap();
+        for rejected in [
+            br#"{"accessToken":"fixture-pasted-access","account":{"id":"fixture-workspace"},"refreshToken":"NEVER_RETAIN"}"#.as_slice(),
+            br#"{"accessToken":"fixture-pasted-access","account":{"id":"fixture-workspace"},"sessionToken":"NEVER_RETAIN"}"#,
+            br#"{"accessToken":"fixture-pasted-access","account":{"id":"fixture-workspace"},"cookies":["NEVER_RETAIN"]}"#,
+            br#"{"accessToken":"fixture-pasted-access","account":{"id":"fixture-workspace","id":"fixture-workspace"}}"#,
+            br#"[{"accessToken":"fixture-pasted-access","account":{"id":"fixture-workspace"}}]"#,
+        ] {
+            assert!(NewDotAccountReview::prepare_kind(&a, rejected, NewDotCredentialKind::SessionJson).is_err());
+        }
+        let review =
+            NewDotAccountReview::prepare_kind(&a, raw, NewDotCredentialKind::SessionJson).unwrap();
+        assert!(review.kind() == NewDotCredentialKind::SessionJson);
+        let mut credentials = Credentials::default();
+        let mut data = Snapshot::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&data).unwrap();
+        assert_eq!(
+            review
+                .commit(&store, &mut data, &mut credentials, true)
+                .unwrap(),
+            a.id
+        );
+        assert_eq!(
+            credentials.get(a.id).unwrap().as_str(),
+            "fixture-pasted-access"
+        );
+        assert_eq!(data.account(a.id).unwrap(), &a);
+        let saved = std::fs::read_to_string(store.path()).unwrap();
+        for secret in [
+            "fixture-pasted-access",
+            "Discarded fixture user",
+            "Discarded expiry",
+            "fixture-provider",
+        ] {
+            assert!(!saved.contains(secret));
+        }
     }
     #[test]
     fn approval_and_locked_commit_never_persist_secret_or_change_other_account() {

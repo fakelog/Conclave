@@ -1,6 +1,6 @@
 //! Reviewed local Dot creation within the existing (single) New bot dialog.
 use super::*;
-use conclave::dot_account_create::NewDotAccountReview;
+use conclave::dot_account_create::{NewDotAccountReview, NewDotCredentialKind};
 use gpui_kit::component::{ActiveTheme as _, dialog::DialogId};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub(super) struct AddAccountFormPin {
     model: SharedString,
     proxy: SharedString,
     workspace: SharedString,
+    credential_kind: NewDotCredentialKind,
 }
 impl AddAccountFormPin {
     pub(super) fn account(&self) -> conclave::Result<Account> {
@@ -69,6 +70,41 @@ impl View {
             model: self.model.read(cx).value(),
             proxy: self.new_proxy.read(cx).value(),
             workspace: self.add_dot_workspace.read(cx).value(),
+            credential_kind: self.add_dot_credential_kind,
+        }
+    }
+    pub(super) fn choose_add_dot_credential_kind(
+        &mut self,
+        handle: DialogId,
+        kind: NewDotCredentialKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.add_scope_current(handle, cx)
+            && self.new_provider == Provider::Dot
+            && self.add_review.is_none()
+        {
+            self.add_dot_credential_kind = kind;
+            self.add_error = None;
+            cx.notify();
+        }
+    }
+    pub(super) fn add_dot_format_error(kind: NewDotCredentialKind, error: &Error) -> String {
+        match error {
+            Error::Invalid("select matching workspace before session JSON import") =>
+                "Workspace required for session JSON: enter its account.id in ChatGPT workspace ID. No workspace is selected automatically.".into(),
+            Error::Conflict =>
+                "Credential workspace/account conflicts with the selected destination. Check the explicit workspace ID and token; no workspace is selected automatically.".into(),
+            Error::Invalid("Dot credential workspace ID") =>
+                "Invalid workspace ID in credential JSON. Use the exact account ID, or paste only the raw accessToken value.".into(),
+            Error::Limit => "Credential exceeds the local input limit (64 KiB JSON / 16 KiB access token).".into(),
+            Error::Invalid("Dot access token") =>
+                "Invalid access token. Paste only accessToken without quotes or Bearer prefix; select a JSON format for an object. Refresh tokens are unsupported.".into(),
+            Error::Invalid(_) => match kind {
+                NewDotCredentialKind::AccessToken => "Invalid raw access token. Select a JSON format if pasting an object.".into(),
+                NewDotCredentialKind::MinimalJson => "Invalid minimal credential JSON. Use a single accessToken/access_token and optional matching workspace ID only. For a full session record select ChatGPT session JSON.".into(),
+                NewDotCredentialKind::SessionJson => "Invalid ChatGPT session JSON. Expected a single supported session object with accessToken and account.id; refresh tokens, cookies and extra credential fields are unsupported. Alternatively paste only accessToken as Raw access token.".into(),
+            },
+            _ => error.to_string(),
         }
     }
     pub(super) fn add_scope_current(&self, handle: DialogId, cx: &App) -> bool {

@@ -1558,6 +1558,9 @@ struct View {
     add_error: Option<String>,
     add_secret: Entity<InputState>,
     add_dot_workspace: Entity<InputState>,
+    add_dot_credential_kind: conclave::dot_account_create::NewDotCredentialKind,
+    add_dot_advanced: bool,
+    add_provider_expanded: bool,
     new_provider: Provider,
     name: Entity<InputState>,
     endpoint: Entity<InputState>,
@@ -2326,6 +2329,10 @@ impl View {
             add_error: None,
             add_secret,
             add_dot_workspace,
+            add_dot_credential_kind:
+                conclave::dot_account_create::NewDotCredentialKind::AccessToken,
+            add_dot_advanced: false,
+            add_provider_expanded: false,
             new_provider: Provider::Dot,
             name,
             endpoint,
@@ -2684,6 +2691,10 @@ impl View {
     }
     fn choose_provider(&mut self, p: Provider, w: &mut Window, cx: &mut Context<Self>) {
         self.new_provider = p;
+        self.add_dot_advanced = false;
+        self.add_provider_expanded = false;
+        self.add_dot_credential_kind =
+            conclave::dot_account_create::NewDotCredentialKind::AccessToken;
         self.add_review = None;
         self.add_dot_workspace
             .update(cx, |i, cx| i.set_value("", w, cx));
@@ -2769,6 +2780,7 @@ impl View {
                     };
                     let review_id = view.add_dot_review_id();
                     let provider = view.new_provider;
+                    let credential_kind = view.add_dot_credential_kind;
                     let review_credential =
                         provider == Provider::Dot && !view.add_secret.read(cx).value().is_empty();
                     h_flex()
@@ -2812,7 +2824,14 @@ impl View {
                                     })
                                     .disabled(view.vault_busy)
                                     .on_click(cx.listener(move |this, _, w, cx| {
-                                        this.add_account(handle, provider, review_credential, w, cx)
+                                        this.add_account(
+                                            handle,
+                                            provider,
+                                            review_credential,
+                                            credential_kind,
+                                            w,
+                                            cx,
+                                        )
                                     })),
                             )
                         })
@@ -2847,6 +2866,7 @@ impl View {
         handle: gpui_kit::component::dialog::DialogId,
         provider: Provider,
         review_credential: bool,
+        credential_kind: conclave::dot_account_create::NewDotCredentialKind,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2854,6 +2874,7 @@ impl View {
             || self.add_review.is_some()
             || self.vault_busy
             || self.new_provider != provider
+            || self.add_dot_credential_kind != credential_kind
             || review_credential
                 != (provider == Provider::Dot && !self.add_secret.read(cx).value().is_empty())
         {
@@ -2869,18 +2890,28 @@ impl View {
             if account.provider == Provider::Dot && !self.add_secret.read(cx).value().is_empty() {
                 let prepared = {
                     let raw = self.add_secret.read(cx).value();
-                    conclave::dot_account_create::NewDotAccountReview::prepare(
+                    conclave::dot_account_create::NewDotAccountReview::prepare_kind(
                         &account,
                         raw.as_bytes(),
+                        credential_kind,
                     )
                 };
                 // Neither a failed parse nor a pending review leaves the
                 // masked credential or its undo history in the form.
                 self.add_secret
                     .update(cx, |input, cx| input.set_value("", w, cx));
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        self.add_error = Some(Self::add_dot_format_error(credential_kind, &error));
+                        self.status =
+                            "Account not saved. Review the credential format and workspace.".into();
+                        return Ok(None);
+                    }
+                };
                 let origin = self.add_origin.clone().ok_or(conclave::Error::Conflict)?;
                 self.add_review = Some(account_create::AddDotReview::new(
-                    handle, origin, form, prepared?,
+                    handle, origin, form, prepared,
                 ));
                 self.add_error = None;
                 // The Save control was unmounted; keep keyboard focus on
@@ -10660,6 +10691,7 @@ impl View {
             .into_any_element()
     }
     fn add_form(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        use conclave::dot_account_create::NewDotCredentialKind as Kind;
         use gpui_kit::component::{
             form::{Field, Form},
             input::InputContentType,
@@ -10688,6 +10720,15 @@ impl View {
             );
         let regional_presets = conclave::regional::preset_models(self.new_provider);
         let muted = cx.theme().muted_foreground;
+        let dot = self.new_provider == Provider::Dot;
+        let advanced = !dot || self.add_dot_advanced;
+        let workspace_visible =
+            dot && (self.add_dot_advanced || self.add_dot_credential_kind == Kind::SessionJson);
+        let custom_route = dot
+            && (self.endpoint.read(cx).value().as_ref() != Provider::Dot.default_url()
+                || !self.new_proxy.read(cx).value().is_empty()
+                || !self.add_dot_workspace.read(cx).value().is_empty());
+        let dialog = self.add_dialog;
         // The upstream wizard separates provider choice, credential input and
         // naming. Here these remain one local-only, explicit configuration
         // form; there is no browser login, import, or auto-connection step.
@@ -10698,10 +10739,21 @@ impl View {
             .max_h(max_height)
             .overflow_y_scroll()
             .child(div().text_sm().text_color(muted)
-                .child("Choose a native adapter. Saving configures a local account only, no automatic login or connection."))
+                .child("Local account only. No automatic connection."))
             .child(v_flex().gap_1()
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Provider"))
-                .child(div().flex().flex_wrap().gap_2()
+                .when(!self.add_provider_expanded, |v| v.child(
+                    Button::new(self.new_provider.label()).small()
+                        .accessibility_id(SharedString::from(format!("conclave.add-bot.provider.{:?}", self.new_provider)))
+                        .aria_selected(true).aria_expanded(false)
+                        .label(format!("{} · Change provider", self.new_provider.label()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.add_dialog == dialog && this.add_review.is_none() {
+                                this.add_provider_expanded = true;
+                                cx.notify();
+                            }
+                        }))))
+                .when(self.add_provider_expanded, |v| v.child(div().flex().flex_wrap().gap_2()
                     .children(Provider::ALL.into_iter().map(|p| {
                         Button::new(p.label())
                             .accessibility_id(SharedString::from(format!("conclave.add-bot.provider.{p:?}")))
@@ -10711,12 +10763,22 @@ impl View {
                             .disabled(!p.supported())
                             .when(self.new_provider == p, |b| b.primary())
                             .on_click(cx.listener(move |this, _, w, cx| this.choose_provider(p, w, cx)))
-                    }))))
+                    })))))
             .child(Form::new()
                 .child(Field::new().label("Account label").required(true)
                     .child(Input::new(&self.name).id("add-account-name")
                         .accessibility_id("conclave.add-bot.name").aria_label("Account label")))
-                .child(Field::new().label(endpoint_label).required(true)
+                .when(dot, |form| form.child(Field::new().child(
+                    Button::new("add-dot-advanced").small()
+                        .label(if self.add_dot_advanced {"Hide advanced settings"} else if custom_route {"Advanced settings · custom route"} else {"Advanced settings"})
+                        .aria_expanded(self.add_dot_advanced)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.add_dialog == dialog && this.new_provider == Provider::Dot && this.add_review.is_none() {
+                                this.add_dot_advanced = !this.add_dot_advanced;
+                                cx.notify();
+                            }
+                        })))))
+                .when(advanced, |form| form.child(Field::new().label(endpoint_label).required(true)
                     .child(v_flex().gap_2()
                         .when(self.new_provider == Provider::Qwen, |v| {
                             v.child(h_flex().gap_2()
@@ -10737,8 +10799,8 @@ impl View {
                         })
                         .child(Input::new(&self.endpoint).id("add-account-endpoint")
                             .accessibility_id("conclave.add-bot.endpoint").aria_label(endpoint_label)
-                            .when(self.new_provider != Provider::Orca, |i| i.content_type(InputContentType::Url)))))
-                .child(Field::new().label(model_label).required(model_required)
+                            .when(self.new_provider != Provider::Orca, |i| i.content_type(InputContentType::Url))))))
+                .when(!dot, |form| form.child(Field::new().label(model_label).required(model_required)
                     .child(v_flex().gap_2()
                         .child(Input::new(&self.model).id("add-account-model")
                             .accessibility_id("conclave.add-bot.model").aria_label(model_label))
@@ -10753,22 +10815,41 @@ impl View {
                                         cx.notify();
                                     }))
                             })))
-                            .child(div().text_xs().text_color(muted).child("Offline presets • account/model activation not verified.")))))
-                .child(Field::new().label("Per-account proxy (optional)")
+                            .child(div().text_xs().text_color(muted).child("Offline presets • account/model activation not verified."))))))
+                .when(advanced, |form| form.child(Field::new().label("Per-account proxy (optional)")
                     .description("HTTP(S) / SOCKS5(H), no credentials")
                     .child(Input::new(&self.new_proxy).id("add-account-proxy")
-                        .accessibility_id("conclave.add-bot.proxy").aria_label("Per-account proxy (optional)")))
-                .when(self.new_provider == Provider::Dot, |form| form.child(Field::new().label("ChatGPT workspace ID (optional)")
-                    .description("Select explicitly before importing a credential for this workspace.")
+                        .accessibility_id("conclave.add-bot.proxy").aria_label("Per-account proxy (optional)"))))
+                .when(workspace_visible, |form| form.child(Field::new().label(if self.add_dot_credential_kind == Kind::SessionJson {"ChatGPT workspace ID (required for session JSON)"} else {"ChatGPT workspace ID (optional)"})
+                    .description(if self.add_dot_credential_kind == Kind::SessionJson {"Enter the exact account.id from your session JSON."} else {"Select explicitly before importing a credential for this workspace."})
                     .child(Input::new(&self.add_dot_workspace).id("add-dot-workspace")
-                        .accessibility_id("conclave.add-bot.dot-workspace").aria_label("ChatGPT workspace ID (optional)"))))
+                        .accessibility_id("conclave.add-bot.dot-workspace").aria_label(if self.add_dot_credential_kind == Kind::SessionJson {"ChatGPT workspace ID (required for session JSON)"} else {"ChatGPT workspace ID (optional)"}))))
+                .when(self.new_provider == Provider::Dot, |form| form.child(Field::new().label("Credential format")
+                    .child(div().flex().flex_wrap().gap_1().children([
+                        (Kind::AccessToken, "add-dot-format-raw", "Raw access token"),
+                        (Kind::MinimalJson, "add-dot-format-minimal", "Minimal JSON"),
+                        (Kind::SessionJson, "add-dot-format-session", "ChatGPT session JSON"),
+                    ].into_iter().map(|(kind, id, label)| {
+                        let handle = self.add_dialog;
+                        Button::new(id).small().label(label).aria_selected(self.add_dot_credential_kind == kind)
+                            .when(self.add_dot_credential_kind == kind, |b| b.primary())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(handle) = handle {
+                                    this.choose_add_dot_credential_kind(handle, kind, cx);
+                                }
+                            }))
+                    })))))
                 .child(Field::new().label("Credential (optional)")
-                    .description(if self.new_provider==Provider::Dot {"Masked raw access token or single access-token JSON. Review the destination before creation."} else {"Masked, session-only. Saved only on explicit Save."})
+                    .description(if self.new_provider==Provider::Dot {match self.add_dot_credential_kind {
+                        Kind::AccessToken => "Paste only the accessToken value, without quotes or Bearer prefix. No refresh token.",
+                        Kind::MinimalJson => "Single object: accessToken/access_token and optional matching workspace ID only.",
+                        Kind::SessionJson => "Paste session JSON with accessToken and account.id. No refresh tokens or cookies.",
+                    }} else {"Masked, session-only. Saved only on explicit Save."})
                     .child(Input::new(&self.add_secret).id("add-account-credential")
                         .accessibility_id("conclave.add-bot.credential").aria_label("New account session credential (optional)")
                         .content_type(InputContentType::Password))))
             .when_some(self.add_error.as_ref(), |panel, error| panel.child(
-                div().text_sm().text_color(cx.theme().danger).child(error.clone())
+                div().id("add-account-error").text_sm().text_color(cx.theme().danger).child(error.clone().test_text(error.clone())).test_support()
             ))
             .test_support()
     }

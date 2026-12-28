@@ -101,7 +101,7 @@ fn exercise() {
             let preview = view.read(cx).selected_runtime_preview_pin(id).unwrap();
             click("dot-runtime-preview", w, cx);
             let a = view.read(cx).selected_runtime_review_pin().unwrap();
-            view.update(cx, |v, cx| {
+            view.update(cx, |v, _cx| {
                 assert!(
                     v.dot_runtime_change
                         .as_ref()
