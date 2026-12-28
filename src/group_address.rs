@@ -49,6 +49,11 @@ fn resolve_explicit(state: &Snapshot, room: Id, text: &str) -> Result<Vec<Id>> {
     Ok(selected)
 }
 
+/// Explicit, exact mentions only; no sole-member fallback or dispatch.
+pub fn group_mentioned_targets(state: &Snapshot, room: Id, text: &str) -> Result<Vec<Id>> {
+    resolve_explicit(state, room, text)
+}
+
 /// A sole member is the only safe implicit destination and the UI names it
 /// explicitly. In a multi-member group require one or more valid @aliases.
 pub fn group_user_targets(state: &Snapshot, room: Id, text: &str) -> Result<Vec<Id>> {
@@ -145,6 +150,12 @@ mod tests {
             .unwrap();
         assert!(group_user_targets(&s, group, "@Same_Bot").is_err());
         assert!(group_user_targets(&s, group, "@Unique @Same_Bot").is_err());
+        assert!(group_mentioned_targets(&s, group, "@Unique @Same_Bot").is_err());
+        assert!(group_mentioned_targets(&s, group, "@Unique @missing").is_err());
+        assert_eq!(
+            group_mentioned_targets(&s, group, "@Unique @Unique").unwrap(),
+            vec![c]
+        );
         assert!(group_relay_targets(&s, group, "@Unique @unknown").is_err());
         assert!(group_relay_targets(&s, group, "@Same_Bot").is_err());
         assert_eq!(
@@ -164,5 +175,10 @@ mod tests {
         assert!(group_user_targets(&s, group, "@Slo hello").is_err());
         assert!(group_user_targets(&s, group, "\"@Slo\" hello").is_err());
         assert!(group_relay_targets(&s, group, "hello").unwrap().is_empty());
+        assert!(
+            group_mentioned_targets(&s, group, "user@Solo.example")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

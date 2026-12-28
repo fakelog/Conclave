@@ -32,6 +32,106 @@ impl GroupForwardReview {
     }
 }
 
+/// An observed mention is only a cue to review a manual handoff.
+#[derive(Clone)]
+pub(super) struct MentionHandoffPin {
+    source: GroupReplyPin,
+    target: Account,
+    epoch: conclave::MemberEpoch,
+    generation: Option<Id>,
+}
+impl MentionHandoffPin {
+    fn resolve(
+        &self,
+        data: &Snapshot,
+        credentials: &Credentials,
+    ) -> conclave::Result<conclave::room_forward::ForwardDraft> {
+        let group = self.source.group();
+        let author = self
+            .source
+            .current_dot_author(data)
+            .ok_or(Error::Conflict)?;
+        let row = self.source.resolve(data).ok_or(Error::Conflict)?;
+        let room = data
+            .rooms
+            .iter()
+            .find(|r| r.id == group)
+            .ok_or(Error::Conflict)?;
+        if author == self.target.id
+            || data
+                .active_account_for(&self.target, conclave::active_route::RouteUse::Group(group))
+                .is_err()
+            || room.member_epoch(self.target.id).ok() != Some(self.epoch)
+            || credentials.generation(self.target.id) != self.generation
+            || !conclave::group_address::group_mentioned_targets(data, group, &row.text)?
+                .contains(&self.target.id)
+        {
+            return Err(Error::Conflict);
+        }
+        conclave::room_forward::ForwardDraft::prepare(data, group, row.id, self.target.id)
+    }
+}
+pub(super) fn presented_handoffs(
+    data: &Snapshot,
+    credentials: &Credentials,
+    source: &GroupReplyPin,
+    row: &Message,
+) -> Vec<MentionHandoffPin> {
+    if row.id != source.message()
+        || row.role != Role::Assistant
+        || row.delivery != Delivery::Accepted
+        || row.final_deliverable
+        || !source.has_current_dot_projection(data)
+    {
+        return Vec::new();
+    }
+    let group = source.group();
+    let Some(author) = row.member else {
+        return Vec::new();
+    };
+    let Some(room) = data.rooms.iter().find(|r| r.id == group) else {
+        return Vec::new();
+    };
+    let Some(stamp) = room.projection_provenance.get(&row.id) else {
+        return Vec::new();
+    };
+    if stamp.member != author
+        || row.remote_id.as_deref() != Some(stamp.remote_id.as_str())
+        || data.dot_group_message_deleted_at(group, row.id).is_some()
+        || data
+            .dot_message_deleted_at(author, &stamp.remote_id)
+            .is_some()
+    {
+        return Vec::new();
+    }
+    let Ok(targets) = conclave::group_address::group_mentioned_targets(data, group, &row.text)
+    else {
+        return Vec::new();
+    };
+    targets
+        .into_iter()
+        .filter(|target| *target != author)
+        .filter_map(|target| {
+            let active = data
+                .active_account(target, conclave::active_route::RouteUse::Group(group))
+                .ok()?;
+            let account = active.account();
+            if account.provider != Provider::Dot
+                || account.remote_profile.is_none()
+                || account.remote_room.is_none()
+            {
+                return None;
+            }
+            Some(MentionHandoffPin {
+                source: source.clone(),
+                target: account.clone(),
+                epoch: room.member_epoch(target).ok()?,
+                generation: credentials.generation(target),
+            })
+        })
+        .collect()
+}
+
 pub(super) struct GroupFinalDialog {
     handle: DialogId,
     key: Key,
@@ -187,12 +287,43 @@ impl View {
         }
         cx.notify();
     }
+    pub(super) fn prepare_mentioned_group_forward(
+        &mut self,
+        cue: &MentionHandoffPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let group = cue.source.group();
+        if !self.group_forward_action_visible(group, w, cx)
+            || self.vault_busy
+            || self.ownership_busy_ids().contains(&group)
+        {
+            return;
+        }
+        match cue.resolve(&self.data, &self.credentials) {
+            Ok(draft) => {
+                self.group_forward = Some(GroupForwardReview::new(draft));
+                self.status = "Review the exact mentioned handoff. Nothing queued or sent.".into();
+            }
+            Err(e) => {
+                self.status = format!(
+                    "Mentioned handoff changed or unavailable: {e}. Existing review preserved; nothing sent."
+                )
+            }
+        }
+        cx.notify();
+    }
     pub(super) fn group_reply_actions(
         &self,
         pin: GroupReplyPin,
-        final_deliverable: bool,
+        row: &Message,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let final_deliverable = row.final_deliverable;
+        let handoffs = presented_handoffs(&self.data, &self.credentials, &pin, row);
+        let handoff_available = self.group_reply_route_ok(pin.group())
+            && !self.vault_busy
+            && !self.busy.contains_key(&pin.group());
         let id = pin.message();
         let copy_pin = pin.clone();
         let follow_pin = pin.clone();
@@ -244,6 +375,13 @@ impl View {
                         })),
                 )
             })
+            .children(handoffs.into_iter().map(|cue| {
+                Button::new(SharedString::from(format!("group-mentioned-handoff-{id}-{}",cue.target.id))).small().ghost()
+                    .label(format!("Review handoff to {}",cue.target.name))
+                    .tooltip("Explicit @recipient in this contribution. Review before forwarding; nothing sent.")
+                    .disabled(!handoff_available)
+                    .on_click(cx.listener(move |v,_,w,cx| v.prepare_mentioned_group_forward(&cue,w,cx)))
+            }))
             .when(final_deliverable, |p| {
                 p.child(
                     Button::new(SharedString::from(format!("group-export-final-{id}")))
@@ -723,5 +861,116 @@ mod tests {
         cx.run_until_parked();
         let screen = cx.capture_screenshot(handle).unwrap();
         assert!(screen.pixels().any(|p| p.0 != screen.get_pixel(0, 0).0));
+    }
+}
+
+#[cfg(test)]
+mod mentioned_handoff_tests {
+    use super::presented_handoffs;
+    use conclave::{
+        Account, Credentials, Delivery, Message, Provider, Role, RoomMode, Snapshot,
+        artifact_gallery::GroupReplyScope,
+        dot_celsius::{CelsiusEvent, CelsiusObservation},
+        room_async_projection::RoomProjection,
+    };
+
+    #[test]
+    fn mentioned_handoff_requires_exact_current_projection_recipient_and_aliases() {
+        let mut data = Snapshot::default();
+        let mut members = Vec::new();
+        for (index, name) in ["Author", "Beta", "Same Bot", "Same_Bot"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("fixture-profile-{index}"));
+            a.remote_room = Some(format!("fixture-room-{index}"));
+            members.push(a.id);
+            data.add_account(a).unwrap();
+        }
+        let author = members[0];
+        let beta = members[1];
+        let group = data
+            .create_owned_room("Synthetic", members, RoomMode::Manual)
+            .unwrap();
+        let joined = data.rooms[0].member_epoch(author).unwrap().joined_at_ms;
+        let account = data.account(author).unwrap().clone();
+        let projection = RoomProjection::capture(&data, author, group, joined).unwrap();
+        let mut credentials = Credentials::default();
+        for (index, (text, count)) in [
+            ("@Beta review @Beta please", 1),
+            ("Email user@Beta.example", 0),
+            ("@Author self only", 0),
+            ("@Beta @missing", 0),
+            ("@Beta @Same_Bot", 0),
+            ("No explicit alias", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut message =
+                Message::new(Role::Assistant, text.into(), None, Delivery::Accepted).unwrap();
+            let remote = format!("fixture-{index}");
+            message.remote_id = Some(remote.clone());
+            message.created_at_ms = joined + index as u64 + 1;
+            projection
+                .merge_celsius(
+                    &mut data,
+                    CelsiusObservation {
+                        account: author,
+                        profile: account.remote_profile.clone().unwrap(),
+                        room: account.remote_room.clone().unwrap(),
+                        event: CelsiusEvent::Message {
+                            message: Box::new(message),
+                            update: false,
+                        },
+                    },
+                )
+                .unwrap();
+            let row = data.rooms[0]
+                .messages
+                .iter()
+                .find(|m| m.remote_id.as_deref() == Some(&remote))
+                .unwrap();
+            let pin = GroupReplyScope::capture(&data, group)
+                .unwrap()
+                .pin(row)
+                .unwrap();
+            let cues = presented_handoffs(&data, &credentials, &pin, row);
+            assert_eq!(cues.len(), count);
+            if let Some(cue) = cues.first() {
+                let draft = cue.resolve(&data, &credentials).unwrap();
+                assert_eq!(draft.target().id, beta);
+                credentials.set(beta, "fixture-only".into()).unwrap();
+                assert!(cue.resolve(&data, &credentials).is_err());
+                credentials.remove(beta);
+            }
+        }
+        let row = data.rooms[0]
+            .messages
+            .iter()
+            .find(|m| m.remote_id.as_deref() == Some("fixture-0"))
+            .unwrap();
+        let pin = GroupReplyScope::capture(&data, group)
+            .unwrap()
+            .pin(row)
+            .unwrap();
+        let cue = presented_handoffs(&data, &credentials, &pin, row)
+            .pop()
+            .unwrap();
+        data.remove_owned_member(group, author).unwrap();
+        data.add_owned_member(group, author).unwrap();
+        assert!(cue.resolve(&data, &credentials).is_err());
+        let row = data.rooms[0]
+            .messages
+            .iter()
+            .find(|m| m.remote_id.as_deref() == Some("fixture-0"))
+            .unwrap();
+        let pin = GroupReplyScope::capture(&data, group)
+            .unwrap()
+            .pin(row)
+            .unwrap();
+        assert!(presented_handoffs(&data, &credentials, &pin, row).is_empty());
+        assert!(data.rooms[0].queue.is_empty() && data.rooms[0].active.is_none());
     }
 }

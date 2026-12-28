@@ -11460,7 +11460,7 @@ impl View {
                                     ))
                                 })
                                 .test_support())
-                                .when_some(group_reply_scope.as_ref().filter(|_|!deleted).and_then(|s|s.pin(m)), |column,pin|column.child(self.group_reply_actions(pin,m.final_deliverable,cx)))
+                                .when_some(group_reply_scope.as_ref().filter(|_|!deleted).and_then(|s|s.pin(m)), |column,pin|column.child(self.group_reply_actions(pin,m,cx)))
                                  .when(!deleted && room && m.role==Role::Assistant && m.delivery==Delivery::Accepted && m.member.is_some(),|column|{
                                     let source=m.id;
                                     let author=m.member;

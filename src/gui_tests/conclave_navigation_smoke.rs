@@ -3816,7 +3816,7 @@ fn exercise_group_forward_review() {
     let pin = RoomProjection::capture(&data, author, group, joined).unwrap();
     let mut message = Message::new(
         Role::Assistant,
-        "Exact synthetic contribution".into(),
+        "@Second_recipient review exact synthetic contribution".into(),
         None,
         Delivery::Accepted,
     )
@@ -3890,7 +3890,35 @@ fn exercise_group_forward_review() {
             first
         );
         assert!(w.find("group-forward-confirm").visible());
-        w.click(forward(second), cx);
+        let cue_id = SharedString::from(format!("group-mentioned-handoff-{source}-{second}"));
+        assert!(w.find(cue_id.clone()).visible());
+        assert!(
+            w.try_find(SharedString::from(format!(
+                "group-mentioned-handoff-{source}-{first}"
+            )))
+            .is_none()
+        );
+        let cue = {
+            let v = view.read(cx);
+            let row = &v.data.rooms[0].messages[0];
+            let pin = conclave::artifact_gallery::GroupReplyScope::capture(&v.data, group)
+                .unwrap()
+                .pin(row)
+                .unwrap();
+            super::group_reply::presented_handoffs(&v.data, &v.credentials, &pin, row)
+                .into_iter()
+                .next()
+                .unwrap()
+        };
+        view.update(cx, |v, cx| {
+            v.credentials.set(second, "fixture-only".into()).unwrap();
+            v.prepare_mentioned_group_forward(&cue, w, cx);
+            assert_eq!(v.group_forward.as_ref().unwrap().id(), one);
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            v.credentials.remove(second);
+        });
+        w.render_frame(cx);
+        w.click(cue_id, cx);
         let two = view.read(cx).group_forward.as_ref().unwrap().id();
         assert_ne!(one, two);
         assert_eq!(
