@@ -23,6 +23,8 @@ mod account_rename;
 mod composer_attachments;
 #[path = "conclave/group_brief.rs"]
 mod group_brief;
+#[path = "conclave/group_find.rs"]
+mod group_find;
 #[path = "conclave/group_reply.rs"]
 mod group_reply;
 #[path = "conclave/memory_migration.rs"]
@@ -1426,6 +1428,9 @@ struct View {
     direct_search_query: Entity<InputState>,
     direct_search: Option<DirectTranscriptSearch>,
     direct_search_scroll: ScrollHandle,
+    group_find_query: Entity<InputState>,
+    group_find: Option<group_find::GroupFind>,
+    group_find_scroll: ScrollHandle,
     virtual_direct: Option<virtual_direct::DirectTimeline>,
     virtual_direct_request: Option<virtual_direct::ScrollRequest>,
     #[cfg(test)]
@@ -1806,6 +1811,11 @@ impl View {
         })
         .detach();
 
+        let group_find_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in group conversation"));
+        cx.observe(&group_find_query, |_, _, cx| cx.notify())
+            .detach();
+
         let secret = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Session credential")
@@ -1992,6 +2002,9 @@ impl View {
             direct_search_query,
             direct_search: None,
             direct_search_scroll: ScrollHandle::new(),
+            group_find_query,
+            group_find: None,
+            group_find_scroll: ScrollHandle::new(),
             virtual_direct: None,
             virtual_direct_request: None,
             #[cfg(test)]
@@ -9169,6 +9182,7 @@ impl View {
             self.direct_search_query
                 .update(cx, |input, cx| input.set_value("", w, cx));
             self.direct_search_scroll = ScrollHandle::new();
+            self.reset_group_find(w, cx);
             self.virtual_direct = None;
             self.virtual_direct_request = None;
 
@@ -11318,8 +11332,7 @@ impl View {
         // Control frames and gap share the same rem scale. The action lane
         // keeps its intrinsic minimum so narrow layouts yield the left spacer
         // rather than cover the identity or clip keyboard focus.
-        let action_count =
-            2 + usize::from(is_dot) + if room { 1 } else { 2 } + usize::from(busy || dot_unready);
+        let action_count = 2 + usize::from(is_dot) + 2 + usize::from(busy || dot_unready);
         let action_min_width = rems(
             2. * action_count as f32
                 + 0.25 * action_count.saturating_sub(1) as f32
@@ -11365,6 +11378,7 @@ impl View {
             .and_then(|pin| pin.selected.filter(|m| hits.contains(m)))
             .or_else(|| hits.first().copied());
         let current_index = current.and_then(|m| hits.iter().position(|hit| *hit == m));
+        let group_current = room.then(|| self.group_find_selected(id)).flatten();
         let filtering = search.is_some_and(|pin| pin.filter) && !query.trim().is_empty();
         let matched: BTreeSet<_> = if filtering && virtual_timeline.is_none() {
             hits.iter().copied().collect()
@@ -11401,7 +11415,7 @@ impl View {
                     .child(self.transcript_export_button(id,room,cx))
                     .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(if search.is_some(){"Close find"}else{"Find"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
                     .when(room, |bar| {
-                        bar.child(
+                        bar.when_some(self.group_find_button(id,cx),|p,button|p.child(button)).child(
                             Button::new("group-members-workbench")
                                 .icon(IconName::User).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Members").accessibility_label("Members")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -11461,6 +11475,7 @@ impl View {
                     .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
                     .test_support()
             ))
+            .when(room, |p|p.when_some(self.group_find_panel(id,cx),|p,find|p.child(find)))
             .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone()).into_any_element()}else{
                 v_flex()
                     .id("messages")
@@ -11471,6 +11486,7 @@ impl View {
                     .items_center()
                     .px(px(32.)).py(px(if room {20.} else {24.}))
                     .when(!room,|list|list.track_scroll(&self.direct_search_scroll))
+                    .when(room,|list|list.track_scroll(&self.group_find_scroll))
                         .when(room,|list|{
                             let room_data=self.data.rooms.iter().find(|r|r.id==id);
                             list.children(room_data.into_iter().flat_map(|r|r.members.iter().map(move|member|(r,*member))).filter_map(|(r,member)|{
@@ -11536,7 +11552,7 @@ impl View {
                                 .rounded(px(if room && user {20.} else {18.}))
                                 .border_1().border_color(cx.theme().border)
                                 .when(m.final_deliverable,|bubble|bubble.border_1().border_color(cx.theme().primary))
-                                .when(current==Some(m.id),|bubble|bubble.border_2().border_color(colors.ring).child(div().id("direct-search-current").text_xs().child("Current search match").test_support()))
+                                .when(group_current==Some(m.id),|bubble|bubble.border_2().border_color(colors.ring).child(div().id("group-search-current").text_xs().child("Current search match").test_support()))
                                 .bg(if user {colors.secondary}else{colors.surface})
                                 .text_color(if user {colors.secondary_foreground}else{colors.surface_foreground})
                                 .gap_1()
@@ -15000,6 +15016,7 @@ impl View {
 }
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_group_find(cx);
         if !self.workspace_artifacts || !self.artifact_route_ok() {
             self.artifact_open = None;
         } else if self
