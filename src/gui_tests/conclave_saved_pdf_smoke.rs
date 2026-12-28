@@ -19,6 +19,18 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[test]
 fn saved_pdf_native_pointer_open_requires_explicit_render_and_closes_stale_scope() {
+    // Match the existing saved-image/Markdown native fixture stack. The
+    // offscreen GPUI view tree requires more than the libtest default.
+    std::thread::Builder::new()
+        .name("saved-pdf-native-pointer".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("workspace.json"))
         .lock()
