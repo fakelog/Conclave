@@ -68,6 +68,8 @@ mod saved_document;
 mod schedule_calendar;
 #[path = "conclave/schedule_delete.rs"]
 mod schedule_delete;
+#[path = "conclave/short_direct_jump.rs"]
+mod short_direct_jump;
 #[path = "conclave/unsent.rs"]
 mod unsent;
 #[path = "conclave/virtual_direct.rs"]
@@ -1463,6 +1465,7 @@ struct View {
     direct_search_query: Entity<InputState>,
     direct_search: Option<DirectTranscriptSearch>,
     direct_search_scroll: ScrollHandle,
+    direct_scroll_generation: Id,
     group_find_query: Entity<InputState>,
     group_find: Option<group_find::GroupFind>,
     group_find_scroll: ScrollHandle,
@@ -2063,6 +2066,7 @@ impl View {
             direct_search_query,
             direct_search: None,
             direct_search_scroll: ScrollHandle::new(),
+            direct_scroll_generation: Id::new_v4(),
             group_find_query,
             group_find: None,
             group_find_scroll: ScrollHandle::new(),
@@ -9493,7 +9497,7 @@ impl View {
             self.direct_search = None;
             self.direct_search_query
                 .update(cx, |input, cx| input.set_value("", w, cx));
-            self.direct_search_scroll = ScrollHandle::new();
+            self.reset_direct_scroll();
             self.reset_group_find(w, cx);
             self.virtual_direct = None;
             self.virtual_direct_request = None;
@@ -11883,7 +11887,7 @@ impl View {
             .cloned();
         let Some(account) = route else {
             if self.virtual_direct.take().is_some() {
-                self.direct_search_scroll = ScrollHandle::new();
+                self.reset_direct_scroll();
             }
             self.virtual_direct_request = None;
             return;
@@ -11927,7 +11931,7 @@ impl View {
         {
             timeline.sync(projection, cx);
         } else {
-            self.direct_search_scroll = ScrollHandle::new();
+            self.reset_direct_scroll();
             self.virtual_direct =
                 Some(virtual_direct::DirectTimeline::new(account, projection, cx));
         }
@@ -12169,7 +12173,7 @@ impl View {
             ))
             .when(room, |p|p.when_some(self.group_find_panel(id,cx),|p,find|p.child(find)))
             .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone()).into_any_element()}else{
-                v_flex()
+                let list = v_flex()
                     .id("messages")
                     .gap(px(0.))
                     .flex_1()
@@ -12295,7 +12299,9 @@ impl View {
                                 })
                                 .child(div().px(px(6.)).mt_1().min_h(px(20.)).text_size(px(11.)).line_height(px(16.)).text_color(cx.theme().muted_foreground).child(format!("{:?}",m.delivery)))).into_any_element()
                         },
-                    )).into_any_element()})
+                    ));
+                if room {list.into_any_element()} else { self.short_direct_jump_view(id,messages,list.test_support().into_any_element(),cx) }
+            })
             .when_some(self.group_forward.as_ref().filter(|review|room&&review.draft().room()==id),|p,review|{
                 let review_id=review.id();
                 let draft=review.draft();
@@ -13934,6 +13940,9 @@ impl View {
             self.stop_dot_watch();
         }
         if self.dot_pane != pane {
+            if self.dot_pane == DotPane::Native || pane == DotPane::Native {
+                self.direct_scroll_generation = Id::new_v4();
+            }
             self.dot_picker_request = None;
             self.clear_primary_observation();
             self.dot_delete_draft = None;

@@ -847,3 +847,184 @@ fn exercise_direct_chronology() {
         .unwrap();
     }
 }
+
+/// Native short direct viewport: actual pointer jump, wheel back, filter/empty
+/// and exact route-generation guards. No provider or transcript mutation.
+#[test]
+fn native_short_direct_jump_latest() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_short_direct_jump)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_short_direct_jump() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short-jump.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let chat = Account::new("Short jump", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    let empty = Account::new("Empty jump", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    let (chat_id, empty_id) = (chat.id, empty.id);
+    data.add_account(chat).unwrap();
+    data.add_account(empty).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..24 {
+        let message = Message::new(
+            if i % 2 == 0 {
+                Role::Assistant
+            } else {
+                Role::User
+            },
+            format!(
+                "fixture row {i}\n{}",
+                "Bounded local message text for scrolling.\n".repeat(4)
+            ),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        ids.push(message.id);
+        data.append(chat_id, message).unwrap();
+    }
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(button("account", chat_id), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).virtual_direct.is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let stale = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let control = w.find("short-direct-jump-latest");
+            assert!(control.visible());
+            assert_eq!(control.role(), Some(gpui_kit::Role::Button));
+            assert_eq!(control.label(), Some("Jump to latest"));
+            let transcript = w.find("messages").bounds();
+            assert!(
+                control.bounds().center().y >= transcript.origin.y
+                    && control.bounds().center().y <= transcript.origin.y + transcript.size.height
+            );
+            let v = view.read(cx);
+            assert!(v.direct_search_scroll.max_offset().y > px(120.));
+            let presented = v
+                .short_direct_jump_pin(chat_id, v.data.messages(chat_id))
+                .unwrap();
+            w.click("short-direct-jump-latest", cx);
+            presented
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(
+            v.direct_search_scroll.offset().y,
+            -v.direct_search_scroll.max_offset().y
+        );
+        assert!(
+            w.find(button("chat-message", *ids.last().unwrap()))
+                .visible()
+        );
+        assert!(w.try_find("short-direct-jump-latest").is_none());
+        assert!(v.composer.read(cx).focus_handle(cx).is_focused(w));
+        // Wheel back to the earlier rows through the actual native viewport.
+        w.scroll(
+            "messages",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(1500.))),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("short-direct-jump-latest").visible());
+        w.click("direct-search-toggle", cx);
+        view.update(cx, |v, cx| {
+            v.direct_search_query
+                .update(cx, |input, cx| input.set_value("fixture row", w, cx));
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("direct-search-filter", cx);
+        assert!(w.try_find("short-direct-jump-latest").is_none());
+        view.update(cx, |v, cx| {
+            let selected = v.direct_search.as_ref().unwrap().selected;
+            assert!(!v.apply_short_direct_jump(&stale, w, cx));
+            assert_eq!(v.direct_search.as_ref().unwrap().selected, selected);
+        });
+        w.click("direct-search-toggle", cx);
+        w.click(button("account", empty_id), cx);
+        assert!(w.try_find("short-direct-jump-latest").is_none());
+        view.update(cx, |v, cx| {
+            assert!(!v.apply_short_direct_jump(&stale, w, cx))
+        });
+        w.click(button("account", chat_id), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("short-direct-jump-latest").visible());
+        view.update(cx, |v, cx| {
+            let offset = v.direct_search_scroll.offset();
+            assert!(
+                !v.apply_short_direct_jump(&stale, w, cx),
+                "old same-account epoch must reject"
+            );
+            assert_eq!(v.direct_search_scroll.offset(), offset);
+            assert_eq!(
+                v.data
+                    .messages(chat_id)
+                    .iter()
+                    .map(|m| m.id)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+        });
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), baseline);
+}
