@@ -4931,3 +4931,145 @@ fn exercise_group_forward_review() {
         "Forward scope witness: actual replacement review and discard clicks, stale confirmation/discard rejected by exact review identity, no queue/worker/provider."
     );
 }
+
+#[test]
+fn native_roomless_profiles_are_visible_but_not_selectable() {
+    std::thread::Builder::new()
+        .name("roomless-profile-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_roomless_profiles)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_roomless_profiles() {
+    use conclave::dot::parse_profile_roster;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let account = Account::new(
+        "Synthetic owner",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let id = account.id;
+    data.add_account(account.clone()).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let roster = parse_profile_roster(&serde_json::json!({"items":[
+        {"id":"fixture-ready","display_name":"Ready Dot","messaging_room_id":"fixture-ready-room"},
+        {"id":"fixture-roomless","display_name":"Waiting Dot","status":"initializing"},
+        {"id":"fixture-unknown","display_name":"Unknown Dot","messagingRoomId":null}
+    ]}))
+    .unwrap();
+    let confirmed = parse_profile_roster(&serde_json::json!({"items":[
+        {"id":"fixture-ready","display_name":"Ready Dot","messaging_room_id":"fixture-ready-room"},
+        {"id":"fixture-roomless","display_name":"Waiting Dot","messaging_room_id":"fixture-new-room"}
+    ]})).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1024.), px(768.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            // An unbound account cannot auto-watch an actual Dot room.
+            // All roster observations are parsed synthetic local fixtures.
+            v.credentials
+                .set(id, "synthetic-roomless-fixture-token".into())
+                .unwrap();
+            v.record_dot_roster(&account, roster.clone());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        if !view.read(cx).inspector {
+            w.click("toggle-inspector", cx);
+        }
+        crate::open_inspector_section(w, "dot-pane-Dots", cx);
+        reveal_other_profile_runtime_control(w, "roomless-dot-fixture-roomless", cx);
+        let row = w.find("roomless-dot-fixture-roomless");
+        assert!(row.visible());
+        assert_eq!(row.label(), Some("Waiting Dot • no room reported"));
+        assert_eq!(row.disabled(), Some(true));
+        assert_eq!(
+            w.find("roomless-dot-fixture-unknown").label(),
+            Some("Unknown Dot • no room reported")
+        );
+        assert_eq!(
+            w.find("roomless-dot-fixture-unknown").disabled(),
+            Some(true)
+        );
+        assert!(w.find_all("dot-fixture-roomless").is_empty());
+        assert!(
+            w.find_all("review-runtime-profile-fixture-roomless")
+                .is_empty()
+        );
+        assert!(
+            w.find_all("review-delete-profile-fixture-roomless")
+                .is_empty()
+        );
+        assert_eq!(w.find("dot-create-preview").disabled(), Some(true));
+        assert_ne!(w.find("dot-fixture-ready").disabled(), Some(true));
+        // Do not click any enabled control that could contact the provider.
+        assert_eq!(view.read(cx).observed_roomless_profiles(&account).len(), 2);
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(id, "synthetic-other-credential".into())
+                .unwrap();
+            v.credentials
+                .set(id, "synthetic-roomless-fixture-token".into())
+                .unwrap();
+            assert!(v.observed_roomless_profiles(&account).is_empty());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("roomless-dot-fixture-roomless").is_empty());
+        view.update(cx, |v, cx| {
+            v.record_dot_roster(&account, confirmed);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find_all("roomless-dot-fixture-roomless").is_empty());
+        assert_eq!(w.find("dot-fixture-roomless").label(), Some("Waiting Dot"));
+        assert_ne!(w.find("dot-fixture-roomless").disabled(), Some(true));
+        let v = view.read(cx);
+        assert!(v.data.account(id).unwrap().remote_profile.is_none());
+        assert!(v.data.account(id).unwrap().remote_room.is_none());
+        assert!(v.busy.is_empty());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+}

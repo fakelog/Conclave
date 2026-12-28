@@ -197,6 +197,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         self.dots.remove(&id);
+        self.roomless_dots.remove(&id);
         self.group_history_gaps.remove(&id);
         // Single-slot caches may belong to an unrelated account. Remove by
         // account identity, not merely the exact current remote route.

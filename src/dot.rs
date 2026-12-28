@@ -105,7 +105,22 @@ pub fn parse_profile(v: &Value) -> Result<Profile> {
     p.validate()?;
     Ok(p)
 }
-pub fn parse_roster(v: &Value) -> Result<Vec<Profile>> {
+/// A visible, non-routable profile observation. No room is invented and
+/// this type deliberately cannot be passed to profile selection or mutations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RoomlessProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+/// One bounded discovery response, partitioned without guessing a room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProfileRoster {
+    pub profiles: Vec<Profile>,
+    pub roomless: Vec<RoomlessProfile>,
+}
+pub fn parse_profile_roster(v: &Value) -> Result<ProfileRoster> {
     let items = v
         .get("items")
         .and_then(Value::as_array)
@@ -115,22 +130,71 @@ pub fn parse_roster(v: &Value) -> Result<Vec<Profile>> {
     }
     let mut ids = BTreeSet::new();
     let mut rooms = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut out = ProfileRoster {
+        profiles: Vec::new(),
+        roomless: Vec::new(),
+    };
     for row in items {
         if row.get("status").and_then(Value::as_str) == Some("deleting") {
             continue;
         }
-        // Profiles being provisioned may not yet have a room. Never auto-create.
-        if string(row, &["/messaging_room_id", "/messagingRoomId"]).is_none_or(str::is_empty) {
-            continue;
-        }
-        let p = parse_profile(row)?;
-        if !ids.insert(p.id.clone()) || !rooms.insert(p.room.clone()) {
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| valid_id(id))
+            .ok_or(Error::Protocol)?;
+        // Duplicate identities are conflicts even across actionable and
+        // roomless rows, never silently dropped to obtain a selectable row.
+        if !ids.insert(id) {
             return Err(Error::Conflict);
         }
-        out.push(p);
+        let room_field = |key| match row.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(room)) => Ok(Some(room.as_str())),
+            _ => Err(Error::Protocol),
+        };
+        let snake = room_field("messaging_room_id")?;
+        let camel = room_field("messagingRoomId")?;
+        if snake.zip(camel).is_some_and(|(a, b)| a != b) {
+            return Err(Error::Conflict);
+        }
+        if snake.or(camel).is_none_or(str::is_empty) {
+            let name = string(
+                row,
+                &[
+                    "/display_name",
+                    "/displayName",
+                    "/messaging_room_preview/name",
+                ],
+            )
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Dot")
+            .trim();
+            let status = match row.get("status") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(status)) if clean(status, 64) => Some(status.clone()),
+                _ => return Err(Error::Protocol),
+            };
+            if !clean(name, 256) {
+                return Err(Error::Protocol);
+            }
+            out.roomless.push(RoomlessProfile {
+                id: id.into(),
+                name: name.into(),
+                status,
+            });
+        } else {
+            let p = parse_profile(row)?;
+            if !rooms.insert(p.room.clone()) {
+                return Err(Error::Conflict);
+            }
+            out.profiles.push(p);
+        }
     }
     Ok(out)
+}
+pub fn parse_roster(v: &Value) -> Result<Vec<Profile>> {
+    Ok(parse_profile_roster(v)?.profiles)
 }
 /// A creation preview is deliberately not Clone or Serialize: the caller must
 /// explicitly review it and move it once into the mutation method. Account,
@@ -2990,9 +3054,12 @@ impl<'a> DotHttp<'a> {
         })
     }
     fn profiles(&self) -> Result<Vec<Profile>> {
+        Ok(self.profile_roster()?.profiles)
+    }
+    fn profile_roster(&self) -> Result<ProfileRoster> {
         let mut u = path(&self.root, &["tbo"])?;
         u.query_pairs_mut().append_pair("limit", "25");
-        parse_roster(&Adapter::json(self.adapter.request(
+        parse_profile_roster(&Adapter::json(self.adapter.request(
             self.account,
             self.secret,
             u,
@@ -3654,6 +3721,10 @@ impl Adapter {
     }
     pub fn dot_profiles(&self, a: &Account, secret: Option<&str>) -> Result<Vec<Profile>> {
         DotHttp::new(self, a, secret)?.profiles()
+    }
+    /// Explicit read-only roster including non-routable observed identities.
+    pub fn dot_profile_roster(&self, a: &Account, secret: Option<&str>) -> Result<ProfileRoster> {
+        DotHttp::new(self, a, secret)?.profile_roster()
     }
     /// Explicit account/workspace diagnostic. Read-only, independent of the
     /// existing roster and selected profile; no automatic fallback/selection.
@@ -7236,6 +7307,92 @@ mod other_profile_runtime_tests {
         (root, worker)
     }
     const TOKEN: &str = "synthetic-other-profile-token";
+    #[test]
+    fn roomless_profile_roster_observed_then_room_confirmed_in_fresh_loopback() {
+        let (state, id) = fixture();
+        let a = state.account(id).unwrap();
+        let ad = Adapter::for_account(a).unwrap();
+        let ready = raw("dot-a", "room-a", false);
+        let pending = json!({"id":"dot-b","displayName":"Waiting","status":"initializing","messagingRoomId":null});
+        let unknown =
+            json!({"id":"dot-c","messaging_room_id":"","activeRootThreadId":"not-a-room"});
+        let mixed = json!({"items":[ready.clone(), pending.clone(), unknown, {"id":"old","status":"deleting"}]});
+        let dup = json!({"items":[ready.clone(), pending.clone(), {"id":"dot-b","messaging_room_id":"room-b"}]});
+        let conflicting = json!({"items":[ready.clone(), {"id":"dot-b","messaging_room_id":"","messagingRoomId":"room-b"}]});
+        let invalid = json!({"items":[ready.clone(), {"id":"bad/id","messaging_room_id":null}]});
+        let confirmed = json!({"items":[ready.clone(), raw("dot-b","room-b",false)]});
+        const GET: &str = "GET /backend-api/tbo?limit=25 HTTP/1.1";
+        let (root, worker) = server(vec![
+            (GET, mixed.clone()),
+            (GET, dup),
+            (GET, conflicting),
+            (GET, invalid),
+            (GET, confirmed),
+        ]);
+        let http = DotHttp {
+            adapter: &ad,
+            account: a,
+            secret: Some(TOKEN),
+            root,
+        };
+        let roster = http.profile_roster().unwrap();
+        assert_eq!(roster.profiles, vec![parse_profile(&ready).unwrap()]);
+        assert_eq!(
+            roster.roomless,
+            vec![
+                RoomlessProfile {
+                    id: "dot-b".into(),
+                    name: "Waiting".into(),
+                    status: Some("initializing".into())
+                },
+                RoomlessProfile {
+                    id: "dot-c".into(),
+                    name: "Dot".into(),
+                    status: None
+                },
+            ]
+        );
+        assert!(creation_roster(&mixed).is_err());
+        assert!(matches!(http.profile_roster(), Err(Error::Conflict)));
+        assert!(matches!(http.profile_roster(), Err(Error::Conflict)));
+        assert!(matches!(http.profile_roster(), Err(Error::Protocol)));
+        let latest = http.profile_roster().unwrap();
+        assert!(latest.roomless.is_empty());
+        assert_eq!(latest.profiles[1].room, "room-b");
+        assert_eq!(
+            state.account(id).unwrap().remote_profile.as_deref(),
+            Some("dot-a")
+        );
+        worker.join().unwrap();
+    }
+    #[test]
+    fn roomless_roster_is_bounded_and_never_routable() {
+        for invalid in [
+            json!({"id":"a","messagingRoomId":3}),
+            json!({"id":"a","status": "x".repeat(65)}),
+            json!({"id":"a","displayName":"x".repeat(257)}),
+            json!({"id":"a","messagingRoomId":"bad/room"}),
+        ] {
+            assert!(parse_profile_roster(&json!({"items":[invalid]})).is_err());
+        }
+        let items = (0..=MAX_PROFILES)
+            .map(|i| json!({"id":format!("profile-{i}")}))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            parse_profile_roster(&json!({"items":items})),
+            Err(Error::Limit)
+        ));
+        assert!(parse_profile(&json!({"id":"a","status":"active"})).is_err());
+        assert!(matches!(
+            parse_profile_roster(&json!({"items":[{"id":"same"},{"id":"same"}]})),
+            Err(Error::Conflict)
+        ));
+        let roster =
+            parse_profile_roster(&json!({"items":[{"id":"x","messagingRoomId":"","status":null}]}))
+                .unwrap();
+        assert!(roster.profiles.is_empty());
+        assert!(roster.roomless[0].status.is_none());
+    }
     #[test]
     fn exact_other_profile_pause_and_resume_real_loopback_no_selected_switch() {
         let (mut state, id) = fixture();

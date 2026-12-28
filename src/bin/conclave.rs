@@ -1445,6 +1445,11 @@ mod group_observation_lease_tests {
         assert!(leases.contains_key(&member));
     }
 }
+struct RoomlessRosterObservation {
+    account: Account,
+    generation: Id,
+    rows: Vec<conclave::dot::RoomlessProfile>,
+}
 struct View {
     // The application shortcut scope is focusable but not an extra Tab stop.
     shortcut_focus: FocusHandle,
@@ -1609,6 +1614,7 @@ struct View {
     busy: BTreeMap<Id, Arc<AtomicBool>>,
     streaming: BTreeMap<Id, String>,
     dots: BTreeMap<Id, Vec<RemoteDot>>,
+    roomless_dots: BTreeMap<Id, RoomlessRosterObservation>,
     profile_switch_route_generation: Id,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     profile_switch_fixture_no_transport: bool,
@@ -2244,6 +2250,7 @@ impl View {
             busy: BTreeMap::new(),
             streaming: BTreeMap::new(),
             dots: BTreeMap::new(),
+            roomless_dots: BTreeMap::new(),
             profile_switch_route_generation: Id::new_v4(),
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             profile_switch_fixture_no_transport: false,
@@ -2811,6 +2818,7 @@ impl View {
                 self.set_group_watch(None);
                 self.stop_dot_watch();
                 self.dots.clear();
+                self.roomless_dots.clear();
                 self.dot_threads_observed = None;
                 self.dot_goal_observed = None;
                 self.dot_usage_limits = None;
@@ -2882,6 +2890,7 @@ impl View {
         self.dot_files = None;
         self.dot_saved_preview = None;
         self.dots.remove(&id);
+        self.roomless_dots.remove(&id);
         let pass = self.secret.read(cx).value().to_string();
         let result = (|| -> conclave::Result<_> {
             let pin = [self.data.account(id)?.clone()];
@@ -2929,6 +2938,7 @@ impl View {
         self.dot_files = None;
         self.dot_saved_preview = None;
         self.dots.clear();
+        self.roomless_dots.clear();
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
         let path = self.store.path().with_file_name("credentials.vault");
@@ -3144,6 +3154,38 @@ impl View {
             });
         }).detach();
     }
+    fn observed_roomless_profiles(&self, account: &Account) -> &[conclave::dot::RoomlessProfile] {
+        self.roomless_dots
+            .get(&account.id)
+            .filter(|observed| {
+                &observed.account == account
+                    && self.credentials.generation(account.id) == Some(observed.generation)
+                    && self.dots.contains_key(&account.id)
+            })
+            .map_or(&[], |observed| observed.rows.as_slice())
+    }
+    fn record_dot_roster(&mut self, account: &Account, roster: conclave::dot::ProfileRoster) {
+        let id = account.id;
+        self.status = format!(
+            "{} Dot profiles with a room; {} without a reported room.",
+            roster.profiles.len(),
+            roster.roomless.len()
+        );
+        self.roomless_dots.remove(&id);
+        if let Some(generation) = self.credentials.generation(id)
+            && !roster.roomless.is_empty()
+        {
+            self.roomless_dots.insert(
+                id,
+                RoomlessRosterObservation {
+                    account: account.clone(),
+                    generation,
+                    rows: roster.roomless,
+                },
+            );
+        }
+        self.dots.insert(id, roster.profiles);
+    }
     fn refresh_dots(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.proxy_locked(id) {
             return;
@@ -3169,7 +3211,7 @@ impl View {
         cx.notify();
         let task = cx.background_executor().spawn(async move {
             let res = pin.adapter().and_then(|adapter| {
-                adapter.dots(pin.account(), secret.as_ref().map(|s| s.as_str()))
+                adapter.dot_profile_roster(pin.account(), secret.as_ref().map(|s| s.as_str()))
             });
             (pin, res)
         });
@@ -3182,10 +3224,7 @@ impl View {
                     return;
                 };
                 match current.and(res) {
-                    Ok(d) => {
-                        this.status = format!("{} Dot profiles. Select an exact room.", d.len());
-                        this.dots.insert(id, d);
-                    }
+                    Ok(d) => this.record_dot_roster(pin.account(), d),
                     Err(Error::Cancelled) => this.status = "Profile refresh stopped".into(),
                     Err(e) => this.status = format!("Profile roster unchanged: {e}"),
                 }
@@ -3354,6 +3393,7 @@ impl View {
                     let secret=this.credentials.get(id).ok_or(Error::MissingCredential)?;
                     let blocked=this.profile_switch_blocked_ids();
                     let p=this.store.save_verified_dot_profile_switch(&mut this.data,verified,secret.as_str(),&blocked)?;
+                    this.roomless_dots.remove(&id);
                     this.invalidate_profile_switch_route();
                     this.reconcile_local_drafts();
                     this.native.invalidate_accounts(&BTreeSet::from([id]));
@@ -3386,6 +3426,12 @@ impl View {
             cx.notify();
             return;
         };
+        if !self.observed_roomless_profiles(&a).is_empty() {
+            self.status =
+                "Discover again to observe a room before reviewing profile creation.".into();
+            cx.notify();
+            return;
+        }
         let name = self.dot_create_name.read(cx).value().to_string();
         let color = self.dot_create_color.read(cx).value().to_string();
         let flag = Arc::new(AtomicBool::new(false));
@@ -3466,6 +3512,7 @@ impl View {
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         self.dots.remove(&id);
+        self.roomless_dots.remove(&id);
         self.status = "Rechecking roster then one reviewed creation…".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
@@ -3568,6 +3615,7 @@ impl View {
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         self.dots.remove(&id);
+        self.roomless_dots.remove(&id);
         self.dot_library_observed = None;
         self.status = "Rechecking target before one reviewed DELETE…".into();
         cx.notify();
@@ -4191,12 +4239,13 @@ impl View {
                 if let Err(error)=current{
                     // Cancellation may occur after one POST. Invalidate its
                     // own roster but never publish a stale readback/retry.
-                    if matches!(error,Error::Cancelled){this.dots.remove(&id);}
+                    if matches!(error,Error::Cancelled){this.dots.remove(&id);this.roomless_dots.remove(&id);}
                     this.status="Profile runtime not confirmed; refresh the original account roster. No automatic retry.".into();
                     cx.notify();return;
                 }
                 if !this.other_profile_runtime_route(id){
                     this.dots.remove(&id);
+                    this.roomless_dots.remove(&id);
                     this.status="Profile runtime operation finished; refresh the original account roster. No automatic retry.".into();
                     cx.notify();return;
                 }
@@ -4212,6 +4261,7 @@ impl View {
                     }
                     Err(error)=>{
                         this.dots.remove(&id);
+                        this.roomless_dots.remove(&id);
                         format!("Profile runtime change not confirmed: {error}. Refresh roster; no automatic retry.")
                     }
                 };
@@ -5991,6 +6041,7 @@ impl View {
             self.reconcile_local_drafts();
             self.native.invalidate_accounts(&BTreeSet::from([id]));
             self.dots.remove(&id);
+            self.roomless_dots.remove(&id);
             self.stop_dot_watch();
             self.dot_image = None;
             self.invalidate_picker_grant(Some(id));
@@ -15246,6 +15297,17 @@ impl View {
 
                                     }),
                                 ))
+                                .child(v_flex().gap_1().children(self.observed_roomless_profiles(a).iter().map(|row|{
+                                    let name = format!("{} • no room reported", row.name);
+                                    v_flex().gap_1()
+                                        .child(Button::new(SharedString::from(format!("roomless-dot-{}", row.id)))
+                                            .small().disabled(true).label(name))
+                                        .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                                            .child(format!("Profile: {}", row.id).test_text(format!("Profile: {}", row.id))))
+                                        .when_some(row.status.as_ref(), |card,status|card.child(
+                                            div().text_xs().text_color(cx.theme().muted_foreground)
+                                                .child(format!("Reported status: {status}").test_text(format!("Reported status: {status}")))))
+                                })))
                                 .when_some(self.other_profile_runtime_draft.as_ref().filter(|draft|draft.account_id()==id&&self.other_profile_runtime_review_current()),|panel,draft|panel.child(self.other_profile_runtime_review_view(id,draft,cx)))
                                 .child(v_flex().gap_1().children(self.dots.get(&id).filter(|rows|rows.len()>1).into_iter().flatten().filter(|d|!d.primary&&a.remote_profile.as_deref()!=Some(d.id.as_str())).map(|d|{
                                     let target=d.id.clone();
@@ -15255,9 +15317,10 @@ impl View {
                                     .child(div().text_xs().child(format!("Permanently delete Dot {:?} ({:?}) in account {:?}, workspace {:?}. No local history deletion.",draft.title(),draft.id(),a.name,a.dot_account_id.as_deref().unwrap_or("credential default"))))
                                     .child(Button::new("delete-profile-confirm").primary().label("Delete reviewed Dot once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_delete(id,cx))))
                                     .child(Button::new("delete-profile-cancel").label("Discard deletion review").on_click(cx.listener(|this,_,_,cx|{this.dot_delete_draft=None;cx.notify();}))))
+                                .when(!self.observed_roomless_profiles(a).is_empty(), |panel|panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Discover again to observe a room before reviewing profile creation.")))
                                 .child(Input::new(&self.dot_create_name))
                                 .child(Input::new(&self.dot_create_color))
-                                .child(Button::new("dot-create-preview").label("Review new Dot").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_creation(id,cx))))
+                                .child(Button::new("dot-create-preview").label("Review new Dot").disabled(self.proxy_locked(id)||!self.observed_roomless_profiles(a).is_empty()).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_creation(id,cx))))
                                 .when_some(self.dot_create_draft.as_ref().filter(|d|d.matches(a)),|panel,draft|panel
                                      .child(div().text_xs().child(format!("Requested color: {:?}",draft.color())))
                                     .child(div().text_xs().child(format!("Create Dot {:?} in this account, workspace {:?}; {} currently observed profiles. Remote profile/thread initialized; existing selection unchanged.",draft.name(),a.dot_account_id.as_deref().unwrap_or("credential default"),draft.existing_count())))
