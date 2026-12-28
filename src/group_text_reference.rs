@@ -280,6 +280,60 @@ impl PreparedReferences {
 /// explicitly selected exactly one target first.
 pub const REFERENCE_ONLY_CAPTION: &str = "Please review the attached references.";
 
+fn outbound_caption(caption: &str, explicit_selected_target: bool) -> Result<&str> {
+    if caption.trim().is_empty() {
+        if !explicit_selected_target {
+            return Err(Error::Conflict);
+        }
+        Ok(REFERENCE_ONLY_CAPTION)
+    } else {
+        Ok(caption.trim())
+    }
+}
+fn outbound_label(reference: &TextReference) -> String {
+    format!("\n\n[Reference: {}]\n", reference.name)
+}
+impl PreparedReferences {
+    fn outbound_items(&self, ids: &[Id]) -> Result<Vec<&TextReference>> {
+        if ids.is_empty()
+            || ids.len() > MAX_ROOM_REFERENCES
+            || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+        {
+            return Err(Error::Conflict);
+        }
+        ids.iter()
+            .map(|id| {
+                let mut items = self.added.iter().filter(|reference| reference.id == *id);
+                let item = items.next().ok_or(Error::Conflict)?;
+                if items.next().is_some() {
+                    return Err(Error::Conflict);
+                }
+                Ok(item)
+            })
+            .collect()
+    }
+    /// Exact UTF-8 body size, including the same caption fallback and label
+    /// serialization as outbound review. May exceed MAX_TEXT; no body is
+    /// allocated, truncated, routed, approved or queued by counting.
+    pub fn outbound_body_bytes(
+        &self,
+        caption: &str,
+        reference_ids: &[Id],
+        explicit_selected_target: bool,
+    ) -> Result<usize> {
+        let caption = outbound_caption(caption, explicit_selected_target)?;
+        let items = self.outbound_items(reference_ids)?;
+        outbound_byte_count(caption, &items)
+    }
+}
+fn outbound_byte_count(caption: &str, items: &[&TextReference]) -> Result<usize> {
+    items.iter().try_fold(caption.len(), |len, item| {
+        len.checked_add(outbound_label(item).len())
+            .and_then(|n| n.checked_add(item.text.len()))
+            .ok_or(Error::Limit)
+    })
+}
+
 /// A caller-resolved caption-only route. Reference content is deliberately
 /// excluded from routing; this type does not interpret any @ or protocol line.
 #[derive(Clone, Copy)]
@@ -388,39 +442,27 @@ impl OutboundReferenceReview {
             .credentials
             .generation(*target_id)
             .ok_or(Error::Conflict)?;
-        let caption = if input.caption.trim().is_empty() {
-            if !input.explicit_selected_target {
+        let caption = outbound_caption(input.caption, input.explicit_selected_target)?;
+        let items = prepared.outbound_items(input.reference_ids)?;
+        let bytes = outbound_byte_count(caption, &items)?;
+        if bytes > crate::MAX_TEXT {
+            return Err(Error::Limit);
+        }
+        let mut body = Zeroizing::new(String::with_capacity(bytes));
+        body.push_str(caption);
+        let mut references = Vec::with_capacity(items.len());
+        for item in items {
+            if sha(item.text.as_bytes()) != item.retained_sha256 {
                 return Err(Error::Conflict);
             }
-            REFERENCE_ONLY_CAPTION
-        } else {
-            input.caption.trim()
-        };
-        let mut body = Zeroizing::new(caption.to_owned());
-        let mut references = Vec::with_capacity(input.reference_ids.len());
-        for id in input.reference_ids {
-            let mut candidates = prepared
-                .added
-                .iter()
-                .filter(|reference| reference.id == *id);
-            let item = candidates.next().ok_or(Error::Conflict)?;
-            if candidates.next().is_some() || sha(item.text.as_bytes()) != item.retained_sha256 {
-                return Err(Error::Conflict);
-            }
-            // Source BotArk model.ts messageWithReferences uses this
-            // label and literal separated from caption by two newlines.
-            let label = format!("\n\n[Reference: {}]\n", item.name);
-            if body
-                .len()
-                .checked_add(label.len())
-                .and_then(|n| n.checked_add(item.text.len()))
-                .is_none_or(|n| n > crate::MAX_TEXT)
-            {
-                return Err(Error::Limit);
-            }
-            body.push_str(&label);
+            // Source BotArk model.ts messageWithReferences: same label
+            // formatter and caption as the visible exact byte count.
+            body.push_str(&outbound_label(item));
             body.push_str(item.text.as_str());
             references.push(item.into());
+        }
+        if body.len() != bytes {
+            return Err(Error::Conflict);
         }
         Ok(Self {
             id: Id::new_v4(),
@@ -856,6 +898,77 @@ mod tests {
         state.remove_owned_member(group, bid).unwrap();
         state.add_owned_member(group, bid).unwrap();
         assert!(!review.matches_current(&state, &prepared, &current));
+    }
+
+    #[test]
+    fn group_reference_outbound_three_valid_files_exceed_combined_body_limit() {
+        let (state, group, aid, _, credentials) = outbound_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["a.txt", "b.txt", "c.txt"];
+        let paths = names.map(|name| dir.path().join(name));
+        for path in &paths {
+            std::fs::write(path, "x".repeat(90_000)).unwrap();
+        }
+        let selected = paths
+            .iter()
+            .zip(names)
+            .map(|(path, name)| Selection::new(path, name, "text/plain"))
+            .collect::<Vec<_>>();
+        let mut prepared =
+            PreparedReferences::open_picker_selection(&state, group, &selected, &paths, 0, true)
+                .unwrap();
+        assert_eq!(prepared.added().len(), 3);
+        assert!(
+            prepared
+                .added()
+                .iter()
+                .all(|file| file.omitted_units() == 0 && file.text().len() == 90_000)
+        );
+        let ids = prepared
+            .added()
+            .iter()
+            .map(TextReference::id)
+            .collect::<Vec<_>>();
+        let caption = " @Alpha inspect ";
+        let size = prepared.outbound_body_bytes(caption, &ids, true).unwrap();
+        let expected = caption.trim().len()
+            + names
+                .iter()
+                .map(|name| format!("\n\n[Reference: {name}]\n").len() + 90_000)
+                .sum::<usize>();
+        assert_eq!(size, expected);
+        assert!(size > crate::MAX_TEXT);
+        let targets = [aid];
+        let busy = BTreeSet::new();
+        let input = OutboundReferenceInput {
+            caption,
+            targets: &targets,
+            explicit_selected_target: true,
+            reference_ids: &ids,
+            credentials: &credentials,
+            busy: &busy,
+        };
+        assert!(matches!(
+            OutboundReferenceReview::prepare(&state, &prepared, &input),
+            Err(Error::Limit)
+        ));
+        assert!(prepared.remove(ids[2]));
+        assert!(prepared.outbound_body_bytes(caption, &ids, true).is_err());
+        let remaining = &ids[..2];
+        let size = prepared
+            .outbound_body_bytes(caption, remaining, true)
+            .unwrap();
+        let review = OutboundReferenceReview::prepare(
+            &state,
+            &prepared,
+            &OutboundReferenceInput {
+                reference_ids: remaining,
+                ..input
+            },
+        )
+        .unwrap();
+        assert_eq!(review.body().len(), size);
+        assert!(size <= crate::MAX_TEXT);
     }
 
     #[test]
