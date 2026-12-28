@@ -23,6 +23,7 @@ pub(super) struct DirectCopyPin {
 pub(super) struct CopyRowAction {
     owner: WeakEntity<View>,
     scope: Rc<Scope>,
+    expanded: Rc<BTreeMap<Id, DirectCopyPin>>,
 }
 
 fn copyable(message: &Message) -> bool {
@@ -61,65 +62,68 @@ impl CopyRowAction {
         })
     }
 
-    pub(super) fn buttons(&self, message: &Message) -> Option<impl IntoElement> {
-        let pin = self.pin(message)?;
+    pub(super) fn owner(&self) -> WeakEntity<View> {
+        self.owner.clone()
+    }
+    pub(super) fn expanded(&self, pin: &DirectCopyPin) -> bool {
+        self.expanded.get(&pin.message) == Some(pin)
+    }
+    pub(super) fn buttons(&self, pin: &DirectCopyPin) -> impl IntoElement {
+        let pin = pin.clone();
         let copy_pin = pin.clone();
         let share_pin = pin.clone();
         let share_owner = self.owner.clone();
         let owner = self.owner.clone();
         let read_owner = self.owner.clone();
-        Some(
-            h_flex()
-                .gap_1()
-                .items_center()
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "direct-copy-message-{}",
-                        pin.message
-                    )))
-                    .small()
-                    .ghost()
-                    .icon(gpui_kit::assets::IconName::Copy)
-                    .tooltip("Copy message")
-                    .accessibility_label("Copy message")
-                    .on_click(move |_, w, app| {
-                        let _ = owner
-                            .update(app, |view, cx| view.copy_direct_message(&copy_pin, w, cx));
-                    }),
-                )
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "direct-share-message-{}",
-                        pin.message
-                    )))
-                    .small()
-                    .ghost()
-                    .compact()
-                    .label("Share")
-                    .tooltip("Review local export of selected messages")
-                    .accessibility_label("Share selected message locally")
-                    .on_click(move |_, w, app| {
-                        let _ = share_owner
-                            .update(app, |view, cx| view.open_selected_export(&share_pin, w, cx));
-                    }),
-                )
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "direct-read-message-{}",
-                        pin.message
-                    )))
-                    .small()
-                    .ghost()
-                    .compact()
-                    .label("Read")
-                    .tooltip("Read in side panel")
-                    .accessibility_label("Read in side panel")
-                    .on_click(move |_, w, app| {
-                        let _ =
-                            read_owner.update(app, |view, cx| view.open_direct_reader(&pin, w, cx));
-                    }),
-                ),
-        )
+        h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                Button::new(SharedString::from(format!(
+                    "direct-copy-message-{}",
+                    pin.message
+                )))
+                .small()
+                .ghost()
+                .icon(gpui_kit::assets::IconName::Copy)
+                .tooltip("Copy message")
+                .accessibility_label("Copy message")
+                .on_click(move |_, w, app| {
+                    let _ =
+                        owner.update(app, |view, cx| view.copy_direct_message(&copy_pin, w, cx));
+                }),
+            )
+            .child(
+                Button::new(SharedString::from(format!(
+                    "direct-share-message-{}",
+                    pin.message
+                )))
+                .small()
+                .ghost()
+                .compact()
+                .label("Share")
+                .tooltip("Review local export of selected messages")
+                .accessibility_label("Share selected message locally")
+                .on_click(move |_, w, app| {
+                    let _ = share_owner
+                        .update(app, |view, cx| view.open_selected_export(&share_pin, w, cx));
+                }),
+            )
+            .child(
+                Button::new(SharedString::from(format!(
+                    "direct-read-message-{}",
+                    pin.message
+                )))
+                .small()
+                .ghost()
+                .compact()
+                .label("Read")
+                .tooltip("Read in side panel")
+                .accessibility_label("Read in side panel")
+                .on_click(move |_, w, app| {
+                    let _ = read_owner.update(app, |view, cx| view.open_direct_reader(&pin, w, cx));
+                }),
+            )
     }
 }
 impl DirectCopyPin {
@@ -178,6 +182,7 @@ impl View {
                 scroll_generation: self.direct_scroll_generation,
                 settings_generation: self.app_settings_scope_generation,
             }),
+            expanded: Rc::new(self.direct_article_expanded.clone()),
         })
     }
 

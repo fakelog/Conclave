@@ -48,6 +48,8 @@ mod mixed_attachment;
 mod conclave_markdown;
 #[path = "conclave/native.rs"]
 mod conclave_native;
+#[path = "conclave/direct_article.rs"]
+mod direct_article;
 #[path = "conclave/direct_copy.rs"]
 mod direct_copy;
 #[path = "conclave/direct_reader.rs"]
@@ -1490,6 +1492,7 @@ struct View {
     direct_search_scroll: ScrollHandle,
     direct_scroll_generation: Id,
     direct_reader: Option<direct_reader::DirectReader>,
+    direct_article_expanded: BTreeMap<Id, direct_copy::DirectCopyPin>,
     selected_export_dialog: Option<selected_export::SelectedExportDialog>,
     direct_reader_compact: bool,
     group_find_query: Entity<InputState>,
@@ -2122,6 +2125,7 @@ impl View {
             direct_search_scroll: ScrollHandle::new(),
             direct_scroll_generation: Id::new_v4(),
             direct_reader: None,
+            direct_article_expanded: BTreeMap::new(),
             selected_export_dialog: None,
             direct_reader_compact: false,
             group_find_query,
@@ -9784,6 +9788,7 @@ impl View {
         self.close_empty_room_removal(w, cx);
         self.close_current_group_text_reference(w, cx);
         self.direct_reader = None;
+        self.direct_article_expanded.clear();
         let changed = self.selection != selection || self.group_management != management;
         self.leave_app_settings(w, cx);
         self.selection = selection;
@@ -12452,7 +12457,7 @@ impl View {
                                 let author=m.member.and_then(|member|self.data.account(member).ok()).or_else(||self.data.account(id).ok()).map_or("Agent",|a|a.name.as_str());
                                 let chronology=conclave::direct_chronology::row(previous_direct,m);
                                 previous_direct=Some(m);
-                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),reply_action.as_ref(),copy_action.as_ref()).into_any_element();
+                                return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),reply_action.as_ref(),copy_action.as_ref(),is_dot).into_any_element();
                             }
                             let author = match m.role {
                                 Role::User => "You".into(),
@@ -16132,6 +16137,7 @@ impl Render for View {
             self.search_open = None;
         }
         self.sync_virtual_direct(cx);
+        self.prune_direct_articles(cx);
         self.invalidate_direct_reader(window, cx);
         self.invalidate_selected_export(window, cx);
         if self

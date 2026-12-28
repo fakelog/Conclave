@@ -346,6 +346,14 @@ impl DirectTimeline {
         }
         self.apply_scroll(request, cx);
     }
+    /// Stock MessageScroller remeasurement preserves the logical item anchor.
+    pub(super) fn remeasure_article(&self, id: Id, cx: &mut Context<View>) {
+        if let Some(index) = index_of(&self.messages, &self.indices, id) {
+            self.state.update(cx, |state, cx| {
+                state.remeasure_items(index..index + 1, cx);
+            });
+        }
+    }
     pub(super) fn search_hits(&self, query: &str) -> Option<&[Id]> {
         (self.query == query).then_some(self.hits.as_slice())
     }
@@ -362,6 +370,7 @@ impl DirectTimeline {
         let fallback = self.account.name.clone();
         let current = self.current;
         let rich_start = self.rich_start;
+        let article_allowed = self.account.provider == Provider::Dot;
         let list_style = div().px(px(32.)).py(px(24.)).style().clone();
         let row_style = div().pb_0().style().clone();
         v_flex()
@@ -399,6 +408,7 @@ impl DirectTimeline {
                                 replies.get(&message.id),
                                 reply_action.as_ref(),
                                 copy_action.as_ref(),
+                                article_allowed,
                             ))
                             .into_any_element()
                     },
@@ -488,6 +498,7 @@ pub(super) fn render_row(
     reply: Option<&conclave::dot_reply::ReplyDisplay>,
     reply_action: Option<&super::reply_send::ReplyRowAction>,
     copy_action: Option<&super::direct_copy::CopyRowAction>,
+    article_allowed: bool,
 ) -> impl IntoElement {
     let author = match m.role {
         Role::User => "You",
@@ -498,26 +509,41 @@ pub(super) fn render_row(
     let assistant = m.role == Role::Assistant;
     let user = m.role == Role::User;
     let first_in_run = chronology.first_in_run;
-    let message_row =
-        h_flex()
-            .w_full()
-            .max_w(px(796.))
-            .min_w_0()
-            .gap(px(10.))
-            .items_start()
-            .mt(px(if chronology.divider.is_some() {
-                0.
-            } else if first_in_run && index > 0 {
-                12.
-            } else if index > 0 {
-                4.
-            } else {
-                0.
-            }))
-            .when(assistant && !m.final_deliverable, |row| {
-                row.child(div().w(px(28.)).flex_shrink_0().mt(px(2.)).when(
-                    first_in_run,
-                    |avatar| {
+    // One digest shared by the card header and ordinary footer actions.
+    let actions = copy_action.and_then(|action| action.pin(m).map(|pin| (action, pin)));
+    // Keep card geometry when an overlay temporarily hides its actions.
+    // The actual row/pin is still required by every actionable control.
+    let article = if article_allowed
+        && assistant
+        && m.delivery == Delivery::Accepted
+        && m.text != conclave::export::REMOTE_DELETED_NOTICE
+    {
+        conclave::article::classify(&m.text)
+    } else {
+        None
+    };
+    let message_row = h_flex()
+        .w_full()
+        .max_w(px(796.))
+        .min_w_0()
+        .gap(px(10.))
+        .items_start()
+        .mt(px(if chronology.divider.is_some() {
+            0.
+        } else if first_in_run && index > 0 {
+            12.
+        } else if index > 0 {
+            4.
+        } else {
+            0.
+        }))
+        .when(assistant && !m.final_deliverable, |row| {
+            row.child(
+                div()
+                    .w(px(28.))
+                    .flex_shrink_0()
+                    .mt(px(2.))
+                    .when(first_in_run, |avatar| {
                         avatar.child(
                             div()
                                 .id(SharedString::from(format!("chat-run-avatar-{}", m.id)))
@@ -528,188 +554,201 @@ pub(super) fn render_row(
                                 )
                                 .test_support(),
                         )
-                    },
-                ))
-            })
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_start()
-                    .when(user, |column| column.items_end())
-                    .when(m.role == Role::System, |column| column.items_center())
-                    .child(
-                        v_flex()
-                            .id(SharedString::from(format!("chat-message-{}", m.id)))
-                            .min_w_0()
-                            .max_w(relative(if m.final_deliverable { 1.0 } else { 0.78 }))
-                            .when(m.final_deliverable, |bubble| bubble.w_full())
-                            .px(px(14.))
-                            .py(px(8.))
-                            .rounded(px(18.))
-                            .border_1()
-                            .border_color(colors.border)
-                            .when(m.final_deliverable, |bubble| {
-                                bubble.border_1().border_color(colors.primary)
-                            })
-                            .when(current == Some(m.id), |bubble| {
-                                bubble.border_2().border_color(colors.ring).child(
+                    }),
+            )
+        })
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .when(user, |column| column.items_end())
+                .when(m.role == Role::System, |column| column.items_center())
+                .child(
+                    v_flex()
+                        .id(SharedString::from(format!("chat-message-{}", m.id)))
+                        .min_w_0()
+                        .max_w(relative(if m.final_deliverable {
+                            1.0
+                        } else if article.is_some() {
+                            0.82
+                        } else {
+                            0.78
+                        }))
+                        .when(m.final_deliverable || article.is_some(), |bubble| {
+                            bubble.w_full()
+                        })
+                        .px(px(14.))
+                        .py(px(8.))
+                        .rounded(px(18.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .when(m.final_deliverable, |bubble| {
+                            bubble.border_1().border_color(colors.primary)
+                        })
+                        .when(current == Some(m.id), |bubble| {
+                            bubble.border_2().border_color(colors.ring).child(
+                                div()
+                                    .id("direct-search-current")
+                                    .text_xs()
+                                    .child("Current search match")
+                                    .test_support(),
+                            )
+                        })
+                        .bg(if user {
+                            colors.secondary
+                        } else {
+                            colors.surface
+                        })
+                        .text_color(if user {
+                            colors.secondary_foreground
+                        } else {
+                            colors.surface_foreground
+                        })
+                        .gap_1()
+                        .when_some(reply, |p, reply| p.child(render_reply(m.id, reply, colors)))
+                        .child(if let Some(meta) = article {
+                            super::direct_article::render_card(
+                                actions.as_ref().map(|(action, pin)| (*action, pin)),
+                                m,
+                                meta,
+                                index >= rich_start,
+                                colors,
+                            )
+                            .into_any_element()
+                        } else if assistant
+                            && index >= rich_start
+                            && m.text != conclave::export::REMOTE_DELETED_NOTICE
+                        {
+                            conclave_markdown::render(&m.text, colors, colors.surface_foreground)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(24.))
+                                .child(m.text.clone().test_text(m.text.clone()))
+                                .into_any_element()
+                        })
+                        .when_some(m.dot_observation.as_ref(), |p, metadata| {
+                            p.children(metadata.display_lines().into_iter().enumerate().map(
+                                |(line_id, line)| {
                                     div()
-                                        .id("direct-search-current")
+                                        .id(SharedString::from(format!(
+                                            "dot-observation-label-{}-{line_id}",
+                                            m.id
+                                        )))
                                         .text_xs()
-                                        .child("Current search match")
-                                        .test_support(),
+                                        .text_color(colors.muted_foreground)
+                                        .child(line.clone().test_text(line))
+                                        .test_support()
+                                },
+                            ))
+                        })
+                        .when_some(
+                            m.dot_observation
+                                .as_ref()
+                                .and_then(|o| o.elicitation.as_ref())
+                                .filter(|e| {
+                                    !matches!(
+                                        e,
+                                        conclave::dot_elicitation::PassiveElicitation::Cleared
+                                    )
+                                }),
+                            |p, card| p.child(render_elicitation(m.id, card, colors)),
+                        )
+                        .children(m.dot_attachments.iter().map(|att| {
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(format!(
+                                    "Remote attachment: {} • {} • {}",
+                                    att.name.as_deref().unwrap_or("unnamed"),
+                                    att.mime_type.as_deref().unwrap_or("unknown type"),
+                                    att.file_id
+                                        .as_deref()
+                                        .or(att.attachment_id.as_deref())
+                                        .unwrap_or("unidentified")
+                                ))
+                        }))
+                        .when_some(m.dot_file_upload.as_ref(), |p, journal| {
+                            p.when(m.text.is_empty(), |p| {
+                                p.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child("Files only (no caption)"),
                                 )
                             })
-                            .bg(if user {
-                                colors.secondary
-                            } else {
-                                colors.surface
-                            })
-                            .text_color(if user {
-                                colors.secondary_foreground
-                            } else {
-                                colors.surface_foreground
-                            })
-                            .gap_1()
-                            .when_some(reply, |p, reply| p.child(render_reply(m.id, reply, colors)))
-                            .child(
-                                if assistant
-                                    && index >= rich_start
-                                    && m.text != conclave::export::REMOTE_DELETED_NOTICE
-                                {
-                                    conclave_markdown::render(
-                                        &m.text,
-                                        colors,
-                                        colors.surface_foreground,
-                                    )
-                                } else {
-                                    div()
-                                        .text_size(px(14.))
-                                        .line_height(px(24.))
-                                        .child(m.text.clone().test_text(m.text.clone()))
-                                },
-                            )
-                            .when_some(m.dot_observation.as_ref(), |p, metadata| {
-                                p.children(metadata.display_lines().into_iter().enumerate().map(
-                                    |(line_id, line)| {
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "dot-observation-label-{}-{line_id}",
-                                                m.id
-                                            )))
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .child(line.clone().test_text(line))
-                                            .test_support()
-                                    },
-                                ))
-                            })
-                            .when_some(
-                                m.dot_observation
-                                    .as_ref()
-                                    .and_then(|o| o.elicitation.as_ref())
-                                    .filter(|e| {
-                                        !matches!(
-                                            e,
-                                            conclave::dot_elicitation::PassiveElicitation::Cleared
-                                        )
-                                    }),
-                                |p, card| p.child(render_elicitation(m.id, card, colors)),
-                            )
-                            .children(m.dot_attachments.iter().map(|att| {
+                            .children(journal.files.iter().map(|file| {
                                 div()
                                     .text_xs()
                                     .text_color(colors.muted_foreground)
                                     .child(format!(
-                                        "Remote attachment: {} • {} • {}",
-                                        att.name.as_deref().unwrap_or("unnamed"),
-                                        att.mime_type.as_deref().unwrap_or("unknown type"),
-                                        att.file_id
-                                            .as_deref()
-                                            .or(att.attachment_id.as_deref())
-                                            .unwrap_or("unidentified")
+                                        "File: {} • {} • {} bytes • SHA-256 {}",
+                                        file.name, file.mime_type, file.bytes, file.sha256
                                     ))
                             }))
-                            .when_some(m.dot_file_upload.as_ref(), |p, journal| {
-                                p.when(m.text.is_empty(), |p| {
-                                    p.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .child("Files only (no caption)"),
-                                    )
-                                })
-                                .children(
-                                    journal.files.iter().map(|file| {
-                                        div().text_xs().text_color(colors.muted_foreground).child(
-                                            format!(
-                                                "File: {} • {} • {} bytes • SHA-256 {}",
-                                                file.name, file.mime_type, file.bytes, file.sha256
-                                            ),
-                                        )
-                                    }),
+                        })
+                        .when_some(m.image.as_ref(), |p, image| {
+                            p.when(m.text.is_empty(), |p| {
+                                p.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child("Image only (no caption)"),
                                 )
                             })
-                            .when_some(m.image.as_ref(), |p, image| {
-                                p.when(m.text.is_empty(), |p| {
-                                    p.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.muted_foreground)
-                                            .child("Image only (no caption)"),
-                                    )
-                                })
-                                .child(
-                                    div().text_xs().text_color(colors.muted_foreground).child(
-                                        format!(
-                                            "Image: {}×{} • {} bytes • stored only as metadata",
-                                            image.width, image.height, image.bytes
-                                        ),
-                                    ),
-                                )
-                            })
-                            .test_support(),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .px(px(6.))
-                            .mt_1()
-                            .min_h(px(20.))
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .text_color(colors.muted_foreground)
-                            .child(div().child(format!("{:?}", m.delivery)))
-                            .when_some(
-                                copy_action.and_then(|action| action.buttons(m)),
-                                |footer, button| footer.child(button),
-                            ),
-                    )
-                    .when_some(
-                        reply_action.filter(|_| {
-                            conclave::dot_reply_send::text_target(m)
-                                && m.text != conclave::export::REMOTE_DELETED_NOTICE
-                        }),
-                        |column, action| {
-                            let weak = action.owner.clone();
-                            let account = action.account;
-                            let target = m.id;
-                            column.child(
-                                Button::new(SharedString::from(format!("reply-to-{target}")))
-                                    .small()
-                                    .ghost()
-                                    .label("Reply")
-                                    .disabled(!action.enabled)
-                                    .on_click(move |_, w, app| {
-                                        let _ = weak.update(app, |this, cx| {
-                                            this.begin_dot_reply(account, target, w, cx)
-                                        });
-                                    }),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!(
+                                        "Image: {}×{} • {} bytes • stored only as metadata",
+                                        image.width, image.height, image.bytes
+                                    )),
                             )
-                        },
-                    ),
-            );
+                        })
+                        .test_support(),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .px(px(6.))
+                        .mt_1()
+                        .min_h(px(20.))
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(colors.muted_foreground)
+                        .child(div().child(format!("{:?}", m.delivery)))
+                        .when_some(
+                            actions.as_ref().map(|(action, pin)| action.buttons(pin)),
+                            |footer, button| footer.child(button),
+                        ),
+                )
+                .when_some(
+                    reply_action.filter(|_| {
+                        conclave::dot_reply_send::text_target(m)
+                            && m.text != conclave::export::REMOTE_DELETED_NOTICE
+                    }),
+                    |column, action| {
+                        let weak = action.owner.clone();
+                        let account = action.account;
+                        let target = m.id;
+                        column.child(
+                            Button::new(SharedString::from(format!("reply-to-{target}")))
+                                .small()
+                                .ghost()
+                                .label("Reply")
+                                .disabled(!action.enabled)
+                                .on_click(move |_, w, app| {
+                                    let _ = weak.update(app, |this, cx| {
+                                        this.begin_dot_reply(account, target, w, cx)
+                                    });
+                                }),
+                        )
+                    },
+                ),
+        );
     // The divider remains inside this UUID's existing row/measurement.
     // The search and scroll indices therefore still count messages only.
     v_flex()

@@ -5,6 +5,7 @@ pub mod account_remove_unused;
 pub mod account_rename;
 pub mod active_route;
 pub mod antigravity;
+pub mod article;
 pub mod artifact_gallery;
 pub mod attachment;
 pub mod audio_pcm;

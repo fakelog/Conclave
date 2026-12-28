@@ -28,7 +28,7 @@ pub(super) struct DirectReader {
     return_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
 }
-fn title(text: &str) -> String {
+pub(super) fn title(text: &str) -> String {
     text.lines()
         .find_map(|line| {
             let line = line.trim_start();
