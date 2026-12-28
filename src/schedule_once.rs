@@ -93,6 +93,118 @@ impl AbsoluteOnce {
     }
 }
 
+/// How the explicit civil minute maps to the bundled zone's UTC timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CivilOnceResolution {
+    Exact,
+    FirstFoldOccurrence,
+    GapEndTransition,
+}
+
+/// Authoring-only result. The existing schedule stores only the exact UTC
+/// absolute instant, never a rule that could move after a TZDB update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CivilOncePreview {
+    instant: AbsoluteOnce,
+    rule_text: String,
+    zone: String,
+    tzdb_version: String,
+    resolution: CivilOnceResolution,
+}
+impl CivilOncePreview {
+    pub fn instant(&self) -> AbsoluteOnce {
+        self.instant
+    }
+    pub fn rule_text(&self) -> &str {
+        &self.rule_text
+    }
+    pub fn timezone(&self) -> &str {
+        &self.zone
+    }
+    pub fn tzdb_version(&self) -> &str {
+        &self.tzdb_version
+    }
+    pub fn resolution(&self) -> CivilOnceResolution {
+        self.resolution
+    }
+}
+
+/// Convert an explicitly selected civil date, strict HH:MM and explicit
+/// UTC/IANA zone to the existing once@UTC grammar. No default clock,
+/// ambient timezone, scheduling, persistence, or future-slot selection.
+/// Existing ScheduleCreate/TimingEdit review decides whether it is future.
+pub fn resolve_civil_once(
+    date: jiff::civil::Date,
+    clock: &str,
+    zone_name: &str,
+) -> Result<CivilOncePreview> {
+    use crate::schedule_zone::{civil_timestamp, current_version, valid_zone_name};
+    use jiff::{
+        civil::DateTime,
+        tz::{AmbiguousOffset, TimeZone},
+    };
+    let invalid = || Error::Invalid("civil once time (HH:MM and explicit IANA zone)");
+    let [h1, h2, b':', m1, m2] = clock.as_bytes() else {
+        return Err(invalid());
+    };
+    if ![h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) || !valid_zone_name(zone_name) {
+        return Err(invalid());
+    }
+    let hour = (h1 - b'0') * 10 + h2 - b'0';
+    let minute = (m1 - b'0') * 10 + m2 - b'0';
+    if hour >= 24 || minute >= 60 {
+        return Err(invalid());
+    }
+    let (canonical, data) = jiff_tzdb::get(zone_name).ok_or_else(invalid)?;
+    let zone =
+        TimeZone::tzif(canonical, data).map_err(|_| Error::Invalid("civil once zone data"))?;
+    let civil = DateTime::new(
+        date.year(),
+        date.month(),
+        date.day(),
+        hour as i8,
+        minute as i8,
+        0,
+        0,
+    )
+    .map_err(|_| invalid())?;
+    let resolution = match zone.to_ambiguous_timestamp(civil).offset() {
+        AmbiguousOffset::Unambiguous { .. } => CivilOnceResolution::Exact,
+        AmbiguousOffset::Fold { .. } => CivilOnceResolution::FirstFoldOccurrence,
+        AmbiguousOffset::Gap { .. } => CivilOnceResolution::GapEndTransition,
+    };
+    let timestamp = civil_timestamp(date, hour, minute, &zone)?;
+    // The input is minute-precision and TZif transitions are whole seconds;
+    // never silently round a result if that invariant changes.
+    let ms = u64::try_from(timestamp.as_millisecond()).map_err(|_| invalid())?;
+    if timestamp.subsec_nanosecond() != 0 {
+        return Err(Error::Protocol);
+    }
+    let instant = AbsoluteOnce(ms);
+    instant.validate()?;
+    let utc = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map_err(|_| Error::Limit)?;
+    let rule_text = format!(
+        "once@{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        utc.year(),
+        utc.month() as u8,
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second()
+    );
+    if AbsoluteOnce::parse(&rule_text)? != instant {
+        return Err(Error::Protocol);
+    }
+    Ok(CivilOncePreview {
+        instant,
+        rule_text,
+        zone: canonical.to_owned(),
+        tzdb_version: current_version()?.to_owned(),
+        resolution,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
