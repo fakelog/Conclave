@@ -42,6 +42,51 @@ pub struct WorkspaceStatus {
     pub active_routes: usize,
     pub attention_records: usize,
 }
+/// A small read-only preview of recorded local schedule slots. This is not
+/// a scheduler, eligibility decision, credential check or promise to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpcomingSchedule<'a> {
+    pub id: Id,
+    pub name: &'a str,
+    pub target_name: &'a str,
+    pub slot_ms: u64,
+    pub requires_review: bool,
+    pub pending: bool,
+    pub due_or_elapsed: bool,
+}
+impl UpcomingSchedule<'_> {
+    pub fn slot_label(&self) -> String {
+        crate::schedule::slot_label(self.slot_ms)
+    }
+}
+
+/// Match BotArk's earliest-three enabled-slot preview, with exact local
+/// route/TZDB and elapsed markers. Stable ties preserve stored row order.
+/// No recurrence recomputation, state mutation or remote/credential access.
+pub fn upcoming_schedules(state: &Snapshot, now: u64) -> Vec<UpcomingSchedule<'_>> {
+    let mut slots: Vec<_> = state
+        .schedules
+        .iter()
+        .filter_map(|schedule| schedule.next_at_ms.map(|slot| (schedule, slot)))
+        .collect();
+    slots.sort_by_key(|(_, slot)| *slot);
+    slots.truncate(3);
+    slots
+        .into_iter()
+        .map(|(schedule, slot_ms)| UpcomingSchedule {
+            id: schedule.id,
+            name: &schedule.name,
+            target_name: &schedule.target.name,
+            slot_ms,
+            requires_review: !schedule.calendar_available()
+                || state
+                    .active_account_for(&schedule.target, crate::active_route::RouteUse::Direct)
+                    .is_err(),
+            pending: schedule.pending(),
+            due_or_elapsed: slot_ms <= now,
+        })
+        .collect()
+}
 fn owner(state: &Snapshot, id: Id) -> Target {
     match state.room_owner(id) {
         Ok(RoomOwner::Direct) => Target::Account(id),

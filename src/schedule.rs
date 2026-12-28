@@ -838,7 +838,7 @@ impl ScheduleMode {
         }
     }
 }
-fn slot_label(ms: u64) -> String {
+pub(crate) fn slot_label(ms: u64) -> String {
     time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
         .map(|t| {
             format!(
