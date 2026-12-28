@@ -57,6 +57,8 @@ mod memory_migration;
 mod memory_verified_export;
 #[path = "conclave/mixed_attachment.rs"]
 mod mixed_attachment;
+#[path = "conclave/page_create.rs"]
+mod page_create;
 
 #[path = "conclave/account_file_save.rs"]
 mod account_file_save;
@@ -1787,7 +1789,12 @@ struct View {
     dot_delete_fixture: Option<dot_delete_ui::DeleteUiFixture>,
     dot_page_title: Entity<InputState>,
     dot_page_layout: conclave::dot::PageLayout,
-    dot_page_draft: Option<conclave::dot::PageDraft>,
+    dot_page_draft: Option<page_create::PageReview>,
+    page_editor: page_create::PageEditor,
+    #[cfg(test)]
+    page_editor_fixture_attempts: usize,
+    #[cfg(test)]
+    page_editor_fixture_last: Option<(String, conclave::dot::PageLayout)>,
     dot_runtime_status: Option<conclave::active_route::SelectedRuntimeObservation>,
     dot_runtime_change: Option<conclave::active_route::SelectedRuntimeReview>,
     other_profile_runtime_draft: Option<conclave::dot::OtherProfileRuntimeDraft>,
@@ -2141,6 +2148,11 @@ impl View {
         cx.observe(&dot_create_color, |_, _, cx| cx.notify())
             .detach();
         let dot_page_title = cx.new(|cx| InputState::new(window, cx).placeholder("New page title"));
+        cx.observe(&dot_page_title, |this, _, cx| {
+            this.page_title_changed(cx);
+            cx.notify();
+        })
+        .detach();
         let dot_goal_draft = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("New goal text; review before applying")
         });
@@ -2484,6 +2496,11 @@ impl View {
             dot_page_title,
             dot_page_layout: conclave::dot::PageLayout::Document,
             dot_page_draft: None,
+            page_editor: page_create::PageEditor::default(),
+            #[cfg(test)]
+            page_editor_fixture_attempts: 0,
+            #[cfg(test)]
+            page_editor_fixture_last: None,
             dot_runtime_status: None,
             dot_runtime_change: None,
             other_profile_runtime_draft: None,
@@ -2993,7 +3010,7 @@ impl View {
                 self.dot_usage_models = None;
                 self.invalidate_goal_editor_registration();
                 self.dot_library_observed = None;
-                self.dot_page_draft = None;
+                self.invalidate_page_editor_scope();
                 self.dot_create_draft = None;
                 self.dot_delete_draft = None;
                 self.dot_runtime_status = None;
@@ -3048,7 +3065,7 @@ impl View {
         self.dot_outbox_review = None;
         self.invalidate_goal_editor_registration();
         self.dot_library_observed = None;
-        self.dot_page_draft = None;
+        self.invalidate_page_editor_scope();
         self.dot_create_draft = None;
         self.dot_delete_draft = None;
         self.dot_runtime_status = None;
@@ -3096,7 +3113,7 @@ impl View {
         self.dot_usage_models = None;
         self.invalidate_goal_editor_registration();
         self.dot_library_observed = None;
-        self.dot_page_draft = None;
+        self.invalidate_page_editor_scope();
         self.dot_create_draft = None;
         self.dot_delete_draft = None;
         self.dot_runtime_status = None;
@@ -3404,6 +3421,7 @@ impl View {
     fn invalidate_profile_switch_route(&mut self) {
         self.profile_switch_route_generation = Id::new_v4();
         self.invalidate_goal_editor_registration();
+        self.invalidate_page_editor_scope();
     }
     fn profile_switch_blocked_ids(&self) -> BTreeSet<Id> {
         self.data
@@ -4589,62 +4607,6 @@ impl View {
             });
         })
         .detach();
-    }
-    fn preview_dot_page(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(a) = self.data.account(id) else {
-            return;
-        };
-        self.dot_delete_draft = None;
-        let title = self.dot_page_title.read(cx).value().to_string();
-        self.status = match conclave::dot::PageDraft::new(a, &title, self.dot_page_layout) {
-            Ok(draft) => {
-                self.dot_page_draft = Some(draft);
-                "Review account-wide page creation; no request sent.".into()
-            }
-            Err(e) => e.to_string(),
-        };
-        cx.notify();
-    }
-    fn create_dot_page(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(a) = self.data.account(id).cloned() else {
-            return;
-        };
-        let Some(draft) = self.dot_page_draft.take() else {
-            return;
-        };
-        if !draft.matches(&a) {
-            self.status = "Page review target changed; review again".into();
-            cx.notify();
-            return;
-        }
-        let Some(secret) = self.credentials.get(id) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        self.dot_library_observed = None;
-        self.dot_page_title
-            .update(cx, |i, cx| i.set_value("", w, cx));
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
-        self.status = "Creating one reviewed page in selected account…".into();
-        cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_create_page(&a, Some(secret.as_str()), draft, &flag)
-        });
-        cx.spawn(async move|weak,cx|{
-            let result=task.await;
-            let _=weak.update(cx,|this,cx|{
-                this.busy.remove(&id);
-                this.status=match result{Ok(receipt)=>format!("Page accepted: {} • {}. Refresh account library.",receipt.id,receipt.requested_title),Err(e)=>format!("Page creation not confirmed: {e}. Read library before trying again; no retry.")};cx.notify();
-            });
-        }).detach();
     }
     fn read_dot_threads(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
@@ -9552,6 +9514,7 @@ impl View {
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
         self.reconcile_goal_editor_scope();
+        self.reconcile_page_editor_scope();
         self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_export();
         self.invalidate_paused_schedule_run_review();
@@ -16013,15 +15976,7 @@ impl View {
                                     self.dot_delete_row_button(id,dot_delete_ui::DeleteUiRow::Page(n.clone()),cx)
                                 }))))
                             .when_some(self.dot_delete_review_panel(id,conclave::dot::DeleteKind::Page,cx),|panel,review|panel.child(review))
-                            .child(Input::new(&self.dot_page_title))
-                            .child(h_flex().gap_1()
-                                .child(Button::new("dot-page-doc").label(if self.dot_page_layout==conclave::dot::PageLayout::Document{"✓ Document"}else{"Document"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=conclave::dot::PageLayout::Document;this.dot_page_draft=None;cx.notify();})))
-                                .child(Button::new("dot-page-spatial").label(if self.dot_page_layout==conclave::dot::PageLayout::Spatial{"✓ Spatial"}else{"Spatial"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=conclave::dot::PageLayout::Spatial;this.dot_page_draft=None;cx.notify();}))))
-                            .child(Button::new("dot-page-preview").label("Review new page").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_page(id,cx))))
-                            .when_some(self.dot_page_draft.as_ref().filter(|d|d.matches(a)),|panel,draft|panel
-                                .child(div().text_xs().child(format!("Create {} page '{}' in account {}",draft.layout().as_str(),draft.title(),a.name)))
-                                .child(Button::new("dot-page-confirm").primary().label("Create reviewed page once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.create_dot_page(id,w,cx))))
-                                .child(Button::new("dot-page-cancel").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.dot_page_draft=None;cx.notify();}))));
+                            .child(self.page_create_panel(id,cx));
                         }
                         if self.dot_pane == DotPane::Usage {
                             let disabled = self.proxy_locked(id)
@@ -16545,6 +16500,7 @@ impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_group_find(cx);
         self.reconcile_goal_editor_scope();
+        self.reconcile_page_editor_scope();
         self.sync_quick_brief(window, cx);
         self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_path(cx);
@@ -17221,3 +17177,7 @@ mod desktop_memory_migration_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_goal_editor_smoke.rs"]
 mod desktop_goal_editor_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_page_create_smoke.rs"]
+mod desktop_page_create_smoke;
