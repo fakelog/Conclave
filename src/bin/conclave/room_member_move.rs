@@ -721,7 +721,7 @@ mod tests {
             assert_ne!(v.data.rooms[1].member_epoch(member).unwrap(), old_epoch);
             assert_eq!(v.data.messages(member)[0].text, "private local only");
             assert_eq!(
-                serde_json::to_value(&v.store.load().unwrap()).unwrap(),
+                serde_json::to_value(v.store.load().unwrap()).unwrap(),
                 serde_json::to_value(&v.data).unwrap()
             );
             assert!(v.credentials.is_empty() && v.busy.is_empty() && v.group_watch.is_none());
