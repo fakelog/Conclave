@@ -2,8 +2,10 @@
 //! transcript merging, implicit native thread creation, or retry.
 use super::*;
 use conclave::{
+    dot_goal::{DotModelRoster, DotNativeModelSelection},
     dot_native::{NativeThreadObservation, NativeThreadTarget, NativeTurnDraft, NativeTurnEvent},
     dot_native_journal::{InterruptProgress, NativeMode, NativeRecord, NativeState},
+    native_model_preference::{NativeModelPreferenceReview, NativeModelPreferenceScope},
 };
 use gpui_kit::component::ActiveTheme as _;
 
@@ -415,6 +417,47 @@ fn removal_candidate(
     next.validate()?;
     Ok(next)
 }
+#[derive(Clone, PartialEq, Eq)]
+struct ModelRosterObservation {
+    account: Account,
+    credential_generation: Option<Id>,
+    revision: Id,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct SelectedModelObservation {
+    row: String,
+    pair: DotNativeModelSelection,
+    revision: Id,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct NativeCatalogChoice {
+    account: Account,
+    row: String,
+    pair: DotNativeModelSelection,
+    observation_revision: Option<Id>,
+    route_generation: Id,
+    settings_generation: Id,
+    credential_generation: Option<Id>,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct NativePreferenceUiPin {
+    scope: NativeModelPreferenceScope,
+    route_generation: Id,
+    settings_generation: Id,
+    view_generation: Id,
+    credential_generation: Option<Id>,
+    roster_revision: Option<Id>,
+    chosen: Option<SelectedModelObservation>,
+    model: String,
+    effort: String,
+}
+#[derive(Clone, Copy)]
+enum PreferenceAction {
+    Remember,
+    Use,
+    Forget,
+}
+
 pub(super) struct NativeViewState {
     thread: Entity<InputState>,
     model: Entity<InputState>,
@@ -443,6 +486,8 @@ pub(super) struct NativeViewState {
     item_page: Option<NativeItemPage>,
     item_page_nonce: Id,
     item_reader: Option<NativeItemReaderSession>,
+    model_roster_observation: Option<ModelRosterObservation>,
+    selected_model_observation: Option<SelectedModelObservation>,
 }
 impl NativeViewState {
     pub(super) fn new(w: &mut Window, cx: &mut Context<View>) -> Self {
@@ -471,6 +516,8 @@ impl NativeViewState {
         let model = cx.new(|cx| InputState::new(w, cx).placeholder("Explicit native model ID"));
         let effort =
             cx.new(|cx| InputState::new(w, cx).placeholder("Explicit effort (e.g. medium)"));
+        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        cx.observe(&effort, |_, _, cx| cx.notify()).detach();
         let prompt = cx.new(|cx| {
             // Same measured wrapping as the direct/group composer. Eight
             // 22px rows plus stock input padding stay below 200px.
@@ -503,6 +550,8 @@ impl NativeViewState {
             item_page: None,
             item_page_nonce: Id::new_v4(),
             item_reader: None,
+            model_roster_observation: None,
+            selected_model_observation: None,
         }
     }
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -541,7 +590,20 @@ impl NativeViewState {
         self.item_page = None;
         self.item_page_nonce = Id::new_v4();
     }
+    pub(super) fn clear_model_roster_observation(&mut self) {
+        self.model_roster_observation = None;
+        self.selected_model_observation = None;
+    }
+    pub(super) fn record_model_roster_observation(&mut self, account: Account, generation: Id) {
+        self.clear_model_roster_observation();
+        self.model_roster_observation = Some(ModelRosterObservation {
+            account,
+            credential_generation: Some(generation),
+            revision: Id::new_v4(),
+        });
+    }
     pub(super) fn invalidate_all(&mut self) {
+        self.clear_model_roster_observation();
         self.clear_completion_watch();
         self.clear_tool_roster();
         self.clear_item_page();
@@ -631,46 +693,271 @@ fn preview_text(s: &str, max: usize) -> String {
     out
 }
 impl View {
+    fn current_native_model_roster<'a>(
+        &'a self,
+        account: &Account,
+    ) -> conclave::Result<Option<(&'a DotModelRoster, Id)>> {
+        let Some((target, roster)) = self
+            .dot_usage_models
+            .as_ref()
+            .filter(|(target, _)| target == account)
+        else {
+            return Ok(None);
+        };
+        let observation = self
+            .native
+            .model_roster_observation
+            .as_ref()
+            .ok_or(Error::Conflict)?;
+        if &observation.account != target
+            || self.credentials.generation(account.id) != observation.credential_generation
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(Some((roster, observation.revision)))
+    }
+    pub(super) fn native_catalog_choice(
+        &self,
+        id: Id,
+        row: &str,
+        effort: &str,
+    ) -> Option<NativeCatalogChoice> {
+        if self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Usage
+            || self.group_management
+            || self.proxy_locked(id)
+        {
+            return None;
+        }
+        let account = self
+            .data
+            .active_account(id, conclave::active_route::RouteUse::Direct)
+            .ok()?
+            .account();
+        let (target, roster) = self.dot_usage_models.as_ref()?;
+        if target != account || account.proxy.is_some() || account.dot_account_id.is_some() {
+            return None;
+        }
+        let pair = roster.select_native(row, effort).ok()?;
+        let observation_revision = self
+            .current_native_model_roster(account)
+            .ok()?
+            .map(|(_, revision)| revision);
+        Some(NativeCatalogChoice {
+            account: account.clone(),
+            row: row.into(),
+            pair,
+            observation_revision,
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            credential_generation: self.credentials.generation(id),
+        })
+    }
     /// Explicitly use one advertised row/effort pair in the separate native
     /// editor. No auto selection, route fallback, entitlement or dispatch.
     pub(super) fn native_apply_catalog_selection(
         &mut self,
-        id: Id,
-        row: &str,
-        effort: &str,
+        choice: &NativeCatalogChoice,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selection != Selection::Account(id)
-            || self.proxy_locked(id)
-            || self.group_management
+        use gpui_kit::component::WindowExt as _;
+        let id = choice.account.id;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self
+                .native_catalog_choice(id, &choice.row, &choice.pair.effort)
+                .as_ref()
+                != Some(choice)
         {
             return;
         }
-        let result = (|| -> conclave::Result<_> {
-            let account = self.data.account(id)?;
-            let (target, roster) = self.dot_usage_models.as_ref().ok_or(Error::NotFound)?;
-            if target != account || account.proxy.is_some() || account.dot_account_id.is_some() {
-                return Err(Error::Conflict);
-            }
-            roster.select_native(row, effort)
-        })();
-        match result {
-            Ok(pair) if self.allow_dot_pane(id, DotPane::Native, w, cx) => {
-                self.native
-                    .model
-                    .update(cx, |i, cx| i.set_value(&pair.model, w, cx));
-                self.native
-                    .effort
-                    .update(cx, |i, cx| i.set_value(&pair.effort, w, cx));
-                self.native.review = None;
-                self.dot_pane = DotPane::Native;
-                self.status="Explicit observed model and effort copied into Native editor. Not sent; entitlement unknown.".into();
-            }
-            Ok(_) => {}
-            Err(e) => self.status = format!("Catalog selection unavailable: {e}"),
+        if !self.allow_dot_pane(id, DotPane::Native, w, cx) {
+            return;
         }
+        self.native
+            .model
+            .update(cx, |i, cx| i.set_value(&choice.pair.model, w, cx));
+        self.native
+            .effort
+            .update(cx, |i, cx| i.set_value(&choice.pair.effort, w, cx));
+        self.native.selected_model_observation =
+            choice
+                .observation_revision
+                .map(|revision| SelectedModelObservation {
+                    row: choice.row.clone(),
+                    pair: choice.pair.clone(),
+                    revision,
+                });
+        self.native.review = None;
+        self.dot_pane = DotPane::Native;
+        self.status="Explicit observed model and effort copied into Native editor. Not sent; entitlement unknown.".into();
         cx.notify();
+    }
+    fn native_preference_pin(&self, id: Id, cx: &App) -> Option<NativePreferenceUiPin> {
+        if self.native_account(id).is_err()
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.direct_reader.is_some()
+            || self.native.review.is_some()
+            || self.native.removal_review.is_some()
+            || self.native.export_review.is_some()
+            || self.native.item_reader.is_some()
+        {
+            return None;
+        }
+        let scope = NativeModelPreferenceScope::capture(&self.data, id).ok()?;
+        let roster = self.current_native_model_roster(scope.account()).ok()?;
+        let model = self.native.model.read(cx).value().to_string();
+        let effort = self.native.effort.read(cx).value().to_string();
+        let chosen = self
+            .native
+            .selected_model_observation
+            .as_ref()
+            .filter(|choice| {
+                choice.pair.model == model
+                    && choice.pair.effort == effort
+                    && roster.is_some_and(|(roster, revision)| {
+                        revision == choice.revision
+                            && roster
+                                .select_native(&choice.row, &choice.pair.effort)
+                                .is_ok_and(|pair| pair == choice.pair)
+                    })
+            })
+            .cloned();
+        Some(NativePreferenceUiPin {
+            scope,
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            view_generation: self.native.view_generation,
+            credential_generation: self.credentials.generation(id),
+            roster_revision: roster.map(|(_, revision)| revision),
+            chosen,
+            model,
+            effort,
+        })
+    }
+    fn native_apply_preference(
+        &mut self,
+        pin: &NativePreferenceUiPin,
+        action: PreferenceAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self
+                .native_preference_pin(pin.scope.account().id, cx)
+                .as_ref()
+                != Some(pin)
+        {
+            return false;
+        }
+        let result = (|| -> conclave::Result<()> {
+            let roster = self
+                .current_native_model_roster(pin.scope.account())?
+                .map(|(roster, _)| roster.clone());
+            match action {
+                PreferenceAction::Remember => {
+                    let choice = pin.chosen.as_ref().ok_or(Error::Conflict)?;
+                    let roster = roster.as_ref().ok_or(Error::Conflict)?;
+                    let review = NativeModelPreferenceReview::prepare_remember(
+                        &self.data,
+                        &pin.scope,
+                        roster,
+                        &choice.row,
+                        &choice.pair.effort,
+                    )?;
+                    let approved = review.id();
+                    self.store.save_native_model_preference(
+                        &mut self.data,
+                        review,
+                        approved,
+                        Some(roster),
+                    )?;
+                }
+                PreferenceAction::Forget => {
+                    let review =
+                        NativeModelPreferenceReview::prepare_forget(&self.data, &pin.scope)?;
+                    let approved = review.id();
+                    self.store.save_native_model_preference(
+                        &mut self.data,
+                        review,
+                        approved,
+                        None,
+                    )?;
+                }
+                PreferenceAction::Use => {
+                    let pair = pin.scope.use_pair(&self.data, roster.as_ref())?;
+                    self.native
+                        .model
+                        .update(cx, |i, cx| i.set_value(&pair.model, w, cx));
+                    self.native
+                        .effort
+                        .update(cx, |i, cx| i.set_value(&pair.effort, w, cx));
+                    self.native.review = None;
+                    self.native.selected_model_observation = None;
+                }
+            }
+            Ok(())
+        })();
+        self.status=match (&result,action){
+            (Ok(()),PreferenceAction::Remember)=>"Previously observed model and effort remembered locally. No current availability or entitlement claim.".into(),
+            (Ok(()),PreferenceAction::Forget)=>"Local model preference forgotten.".into(),
+            (Ok(()),PreferenceAction::Use)=>"Remembered pair copied into Native editor. Review remains required; nothing sent.".into(),
+            (Err(e),_)=>format!("Native model preference unavailable: {e}"),
+        };
+        cx.notify();
+        result.is_ok()
+    }
+    fn native_preference_controls(&self, id: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pin = self.native_preference_pin(id, cx)?;
+        let pair = pin.scope.pair();
+        let can_remember = pin.chosen.as_ref().is_some_and(|choice| {
+            pair.is_none_or(|saved| {
+                saved.row_id() != choice.row
+                    || saved.model() != choice.pair.model
+                    || saved.effort() != choice.pair.effort
+            })
+        });
+        let can_forget = pair.is_some() || pin.scope.has_stale_pair();
+        if !can_remember && !can_forget {
+            return None;
+        }
+        let can_use = pair.is_some()
+            && pin
+                .scope
+                .use_pair(
+                    &self.data,
+                    self.current_native_model_roster(pin.scope.account())
+                        .ok()?
+                        .map(|(r, _)| r),
+                )
+                .is_ok();
+        let remember_pin = pin.clone();
+        let use_pin = pin.clone();
+        let forget_pin = pin.clone();
+        Some(v_flex().id("native-model-preference").gap_1().min_w_0()
+            .when_some(pair,|panel,pair|panel.child(div().text_xs().text_color(cx.theme().muted_foreground)
+                .child(format!("Previously observed: {} / {} · availability and entitlement unknown",pair.model(),pair.effort()))))
+            .when(pin.scope.has_stale_pair(),|panel|panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Previous model preference belongs to a different route; unavailable.")))
+            .child(h_flex().gap_1().flex_wrap().items_center()
+                .when(can_remember,|bar|bar.child(Button::new("native-remember-model-pair").small().label("Remember model & effort")
+                    .tooltip("Save only this selected observed roster pair locally")
+                    .on_click(cx.listener(move|this,_,w,cx|{this.native_apply_preference(&remember_pin,PreferenceAction::Remember,w,cx);}))))
+                .when(pair.is_some(),|bar|bar.child(Button::new("native-use-remembered-model-pair").small().label("Use remembered pair")
+                    .tooltip(if can_use{"Replace Native editor model/effort; no turn is sent"}else{"Current roster no longer advertises this exact pair"})
+                    .disabled(!can_use)
+                    .on_click(cx.listener(move|this,_,w,cx|{this.native_apply_preference(&use_pin,PreferenceAction::Use,w,cx);}))))
+                .when(can_forget,|bar|bar.child(Button::new("native-forget-model-pair").small().ghost().label("Forget")
+                    .tooltip("Remove only the local model preference")
+                    .on_click(cx.listener(move|this,_,w,cx|{this.native_apply_preference(&forget_pin,PreferenceAction::Forget,w,cx);})))))
+            .test_support().into_any_element())
     }
     pub(super) fn allow_dot_pane(
         &mut self,
@@ -2564,6 +2851,7 @@ impl View {
                     .child(div().flex_1().min_w(px(100.)).child(Input::new(&self.native.model).small()))
                     .child(div().flex_1().min_w(px(80.)).child(Input::new(&self.native.effort).small()))
                     .child(Button::new("native-review-resumed-turn").small().label("Review resume + turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExplicitResume),cx)))))
+                .when_some(self.native_preference_controls(id,cx),|v,controls|v.child(controls))
                 .when_some(self.native.observed.as_ref().filter(|(expected,_)|expected==a),|v,(_,o)|{
                     let thread=o.target.thread().to_owned();
                     v.child(h_flex().min_w_0().flex_wrap().gap_1().items_center()

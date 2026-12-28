@@ -4534,6 +4534,10 @@ impl View {
             cx.notify();
             return;
         };
+        let Some(credential_generation) = self.credentials.generation(id) else {
+            return;
+        };
+        let route_generation = self.profile_switch_route_generation;
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         self.status = match kind {
@@ -4543,6 +4547,7 @@ impl View {
             }
             DotUsageRead::Models => {
                 self.dot_usage_models = None;
+                self.native.clear_model_roster_observation();
                 "Reading the first model roster page…".into()
             }
         };
@@ -4563,8 +4568,17 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
+                if !this
+                    .busy
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &flag))
+                {
+                    return;
+                }
                 this.busy.remove(&id);
                 if flag.load(Ordering::Acquire)
+                    || this.credentials.generation(id) != Some(credential_generation)
+                    || this.profile_switch_route_generation != route_generation
                     || this.selection != Selection::Account(id)
                     || this.dot_pane != DotPane::Usage
                     || this.data.account(id).ok() != Some(&expected)
@@ -4578,6 +4592,10 @@ impl View {
                         "Account rate limits observed; values may change.".into()
                     }
                     Ok(DotUsageResult::Models(roster)) => {
+                        this.native.record_model_roster_observation(
+                            expected.clone(),
+                            credential_generation,
+                        );
                         this.dot_usage_models = Some((expected, roster));
                         "First model roster page observed; entitlement not confirmed.".into()
                     }
@@ -15976,9 +15994,9 @@ impl View {
                                                 let row=m.id.clone();
                                                 let effort=e.reasoning_effort.clone();
                                                 let label=format!("Use {} • {}",m.display_name,effort);
-                                                let valid=roster.select_native(&row,&effort).is_ok();
+                                                let choice=self.native_catalog_choice(id,&row,&effort);
                                                 v_flex().gap_1().child(div().text_xs().child(e.description.clone()))
-                                                .child(Button::new(SharedString::from(format!("native-model-{}-{}",row,effort))).small().label(label).disabled(!valid||self.group_management||self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.native_apply_catalog_selection(id,&row,&effort,w,cx))))
+                                                .child(Button::new(SharedString::from(format!("native-model-{}-{}",row,effort))).small().label(label).disabled(choice.is_none()).on_click(cx.listener(move|this,_,w,cx|if let Some(choice)=choice.as_ref(){this.native_apply_catalog_selection(choice,w,cx)})))
                                             })))
                                     })))));
                         }
