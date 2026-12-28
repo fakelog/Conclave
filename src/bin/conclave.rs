@@ -11931,7 +11931,8 @@ impl View {
         {
             timeline.sync(projection, cx);
         } else {
-            self.reset_direct_scroll();
+            self.direct_search_scroll = ScrollHandle::new();
+            self.direct_scroll_generation = Id::new_v4();
             self.virtual_direct =
                 Some(virtual_direct::DirectTimeline::new(account, projection, cx));
         }
