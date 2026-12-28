@@ -660,7 +660,7 @@ mod native_tests {
     use gpui_kit::test::TestWindowExt;
     use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt, sync::Arc};
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn native_selected_direct_export_single_range_and_stale_guards() {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
