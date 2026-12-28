@@ -1007,6 +1007,46 @@ mod tests {
         drop(opening);
         let view = cell.borrow_mut().take().unwrap();
         let timing_button = SharedString::from(format!("timing-local-schedule-{sid}"));
+        // Kit's pointer click targets the full element center even when
+        // the schedule card is partially clipped by the list viewport.
+        // Reveal the center using the actual list scroll owner before
+        // both initial entry and re-entry with the cleared creation form.
+        let click_timing = |w: &mut Window, cx: &mut App| {
+            w.render_frame(cx);
+            for _ in 0..12 {
+                let scroll = w.find("schedule-list").bounds();
+                let target = w.find(timing_button.clone());
+                let center = target.bounds().center();
+                if target.visible()
+                    && target.disabled() != Some(true)
+                    && center.x >= px(2.)
+                    && center.x <= w.viewport_size().width - px(2.)
+                    && center.y >= scroll.origin.y + px(2.)
+                    && center.y <= scroll.origin.y + scroll.size.height - px(2.)
+                    && center.y >= px(2.)
+                    && center.y <= w.viewport_size().height - px(2.)
+                {
+                    w.click(timing_button.clone(), cx);
+                    w.render_frame(cx);
+                    return;
+                }
+                assert!(
+                    scroll.size.height > px(4.),
+                    "schedule list has no clickable viewport: {scroll:?}"
+                );
+                w.scroll(
+                    "schedule-list",
+                    ScrollDelta::Pixels(point(px(0.), scroll.center().y - center.y)),
+                    cx,
+                );
+                w.render_frame(cx);
+            }
+            panic!(
+                "timing control not reachable at {width}x{height}: target {:?}, list {:?}",
+                w.find(timing_button.clone()).bounds(),
+                w.find("schedule-list").bounds()
+            );
+        };
         let day = ((conclave::now_ms() / 86_400_000 + 5) % 7) as usize;
         let exact = format!("weekly@{}@09:30[America/New_York]", DAY_CODES[day]);
         let choose = |w: &mut Window, id: &'static str, row: usize, cx: &mut App| {
@@ -1046,8 +1086,7 @@ mod tests {
             view.update(cx, |v, cx| v.navigate(Selection::Schedules, w, cx));
             w.render_frame(cx);
             w.click(SharedString::from(format!("schedule-target-{second}")), cx);
-            w.click(timing_button.clone(), cx);
-            w.render_frame(cx);
+            click_timing(w, cx);
             assert_eq!(view.read(cx).schedule_target, Some(second));
             assert_eq!(view.read(cx).schedule_timing_edit, Some(sid));
             assert!(w.try_find("review-schedule-create").is_none());
@@ -1098,8 +1137,14 @@ mod tests {
                 assert!(v.schedule_repeat.read(cx).value().is_empty());
             });
             w.render_frame(cx);
-            w.click(timing_button.clone(), cx);
+            click_timing(w, cx);
+            assert_eq!(view.read(cx).schedule_timing_edit, Some(sid));
+            assert!(w.try_find("review-schedule-create").is_none());
             w.click("schedule-calendar-open", cx);
+            w.render_frame(cx);
+            let helper = view.read(cx).schedule_calendar.as_ref().unwrap();
+            assert_eq!(helper.timing_schedule, Some(sid));
+            assert_eq!(helper.target.as_ref().unwrap().0.id, first);
             choose(w, "schedule-calendar-frequency", 2, cx);
         })
         .unwrap();
