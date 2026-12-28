@@ -74,6 +74,8 @@ mod mcp_import_dialog;
 mod mcp_remove_dialog;
 #[path = "conclave/memory_migration.rs"]
 mod memory_migration;
+#[path = "conclave/memory_organize.rs"]
+mod memory_organize;
 #[path = "conclave/memory_sealed_draft.rs"]
 mod memory_sealed_draft;
 #[path = "conclave/memory_verified_export.rs"]
@@ -15975,6 +15977,7 @@ impl View {
                         if self.dot_pane == DotPane::Goals {
                             panel=panel                                .child(div().text_xs().child("Global ChatGPT memory (whole account/workspace, not selected Dot). Explicit read; only count displayed. No automatic import or storage."))
                                 .child(Button::new("dot-memory-count").small().label("Read memories and show count").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_memory_count(id,cx))))
+                                .when(!self.group_management, |panel| panel.child(self.memory_organize_panel(id,cx)))
                                 .child(div().text_xs().child("Private fast snapshot: account-wide global memories, exact selected root goal only on supported route, recent local room text cache. Explicit local Markdown export only, never import/send/overwrite."))
                                 .child(div().id("dot-memory-snapshot-path").test_support().child(Input::new(&self.dot_memory_path)))
                                 .child(Button::new("dot-memory-snapshot").label("Export private snapshot to new .md").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()).on_click(cx.listener(move|this,_,_,cx|this.export_dot_memory_snapshot(id,cx))))
