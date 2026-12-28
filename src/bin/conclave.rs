@@ -90,6 +90,8 @@ mod saved_document;
 mod schedule_calendar;
 #[path = "conclave/schedule_delete.rs"]
 mod schedule_delete;
+#[path = "conclave/schedule_name_edit.rs"]
+mod schedule_name_edit;
 #[path = "conclave/schedule_paused_run.rs"]
 mod schedule_paused_run;
 #[path = "conclave/selected_export.rs"]
@@ -1583,7 +1585,8 @@ struct View {
     schedule_target: Option<Id>,
     schedule_create_review: Option<conclave::schedule::ScheduleCreateReview>,
     schedule_calendar: Option<schedule_calendar::CalendarHelper>,
-    schedule_edit: Option<Id>,
+    schedule_edit: Option<schedule_name_edit::ScheduleNameEditSession>,
+    schedule_name_edit_route_generation: Id,
     schedule_timing_edit: Option<Id>,
     schedule_timing_session: Option<Id>,
     schedule_timing_review: Option<conclave::schedule::ScheduleTimingEditReview>,
@@ -1908,6 +1911,11 @@ impl View {
             .new(|cx| TextareaState::new(window, cx).placeholder("Plain-text prompt (no secrets)"));
         cx.observe(&prompt_body, |_, _, cx| cx.notify()).detach();
         let schedule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Schedule name"));
+        cx.observe(&schedule_name, |this, _, cx| {
+            this.schedule_name_edit_form_changed(cx);
+            cx.notify();
+        })
+        .detach();
         let schedule_delay = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("First delay (minutes, relative only)")
@@ -1921,6 +1929,11 @@ impl View {
         let schedule_prompt = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Exact prompt to send automatically")
         });
+        cx.observe(&schedule_prompt, |this, _, cx| {
+            this.schedule_name_edit_form_changed(cx);
+            cx.notify();
+        })
+        .detach();
         let timer = cx.background_executor().clone();
         cx.spawn(async move |weak, cx| {
             loop {
@@ -2247,6 +2260,7 @@ impl View {
             schedule_create_review: None,
             schedule_calendar: None,
             schedule_edit: None,
+            schedule_name_edit_route_generation: Id::new_v4(),
             schedule_timing_edit: None,
             schedule_timing_session: None,
             schedule_timing_review: None,
@@ -9356,57 +9370,6 @@ impl View {
         };
         cx.notify();
     }
-    fn begin_schedule_edit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.schedule_timing_edit.is_some() {
-            return;
-        }
-        if let Some(s) = self.data.schedules.iter().find(|s| s.id == id) {
-            if s.pending() || (!s.is_recurring() && !s.history.is_empty()) {
-                return;
-            }
-            let name = s.name.clone();
-            let prompt = s.prompt.clone();
-            self.schedule_name
-                .update(cx, |i, cx| i.set_value(name, w, cx));
-            self.schedule_prompt
-                .update(cx, |i, cx| i.set_value(prompt, w, cx));
-            self.schedule_edit = Some(id);
-            self.schedule_create_review = None;
-            self.schedule_calendar = None;
-            self.status = "Editing pinned local schedule: saving will pause future sends.".into();
-            cx.notify();
-        }
-    }
-    fn cancel_schedule_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.schedule_edit = None;
-        self.schedule_name
-            .update(cx, |i, cx| i.set_value("", w, cx));
-        self.schedule_prompt
-            .update(cx, |i, cx| i.set_value("", w, cx));
-        cx.notify();
-    }
-    fn save_schedule_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> conclave::Result<()> {
-            let id = self.schedule_edit.ok_or(Error::Conflict)?;
-            let mut next = self.data.clone();
-            next.edit_schedule(
-                id,
-                &self.schedule_name.read(cx).value(),
-                &self.schedule_prompt.read(cx).value(),
-            )?;
-            self.store.save(&next)?;
-            self.data = next;
-            Ok(())
-        })();
-        self.status = match result {
-            Ok(()) => {
-                self.cancel_schedule_edit(w, cx);
-                "Edited and paused. Review the new prompt, then explicitly resume.".into()
-            }
-            Err(e) => e.to_string(),
-        };
-        cx.notify();
-    }
     fn rearm_schedule_once(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.schedule_timing_edit == Some(id) {
             return;
@@ -9558,6 +9521,7 @@ impl View {
         cx.notify();
     }
     fn invalidate_schedule_authorization(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_schedule_name_edit(w, cx);
         self.schedule_create_review = None;
         self.schedule_calendar = None;
         if self.schedule_timing_edit.is_some() {
@@ -9690,7 +9654,7 @@ impl View {
                     .when(!current,|p|p.child(div().text_xs().child("Review expired: form, target, credential, original schedule or first slot changed.")))
                     .child(Button::new("confirm-schedule-timing").label("Confirm timing & enable").primary().disabled(!current||token.is_none()).on_click(cx.listener(move|this,_,w,cx|if let Some(token)=token{this.confirm_schedule_timing_edit(token,w,cx)}))))
             })
-            .when_some(self.schedule_edit, |v, id| v.child(div().text_xs().child(format!("Editing local schedule {id}; target and recurrence remain pinned"))).child(h_flex().gap_2().child(Button::new("save-schedule-edit").label("Save edit and pause").primary().on_click(cx.listener(|this,_,w,cx|this.save_schedule_edit(w,cx)))).child(Button::new("cancel-schedule-edit").label("Cancel edit").on_click(cx.listener(|this,_,w,cx|this.cancel_schedule_edit(w,cx))))))
+            .when(self.schedule_edit.is_some(), |v| v.child(self.schedule_name_edit_controls(cx)))
             .child(div().id("schedule-list").test_support().flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2().children(self.data.schedules.iter().map(|s|{
                 let id=s.id;
                 let enabled=s.next_at_ms.is_some();
@@ -9703,7 +9667,7 @@ impl View {
                     .child(div().text_sm().child(s.prompt.clone()))
                     .child(div().text_xs().child(s.history.last().map_or("No runs yet".into(),|r|format!("Last: {}",r.history_slot_label()))))
                     .child(h_flex().gap_1()
-                        .child(Button::new(SharedString::from(format!("edit-local-schedule-{id}"))).label("Edit name/prompt").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||s.pending()||(!s.is_recurring()&&!s.history.is_empty())).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_edit(id,w,cx))))
+                        .child(self.schedule_name_edit_button(s,cx))
                         .child(Button::new(SharedString::from(format!("timing-local-schedule-{id}"))).label("Change timing").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||!s.timing_edit_eligible()||self.vault_busy||self.schedule_calendar.is_some()||self.data.active_account_for(&s.target,conclave::active_route::RouteUse::Direct).is_err()).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_timing_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_delete_dialog.is_some()||!self.schedule_delete_scope_idle()||enabled||s.pending()).on_click(cx.listener(move |this,_,w,cx|this.open_schedule_delete(id,w,cx))))
                         .when(!enabled&&!s.is_recurring()&&s.absolute_once.is_none()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit==Some(id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
@@ -9742,6 +9706,7 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_export();
         self.invalidate_paused_schedule_run_review();
         if self
@@ -16618,6 +16583,7 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_group_find(cx);
+        self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_path(cx);
         self.invalidate_native_completion_watch(cx);
         self.invalidate_native_tool_roster(cx);
@@ -17114,6 +17080,10 @@ mod sidebar_sections_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_schedule_alias_smoke.rs"]
 mod desktop_schedule_alias_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_schedule_name_edit_smoke.rs"]
+mod desktop_schedule_name_edit_smoke;
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_file_review_smoke.rs"]
