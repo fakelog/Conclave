@@ -29,7 +29,7 @@ SHA256 = re.compile(r"^[0-9a-f]{64}$")
 # bundled by name, with their own licence notice.
 HOST_ONLY = re.compile(r"^(?:ld-linux.*|lib(?:c|m|mvec|dl|rt|pthread|resolv|nss_.*|"
                        r"GL.*|EGL.*|vulkan.*|drm.*|gbm|cuda.*|nvidia.*|wayland.*|"
-                       r"X11.*|Xau|Xdmcp|Xext.*|xcb.*|udev)\.so(?:\..*)?)$")
+                       r"X11.*|Xau|Xdmcp|Xext.*|xcb.*|udev|pipewire.*|spa.*)\.so(?:\..*)?)$")
 
 
 def digest(path):
@@ -129,6 +129,55 @@ def copy(src, dest, mode):
     os.chmod(dest, mode)
 
 
+def audio_soname(name):
+    return name.startswith(("libpipewire", "libspa-"))
+
+
+def merge_glibc_floor(first, second):
+    versions = [tuple(map(int, value.split("."))) for value in (first, second) if value]
+    return ".".join(map(str, max(versions))) if versions else None
+
+
+def stage_optional_audio(args, appdir, roots):
+    if args.audio_helper is None:
+        return None
+    # The first reviewed native helper and release baseline are Linux x86_64.
+    if args.arch != "x86_64":
+        raise ValueError("optional audio helper is only verified for x86_64")
+    helper = appdir / "usr/bin/conclave-audio-helper"
+    copy(regular(args.audio_helper), helper, 0o755)
+    check_executable(helper, args.arch)
+    interpreter = re.search(r"Requesting program interpreter:\s*([^\]]+)\]", readelf("-l", helper))
+    if not interpreter or Path(interpreter.group(1)).name != ARCH[args.arch][2]:
+        raise ValueError("optional audio helper must be a dynamic executable")
+    needed, _ = dependencies(helper, args.arch)
+    allowed = {"libpipewire-0.3.so.0", "libc.so.6", "libgcc_s.so.1", "libm.so.6",
+               "libdl.so.2", "librt.so.1", "libpthread.so.0", ARCH[args.arch][2]}
+    if "libpipewire-0.3.so.0" not in needed or not set(needed) <= allowed:
+        raise ValueError("unexpected optional audio helper DT_NEEDED")
+    # The process deliberately does not inherit AppRun's LD_LIBRARY_PATH.
+    # Resolve its ELF closure independently, with no bundled libraries.
+    host, floor = closure([helper], args.arch, {}, roots)
+    source = HERE.parent.parent / "crates/audio-helper"
+    config_source = source / "assets/conclave-audio.conf"
+    licenses_source = source / "DEPENDENCY-LICENSES.txt"
+    config = appdir / "usr/bin/conclave-audio-config/conclave-audio.conf"
+    licenses = appdir / "usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt"
+    for original, staged in [(config_source, config), (licenses_source, licenses)]:
+        if original.is_symlink() or not original.is_file():
+            raise ValueError("missing exact audio helper configuration or notices")
+        copy(original, staged, 0o644)
+        if digest(original) != digest(staged):
+            raise ValueError("audio helper configuration or notices changed")
+    return {"helper_sha256": digest(helper), "config_sha256": digest(config),
+            "licenses_sha256": digest(licenses), "host_dt_needed": host,
+            "minimum_detected_glibc": floor,
+            "host_runtime": ["PipeWire client library (libpipewire-0.3.so.0)",
+                             "PipeWire protocol-native, client-node and adapter modules",
+                             "SPA support and audioconvert plugins",
+                             "Existing local PipeWire session (never installed or started)"]}
+
+
 def stage(args, appdir):
     gui, cli = appdir / "usr/bin/conclave", appdir / "usr/bin/conclavectl"
     copy(regular(args.gui), gui, 0o755)
@@ -153,6 +202,11 @@ def stage(args, appdir):
     if any(not p.is_dir() for p in roots):
         raise ValueError("library roots must be directories")
     host, glibc = closure([gui, cli, *(item[0] for item in bundle.values())], args.arch, bundle, roots)
+    if any(audio_soname(name) for name in host):
+        raise ValueError("main GUI/CLI dependency closure must not require PipeWire or SPA")
+    optional_audio = stage_optional_audio(args, appdir, roots)
+    if optional_audio is not None:
+        glibc = merge_glibc_floor(glibc, optional_audio["minimum_detected_glibc"])
     for name, (_, notice) in bundle.items():
         copy(notice, appdir / "usr/share/licenses/conclave" / (name + ".txt"), 0o644)
     copy(HERE / "AppRun", appdir / "AppRun", 0o755)
@@ -166,7 +220,8 @@ def stage(args, appdir):
         copy(regular(notice), appdir / "usr/share/licenses/conclave" / notice.name, 0o644)
     report = {"application": "Conclave", "architecture": args.arch, "version": args.version, "minimum_detected_glibc": glibc,
               "host_dt_needed": host, "bundled_sonames": sorted(bundle),
-              "gui_sha256": digest(gui), "cli_sha256": digest(cli)}
+              "gui_sha256": digest(gui), "cli_sha256": digest(cli),
+              "optional_audio": optional_audio}
     (appdir / "usr/share/conclave").mkdir(parents=True)
     (appdir / "usr/share/conclave/runtime-dependencies.json").write_text(
         json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -228,6 +283,8 @@ def run():
     parser.add_argument("--arch", choices=ARCH, default=platform.machine())
     parser.add_argument("--gui", required=True, type=Path)
     parser.add_argument("--cli", required=True, type=Path)
+    parser.add_argument("--audio-helper", type=Path,
+                        help="Optional verified x86_64 PipeWire helper ELF; host audio stack is not bundled")
     parser.add_argument("--version", default="0.1.2")
     parser.add_argument("--library-dir", action="append", default=[], type=Path,
                         help="Explicit additional dependency lookup root (not copied recursively)")

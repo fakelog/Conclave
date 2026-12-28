@@ -1,4 +1,5 @@
 """Offline staging checks. Does not start Conclave or touch an account."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(report["architecture"], platform.machine())
             self.assertIn("libc.so.6", report["host_dt_needed"])
             self.assertEqual(report["bundled_sonames"], [])
+            self.assertIsNone(report["optional_audio"])
             expected = {"AppRun", "conclave.desktop", "conclave.svg", ".DirIcon",
                         "usr/bin/conclave", "usr/bin/conclavectl",
                         "usr/share/applications/conclave.desktop",
@@ -57,6 +59,61 @@ class PackageTests(unittest.TestCase):
             repeat = self.command("--appdir", root)
             self.assertNotEqual(repeat.returncode, 0)
             self.assertTrue((root / "AppRun").is_file())
+
+    @unittest.skipUnless(platform.machine() == "x86_64", "optional helper is x86_64 only")
+    def test_optional_audio_isolated_elf_and_exact_layout(self):
+        # Inert ELF fixture with the exact required DT_NEEDED name. No real
+        # PipeWire library, server, device, socket, helper execution or install.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "libpipewire-0.3.so.0"
+            (root / "fixture-library.c").write_text("void fixture(void) {}\n")
+            (root / "fixture-helper.c").write_text("void fixture(void); int main(void){fixture();return 0;}\n")
+            subprocess.run(["cc", "-shared", "-fPIC", "-Wl,-soname,libpipewire-0.3.so.0",
+                            str(root / "fixture-library.c"), "-o", str(lib)], check=True)
+            helper = root / "fixture-helper"
+            subprocess.run(["cc", str(root / "fixture-helper.c"), str(lib), "-o", str(helper)], check=True)
+            appdir = root / "Audio.AppDir"
+            result = self.command("--audio-helper", helper, "--library-dir", root, "--appdir", appdir)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            audio = report["optional_audio"]
+            self.assertIn("libpipewire-0.3.so.0", audio["host_dt_needed"])
+            self.assertNotIn("libpipewire-0.3.so.0", report["host_dt_needed"])
+            self.assertEqual(report["bundled_sonames"], [])
+            self.assertEqual(list((appdir / "usr/lib").iterdir()), [])
+            staged_helper = appdir / "usr/bin/conclave-audio-helper"
+            self.assertEqual(staged_helper.read_bytes(), helper.read_bytes())
+            self.assertEqual(staged_helper.stat().st_mode & 0o777, 0o755)
+            source = SCRIPT.parent.parent.parent / "crates/audio-helper"
+            config_dir = appdir / "usr/bin/conclave-audio-config"
+            config = config_dir / "conclave-audio.conf"
+            license_file = appdir / "usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt"
+            self.assertEqual(list(config_dir.iterdir()), [config])
+            self.assertEqual(config.read_bytes(), (source / "assets/conclave-audio.conf").read_bytes())
+            self.assertEqual(license_file.read_bytes(), (source / "DEPENDENCY-LICENSES.txt").read_bytes())
+            for field, path in [("helper_sha256", staged_helper), ("config_sha256", config),
+                                ("licenses_sha256", license_file)]:
+                self.assertEqual(audio[field], hashlib.sha256(path.read_bytes()).hexdigest())
+            floor = lambda value: tuple(map(int, value.split("."))) if value else ()
+            self.assertGreaterEqual(floor(report["minimum_detected_glibc"]), floor(audio["minimum_detected_glibc"]))
+
+            rpath_helper = root / "rpath-helper"
+            subprocess.run(["cc", str(root / "fixture-helper.c"), str(lib),
+                            "-Wl,-rpath," + str(root), "-o", str(rpath_helper)], check=True)
+            for bad in (Path("/usr/bin/true"), lib, rpath_helper, root / "missing"):
+                output = root / "Bad.AppDir"
+                result = self.command("--audio-helper", bad, "--library-dir", root, "--appdir", output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(output.exists())
+            # Neither the optional layer nor explicit bundling may redistribute
+            # the host PipeWire or SPA runtime.
+            for soname in ("libpipewire-0.3.so.0", "libspa-support.so"):
+                output = root / "Bundle.AppDir"
+                result = self.command("--bundle", soname, lib, source / "DEPENDENCY-LICENSES.txt",
+                                      "--appdir", output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(output.exists())
 
     def test_fail_closed_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
