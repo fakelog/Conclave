@@ -71,22 +71,7 @@ impl View {
         let Some(message) = pin.strip.message() else {
             return;
         };
-        let Some(r) = self.data.rooms.iter().find(|r| r.id == room) else {
-            return;
-        };
-        let Some(index) = r.messages.iter().position(|m| m.id == message) else {
-            return;
-        };
-        // Exact same local scroll-index mapping as the existing group
-        // transcript Find. Retained private history sections each occupy
-        // one item ahead of public group rows; never expand/read their text.
-        let private_sections = r
-            .members
-            .iter()
-            .filter(|m| self.retained_member_rows(r, **m, 0).0 > 0)
-            .count();
-        self.group_find_scroll
-            .scroll_to_item(private_sections + index);
+        self.request_group_reveal(room, message, virtual_group::GroupReveal::Goal);
         cx.notify();
     }
     pub(super) fn group_goal_strip(&self, room: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -278,14 +263,23 @@ mod tests {
             for (width, height) in [(1440., 900.), (1024., 768.)] {
                 std::thread::Builder::new()
                     .stack_size(64 * 1024 * 1024)
-                    .spawn(move || exercise(width, height, theme))
+                    .spawn(move || exercise(width, height, theme, false))
                     .unwrap()
                     .join()
                     .unwrap();
             }
         }
     }
-    fn exercise(width: f32, height: f32, theme: ThemeMode) {
+    #[::core::prelude::v1::test]
+    fn native_virtual_group_goal_jump_exact_public_row() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| exercise(1024., 768., ThemeMode::Dark, true))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise(width: f32, height: f32, theme: ThemeMode, long: bool) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
@@ -323,7 +317,7 @@ mod tests {
         let second = state.rooms[0].queue[1].id;
         // Later visible group notices are not a replacement user goal,
         // nor evidence of any completed or remotely executing task.
-        for i in 0..32 {
+        for i in 0..if long { 599 } else { 32 } {
             state.rooms[0].messages.push(Message::new(Role::System,
                 format!("Synthetic local notice {i}\nThis does not establish a remote reply or task completion."),
                 None,Delivery::Accepted).unwrap());
@@ -379,6 +373,7 @@ mod tests {
                 cx.notify();
             });
             w.render_frame(cx);
+            assert_eq!(view.read(cx).virtual_group.is_some(), long);
             assert!(w.find("group-goal-strip").visible());
             assert!(!view.read(cx).inspector);
             assert_eq!(w.find("group-goal-toggle").expanded(), Some(false));
@@ -421,7 +416,7 @@ mod tests {
                 );
                 w.render_frame(cx);
             }
-            assert!(!w.find(message.clone()).visible());
+            assert!(w.try_find(message.clone()).is_none_or(|row| !row.visible()));
             w.click("group-goal-jump", cx);
             w.render_frame(cx);
         })

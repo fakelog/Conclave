@@ -174,6 +174,8 @@ mod unsent;
 
 #[path = "conclave/virtual_direct.rs"]
 mod virtual_direct;
+#[path = "conclave/virtual_group.rs"]
+mod virtual_group;
 use conclave::{
     Account, Adapter, Credentials, Delivery, Error, Id, Message, Provider, RemoteDot, Role,
     RoomMode, SendOutcome, Snapshot, Store,
@@ -1736,6 +1738,9 @@ struct View {
     group_find: Option<group_find::GroupFind>,
     group_goal_expanded: Option<Id>,
     group_find_scroll: ScrollHandle,
+    virtual_group: Option<virtual_group::GroupTimeline>,
+    group_eager_map: Option<conclave::group_timeline::GroupItemMap>,
+    group_scroll_request: Option<virtual_group::GroupScrollRequest>,
     virtual_direct: Option<virtual_direct::DirectTimeline>,
     virtual_direct_request: Option<virtual_direct::ScrollRequest>,
     #[cfg(test)]
@@ -2574,6 +2579,9 @@ impl View {
             group_find: None,
             group_goal_expanded: None,
             group_find_scroll: ScrollHandle::new(),
+            virtual_group: None,
+            group_eager_map: None,
+            group_scroll_request: None,
             virtual_direct: None,
             virtual_direct_request: None,
             #[cfg(test)]
@@ -12679,21 +12687,33 @@ impl View {
             .virtual_direct
             .as_ref()
             .filter(|timeline| !room && self.data.account(id).is_ok_and(|a| timeline.matches(a)));
+        let virtual_group = self
+            .virtual_group
+            .as_ref()
+            .filter(|timeline| room && timeline.group() == id);
         // sync_virtual_direct ran against this snapshot in Render. Reuse the
         // same redacted immutable projection already used by row painting.
         let current_rows = if let Some(timeline) = virtual_timeline {
             std::borrow::Cow::Borrowed(timeline.projected_messages())
+        } else if virtual_group.is_some() {
+            // Virtual row render resolves and redacts its exact current
+            // canonical public row lazily. No full group clone.
+            std::borrow::Cow::Borrowed(messages)
         } else {
             current_chat_rows(&self.data, target, messages)
         };
         let messages = current_rows.as_ref();
-        let rich_start = conclave_markdown::rich_start(messages);
-        let group_reply_scope = room
+        let rich_start = if virtual_group.is_none() {
+            conclave_markdown::rich_start(messages)
+        } else {
+            0
+        };
+        let group_reply_scope = (room && virtual_group.is_none())
             .then(|| conclave::artifact_gallery::GroupReplyScope::capture(&self.data, id))
             .flatten();
         // Borrowed identity index only for this group paint; actual Save
         // interactions still resolve the full immutable reviewed scope.
-        let group_attachment_paint_index = room
+        let group_attachment_paint_index = (room && virtual_group.is_none())
             .then(|| self.group_attachment_paint_index(id))
             .flatten();
         let busy = self.busy.contains_key(&id);
@@ -12783,7 +12803,9 @@ impl View {
             rich_start,
             busy,
             reply_scope: group_reply_scope.as_ref(),
-            attachment_index: group_attachment_paint_index.as_ref(),
+            attachment_index: group_attachment_paint_index
+                .as_ref()
+                .map(group_transcript_rows::GroupAttachmentIndex::Borrowed),
         };
         let filtering = search.is_some_and(|pin| pin.filter) && !query.trim().is_empty();
         let matched: BTreeSet<_> = if filtering && virtual_timeline.is_none() {
@@ -12901,7 +12923,7 @@ impl View {
             ))
             .when(room, |p|p.when_some(self.group_find_panel(id,cx),|p,find|p.child(find)))
             .when(room, |p|p.when_some(self.group_goal_strip(id,cx),|p,strip|p.child(strip)))
-            .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone(),copy_action.clone()).into_any_element()}else{
+            .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone(),copy_action.clone()).into_any_element()}else if let Some(timeline)=virtual_group {timeline.render(cx.weak_entity())}else{
                 let list = v_flex()
                     .id("messages")
                     .gap(px(0.))
@@ -16594,6 +16616,7 @@ impl Render for View {
             self.search_open = None;
         }
         self.sync_virtual_direct(cx);
+        self.sync_virtual_group();
         self.prune_direct_articles(cx);
         self.invalidate_direct_reader(window, cx);
         self.invalidate_selected_export(window, cx);

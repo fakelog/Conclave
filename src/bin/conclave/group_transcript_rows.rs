@@ -2,7 +2,9 @@
 //! pass. Read-only paint data is borrowed; only exact existing action pins
 //! and a weak View reference escape in click handlers.
 use super::*;
-use conclave::artifact_gallery::{GroupAttachmentPaintIndex, GroupReplyScope};
+use conclave::artifact_gallery::{
+    GroupAttachmentFrameIndex, GroupAttachmentPaintIndex, GroupReplyPin, GroupReplyScope,
+};
 
 pub(super) struct GroupRowActions {
     owner: WeakEntity<View>,
@@ -27,13 +29,35 @@ impl GroupRowActions {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum GroupAttachmentIndex<'a> {
+    Borrowed(&'a GroupAttachmentPaintIndex<'a>),
+    Frame {
+        index: &'a GroupAttachmentFrameIndex,
+        frame: Id,
+    },
+}
+impl<'a> GroupAttachmentIndex<'a> {
+    pub(super) fn resolve(
+        self,
+        data: &'a Snapshot,
+        group: Id,
+        row: Id,
+    ) -> Option<(GroupReplyPin, &'a Message, [u8; 32])> {
+        match self {
+            Self::Borrowed(index) => index.resolve(group, row),
+            Self::Frame { index, frame } => index.resolve(data, frame, group, row),
+        }
+    }
+}
+
 pub(super) struct GroupPublicPaint<'a> {
     pub(super) group: Id,
     pub(super) current: Option<Id>,
     pub(super) rich_start: usize,
     pub(super) busy: bool,
     pub(super) reply_scope: Option<&'a GroupReplyScope>,
-    pub(super) attachment_index: Option<&'a GroupAttachmentPaintIndex<'a>>,
+    pub(super) attachment_index: Option<GroupAttachmentIndex<'a>>,
 }
 
 impl View {

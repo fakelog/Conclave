@@ -89,7 +89,7 @@ impl View {
         group: Id,
         message: &Message,
         attachment: &RemoteAttachment,
-        index: Option<&conclave::artifact_gallery::GroupAttachmentPaintIndex<'_>>,
+        index: Option<super::group_transcript_rows::GroupAttachmentIndex<'_>>,
         actions: &super::group_transcript_rows::GroupRowActions,
     ) -> Option<Button> {
         // Reuse exact indexed public projection identity; never offer a
@@ -542,7 +542,7 @@ mod tests {
                 let dispatcher = gpui_kit::TestDispatcher::new(0);
                 let mut cx =
                     gpui_kit::TestAppContext::build(dispatcher, Some("group-public-preview"));
-                exercise(&mut cx);
+                exercise(&mut cx, false);
                 cx.run_until_parked();
                 cx.quit();
                 cx.run_until_parked();
@@ -551,7 +551,27 @@ mod tests {
             .join()
             .unwrap();
     }
-    fn exercise(cx: &mut gpui_kit::TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn native_virtual_group_public_attachment_preview_exact_no_path_and_late_cancel() {
+        std::thread::Builder::new()
+            .name("virtual-group-public-preview".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let dispatcher = gpui_kit::TestDispatcher::new(0);
+                let mut cx = gpui_kit::TestAppContext::build(
+                    dispatcher,
+                    Some("virtual-group-public-preview"),
+                );
+                exercise(&mut cx, true);
+                cx.run_until_parked();
+                cx.quit();
+                cx.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise(cx: &mut gpui_kit::TestAppContext, long: bool) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
@@ -606,6 +626,19 @@ mod tests {
             .unwrap();
         let public = data.rooms[0].messages[0].id;
         let source = data.rooms[0].projection_provenance[&public].source_id;
+        if long {
+            for i in 1..600 {
+                data.rooms[0].messages.push(
+                    Message::new(
+                        Role::System,
+                        format!("Synthetic public filler {i}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
         store.save(&data).unwrap();
         let baseline = std::fs::read(&path).unwrap();
         let slot = Rc::new(RefCell::new(None::<Entity<View>>));
@@ -652,7 +685,7 @@ mod tests {
                     public,
                     SourceKind::File,
                     attachment,
-                    Some(&index),
+                    Some(super::group_transcript_rows::GroupAttachmentIndex::Borrowed(&index)),
                 );
                 let fresh = v.group_history_part_scope(room, public, SourceKind::File, attachment);
                 assert!(indexed.is_some() && indexed == fresh);
@@ -663,6 +696,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
+        cx.update(|app| assert_eq!(view.read(app).virtual_group.is_some(), long));
 
         let text_button = SharedString::from(format!(
             "group-attachment-preview-{public}-CalpicoFile_fixture"

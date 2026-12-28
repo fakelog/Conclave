@@ -215,6 +215,43 @@ impl Snapshot {
         let scope = Scope::capture(self.account(account).ok()?).ok()?;
         self.dot_tombstones.lookup(&scope, remote)
     }
+    /// Exact group deletion identities in one bounded scan. Unlike direct
+    /// deletion lookup, historical stamps select their original route/epoch.
+    /// No current-account inference and no message content retained.
+    pub fn dot_group_deleted_rows(&self, group: Id) -> BTreeSet<Id> {
+        let Some(room) = self.rooms.iter().find(|r| r.id == group) else {
+            return BTreeSet::new();
+        };
+        let deleted: BTreeSet<_> = self
+            .dot_tombstones
+            .rows
+            .iter()
+            .map(|t| {
+                (
+                    t.scope.account,
+                    t.scope.profile.as_str(),
+                    t.scope.room.as_str(),
+                    t.scope.workspace.as_deref(),
+                    t.remote_id.as_str(),
+                )
+            })
+            .collect();
+        room.projection_provenance
+            .iter()
+            .filter_map(|(row, stamp)| {
+                deleted
+                    .contains(&(
+                        stamp.member,
+                        stamp.profile.as_str(),
+                        stamp.remote_room.as_str(),
+                        stamp.workspace.as_deref(),
+                        stamp.remote_id.as_str(),
+                    ))
+                    .then_some(*row)
+            })
+            .collect()
+    }
+
     /// A historical group projection may belong to a prior route/epoch.
     /// Resolve only exact durable provenance, never a guessed same ID.
     pub fn dot_group_message_deleted_at(&self, group: Id, row_id: Id) -> Option<u64> {

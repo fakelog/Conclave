@@ -77,7 +77,7 @@ impl View {
             && self.command_palette.is_none()
             && self.saved_document.is_none()
     }
-    fn group_find_current_session(&self, room: Id, session: Id) -> bool {
+    pub(super) fn group_find_current_session(&self, room: Id, session: Id) -> bool {
         self.group_find_route_ok(room)
             && self.group_find.as_ref().is_some_and(|find| {
                 find.scope.room == room && find.session == session && find.scope.current(&self.data)
@@ -88,6 +88,9 @@ impl View {
         self.group_find_query
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.group_find_scroll = ScrollHandle::new();
+        self.virtual_group = None;
+        self.group_eager_map = None;
+        self.group_scroll_request = None;
     }
     fn toggle_group_find(
         &mut self,
@@ -185,18 +188,8 @@ impl View {
         }
         .or_else(|| hits.first().copied());
         let reveal = find.reveal || query != find.query || selected != find.selected;
-        if reveal
-            && let Some(id) = selected
-            && let Some(r) = self.data.rooms.iter().find(|r| r.id == room)
-            && let Some(index) = r.messages.iter().position(|m| m.id == id)
-        {
-            let private_sections = r
-                .members
-                .iter()
-                .filter(|member| self.retained_member_rows(r, **member, 0).0 > 0)
-                .count();
-            self.group_find_scroll
-                .scroll_to_item(private_sections + index);
+        if reveal && let Some(id) = selected {
+            self.request_group_reveal(room, id, virtual_group::GroupReveal::Find(find.session));
         }
         if let Some(find) = self.group_find.as_mut() {
             find.query = query;
@@ -433,7 +426,7 @@ mod tests {
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {
                 for (width, height) in [(1440., 900.), (1024., 768.)] {
-                    exercise(width, height);
+                    exercise(width, height, false);
                 }
             })
             .unwrap()
@@ -441,10 +434,46 @@ mod tests {
             .unwrap();
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
-    fn exercise(width: f32, height: f32) {
+    #[::core::prelude::v1::test]
+    fn native_virtual_group_find_retained_anchor_and_public_scope() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                for (width, height) in [(1440., 900.), (1024., 768.)] {
+                    exercise(width, height, true);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise(width: f32, height: f32, long: bool) {
         use gpui_kit::{base::test_support::texts, test::TestWindowExt};
         use std::{cell::RefCell, rc::Rc};
-        let (data, room, a, b, first, last) = fixture();
+        let (mut data, room, a, b, first, last) = fixture();
+        let private = data.messages(a)[0].id;
+        let deleted = data.rooms[0].messages.last().unwrap().id;
+        if long {
+            let insert = data.rooms[0]
+                .messages
+                .iter()
+                .position(|m| m.id == last)
+                .unwrap();
+            let filler = (data.rooms[0].messages.len()..600)
+                .map(|i| {
+                    Message::new(
+                        Role::System,
+                        format!("Long synthetic group filler {i}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            data.rooms[0].messages.splice(insert..insert, filler);
+            assert_eq!(data.rooms[0].messages.len(), 600);
+        }
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("group-search.json"))
             .lock()
@@ -487,6 +516,28 @@ mod tests {
             w.render_frame(cx);
             w.click(SharedString::from(format!("room-{room}")), cx);
             w.render_frame(cx);
+            assert_eq!(view.read(cx).virtual_group.is_some(), long);
+            if long {
+                let timeline = view.read(cx).virtual_group.as_ref().unwrap();
+                assert!(timeline.painted_keys().len() < 600);
+                assert!(w.try_find(node(last)).is_none());
+                assert!(w.try_find(node(deleted)).is_none());
+                assert!(w.try_find(node(private)).is_none());
+                let expand = SharedString::from(format!("expand-group-history-{a}"));
+                assert!(w.find(expand.clone()).visible());
+                w.click(expand, cx);
+                w.render_frame(cx);
+                assert!(
+                    w.find(SharedString::from(format!("group-retained-row-{private}")))
+                        .visible()
+                );
+                assert!(w.try_find(node(private)).is_none());
+                view.read(cx)
+                    .virtual_group
+                    .as_ref()
+                    .unwrap()
+                    .clear_painted();
+            }
             w.click("group-search-toggle", cx);
             w.render_frame(cx);
             assert!(w.find("group-transcript-search").visible());
@@ -504,7 +555,42 @@ mod tests {
             w.render_frame(cx);
             assert_eq!(view.read(cx).group_find_selected(room), Some(last));
             assert!(w.find(node(last)).visible());
-            assert!(view.read(cx).group_find_scroll.offset().y < px(0.));
+            if long {
+                let timeline = view.read(cx).virtual_group.as_ref().unwrap();
+                assert!(timeline.state().logical_scroll_top().item_ix > 10);
+                assert!(timeline.painted_keys().len() < 600);
+                let anchor = timeline.top_key().unwrap();
+                view.update(cx, |v, cx| {
+                    v.data.rooms[0].messages.insert(
+                        0,
+                        Message::new(
+                            Role::System,
+                            "Prepended synthetic public row".into(),
+                            None,
+                            Delivery::Accepted,
+                        )
+                        .unwrap(),
+                    );
+                    v.data.rooms[0].messages.push(
+                        Message::new(
+                            Role::System,
+                            "Appended synthetic public row".into(),
+                            None,
+                            Delivery::Accepted,
+                        )
+                        .unwrap(),
+                    );
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert_eq!(
+                    view.read(cx).virtual_group.as_ref().unwrap().top_key(),
+                    Some(anchor)
+                );
+                assert!(w.find(node(last)).visible());
+            } else {
+                assert!(view.read(cx).group_find_scroll.offset().y < px(0.));
+            }
             w.click("group-search-next", cx);
             w.render_frame(cx);
             assert_eq!(view.read(cx).group_find_selected(room), Some(first));
@@ -554,6 +640,16 @@ mod tests {
             assert!(view.read(cx).busy.is_empty() && view.read(cx).credentials.is_empty());
             assert_eq!(view.read(cx).data.messages(a).len(), 2);
             assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            if long {
+                view.update(cx, |v, cx| v.navigate(Selection::Workspace, w, cx));
+                w.render_frame(cx);
+                assert!(view.read(cx).virtual_group.is_none());
+                assert!(w.try_find(node(last)).is_none());
+                assert!(
+                    w.try_find(SharedString::from(format!("group-retained-row-{private}")))
+                        .is_none()
+                );
+            }
         })
         .unwrap();
         println!(

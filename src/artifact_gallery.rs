@@ -342,15 +342,35 @@ impl GroupAttachmentFrameIndex {
         group: Id,
         public_row: Id,
     ) -> Option<(GroupReplyPin, &'a Message, [u8; 32])> {
+        let (row, source) = self.matching_rows(data, current_frame, group, public_row)?;
+        if remote_deleted(data, Source::Group(group), row) {
+            return None;
+        }
+        Some((self.scope.pin(row)?, row, source_revision(source)?))
+    }
+
+    /// Layout-height hint only, not an action or deletion witness. The frame
+    /// separately computes exact historical tombstone identities. This avoids
+    /// rehashing/scanning tombstones for every offscreen projected attachment.
+    pub fn matching_source_shape(&self, data: &Snapshot, frame: Id, group: Id, row: Id) -> bool {
+        self.matching_rows(data, frame, group, row).is_some()
+    }
+
+    fn matching_rows<'a>(
+        &self,
+        data: &'a Snapshot,
+        current_frame: Id,
+        group: Id,
+        public_row: Id,
+    ) -> Option<(&'a Message, &'a Message)> {
         if self.frame != current_frame || self.scope != GroupReplyScope::capture(data, group)? {
             return None;
         }
         let room = data.rooms.iter().find(|r| r.id == group)?;
         let row = self.public.resolve(&room.messages, public_row)?;
-        if remote_deleted(data, Source::Group(group), row) {
+        if !accepted_group_reply(row) {
             return None;
         }
-        let pin = self.scope.pin(row)?;
         let stamp = room.projection_provenance.get(&public_row)?;
         let account = data
             .active_account(stamp.member, crate::active_route::RouteUse::Group(group))
@@ -370,7 +390,7 @@ impl GroupAttachmentFrameIndex {
         {
             return None;
         }
-        Some((pin, row, source_revision(source)?))
+        Some((row, source))
     }
 }
 

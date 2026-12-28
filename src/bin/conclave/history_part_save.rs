@@ -522,20 +522,30 @@ impl View {
         }
         conclave::artifact_gallery::GroupAttachmentPaintIndex::capture(&self.data, group)
     }
+    pub(super) fn group_attachment_frame_index(
+        &self,
+        group: Id,
+        frame: Id,
+    ) -> Option<conclave::artifact_gallery::GroupAttachmentFrameIndex> {
+        if self.group_history_part_route_unavailable(group) {
+            return None;
+        }
+        conclave::artifact_gallery::GroupAttachmentFrameIndex::capture(&self.data, group, frame)
+    }
     fn group_history_part_scope_indexed(
         &self,
         group: Id,
         public_row: Id,
         kind: SourceKind,
         attachment: &RemoteAttachment,
-        paint_index: Option<&conclave::artifact_gallery::GroupAttachmentPaintIndex<'_>>,
+        paint_index: Option<super::group_transcript_rows::GroupAttachmentIndex<'_>>,
     ) -> Option<PartScope> {
         if self.group_history_part_route_unavailable(group) {
             return None;
         }
         let room = self.data.rooms.iter().find(|r| r.id == group)?;
         let (pin, row, indexed_revision) = if let Some(index) = paint_index {
-            let (pin, row, source_revision) = index.resolve(group, public_row)?;
+            let (pin, row, source_revision) = index.resolve(&self.data, group, public_row)?;
             (pin, row, Some(source_revision))
         } else {
             let row = room.messages.iter().find(|m| m.id == public_row)?;
@@ -642,7 +652,7 @@ impl View {
         group: Id,
         message: &Message,
         attachment: &RemoteAttachment,
-        paint_index: Option<&conclave::artifact_gallery::GroupAttachmentPaintIndex<'_>>,
+        paint_index: Option<super::group_transcript_rows::GroupAttachmentIndex<'_>>,
         actions: &super::group_transcript_rows::GroupRowActions,
     ) -> Option<Button> {
         let room = self.data.rooms.iter().find(|r| r.id == group)?;
@@ -1155,7 +1165,7 @@ mod tests {
                 let dispatcher = gpui_kit::TestDispatcher::new(0);
                 let mut cx =
                     gpui_kit::TestAppContext::build(dispatcher, Some("group-public-file-save"));
-                exercise_group_save(&mut cx);
+                exercise_group_save(&mut cx, false);
                 cx.run_until_parked();
                 cx.quit();
                 cx.run_until_parked();
@@ -1164,7 +1174,27 @@ mod tests {
             .join()
             .unwrap();
     }
-    fn exercise_group_save(cx: &mut gpui_kit::TestAppContext) {
+    #[::core::prelude::v1::test]
+    fn native_virtual_group_public_attachment_system_save_review_no_private_route() {
+        std::thread::Builder::new()
+            .name("virtual-group-public-file-save".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let dispatcher = gpui_kit::TestDispatcher::new(0);
+                let mut cx = gpui_kit::TestAppContext::build(
+                    dispatcher,
+                    Some("virtual-group-public-file-save"),
+                );
+                exercise_group_save(&mut cx, true);
+                cx.run_until_parked();
+                cx.quit();
+                cx.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise_group_save(cx: &mut gpui_kit::TestAppContext, long: bool) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
@@ -1219,6 +1249,19 @@ mod tests {
             .unwrap();
         let public = data.rooms[0].messages[0].id;
         let source = data.rooms[0].projection_provenance[&public].source_id;
+        if long {
+            for i in 1..600 {
+                data.rooms[0].messages.push(
+                    Message::new(
+                        Role::System,
+                        format!("Synthetic public filler {i}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
         store.save(&data).unwrap();
         let baseline = std::fs::read(&path).unwrap();
         let slot = Rc::new(RefCell::new(None::<Entity<View>>));
@@ -1265,7 +1308,7 @@ mod tests {
                     public,
                     SourceKind::File,
                     attachment,
-                    Some(&index),
+                    Some(super::group_transcript_rows::GroupAttachmentIndex::Borrowed(&index)),
                 );
                 let fresh = v.group_history_part_scope(room, public, SourceKind::File, attachment);
                 assert!(indexed.is_some() && indexed == fresh);
@@ -1276,6 +1319,8 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
+        cx.update(|app| assert_eq!(view.read(app).virtual_group.is_some(), long));
+
         let button = SharedString::from(format!(
             "group-attachment-save-{public}-CalpicoFile_fixture"
         ));
