@@ -186,13 +186,47 @@ fn inline(nodes: &[Node], source: &str, p: MarkdownColors) -> StyledText {
         .with_font_family_overrides(out.mono)
 }
 
-fn block(node: &Node, source: &str, p: MarkdownColors) -> Div {
+type DirectCodeAction<'a> = (
+    &'a super::direct_copy::CopyRowAction,
+    &'a super::direct_copy::DirectCopyPin,
+);
+
+fn fenced_range(node: &Node, source: &str) -> Option<Range<usize>> {
+    let Node::Code(code) = node else { return None };
+    let position = node.position()?;
+    let range = position.start.offset..position.end.offset;
+    // Only the existing parsed backtick-fence cards get a copy command.
+    (!code.value.is_empty() && source.get(range.clone())?.starts_with("```")).then_some(range)
+}
+
+pub(super) fn resolve_fenced_code(source: &str, expected: Range<usize>) -> Option<String> {
+    let tree = parse(source)?;
+    let mut stack = vec![&tree];
+    while let Some(node) = stack.pop() {
+        if let Node::Code(code) = node
+            && fenced_range(node, source) == Some(expected.clone())
+        {
+            return Some(code.value.clone());
+        }
+        if let Some(children) = node.children() {
+            stack.extend(children);
+        }
+    }
+    None
+}
+
+fn block(
+    node: &Node,
+    source: &str,
+    p: MarkdownColors,
+    action: Option<DirectCodeAction<'_>>,
+) -> Div {
     let base = div().w_full().min_w_0().text_color(p.foreground);
     match node {
         Node::Root(n) => base.child(
             v_flex()
                 .gap_2()
-                .children(n.children.iter().map(|c| block(c, source, p))),
+                .children(n.children.iter().map(|c| block(c, source, p, action))),
         ),
         Node::Paragraph(n) => base.text_sm().child(inline(&n.children, source, p)),
         Node::Heading(n) => base
@@ -207,7 +241,7 @@ fn block(node: &Node, source: &str, p: MarkdownColors) -> Div {
         Node::Blockquote(n) => base.border_l_2().border_color(p.border).pl_3().child(
             v_flex()
                 .gap_1()
-                .children(n.children.iter().map(|c| block(c, source, p))),
+                .children(n.children.iter().map(|c| block(c, source, p, action))),
         ),
         Node::ThematicBreak(_) => base.h(px(1.)).bg(p.border),
         Node::Code(n) => base
@@ -219,9 +253,34 @@ fn block(node: &Node, source: &str, p: MarkdownColors) -> Div {
             .child(
                 v_flex()
                     .gap_1()
-                    .when_some(n.lang.as_ref(), |el, lang| {
-                        el.child(div().text_xs().text_color(p.muted).child(lang.clone()))
-                    })
+                    .when_some(
+                        action.zip(fenced_range(node, source)),
+                        |el, ((action, pin), range)| {
+                            el.child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(n.lang.clone().unwrap_or_else(|| "code".into())),
+                                    )
+                                    .child(action.code_button(pin, range)),
+                            )
+                        },
+                    )
+                    .when(
+                        action.is_none() || fenced_range(node, source).is_none(),
+                        |el| {
+                            el.when_some(n.lang.as_ref(), |el, lang| {
+                                el.child(div().text_xs().text_color(p.muted).child(lang.clone()))
+                            })
+                        },
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -254,13 +313,18 @@ fn block(node: &Node, source: &str, p: MarkdownColors) -> Div {
                             .text_color(p.muted)
                             .child(prefix),
                     )
-                    .child(div().flex_1().min_w_0().child(block(item, source, p)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(block(item, source, p, action)),
+                    )
             },
         ))),
         Node::ListItem(n) => base.child(
             v_flex()
                 .gap_1()
-                .children(n.children.iter().map(|c| block(c, source, p))),
+                .children(n.children.iter().map(|c| block(c, source, p, action))),
         ),
         Node::Table(n) => {
             base.border_1()
@@ -297,9 +361,20 @@ fn block(node: &Node, source: &str, p: MarkdownColors) -> Div {
 }
 
 pub(super) fn render(source: &str, colors: ColorTokens, foreground: Hsla) -> Div {
+    render_direct(source, colors, foreground, None)
+}
+
+/// The direct transcript supplies an exact current-row action. All other
+/// readers and bounded/partial article previews remain passive.
+pub(super) fn render_direct(
+    source: &str,
+    colors: ColorTokens,
+    foreground: Hsla,
+    action: Option<DirectCodeAction<'_>>,
+) -> Div {
     let palette = MarkdownColors::new(colors, foreground);
     match parse(source) {
-        Some(tree) => block(&tree, source, palette),
+        Some(tree) => block(&tree, source, palette, action),
         // Rendering budget exceeded or invalid input: retain exact plain text.
         // There is no HTML/browser fallback.
         None => div()

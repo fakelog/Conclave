@@ -73,6 +73,27 @@ impl CopyRowAction {
         })
     }
 
+    pub(super) fn code_button(&self, pin: &DirectCopyPin, range: std::ops::Range<usize>) -> Button {
+        let owner = self.owner.clone();
+        let pin = pin.clone();
+        Button::new(SharedString::from(format!(
+            "direct-copy-code-{}-{}",
+            pin.message, range.start
+        )))
+        .small()
+        .ghost()
+        .compact()
+        .icon(gpui_kit::assets::IconName::Copy)
+        .label("Copy code")
+        .accessibility_label("Copy this code block")
+        .tooltip("Copy only the rendered code to the clipboard; never execute")
+        .on_click(move |_, w, app| {
+            let _ = owner.update(app, |view, cx| {
+                view.copy_direct_code(&pin, range.clone(), w, cx)
+            });
+        })
+    }
+
     pub(super) fn owner(&self) -> WeakEntity<View> {
         self.owner.clone()
     }
@@ -247,6 +268,35 @@ impl View {
         let message = pin.resolve_with(&self.data, conclave::dot_reply_send::text_target)?;
         self.direct_row_visible(pin, message, cx).then_some(message)
     }
+    fn copy_direct_code(
+        &mut self,
+        pin: &DirectCopyPin,
+        range: std::ops::Range<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if w.has_active_dialog(cx) || w.has_active_sheet(cx) {
+            return false;
+        }
+        let Some(code) = self
+            .resolve_current_direct_row(pin, cx)
+            .and_then(|message| {
+                // Article previews are not the full parsed source; no copy action
+                // is issued from those cards. Reject stale/malformed block ranges.
+                if conclave::article::classify(&message.text).is_some() {
+                    return None;
+                }
+                conclave_markdown::resolve_fenced_code(&message.text, range)
+            })
+        else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.status = "Code block copied locally".into();
+        cx.notify();
+        true
+    }
+
     pub(super) fn copy_direct_message(
         &mut self,
         pin: &DirectCopyPin,
@@ -270,5 +320,182 @@ impl View {
         self.status = "Message copied locally".into();
         cx.notify();
         true
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod code_copy_tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn native_direct_code_copy_only_exact_current_visible_block() {
+        for retained in [false, true] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(retained))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    fn exercise(retained: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let a = Account::new(
+            "Code fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let b = Account::new(
+            "Other fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let (id, other) = (a.id, b.id);
+        data.add_account(a).unwrap();
+        data.add_account(b).unwrap();
+        if retained {
+            for i in 0..=virtual_direct::VIRTUAL_THRESHOLD {
+                data.append(
+                    id,
+                    Message::new(
+                        Role::User,
+                        format!("Earlier local row {i}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let source = "Not copied.\n\n```txt\nfirst\n```\n\n```rust\nlet text = \"日本語\";\n  // indented\n```";
+        let start = source.find("```rust").unwrap();
+        let range = start..source.len();
+        let expected = "let text = \"日本語\";\n  // indented";
+        assert_eq!(
+            conclave_markdown::resolve_fenced_code(source, range.clone()).as_deref(),
+            Some(expected)
+        );
+        let message = data
+            .append(
+                id,
+                Message::new(Role::Assistant, source.into(), None, Delivery::Accepted).unwrap(),
+            )
+            .unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(
+                            px(if retained { 1024. } else { 1440. }),
+                            px(if retained { 768. } else { 900. }),
+                        ),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Account(id), w, cx);
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let button = SharedString::from(format!("direct-copy-code-{message}-{start}"));
+            for _ in 0..12 {
+                if w.try_find(button.clone()).is_some_and(|row| row.visible()) {
+                    break;
+                }
+                w.scroll(
+                    "messages",
+                    ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                    cx,
+                );
+            }
+            assert!(w.find(button.clone()).visible());
+            let pin = view.update(cx, |v, cx| {
+                v.direct_copy_action(id, cx)
+                    .unwrap()
+                    .pin(v.data.messages(id).last().unwrap())
+                    .unwrap()
+            });
+            cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+            w.click(button, cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some(expected)
+            );
+            // A malformed range cannot select a neighboring block.
+            view.update(cx, |v, cx| {
+                assert!(!v.copy_direct_code(&pin, start + 1..source.len(), w, cx))
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some(expected)
+            );
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Account(other), w, cx);
+                v.navigate(Selection::Account(id), w, cx);
+                assert!(!v.copy_direct_code(&pin, range.clone(), w, cx));
+                let fresh = v
+                    .direct_copy_action(id, cx)
+                    .unwrap()
+                    .pin(v.data.messages(id).last().unwrap())
+                    .unwrap();
+                let row = v
+                    .data
+                    .conversations
+                    .get_mut(&id)
+                    .unwrap()
+                    .messages
+                    .last_mut()
+                    .unwrap();
+                row.text.push_str("\nChanged");
+                assert!(!v.copy_direct_code(&fresh, range.clone(), w, cx));
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some(expected)
+            );
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
     }
 }

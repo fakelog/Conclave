@@ -620,8 +620,10 @@ pub(super) fn render_row(
                             && index >= rich_start
                             && m.text != conclave::export::REMOTE_DELETED_NOTICE
                         {
-                            conclave_markdown::render(&m.text, colors, colors.surface_foreground)
-                                .into_any_element()
+                            conclave_markdown::render_direct(
+                                &m.text, colors, colors.surface_foreground,
+                                actions.as_ref().map(|(action,pin)| (*action,pin)),
+                            ).into_any_element()
                         } else {
                             div()
                                 .text_size(px(14.))
