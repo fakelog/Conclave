@@ -1,6 +1,6 @@
 //! Real GPUI workspace dashboard pointer and WGPU regression. Local synthetic
 //! journals/worker markers only; no credentials, adapters or remote statuses.
-use super::{Selection, View};
+use super::{Selection, View, desktop_workspace_dashboard_layout_smoke::reveal_workspace_button};
 use conclave::{
     Account, Delivery, Message, Provider, Role, RoomMode, Snapshot, Store,
     dot_native_journal::{NativeMode, NativeState},
@@ -185,16 +185,16 @@ fn exercise_dashboard() {
         assert!(!native_status.group_paused);
         assert_eq!(native_status.attention(), 0);
         assert_eq!(w.find_all(route_id(expected_group)).len(), 1);
-        assert!(w.find(route_id(expected_group)).visible());
-        assert!(w.find(route_id(expected_direct)).visible());
+        assert_eq!(w.find_all(route_id(expected_direct)).len(), 1);
         // Member routes and archived-unknown-only account must not appear in
         // dashboard activity, nor as duplicate owner Open buttons.
         for id in [a, b, archived] {
             assert!(w.try_find(route_id(Target::Account(id))).is_none());
         }
-        assert!(
-            w.find(SharedString::from(format!("workspace-final-{final_id}")))
-                .visible()
+        assert_eq!(
+            w.find_all(SharedString::from(format!("workspace-final-{final_id}")))
+                .len(),
+            1
         );
         assert!(
             w.try_find(SharedString::from(format!(
@@ -224,6 +224,7 @@ fn exercise_dashboard() {
     let dimensions = output.dimensions();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
+        reveal_workspace_button(w, route_id(expected_group), cx);
         w.click(route_id(expected_group), cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Room(owner));
@@ -234,6 +235,7 @@ fn exercise_dashboard() {
         w.click("workspace", cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Workspace);
+        reveal_workspace_button(w, route_id(expected_direct), cx);
         w.click(route_id(expected_direct), cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Account(native));
@@ -243,10 +245,9 @@ fn exercise_dashboard() {
         }
         w.click("workspace", cx);
         w.render_frame(cx);
-        w.click(
-            SharedString::from(format!("workspace-final-{final_id}")),
-            cx,
-        );
+        let final_button = SharedString::from(format!("workspace-final-{final_id}"));
+        reveal_workspace_button(w, final_button.clone(), cx);
+        w.click(final_button, cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Room(owner));
         let state = view.read(cx);

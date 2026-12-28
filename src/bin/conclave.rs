@@ -14,6 +14,8 @@ mod dot_batch_dialog;
 mod live_notices;
 #[path = "conclave/workspace_metadata_dialog.rs"]
 mod workspace_metadata_dialog;
+#[path = "conclave/workspace_rooms.rs"]
+mod workspace_rooms;
 
 #[path = "conclave/account_clear.rs"]
 mod account_clear;
@@ -10904,7 +10906,14 @@ impl View {
                 .map(|m| short_time(m.created_at_ms))
                 .unwrap_or_default();
             let secondary = last
-                .map(|m| preview(&m.text))
+                .map(|m| {
+                    let visible = conclave::export::current_transcript_row(
+                        &self.data,
+                        conclave::export_html::TranscriptTarget::DirectAccount(id),
+                        m,
+                    );
+                    preview(&visible.text)
+                })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "No local messages".into());
             let muted = if selected {
@@ -10970,7 +10979,7 @@ impl View {
                                         .text_xs()
                                         .text_color(muted)
                                         .truncate()
-                                        .child(secondary),
+                                        .child(secondary.clone().test_text(secondary)),
                                 ),
                         ),
                 )
@@ -11182,7 +11191,7 @@ impl View {
                             let muted=if selected{cx.theme().button_primary_foreground}else{cx.theme().muted_foreground};
                             let last=r.messages.last();
                             let stamp=last.map(|m|short_time(m.created_at_ms)).unwrap_or_default();
-                            let secondary=last.map(|m|preview(&m.text)).filter(|s|!s.is_empty()).unwrap_or_else(||format!("{} member{}",r.members.len(),if r.members.len()==1{""}else{"s"}));
+                            let secondary=last.map(|m|preview(&conclave::export::current_transcript_row(&self.data,conclave::export_html::TranscriptTarget::Group(id),m).text)).filter(|s|!s.is_empty()).unwrap_or_else(||format!("{} member{}",r.members.len(),if r.members.len()==1{""}else{"s"}));
                             let avatars:Vec<_>=r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|Avatar::new().name(a.name.clone())).collect();
                             Button::new(SharedString::from(format!("room-{id}"))).ghost().w_full().min_w_0().h(px(54.)).px_2().rounded(px(11.))
                                 .accessibility_label(format!("{} · {} members",r.name,r.members.len()))
@@ -11199,7 +11208,7 @@ impl View {
                                         .child(h_flex().items_center().min_w_0().gap_1()
                                             .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(r.name.clone()))
                                             .when(!stamp.is_empty(),|row|row.child(div().flex_shrink_0().text_xs().text_color(muted).child(stamp))))
-                                        .child(div().text_xs().text_color(muted).truncate().child(secondary))))
+                                        .child(div().text_xs().text_color(muted).truncate().child(secondary.clone().test_text(secondary)))))
                                 .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Room(id),w,cx)))
                         })).test_support()))))
             .child(v_flex().flex_shrink_0().gap_1().px_2().py_2().border_t_1().border_color(cx.theme().sidebar_border)
@@ -12041,6 +12050,7 @@ impl View {
                     .child(
                         v_flex()
                             .gap_3()
+                            .child(self.workspace_rooms_card(&summary, cx))
                             .child(
                                 v_flex()
                                     .gap_1()

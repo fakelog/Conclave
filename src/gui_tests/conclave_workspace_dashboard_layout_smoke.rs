@@ -192,16 +192,16 @@ fn exercise_dashboard(width: f32, height: f32, screenshot: &str) {
         assert!(!native_status.group_paused);
         assert_eq!(native_status.attention(), 0);
         assert_eq!(w.find_all(route_id(expected_group)).len(), 1);
-        assert!(w.find(route_id(expected_group)).visible());
-        assert!(w.find(route_id(expected_direct)).visible());
+        assert_eq!(w.find_all(route_id(expected_direct)).len(), 1);
         // Member routes and archived-unknown-only account must not appear in
         // dashboard activity, nor as duplicate owner Open buttons.
         for id in [a, b, archived] {
             assert!(w.try_find(route_id(Target::Account(id))).is_none());
         }
-        assert!(
-            w.find(SharedString::from(format!("workspace-final-{final_id}")))
-                .visible()
+        assert_eq!(
+            w.find_all(SharedString::from(format!("workspace-final-{final_id}")))
+                .len(),
+            1
         );
         assert!(
             w.try_find(SharedString::from(format!(
@@ -231,6 +231,7 @@ fn exercise_dashboard(width: f32, height: f32, screenshot: &str) {
     let dimensions = output.dimensions();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
+        reveal_workspace_button(w, route_id(expected_group), cx);
         w.click(route_id(expected_group), cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Room(owner));
@@ -241,6 +242,7 @@ fn exercise_dashboard(width: f32, height: f32, screenshot: &str) {
         w.click("workspace", cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Workspace);
+        reveal_workspace_button(w, route_id(expected_direct), cx);
         w.click(route_id(expected_direct), cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Account(native));
@@ -250,10 +252,9 @@ fn exercise_dashboard(width: f32, height: f32, screenshot: &str) {
         }
         w.click("workspace", cx);
         w.render_frame(cx);
-        w.click(
-            SharedString::from(format!("workspace-final-{final_id}")),
-            cx,
-        );
+        let final_button = SharedString::from(format!("workspace-final-{final_id}"));
+        reveal_workspace_button(w, final_button.clone(), cx);
+        w.click(final_button, cx);
         w.render_frame(cx);
         assert!(view.read(cx).selection == Selection::Room(owner));
         let state = view.read(cx);
@@ -922,6 +923,294 @@ fn exercise_upcoming_schedules(width: f32, height: f32) {
         assert!(view.read(cx).credentials.is_empty());
         assert!(view.read(cx).busy.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), baseline);
+    })
+    .unwrap();
+}
+
+/// Reveal an actual button center in the dashboard's own scroll, including
+/// after the Group rooms section has increased its content height.
+pub(super) fn reveal_workspace_button(
+    w: &mut gpui_kit::Window,
+    id: SharedString,
+    cx: &mut gpui_kit::App,
+) {
+    for _ in 0..12 {
+        let scroll = w.find("workspace-overview-scroll").bounds();
+        let target = w.find(id.clone());
+        let center = target.bounds().center();
+        if target.visible()
+            && center.y >= scroll.origin.y + px(2.)
+            && center.y <= scroll.origin.y + scroll.size.height - px(2.)
+        {
+            return;
+        }
+        w.scroll(
+            "workspace-overview-scroll",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), scroll.center().y - center.y)),
+            cx,
+        );
+    }
+    let target = w.find(id);
+    let scroll = w.find("workspace-overview-scroll").bounds();
+    assert!(
+        target.visible()
+            && target.bounds().center().y >= scroll.origin.y
+            && target.bounds().center().y <= scroll.origin.y + scroll.size.height
+    );
+}
+
+#[test]
+fn workspace_group_rooms_idle_archived_active_native() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name("workspace-group-rooms-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_workspace_group_rooms(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_workspace_group_rooms(width: f32, height: f32) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    use conclave::{
+        dot_celsius::{CelsiusEvent, CelsiusObservation},
+        room_async_projection::RoomProjection,
+    };
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for suffix in ["idle", "archived", "active", "deleted"] {
+        let mut account =
+            Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some(format!("fixture-profile-{suffix}"));
+        account.remote_room = Some(format!("fixture-room-{suffix}"));
+        ids.push(account.id);
+        data.add_account(account).unwrap();
+    }
+    let (a, b, c, d) = (ids[0], ids[1], ids[2], ids[3]);
+    data.append(
+        a,
+        Message::new(
+            Role::Assistant,
+            "NEVER SHOW RETAINED DM ON GROUP CARD".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let idle = data
+        .create_owned_room("Idle collaboration", vec![a], RoomMode::Manual)
+        .unwrap();
+    let archived = data
+        .create_owned_room("Archived empty collaboration", vec![b], RoomMode::Manual)
+        .unwrap();
+    let active = data
+        .create_owned_room("Active collaboration", vec![c], RoomMode::Manual)
+        .unwrap();
+    let deleted = data
+        .create_owned_room("Deleted contribution group", vec![d], RoomMode::Manual)
+        .unwrap();
+    data.remove_owned_member(archived, b).unwrap();
+    data.rooms[0].messages.push(
+        Message::new(
+            Role::Assistant,
+            "[FINAL] Public group report".into(),
+            Some(a),
+            Delivery::Accepted,
+        )
+        .unwrap(),
+    );
+    data.rooms[2]
+        .submit("Public active prompt".into(), &[c])
+        .unwrap();
+    assert!(data.rooms[2].next_turn().unwrap().is_some());
+    // Valid retained remote deletion, not a forged final: the current
+    // membership projection has explicit provenance and never infers FINAL.
+    let account = data.account(d).unwrap().clone();
+    let joined = data.rooms[3].member_epoch(d).unwrap().joined_at_ms;
+    let mut removed = Message::new(
+        Role::Assistant,
+        "NEVER SHOW DELETED GROUP TEXT".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    removed.remote_id = Some("fixture-deleted-group".into());
+    removed.created_at_ms = joined + 1;
+    let pin = RoomProjection::capture(&data, d, deleted, joined).unwrap();
+    let event = CelsiusObservation {
+        account: d,
+        profile: account.remote_profile.clone().unwrap(),
+        room: account.remote_room.clone().unwrap(),
+        event: CelsiusEvent::Message {
+            message: Box::new(removed),
+            update: false,
+        },
+    };
+    assert_eq!(pin.merge_celsius(&mut data, event).unwrap().group.added, 1);
+    let deleted_row = data.rooms[3].messages.last().unwrap().id;
+    assert!(!data.rooms[3].messages.last().unwrap().final_deliverable);
+    let direct = data.account(b).unwrap().clone();
+    let mut removed = Message::new(
+        Role::Assistant,
+        "NEVER SHOW DELETED DIRECT TEXT".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    removed.remote_id = Some("fixture-deleted-direct".into());
+    data.append(b, removed).unwrap();
+    let mut json = serde_json::to_value(&data).unwrap();
+    json["dot_tombstones"] = serde_json::json!({"rows":[
+        {"scope":{"account":d,"profile":account.remote_profile,"room":account.remote_room,"workspace":null},"remote_id":"fixture-deleted-group","deleted_at_ms":joined+2},
+        {"scope":{"account":b,"profile":direct.remote_profile,"room":direct.remote_room,"workspace":null},"remote_id":"fixture-deleted-direct","deleted_at_ms":joined+2}
+    ]});
+    let data: Snapshot = serde_json::from_value(json).unwrap();
+    data.validate().unwrap();
+    assert!(
+        data.dot_group_message_deleted_at(deleted, deleted_row)
+            .is_some()
+    );
+    assert!(
+        data.dot_message_deleted_at(b, "fixture-deleted-direct")
+            .is_some()
+    );
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let card_id = |id| SharedString::from(format!("workspace-room-{id}"));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).selection == Selection::Workspace);
+        assert!(w.find("workspace-rooms").visible());
+        for id in [idle, archived, active, deleted] {
+            assert_eq!(w.find_all(card_id(id)).len(), 1);
+        }
+        let labels: Vec<_> = gpui_kit::base::test_support::texts(w)
+            .into_iter()
+            .filter(|t| t.path().contains(&"workspace-rooms".into()))
+            .map(|t| t.text().to_string())
+            .collect();
+        for expected in [
+            "1 member · Idle · Final deliverable",
+            "0 members · Archived",
+            "1 member · Active local turn",
+            "Public group report",
+            "No group messages",
+            "You: Public active prompt",
+            conclave::export::REMOTE_DELETED_NOTICE,
+        ] {
+            assert!(
+                labels.iter().any(|label| label == expected),
+                "missing group card text: {expected}"
+            );
+        }
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label.contains("NEVER SHOW RETAINED DM"))
+        );
+        assert!(
+            w.try_find(SharedString::from(format!("workspace-final-{deleted_row}")))
+                .is_none()
+        );
+        // The sidebar uses the same existing redaction policy for its direct
+        // and group preview, not the retained original row's private text.
+        let texts = gpui_kit::base::test_support::texts(w);
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.text().contains("NEVER SHOW DELETED"))
+        );
+        let sidebar_group = SharedString::from(format!("room-{deleted}"));
+        let sidebar_direct = SharedString::from(format!("account-{b}"));
+        for row in [sidebar_group, sidebar_direct] {
+            assert!(
+                texts.iter().any(|t| t.path().contains(&row.clone().into())
+                    && t.text() == conclave::export::REMOTE_DELETED_NOTICE),
+                "missing redacted sidebar preview for {row}"
+            );
+        }
+        let pin = view.update(cx, |v, _| v.workspace_room_pin(&v.data.rooms[0]));
+        // A changed title or membership epoch invalidates the painted action.
+        // No store writes or scope changes from the rejected actions.
+        view.update(cx, |v, cx| {
+            v.data.rooms[0].name = "Changed local room".into();
+            v.open_workspace_room(&pin, w, cx);
+            assert!(v.selection == Selection::Workspace);
+            v.data.rooms[0].name = "Idle collaboration".into();
+            let before = v.data.rooms[0].member_epochs[&a];
+            v.data.rooms[0].member_epochs.get_mut(&a).unwrap().id = conclave::Id::new_v4();
+            v.open_workspace_room(&pin, w, cx);
+            assert!(v.selection == Selection::Workspace);
+            v.data.rooms[0].member_epochs.insert(a, before);
+            // The regular route owner's draft fence is still decisive.
+            v.composer
+                .update(cx, |input, cx| input.set_value("Unsent fixture", w, cx));
+            v.open_workspace_room(&pin, w, cx);
+            assert!(v.selection == Selection::Workspace);
+            assert_eq!(v.composer.read(cx).value().as_ref(), "Unsent fixture");
+            v.composer
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            cx.notify();
+        });
+        for id in [idle, archived, active, deleted] {
+            w.render_frame(cx);
+            reveal_workspace_button(w, card_id(id), cx);
+            w.click(card_id(id), cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).selection == Selection::Room(id));
+            assert!(!view.read(cx).group_management);
+            if w.try_find("workspace").is_none() {
+                w.click("advanced-navigation", cx);
+            }
+            w.click("workspace", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).selection == Selection::Workspace);
+        }
+        // Workspace -> Room -> Workspace invalidates the old frame scope.
+        view.update(cx, |v, cx| {
+            v.open_workspace_room(&pin, w, cx);
+            assert!(v.selection == Selection::Workspace);
+            assert!(v.credentials.is_empty() && v.busy.is_empty());
+            assert!(v.dot_watch.is_none() && v.dot_live.is_none());
+            assert!(v.data.rooms[2].active.is_some());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        });
     })
     .unwrap();
 }
