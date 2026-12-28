@@ -2727,29 +2727,98 @@ fn reveal_other_profile_runtime_control(
     id: impl Into<gpui_kit::ElementId>,
     cx: &mut gpui_kit::App,
 ) {
-    use gpui_kit::{ScrollDelta, point};
+    use gpui_kit::{InputEvent, MouseMoveEvent, ScrollDelta, ScrollEvent, point};
     let id = id.into();
-    for _ in 0..18 {
-        let target = window.find(id.clone()).bounds();
+    let mut previous = None;
+    for _ in 0..24 {
+        window.render_frame(cx);
+        let target = window.find(id.clone());
         let scroll = window.find("workbench-scroll").bounds();
-        let center = target.center().y;
-        if center >= scroll.origin.y + px(2.)
-            && center <= scroll.origin.y + scroll.size.height - px(2.)
+        let viewport = window.viewport_size();
+        let center = target.bounds().center();
+        // Intersect the actual scroll host with the visible window. A
+        // registered offscreen child is not a reachable pointer target.
+        let top = if scroll.origin.y > px(0.) {
+            scroll.origin.y
+        } else {
+            px(0.)
+        };
+        let bottom = if scroll.origin.y + scroll.size.height < viewport.height {
+            scroll.origin.y + scroll.size.height
+        } else {
+            viewport.height
+        };
+        let left = if scroll.origin.x > px(0.) {
+            scroll.origin.x
+        } else {
+            px(0.)
+        };
+        let right = if scroll.origin.x + scroll.size.width < viewport.width {
+            scroll.origin.x + scroll.size.width
+        } else {
+            viewport.width
+        };
+        assert!(
+            bottom - top > px(4.) && right - left > px(4.),
+            "inspector scroll host is not pointer-reachable: {scroll:?}, window {viewport:?}"
+        );
+        if target.visible()
+            && center.y >= top + px(2.)
+            && center.y <= bottom - px(2.)
+            && center.x >= left + px(2.)
+            && center.x <= right - px(2.)
         {
             return;
         }
-        let delta = if center < scroll.origin.y {
-            120.
+        // Fixed +/-120px can overshoot on a compact measured viewport,
+        // especially after review-body insertion/removal reflows the rows.
+        // Aim at the measured visible viewport midpoint instead.
+        let delta = (top + bottom) / 2. - center.y;
+        if previous == Some(center) {
+            // The host-center wheel can land over an interactive descendant
+            // (e.g. a nested input). Dispatch the same real pointer wheel
+            // at the scroll host's edge padding, away from row controls.
+            // This is not a programmatic scroll offset or a direct callback.
+            let position = point(left + px(2.), (top + bottom) / 2.);
+            let modifiers = window.modifiers();
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            window.dispatch_event(
+                ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), delta)),
+                    modifiers,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
         } else {
-            -120.
-        };
-        window.scroll(
-            "workbench-scroll",
-            ScrollDelta::Pixels(point(px(0.), px(delta))),
-            cx,
-        );
+            window.scroll(
+                "workbench-scroll",
+                ScrollDelta::Pixels(point(px(0.), delta)),
+                cx,
+            );
+        }
+        previous = Some(center);
     }
-    panic!("inspector target center not reachable: {id:?}");
+    let target = window.find(id.clone());
+    panic!(
+        "inspector target center not reachable: {id:?}, target {:?} visible={}, host {:?}, window {:?}",
+        target.bounds(),
+        target.visible(),
+        window.find("workbench-scroll").bounds(),
+        window.viewport_size()
+    );
 }
 fn exercise_other_profile_runtime(width: f32, height: f32) {
     use conclave::dot::parse_profile;
