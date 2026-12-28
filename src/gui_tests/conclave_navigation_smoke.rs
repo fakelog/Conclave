@@ -2864,6 +2864,10 @@ fn exercise_other_profile_runtime(width: f32, height: f32) {
         );
         assert_eq!(w.find(action("fixture-unknown")).disabled(), Some(true));
         assert_eq!(w.find(action("fixture-pinned")).disabled(), Some(true));
+        let stale_row = view
+            .read(cx)
+            .other_profile_runtime_row_pin(id, &running)
+            .unwrap();
         reveal_other_profile_runtime_control(w, action("fixture-running"), cx);
         w.click(action("fixture-running"), cx);
         let draft = view.read(cx).other_profile_runtime_draft.as_ref().unwrap();
@@ -2880,9 +2884,24 @@ fn exercise_other_profile_runtime(width: f32, height: f32) {
             w.find("other-profile-runtime-confirm").label(),
             Some("Pause reviewed Dot")
         );
-        // No press on confirm: fixed production endpoint is never called.
-        // Compact inspector wraps Cancel onto the next row; reveal its actual
-        // center in the independent inspector scroll region before clicking.
+        // Replace review A directly with B; the old painted Pause,
+        // Cancel and row preview cannot consume/replace Resume B.
+        let stale_a = view.read(cx).other_profile_runtime_review_pin().unwrap();
+        reveal_other_profile_runtime_control(w, action("fixture-paused"), cx);
+        w.click(action("fixture-paused"), cx);
+        view.update(cx, |v, cx| {
+            let fresh = v.other_profile_runtime_review_pin().unwrap();
+            assert!(fresh != stale_a);
+            v.apply_other_profile_runtime(&stale_a, w, cx);
+            v.discard_other_profile_runtime(&stale_a, w, cx);
+            v.preview_other_profile_runtime(&stale_row, w, cx);
+            assert!(v.other_profile_runtime_review_pin().as_ref() == Some(&fresh));
+            assert_eq!(v.other_runtime_fixture_attempts, 0);
+            assert!(v.busy.is_empty());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        });
+        // Compact inspector wraps Cancel onto the next row.
+        w.render_frame(cx);
         reveal_other_profile_runtime_control(w, "other-profile-runtime-cancel", cx);
         w.click("other-profile-runtime-cancel", cx);
         assert!(view.read(cx).other_profile_runtime_draft.is_none());
@@ -2956,6 +2975,43 @@ fn exercise_other_profile_runtime(width: f32, height: f32) {
         );
         assert!(view.read(cx).busy.is_empty());
         assert!(!view.read(cx).other_profile_runtime_in_flight);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        if !view.read(cx).inspector {
+            w.click("toggle-inspector", cx);
+        }
+        crate::open_inspector_section(w, "dot-pane-Dots", cx);
+        reveal_other_profile_runtime_control(w, action("fixture-paused"), cx);
+        w.click(action("fixture-paused"), cx);
+        assert!(view.read(cx).other_profile_runtime_review_pin().is_some());
+        reveal_other_profile_runtime_control(w, "other-profile-runtime-confirm", cx);
+        // Every native test operation is hard-cancelled before Adapter.
+        w.click("other-profile-runtime-confirm", cx);
+        let v = view.read(cx);
+        assert_eq!(v.other_runtime_fixture_attempts, 1);
+        assert_eq!(
+            v.other_runtime_fixture_last.as_ref(),
+            Some(&("fixture-paused".into(), false))
+        );
+        assert!(v.other_profile_runtime_draft.is_none());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.busy.is_empty());
+        assert!(!v.other_profile_runtime_in_flight);
+        assert!(v.other_profile_runtime_draft.is_none());
+        assert!(v.data.account(id).unwrap().remote_profile.is_none());
+        assert!(
+            v.data.account(alias_id).unwrap().remote_profile.as_deref() == Some("fixture-pinned")
+        );
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
     })
     .unwrap();
 }

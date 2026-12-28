@@ -225,8 +225,7 @@ impl View {
             .as_ref()
             .is_some_and(|d| d.account_id() == id)
         {
-            self.other_profile_runtime_draft = None;
-            self.other_profile_runtime_generation = None;
+            self.clear_other_profile_runtime_review();
         }
         invalidate!(dot_image, |d| d.target.id == id);
         self.invalidate_picker_grant(Some(id));
