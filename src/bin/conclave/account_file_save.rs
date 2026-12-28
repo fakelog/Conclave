@@ -49,7 +49,7 @@ pub(super) struct AccountFileTestCompletion {
     result: AccountFileDownloadResult<Downloaded>,
 }
 impl View {
-    fn account_file_route(&self, id: Id) -> bool {
+    pub(super) fn account_file_route(&self, id: Id) -> bool {
         self.selection == Selection::Account(id)
             && self.dot_pane == DotPane::Media
             && self.workbench_page == WorkbenchPage::Chat
@@ -140,6 +140,8 @@ impl View {
     }
     fn account_file_idle(&self, id: Id) -> bool {
         self.account_file_worker.is_none()
+            && self.history_part_review.is_none()
+            && self.history_part_worker.is_none()
             && !self.outbound_session_busy(id, false)
             && self
                 .dot_watch
@@ -272,6 +274,7 @@ impl View {
         }
     }
     pub(super) fn cancel_account_file_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_history_part_scope(w, cx);
         if let Some((handle, review_id)) = self
             .account_file_review
             .as_ref()
@@ -286,6 +289,7 @@ impl View {
         }
     }
     pub(super) fn invalidate_account_file_path(&mut self, cx: &App) {
+        self.invalidate_history_part_path(cx);
         let raw = self.dot_download_path.read(cx).value();
         if let Some(d) = self.account_file_review.as_mut()
             && d.scope.raw_path != raw
@@ -299,6 +303,7 @@ impl View {
         }
     }
     pub(super) fn invalidate_account_file_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_history_part_scope(w, cx);
         if let Some((handle, review_id)) = self
             .account_file_review
             .as_ref()

@@ -13707,3 +13707,7 @@ pub use history_part::{
     HistoryPartDownloadError, HistoryPartDownloadPlan, HistoryPartDownloadResult,
     HistoryPartDownloaded, HistoryPartReceipt,
 };
+
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub use history_part::history_part_downloaded_for_desktop_fixture;

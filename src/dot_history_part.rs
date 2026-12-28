@@ -464,3 +464,33 @@ impl Adapter {
         DotHttp::new(self, a, secret)?.download_history_part(plan, cancel)
     }
 }
+
+/// Synthetic native save fixture only; cannot create a real URL capability.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn history_part_downloaded_for_desktop_fixture(
+    plan: &HistoryPartDownloadPlan,
+    bytes: Vec<u8>,
+) -> Result<HistoryPartDownloaded> {
+    if bytes.len() as u64 > MAX_DOWNLOAD {
+        return Err(Error::Limit);
+    }
+    let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(HistoryPartDownloaded {
+        nonce: plan.nonce,
+        receipt: HistoryPartReceipt {
+            message_id: plan.message.clone(),
+            attachment_id: plan.attachment_id().to_owned(),
+            bytes: bytes.len(),
+            sha256,
+            mime_type: Some("application/octet-stream".into()),
+            transport_mime_type: Some("application/octet-stream".into()),
+            room_declared_mime_type: None,
+        },
+        bytes,
+    })
+}

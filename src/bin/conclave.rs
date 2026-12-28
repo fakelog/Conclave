@@ -88,6 +88,8 @@ mod direct_article;
 mod direct_copy;
 #[path = "conclave/direct_reader.rs"]
 mod direct_reader;
+#[path = "conclave/history_part_save.rs"]
+mod history_part_save;
 #[path = "conclave/library_url_save.rs"]
 mod library_url_save;
 #[path = "conclave/member_actions.rs"]
@@ -1817,6 +1819,12 @@ struct View {
     library_url_review_dialog: Option<library_url_save::LibraryUrlReviewDialog>,
     library_url_worker: Option<library_url_save::LibraryUrlWorker>,
     account_file_review: Option<account_file_save::AccountFileReview>,
+    history_part_review: Option<history_part_save::PartReview>,
+    history_part_worker: Option<history_part_save::PartWorker>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    history_part_fixture_transport: Option<Vec<u8>>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    history_part_fixture_pending: Option<history_part_save::PartTestCompletion>,
     account_file_worker: Option<account_file_save::AccountFileWorker>,
     remote_preview_review: Option<remote_preview::RemotePreviewReview>,
     remote_preview_worker: Option<remote_preview::RemotePreviewWorker>,
@@ -2600,6 +2608,12 @@ impl View {
             library_url_review_dialog: None,
             library_url_worker: None,
             account_file_review: None,
+            history_part_review: None,
+            history_part_worker: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            history_part_fixture_transport: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            history_part_fixture_pending: None,
             account_file_worker: None,
             remote_preview_review: None,
             remote_preview_worker: None,
@@ -15537,6 +15551,7 @@ impl View {
                                         .when_some(alternative,|row,button|row.child(button))
                                 })
                             )))
+                            .child(self.history_part_buttons(id,cx))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
                             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Choose 1–8 local files or one PNG/JPEG image separately; or manually set an approved absolute folder and rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Optional exact caption from the chat composer; leave it empty for files only."))
                             .child(Button::new("dot-files-choose").label(if self.dot_picker_request.is_some() {"Choosing files…"} else {"Choose files…"})
