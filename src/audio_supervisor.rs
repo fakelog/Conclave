@@ -894,29 +894,55 @@ mod tests {
             .spawn()
             .unwrap()
     }
-    fn system_elf(name: &str) -> (tempfile::TempDir, File) {
-        // Ownership in container images may be remapped; copy an inert
-        // system fixture into a private own-UID directory without weakening
-        // the production executable owner check.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(name);
-        fs::copy(Path::new("/usr/bin").join(name), &path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let file = open_executable(&path).unwrap().0;
-        (dir, file)
+    fn fixture_elf(dir: &Path) -> PathBuf {
+        // Ubuntu 26.04's default rust-coreutils can dispatch by executable
+        // name, and its matching-path patch rejects /proc/self/fd/<n>.
+        // A dedicated standalone ELF keeps the FD-pin test independent of
+        // multicall system utilities, without weakening production execution.
+        // The already installed repository-pinned rustc compiles a local,
+        // dependency-free, inert fixture; no shell, downloads or provider.
+        let source = dir.join("fixture.rs");
+        let elf = dir.join("fixed-fixture");
+        fs::write(
+            &source,
+            r#"use std::io::{self, Write};
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("echo") => { io::copy(&mut io::stdin().lock(), &mut io::stdout().lock()).unwrap(); }
+        Some("flood") => { io::stdout().lock().write_all(&[b'x'; 4096]).unwrap(); }
+        Some("sleep") => std::thread::sleep(std::time::Duration::from_secs(10)),
+        Some("exit") => std::process::exit(1),
+        _ => std::process::exit(2),
+    }
+}"#,
+        )
+        .unwrap();
+        let output = Command::new("rustc")
+            .args(["--edition=2024", "--crate-name", "audio_supervisor_fixture"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&elf)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fixture rustc: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::set_permissions(&elf, fs::Permissions::from_mode(0o700)).unwrap();
+        elf
     }
     #[test]
     fn pinned_elf_survives_path_replacement_and_exact_pipes() {
         let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("fixed-fixture");
-        fs::copy("/usr/bin/cat", &path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = fixture_elf(d.path());
         let (file, pin) = open_executable(&path).unwrap();
         let replaced = d.path().join("replaced");
         fs::rename(&path, &replaced).unwrap();
-        fs::copy("/usr/bin/false", &path).unwrap();
+        // Replacement cannot be started instead of the pinned standalone ELF.
+        fs::write(&path, b"not the original ELF").unwrap();
         assert_ne!(Identity::of(&fs::metadata(&path).unwrap()), pin);
-        let child = fake_command(&file, &[]);
+        let child = fake_command(&file, &["echo"]);
         let cancel = AtomicBool::new(false);
         let actual = supervise(
             child,
@@ -932,8 +958,10 @@ mod tests {
     #[test]
     fn supervisor_flood_timeout_cancel_and_exit_are_closed() {
         let cancel = AtomicBool::new(false);
-        let (_yes_dir, yes) = system_elf("yes");
-        let child = fake_command(&yes, &[]);
+        let d = tempfile::tempdir().unwrap();
+        let fixture = fixture_elf(d.path());
+        let (file, _) = open_executable(&fixture).unwrap();
+        let child = fake_command(&file, &["flood"]);
         assert_eq!(
             supervise(
                 child,
@@ -945,8 +973,7 @@ mod tests {
             ),
             Err(AudioFailure::Protocol)
         );
-        let (_sleep_dir, sleeper) = system_elf("sleep");
-        let child = fake_command(&sleeper, &["10"]);
+        let child = fake_command(&file, &["sleep"]);
         let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
         assert_eq!(
             supervise(
@@ -963,7 +990,7 @@ mod tests {
             rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG),
             Err(rustix::io::Errno::CHILD)
         ));
-        let child = fake_command(&sleeper, &["10"]);
+        let child = fake_command(&file, &["sleep"]);
         let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
         cancel.store(true, Ordering::Release);
         assert_eq!(
@@ -982,8 +1009,7 @@ mod tests {
             Err(rustix::io::Errno::CHILD)
         ));
         cancel.store(false, Ordering::Release);
-        let (_false_dir, false_elf) = system_elf("false");
-        let child = fake_command(&false_elf, &[]);
+        let child = fake_command(&file, &["exit"]);
         assert_eq!(
             supervise(
                 child,
