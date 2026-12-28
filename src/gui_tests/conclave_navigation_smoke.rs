@@ -3818,6 +3818,32 @@ fn exercise_recipient_action() {
         });
         w.render_frame(cx);
         assert_eq!(w.find("next-group-target").label(), Some("Send next: Beta"));
+        let [first_turn, second_turn]: [conclave::Id; 2] = view.read(cx).data.rooms[0]
+            .queue
+            .iter()
+            .map(|turn| turn.id)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let dispatch_row = |turn| SharedString::from(format!("group-dispatch-row-{turn}"));
+        let first_row = w.find(dispatch_row(first_turn));
+        let second_row = w.find(dispatch_row(second_turn));
+        assert!(first_row.bounds().origin.y < second_row.bounds().origin.y);
+        assert!(first_row.role().is_none() && first_row.focused().is_none());
+        let painted = gpui_kit::base::test_support::texts(w);
+        for (row, name) in [(&first_row, "Beta"), (&second_row, "Alpha")] {
+            for expected in [name, "Queued", "Synthetic ordered queue"] {
+                assert!(
+                    painted
+                        .iter()
+                        .any(|t| t.text() == expected && t.path().starts_with(row.path())),
+                    "missing exact checklist row text: {expected}"
+                );
+            }
+            assert!(!painted.iter().any(
+                |t| t.text().contains("Sending (claimed)") && t.path().starts_with(row.path())
+            ));
+        }
         let prior = super::GroupNextTurnPin::capture(
             &view.read(cx).data,
             &view.read(cx).credentials,
@@ -3848,6 +3874,32 @@ fn exercise_recipient_action() {
         assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), bytes);
         assert!(view.read(cx).busy.is_empty() && view.read(cx).data.rooms[0].active.is_none());
         assert_eq!(view.read(cx).data.rooms[0].queue.front().unwrap().member, a);
+        assert!(w.try_find(dispatch_row(first_turn)).is_none());
+        // Exercise only the durable local claim, never its transport.
+        view.update(cx, |v, cx| {
+            let claim = v
+                .store
+                .claim_dot_room_turn(&mut v.data, group, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(claim.turn(), second_turn);
+            assert!(v.busy.is_empty() && v.credentials.is_empty());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let row = w.find(dispatch_row(second_turn));
+        let painted = gpui_kit::base::test_support::texts(w);
+        assert!(
+            painted
+                .iter()
+                .any(|t| t.text() == "Sending (claimed)" && t.path().starts_with(row.path()))
+        );
+        assert!(
+            !painted
+                .iter()
+                .any(|t| ["Done", "Final", "Accepted reply"].contains(&t.text())
+                    && t.path().starts_with(row.path()))
+        );
     })
     .unwrap();
     cx.run_until_parked();

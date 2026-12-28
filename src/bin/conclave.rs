@@ -13812,8 +13812,92 @@ impl View {
                             })),
                     )
                 },
-            );
+            )
+            .when(r.active.is_some() || !r.queue.is_empty(), |p| {
+                p.child(self.group_dispatch_checklist(id, cx))
+            });
         panel
+    }
+    /// Passive queue presentation. The inspector owns scrolling and the
+    /// existing Next action remains the only explicit queue dispatch control.
+    fn group_dispatch_checklist(&self, id: Id, cx: &App) -> Stateful<Div> {
+        use conclave::group_dispatch_checklist::{DispatchChecklist, DispatchState};
+        use gpui_kit::component::tag::Tag;
+        let panel = v_flex()
+            .id("group-dispatch-checklist")
+            .gap_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Dispatch checklist".test_text("Dispatch checklist")),
+            )
+            .test_support();
+        let Ok(checklist) = DispatchChecklist::capture(&self.data, id) else {
+            return panel.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Current dispatch ownership or claim could not be verified.".test_text(
+                            "Current dispatch ownership or claim could not be verified.",
+                        ),
+                    ),
+            );
+        };
+        panel
+            .children(checklist.rows().iter().map(|row| {
+                let name = row.assignee().to_owned();
+                let preview = row.preview().to_owned();
+                let state = row.state();
+                let tag = match state {
+                    DispatchState::Queued => Tag::secondary(),
+                    DispatchState::SendingClaim => Tag::info(),
+                };
+                v_flex()
+                    .id(SharedString::from(format!(
+                        "group-dispatch-row-{}",
+                        row.turn()
+                    )))
+                    .min_w_0()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .py_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(name.clone().test_text(name)),
+                            )
+                            .child(tag.small().child(state.label().test_text(state.label()))),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(preview.clone().test_text(preview)),
+                    )
+                    .test_support()
+            }))
+            .when(checklist.hidden() > 0, |p| {
+                let label = format!("{} additional queued dispatches", checklist.hidden());
+                p.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label.clone().test_text(label)),
+                )
+            })
     }
     fn room_members_panel(
         &self,
