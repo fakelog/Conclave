@@ -149,6 +149,7 @@ struct NativeTurnLease {
     target: NativeThreadTarget,
     flag: Arc<AtomicBool>,
     local_requested: bool,
+    credential_generation: Option<Id>,
 }
 impl NativeTurnLease {
     fn matches_record(&self, row: &NativeRecord) -> bool {
@@ -156,6 +157,59 @@ impl NativeTurnLease {
             && row.account() == self.account.id
             && row.account() == self.target.account()
             && row.thread() == self.target.thread()
+    }
+}
+/// One ephemeral local watch; no serialized preference or provider request.
+#[derive(Clone)]
+struct NativeWatchPin {
+    account: Account,
+    target: NativeThreadTarget,
+    record: Id,
+    flag: Arc<AtomicBool>,
+    credential_generation: Id,
+    view_generation: Id,
+    settings_generation: Id,
+}
+impl NativeWatchPin {
+    fn matches(&self, lease: &NativeTurnLease) -> bool {
+        self.account == lease.account
+            && self.target == lease.target
+            && self.record == lease.record
+            && Arc::ptr_eq(&self.flag, &lease.flag)
+            && Some(self.credential_generation) == lease.credential_generation
+    }
+}
+#[derive(Clone)]
+struct NativeWatchAction {
+    pin: NativeWatchPin,
+    nonce: Id,
+    expected_state: NativeState,
+    expected_armed: bool,
+}
+fn native_completion_notice(state: NativeState) -> Option<gpui::SystemNotification> {
+    let body = match state {
+        NativeState::Completed => "A Native turn completed. Open Conclave to view the result.",
+        NativeState::Interrupted => "A Native turn's remote interruption was confirmed.",
+        NativeState::RemoteCompletedWithoutResult => {
+            "A Native turn completed remotely; the final result is unavailable."
+        }
+        NativeState::RemoteFailed => {
+            "A Native turn failed remotely. Open Conclave to review the journal."
+        }
+        NativeState::Claimed | NativeState::Accepted | NativeState::Unknown => return None,
+    };
+    Some(gpui::SystemNotification {
+        tag: "conclave-native-turn".into(),
+        title: "Conclave".into(),
+        body: body.into(),
+        actions: vec![],
+    })
+}
+fn request_native_completion_notice(state: NativeState, cx: &App) {
+    if cx.active_window().is_none()
+        && let Some(notice) = native_completion_notice(state)
+    {
+        cx.show_system_notification(notice);
     }
 }
 fn state_color(state: NativeState, theme: &Theme) -> Hsla {
@@ -320,6 +374,8 @@ pub(super) struct NativeViewState {
     // Only exact native worker leases may project journal results.
     jobs: BTreeMap<Id, Arc<AtomicBool>>,
     turn_leases: BTreeMap<Id, NativeTurnLease>,
+    completion_watch: Option<NativeWatchPin>,
+    watch_nonce: Id,
 }
 impl NativeViewState {
     pub(super) fn new(w: &mut Window, cx: &mut Context<View>) -> Self {
@@ -328,6 +384,11 @@ impl NativeViewState {
         cx.observe(&thread, |this, _, cx| {
             this.native.removal_review = None;
             this.native.export_review = None;
+            if this.native.selected.as_ref().is_none_or(|(_, target)| {
+                target.thread() != this.native.thread.read(cx).value().as_ref()
+            }) {
+                this.native.clear_completion_watch();
+            }
             cx.notify();
         })
         .detach();
@@ -362,6 +423,8 @@ impl NativeViewState {
             view_generation: Id::new_v4(),
             jobs: BTreeMap::new(),
             turn_leases: BTreeMap::new(),
+            completion_watch: None,
+            watch_nonce: Id::new_v4(),
         }
     }
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -387,7 +450,12 @@ impl NativeViewState {
     }
     /// Invalidate cached remote route observations and approvals without
     /// deleting a user's unsent local native prompt or durable journal.
+    fn clear_completion_watch(&mut self) {
+        self.completion_watch = None;
+        self.watch_nonce = Id::new_v4();
+    }
     pub(super) fn invalidate_all(&mut self) {
+        self.clear_completion_watch();
         self.selected = None;
         self.observed = None;
         self.review = None;
@@ -554,6 +622,7 @@ impl View {
             return false;
         }
         if self.dot_pane != pane {
+            self.native.clear_completion_watch();
             if self.dot_pane == DotPane::Library {
                 self.cancel_library_url_scope(w, cx);
             }
@@ -605,6 +674,7 @@ impl View {
             self.native
                 .thread
                 .update(cx, |i, cx| i.set_value(raw, w, cx));
+            self.native.clear_completion_watch();
             self.native.selected = Some((a, target));
             self.native.review = None;
             self.native.removal_review = None;
@@ -733,6 +803,14 @@ impl View {
         target: NativeThreadTarget,
     ) -> Arc<AtomicBool> {
         let flag = self.native_begin_lease(account.id);
+        if self
+            .native
+            .completion_watch
+            .as_ref()
+            .is_some_and(|watch| watch.account.id == account.id)
+        {
+            self.native.clear_completion_watch();
+        }
         self.native.turn_leases.insert(
             account.id,
             NativeTurnLease {
@@ -741,6 +819,7 @@ impl View {
                 target,
                 flag: flag.clone(),
                 local_requested: false,
+                credential_generation: self.credentials.generation(account.id),
             },
         );
         flag
@@ -755,6 +834,14 @@ impl View {
     }
     fn native_end_lease(&mut self, id: Id, flag: &Arc<AtomicBool>) {
         if self.native_lease_matches(id, flag) {
+            if self
+                .native
+                .completion_watch
+                .as_ref()
+                .is_some_and(|watch| Arc::ptr_eq(&watch.flag, flag))
+            {
+                self.native.clear_completion_watch();
+            }
             self.busy.remove(&id);
             self.native.jobs.remove(&id);
             if self
@@ -918,7 +1005,9 @@ impl View {
             while let Ok((event,ack))=rx.recv().await{
                 let applied=weak.update(cx,|this,cx|->conclave::Result<()>{
                     if !this.native_lease_matches(id,&flag){return Err(Error::Conflict);}
+                    let before = this.data.native_journal.get(local_id)?.state();
                     this.store.commit_native_event(&mut this.data,&expected,local_id,&target,event,conclave::now_ms())?;
+                    this.native_watch_after_commit(&expected,local_id,&target,&flag,before,cx);
                     cx.notify();
                     Ok(())
                 });
@@ -930,6 +1019,7 @@ impl View {
             let result=job.await;
             let _=weak.update(cx,|this,cx|{
                 if !this.native_lease_matches(id,&flag){return;}
+                let before=this.data.native_journal.get(local_id).ok().map(|r|r.state());
                 let outcome=if failed {
                     this.store.mark_native_unknown(&mut this.data,local_id,&target,conclave::now_ms())
                 }else {
@@ -938,6 +1028,9 @@ impl View {
                         Err(e)=>{let _=this.store.mark_native_unknown(&mut this.data,local_id,&target,conclave::now_ms());Err(e)},
                     }
                 };
+                if outcome.is_ok() && let Some(before)=before {
+                    this.native_watch_after_commit(&expected,local_id,&target,&flag,before,cx);
+                }
                 this.native_end_lease(id,&flag);
                 this.status=match outcome{
                     Ok(state)=>format!("Native turn {local_id}: {state:?}. No automatic retry."),
@@ -946,6 +1039,152 @@ impl View {
                 cx.notify();
             });
         }).detach();
+    }
+    fn native_watch_scope_current(&self, pin: &NativeWatchPin, cx: &App) -> bool {
+        let id = pin.account.id;
+        self.selection == Selection::Account(id)
+            && self.dot_pane == DotPane::Native
+            && self.workbench_page == WorkbenchPage::Chat
+            && !self.group_management
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && !self.vault_busy
+            && self.workbench_tool.is_none()
+            && self.command_palette.is_none()
+            && self.saved_document.is_none()
+            && self.native.view_generation == pin.view_generation
+            && self.app_settings_scope_generation == pin.settings_generation
+            && self.credentials.generation(id) == Some(pin.credential_generation)
+            && self
+                .data
+                .active_account_for(&pin.account, conclave::active_route::RouteUse::Direct)
+                .is_ok()
+            && self
+                .native
+                .selected
+                .as_ref()
+                .is_some_and(|(a, t)| a == &pin.account && t == &pin.target)
+            && self.native.thread.read(cx).value().as_ref() == pin.target.thread()
+            && self.native_lease_matches(id, &pin.flag)
+            && self.native.turn_leases.get(&id).is_some_and(|lease| {
+                pin.matches(lease)
+                    && self
+                        .data
+                        .native_journal
+                        .get(pin.record)
+                        .is_ok_and(|row| lease.matches_record(row))
+            })
+    }
+    fn native_watch_action(
+        &self,
+        id: Id,
+        row: &NativeRecord,
+        cx: &App,
+    ) -> Option<NativeWatchAction> {
+        let lease = self.native.turn_leases.get(&id)?;
+        if !row.state().active() || !lease.matches_record(row) {
+            return None;
+        }
+        let pin = NativeWatchPin {
+            account: lease.account.clone(),
+            target: lease.target.clone(),
+            record: lease.record,
+            flag: lease.flag.clone(),
+            credential_generation: lease.credential_generation?,
+            view_generation: self.native.view_generation,
+            settings_generation: self.app_settings_scope_generation,
+        };
+        if !self.native_watch_scope_current(&pin, cx) {
+            return None;
+        }
+        let expected_armed = self
+            .native
+            .completion_watch
+            .as_ref()
+            .is_some_and(|watch| watch.matches(lease));
+        Some(NativeWatchAction {
+            pin,
+            nonce: self.native.watch_nonce,
+            expected_state: row.state(),
+            expected_armed,
+        })
+    }
+    fn native_toggle_watch(&mut self, action: &NativeWatchAction, cx: &mut Context<Self>) {
+        if action.nonce != self.native.watch_nonce
+            || !self.native_watch_scope_current(&action.pin, cx)
+        {
+            return;
+        }
+        let Ok(row) = self.data.native_journal.get(action.pin.record) else {
+            return;
+        };
+        let Some(current) = self.native_watch_action(action.pin.account.id, row, cx) else {
+            return;
+        };
+        if current.expected_state != action.expected_state
+            || current.expected_armed != action.expected_armed
+        {
+            return;
+        }
+        self.native.clear_completion_watch();
+        if !action.expected_armed {
+            self.native.completion_watch = Some(action.pin.clone());
+            self.status="Watching this exact Native turn once. Notification only for a durably observed remote terminal result while the app is unfocused.".into();
+        } else {
+            self.status = "Native completion notification cancelled.".into();
+        }
+        cx.notify();
+    }
+    pub(super) fn invalidate_native_completion_watch(&mut self, cx: &App) {
+        if self.native.completion_watch.as_ref().is_some_and(|pin| {
+            !self.native_watch_scope_current(pin, cx)
+                || !self
+                    .data
+                    .native_journal
+                    .get(pin.record)
+                    .is_ok_and(|r| r.state().active())
+        }) {
+            self.native.clear_completion_watch();
+        }
+    }
+    /// Called synchronously only after the current worker's durable commit.
+    /// A terminal old row, ACK/active state, stale lease or foreign callback
+    /// cannot satisfy this one-shot watch. Unknown consumes without a notice.
+    fn native_watch_after_commit(
+        &mut self,
+        account: &Account,
+        record: Id,
+        target: &NativeThreadTarget,
+        flag: &Arc<AtomicBool>,
+        before: NativeState,
+        cx: &App,
+    ) {
+        let Some(pin) = self.native.completion_watch.as_ref() else {
+            return;
+        };
+        if pin.record != record
+            || &pin.account != account
+            || &pin.target != target
+            || !Arc::ptr_eq(&pin.flag, flag)
+        {
+            return;
+        }
+        if !self.native_watch_scope_current(pin, cx) {
+            self.native.clear_completion_watch();
+            return;
+        }
+        let Ok(row) = self.data.native_journal.get(record) else {
+            return;
+        };
+        let state = row.state();
+        if state.active() {
+            return;
+        }
+        self.native.clear_completion_watch();
+        if before.active() {
+            request_native_completion_notice(state, cx);
+        }
     }
     fn native_stop_target(
         &self,
@@ -1126,6 +1365,7 @@ impl View {
             self.native
                 .thread
                 .update(cx, |i, cx| i.set_value(thread, w, cx));
+            self.native.clear_completion_watch();
             self.native.selected = Some((a, target));
             // A local journal view change must fence any older read/start/
             // resume result; durable native turns keep their own exact lease.
@@ -1312,6 +1552,7 @@ impl View {
                 .filter(|l| l.matches_record(r) && self.native_lease_matches(id, &l.flag));
             let local_requested = lease.is_some_and(|l| l.local_requested);
             let signal = lease.is_some_and(|l| l.flag.load(Ordering::Acquire));
+            let watch_action = self.native_watch_action(id, r, cx);
             let stop_target = self.native_stop_target(id, rid, cx);
             let can_stop = stop_target.is_some()
                 && !signal
@@ -1354,6 +1595,14 @@ impl View {
                         )
                     },
                 )
+                .when_some(watch_action, |card, action| {
+                    let label=if action.expected_armed {"Cancel completion notice"} else {"Notify when finished"};
+                    card.child(Button::new(SharedString::from(format!("native-watch-turn-{rid}")))
+                        .small().ghost().label(label).accessibility_label(label)
+                        .aria_selected(action.expected_armed)
+                        .tooltip("One local notice for this exact Native turn while Conclave is unfocused")
+                        .on_click(cx.listener(move |this,_,_,cx|this.native_toggle_watch(&action,cx))))
+                })
                 .when(stop_target.is_some(), |card| {
                     card.child(
                         Button::new(SharedString::from(format!("native-stop-turn-{rid}")))
@@ -2031,6 +2280,47 @@ mod tests {
         );
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[::core::prelude::v1::test]
+    fn native_completion_notice_backend_only_remote_terminal_generic_payloads() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|app| {
+            app.set_app_identity(super::super::live_notices::APP_ID, "Conclave");
+            assert!(app.active_window().is_none());
+            for state in [
+                NativeState::Claimed,
+                NativeState::Accepted,
+                NativeState::Unknown,
+                NativeState::Completed,
+                NativeState::Interrupted,
+                NativeState::RemoteCompletedWithoutResult,
+                NativeState::RemoteFailed,
+            ] {
+                super::request_native_completion_notice(state, app);
+            }
+        });
+        // The actual test platform focused-window route suppresses even a
+        // terminal result; no later replay is scheduled by this function.
+        cx.add_empty_window().update(|window, app| {
+            window.activate_window();
+            assert!(app.active_window().is_some());
+            super::request_native_completion_notice(NativeState::Completed, app);
+        });
+        let observed = cx.shown_system_notifications();
+        let expected = [
+            NativeState::Completed,
+            NativeState::Interrupted,
+            NativeState::RemoteCompletedWithoutResult,
+            NativeState::RemoteFailed,
+        ]
+        .into_iter()
+        .map(|state| super::native_completion_notice(state).unwrap())
+        .collect::<Vec<_>>();
+        assert_eq!(observed, expected);
+        assert!(observed.iter().all(|notice| notice.actions.is_empty()
+            && notice.title.as_ref() == "Conclave"
+            && notice.tag.as_ref() == "conclave-native-turn"));
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     #[test]
     fn native_exact_stop_offscreen_fixture() {
         std::thread::Builder::new()
@@ -2099,12 +2389,18 @@ mod tests {
         drop(opening);
         let view = cell.borrow_mut().take().unwrap();
         let button = |id: Id| SharedString::from(format!("native-stop-turn-{id}"));
+        let watch = |id: Id| SharedString::from(format!("native-watch-turn-{id}"));
         let status = |id: Id| SharedString::from(format!("native-interrupt-status-{id}"));
         let mut unknown_id = None;
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             w.click(SharedString::from(format!("account-{one}")), cx);
             let flag = view.update(cx, |v, _cx| {
+                // In-memory fixture credential only, installed after selecting
+                // the account; no Adapter is constructed in this fixture.
+                v.credentials
+                    .set(one, "fixture-not-a-real-token".into())
+                    .unwrap();
                 v.native_begin_turn_lease(&a, worker, target.clone())
             });
             w.render_frame(cx);
@@ -2141,6 +2437,40 @@ mod tests {
                 "native-worker"
             );
             assert!(w.try_find(button(worker)).is_some());
+            let stale_action = view.update(cx, |v, cx| {
+                v.native_watch_action(one, v.data.native_journal.get(worker).unwrap(), cx)
+                    .unwrap()
+            });
+            assert_eq!(w.find(watch(worker)).label(), Some("Notify when finished"));
+            w.click(watch(worker), cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).native.completion_watch.is_some());
+            assert_eq!(
+                w.find(watch(worker)).label(),
+                Some("Cancel completion notice")
+            );
+            // Replayed arm cannot toggle a newer watch off.
+            view.update(cx, |v, cx| v.native_toggle_watch(&stale_action, cx));
+            assert!(view.read(cx).native.completion_watch.is_some());
+            w.click(watch(worker), cx);
+            assert!(view.read(cx).native.completion_watch.is_none());
+            w.render_frame(cx);
+            w.click(watch(worker), cx);
+            assert!(view.read(cx).native.completion_watch.is_some());
+            // Switching the exact local native thread disarms; the old action
+            // cannot resurrect the watch even after returning to the worker.
+            view.update(cx, |v, cx| {
+                v.native_select_journal_thread(one, "native-other".into(), w, cx)
+            });
+            assert!(view.read(cx).native.completion_watch.is_none());
+            view.update(cx, |v, cx| {
+                v.native_select_journal_thread(one, "native-worker".into(), w, cx)
+            });
+            view.update(cx, |v, cx| v.native_toggle_watch(&stale_action, cx));
+            assert!(view.read(cx).native.completion_watch.is_none());
+            w.render_frame(cx);
+            w.click(watch(worker), cx);
+            assert!(view.read(cx).native.completion_watch.is_some());
             w.click(button(worker), cx);
             w.render_frame(cx);
             assert!(flag.load(Ordering::Acquire));
@@ -2166,7 +2496,7 @@ mod tests {
                 (S::RequestSent, P::RequestSent),
                 (S::Acknowledged, P::Acknowledged),
             ] {
-                view.update(cx, |v, _cx| {
+                view.update(cx, |v, cx| {
                     v.store
                         .commit_native_event(
                             &mut v.data,
@@ -2180,6 +2510,18 @@ mod tests {
                             20,
                         )
                         .unwrap();
+                    v.native_watch_after_commit(
+                        &a,
+                        worker,
+                        &target,
+                        &flag,
+                        NativeState::Accepted,
+                        cx,
+                    );
+                    assert!(
+                        v.native.completion_watch.is_some(),
+                        "ACK/active state must not consume"
+                    );
                 });
                 w.render_frame(cx);
                 let v = view.read(cx);
@@ -2193,7 +2535,7 @@ mod tests {
                 );
                 assert!(w.try_find(status(worker)).is_some());
             }
-            view.update(cx, |v, _cx| {
+            view.update(cx, |v, cx| {
                 v.store
                     .commit_native_event(
                         &mut v.data,
@@ -2207,6 +2549,21 @@ mod tests {
                         21,
                     )
                     .unwrap();
+                // Wrong callback cannot consume a real current watch; the
+                // exact worker then consumes once after durable transition.
+                v.native_watch_after_commit(
+                    &a,
+                    worker,
+                    &target,
+                    &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    NativeState::Accepted,
+                    cx,
+                );
+                assert!(v.native.completion_watch.is_some());
+                v.native_watch_after_commit(&a, worker, &target, &flag, NativeState::Accepted, cx);
+                assert!(v.native.completion_watch.is_none());
+                v.native_watch_after_commit(&a, worker, &target, &flag, NativeState::Accepted, cx);
+                assert!(v.native.completion_watch.is_none());
             });
             w.render_frame(cx);
             assert_eq!(
@@ -2273,9 +2630,11 @@ mod tests {
             });
             unknown_id = Some(second);
             w.render_frame(cx);
+            w.click(watch(second), cx);
+            assert!(view.read(cx).native.completion_watch.is_some());
             w.click(button(second), cx);
             assert!(second_flag.load(Ordering::Acquire));
-            view.update(cx, |v, _cx| {
+            view.update(cx, |v, cx| {
                 for step in [S::RequestSent, S::Acknowledged] {
                     v.store
                         .commit_native_event(
@@ -2294,7 +2653,22 @@ mod tests {
                 v.store
                     .mark_native_unknown(&mut v.data, second, &second_target, 33)
                     .unwrap();
+                v.native_watch_after_commit(
+                    &a,
+                    second,
+                    &second_target,
+                    &second_flag,
+                    NativeState::Accepted,
+                    cx,
+                );
+                assert!(
+                    v.native.completion_watch.is_none(),
+                    "unknown retires silently"
+                );
                 v.native_end_lease(one, &second_flag);
+                // Remove the explicit synthetic credential before the original
+                // fixture's end-of-lifecycle credential assertion.
+                v.credentials.remove(one);
             });
             w.render_frame(cx);
             let v = view.read(cx);

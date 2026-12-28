@@ -16018,6 +16018,7 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_group_find(cx);
+        self.invalidate_native_completion_watch(cx);
         self.invalidate_paused_schedule_run_review();
         if !self.workspace_artifacts || !self.artifact_route_ok() {
             self.artifact_open = None;
