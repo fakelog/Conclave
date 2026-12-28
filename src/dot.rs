@@ -1481,13 +1481,16 @@ fn live_event(
             let Some(first) = data.pointer("/threads/0") else {
                 return Ok(None);
             };
-            let status = string(first, &["/activity_status/status_type"]);
+            let status = string(first, &["/activity_status/status_type"]).filter(|s| !s.is_empty());
             let turn = string(first, &["/turn_status"]);
-            if status.is_none() && turn.is_none() {
-                return Ok(None);
-            }
-            let busy = turn == Some("in_progress")
-                || status.is_some_and(|s| !s.is_empty() && s != "ready");
+            // Match the Celsius admission rule: a turn state other than
+            // in_progress alone is not evidence of an idle (or busy) Dot.
+            // BotArk's normalizer also compares lowercased status_type.
+            let busy = match (status, turn) {
+                (_, Some("in_progress")) => true,
+                (Some(s), _) => !s.eq_ignore_ascii_case("ready"),
+                _ => return Ok(None),
+            };
             let label = string(first, &["/activity_status/status_label", "/summary"])
                 .filter(|s| clean(s, 512))
                 .map(str::to_owned);
@@ -4558,6 +4561,8 @@ mod tests {
                 json!({"type":"calpico-message-task-associated","payload":{"room_id":"room-a","message_id":"PRIVATE-HINT-TASK","message":null}}),
                 json!({"type":"calpico-message-update","payload":{"room_id":"other","message_id":"foreign-hint"}}),
                 json!({"type":"calpico-message-update","payload":{"message_id":"unscoped-hint"}}),
+                json!({"type":"calpico-room-live-state","payload":{"room_id":"room-a","threads":[{"turn_status":"unknown","summary":"DO NOT EMIT"}]}}),
+                json!({"type":"calpico-room-live","payload":{"room_id":"room-a","threads":[{"turn_status":"","activity_status":{"status_type":""}}]}}),
                 json!({"type":"calpico-message-update","payload":{"room_id":"room-a","message_id":"m","message":{"id":"m","role":"user","account_user_id":"fixture-dot-member","text":"done","created_at":"2026-01-01T00:00:01Z"}}}),
             ];
             let bytes = rows
@@ -4697,6 +4702,55 @@ mod tests {
         );
         assert!(live_event(a, &proof, &contradictory).unwrap().is_none());
         assert!(state.messages(id).is_empty());
+    }
+
+    #[test]
+    fn sse_room_activity_requires_explicit_busy_or_status_evidence() {
+        let (s, id) = fixture();
+        let a = s.account(id).unwrap();
+        let proof = crate::dot_room_proof::live_fixture(a);
+        let cases = [
+            (
+                json!({"turn_status":"unknown","summary":"not evidence"}),
+                None,
+            ),
+            (json!({"turn_status":""}), None),
+            (json!({"activity_status":{"status_type":""}}), None),
+            (
+                json!({"turn_status":false,"activity_status":{"status_type":null}}),
+                None,
+            ),
+            (json!({"turn_status":"in_progress"}), Some(true)),
+            (
+                json!({"turn_status":"in_progress","activity_status":{"status_type":"Ready"}}),
+                Some(true),
+            ),
+            (
+                json!({"turn_status":"unknown","activity_status":{"status_type":"READY"}}),
+                Some(false),
+            ),
+            (
+                json!({"activity_status":{"status_type":"ready"}}),
+                Some(false),
+            ),
+            (
+                json!({"activity_status":{"status_type":"thinking"}}),
+                Some(true),
+            ),
+        ];
+        for kind in ["calpico-room-live", "calpico-room-live-state"] {
+            for (thread, expected) in &cases {
+                let event = json!({"type":kind,"payload":{"room_id":"room-a","threads":[thread]}});
+                let observation = live_event(a, &proof, &event).unwrap();
+                match (observation, expected) {
+                    (None, None) => (),
+                    (Some(LiveObservation::Activity { busy, .. }), Some(want)) => {
+                        assert_eq!(busy, *want);
+                    }
+                    _ => panic!("unexpected activity result"),
+                }
+            }
+        }
     }
 
     #[test]
