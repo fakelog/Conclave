@@ -532,8 +532,9 @@ fn exercise_remote_deletion() {
             assert!(w.try_find(button("direct-copy-message", mid)).is_none());
             assert!(w.try_find(button("direct-share-message", mid)).is_none());
             assert!(
-                super::direct_message_hits(
-                    &super::current_direct_rows(&view.read(cx).data, aid),
+                super::current_direct_message_hits(
+                    &view.read(cx).data,
+                    aid,
                     "Secret direct tombstone fixture"
                 )
                 .is_empty()
