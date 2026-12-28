@@ -436,6 +436,30 @@ mod code_copy_tests {
         })
         .unwrap();
         cx.run_until_parked();
+        if retained {
+            // The native MessageScroller deliberately starts at the oldest
+            // row. Twelve wheel ticks cannot reach the tail in 258 rows.
+            // Exercise the actual stock jump control, not a state shortcut.
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                let jump = ElementId::from((ElementId::from("direct-timeline"), "jump-to-latest"));
+                assert!(w.find(jump.clone()).visible());
+                assert!(view.read(cx).virtual_direct.as_ref().is_some());
+                w.click(jump, cx);
+                w.render_frame(cx);
+                assert!(
+                    view.read(cx)
+                        .virtual_direct
+                        .as_ref()
+                        .unwrap()
+                        .state()
+                        .read(cx)
+                        .is_following_tail()
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
             let button = SharedString::from(format!("direct-copy-code-{message}-{start}"));
