@@ -1900,6 +1900,7 @@ struct View {
     library_url_worker: Option<library_url_save::LibraryUrlWorker>,
     account_file_review: Option<account_file_save::AccountFileReview>,
     history_part_review: Option<history_part_save::PartReview>,
+    group_history_save_picker: Option<Id>,
     history_part_worker: Option<history_part_save::PartWorker>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     history_part_fixture_transport: Option<Vec<u8>>,
@@ -2724,6 +2725,7 @@ impl View {
             library_url_worker: None,
             account_file_review: None,
             history_part_review: None,
+            group_history_save_picker: None,
             history_part_worker: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             history_part_fixture_transport: None,
@@ -12898,7 +12900,7 @@ impl View {
                                     p.children(metadata.display_lines().into_iter().enumerate().map(|(line_id,line)|div().id(SharedString::from(format!("dot-observation-label-{}-{line_id}",m.id))).text_xs().text_color(cx.theme().muted_foreground).child(line.clone().test_text(line)).test_support())))
                                 .when_some(m.dot_observation.as_ref().filter(|_|!room).and_then(|o|o.elicitation.as_ref()).filter(|e|!matches!(e,conclave::dot_elicitation::PassiveElicitation::Cleared)),|p,card|p.child(virtual_direct::render_elicitation(m.id,card,colors)))
                                 .children(m.dot_attachments.iter().map(|att| {
-                                    div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
+                                    h_flex().gap_2().flex_wrap().items_center().child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
                                         "Remote attachment: {} • {} • {}",
                                         att.name.as_deref().unwrap_or("unnamed"),
                                         att.mime_type.as_deref().unwrap_or("unknown type"),
@@ -12906,7 +12908,7 @@ impl View {
                                             .as_deref()
                                             .or(att.attachment_id.as_deref())
                                             .unwrap_or("unidentified")
-                                    ))
+                                    ))).when_some((!deleted).then(||self.group_attachment_save_button(id,m,att,cx)).flatten(),|row,button|row.child(button))
                                 }))
                                 .when_some(m.dot_file_upload.as_ref(), |element, journal| {
                                     element.when(m.text.is_empty(), |p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Files only (no caption)"))).children(journal.files.iter().map(|file| div().text_xs().text_color(cx.theme().muted_foreground).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))

@@ -63,6 +63,24 @@ impl Plan {
             .kind
             .identity(&scope.attachment)
             .ok_or(Error::Conflict)?;
+        if let Some(group) = scope.group.as_ref() {
+            return match scope.kind {
+                SourceKind::Part => Ok(Self::Part(HistoryPartDownloadPlan::prepare_group(
+                    state,
+                    credentials,
+                    group.pin.group(),
+                    group.pin.message(),
+                    identity,
+                )?)),
+                SourceKind::File => Ok(Self::File(HistoryFileDownloadPlan::prepare_group(
+                    state,
+                    credentials,
+                    group.pin.group(),
+                    group.pin.message(),
+                    identity,
+                )?)),
+            };
+        }
         match scope.kind {
             SourceKind::Part => Ok(Self::Part(HistoryPartDownloadPlan::prepare(
                 state,
@@ -175,7 +193,14 @@ impl Downloaded {
     }
 }
 #[derive(Clone, PartialEq, Eq)]
+struct GroupPartScope {
+    pin: conclave::artifact_gallery::GroupReplyPin,
+    stamp: conclave::room_projected_provenance::ProjectionProvenance,
+    source_revision: [u8; 32],
+}
+#[derive(Clone, PartialEq, Eq)]
 struct PartScope {
+    group: Option<GroupPartScope>,
     kind: SourceKind,
     account: Account,
     generation: Id,
@@ -223,7 +248,8 @@ impl View {
             && self.account_notes_dialog.is_none()
     }
     fn history_part_idle(&self, id: Id) -> bool {
-        self.history_part_worker.is_none()
+        self.group_history_save_picker.is_none()
+            && self.history_part_worker.is_none()
             && self.account_file_worker.is_none()
             && self.library_url_worker.is_none()
             && self.remote_preview_worker.is_none()
@@ -272,6 +298,7 @@ impl View {
             return None;
         }
         Some(PartScope {
+            group: None,
             kind,
             account: account.clone(),
             generation: self.credentials.generation(id)?,
@@ -284,6 +311,17 @@ impl View {
         })
     }
     fn history_part_scope_current(&self, scope: &PartScope, cx: &App) -> bool {
+        if let Some(group) = scope.group.as_ref() {
+            return self
+                .group_history_part_scope(
+                    group.pin.group(),
+                    group.pin.message(),
+                    scope.kind,
+                    &scope.attachment,
+                )
+                .as_ref()
+                == Some(scope);
+        }
         self.history_part_scope(
             scope.account.id,
             scope.local_message,
@@ -303,6 +341,208 @@ impl View {
                     && m.delivery == Delivery::Accepted
                     && m.dot_attachments.contains(&scope.attachment)
             })
+    }
+    fn group_history_part_scope(
+        &self,
+        group: Id,
+        public_row: Id,
+        kind: SourceKind,
+        attachment: &RemoteAttachment,
+    ) -> Option<PartScope> {
+        if self.selection != Selection::Room(group)
+            || self.group_management
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.vault_busy
+            || self.group_watch.is_some()
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.group_forward.is_some()
+            || self.group_final_dialog.is_some()
+            || self.group_text_reference_active()
+            || self.room_note_prompt_dialog.is_some()
+            || self.account_file_review.is_some()
+            || self.remote_preview_review.is_some()
+        {
+            return None;
+        }
+        let room = self.data.rooms.iter().find(|r| r.id == group)?;
+        let row = room.messages.iter().find(|m| m.id == public_row)?;
+        let pin =
+            conclave::artifact_gallery::GroupReplyScope::capture(&self.data, group)?.pin(row)?;
+        let row = pin.resolve(&self.data)?;
+        let stamp = room.projection_provenance.get(&public_row)?;
+        let account = self
+            .data
+            .active_account(stamp.member, RouteUse::Group(group))
+            .ok()?
+            .account();
+        if !stamp.matches(account, room.member_epoch(stamp.member).ok()?)
+            || !kind
+                .identity(attachment)
+                .is_some_and(conclave::dot::valid_id)
+            || row
+                .dot_attachments
+                .iter()
+                .filter(|att| *att == attachment)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let source = self
+            .data
+            .messages(stamp.member)
+            .iter()
+            .find(|m| m.id == stamp.source_id)?;
+        if !stamp.matches_source(source)
+            || source.text != row.text
+            || source.created_at_ms != row.created_at_ms
+            || source.dot_attachments != row.dot_attachments
+        {
+            return None;
+        }
+        Some(PartScope {
+            group: Some(GroupPartScope {
+                pin,
+                stamp: stamp.clone(),
+                source_revision: super::direct_copy::revision(source)?,
+            }),
+            kind,
+            account: account.clone(),
+            generation: self.credentials.generation(account.id)?,
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            raw_path: SharedString::default(),
+            local_message: public_row,
+            remote: stamp.remote_id.clone(),
+            attachment: attachment.clone(),
+        })
+    }
+    fn history_part_scope_idle(&self, scope: &PartScope) -> bool {
+        if !self.history_part_idle(scope.account.id) {
+            return false;
+        }
+        scope.group.as_ref().is_none_or(|group| {
+            let busy = self.room_caps_busy_ids();
+            !busy.contains(&group.pin.group())
+                && self
+                    .data
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == group.pin.group())
+                    .is_some_and(|r| {
+                        r.active.is_none()
+                            && r.queue.is_empty()
+                            && r.members.iter().all(|member| {
+                                !busy.contains(member)
+                                    && !self.outbound_session_busy(*member, false)
+                            })
+                    })
+        })
+    }
+    pub(super) fn group_attachment_save_button(
+        &self,
+        group: Id,
+        message: &Message,
+        attachment: &RemoteAttachment,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        let room = self.data.rooms.iter().find(|r| r.id == group)?;
+        let stamp = room.projection_provenance.get(&message.id)?;
+        let account = self
+            .data
+            .active_account(stamp.member, RouteUse::Group(group))
+            .ok()?
+            .account();
+        if !stamp.matches(account, room.member_epoch(stamp.member).ok()?)
+            || message.role != Role::Assistant
+            || message.delivery != Delivery::Accepted
+        {
+            return None;
+        }
+        let kind = if attachment.file_id.is_some() {
+            SourceKind::File
+        } else {
+            SourceKind::Part
+        };
+        let identity = kind
+            .identity(attachment)
+            .filter(|value| conclave::dot::valid_id(value))?;
+        let painted = self.group_history_part_scope(group, message.id, kind, attachment);
+        let enabled = self.history_part_review.is_none()
+            && painted
+                .as_ref()
+                .is_some_and(|scope| self.history_part_scope_idle(scope));
+        Some(Button::new(SharedString::from(format!("group-attachment-save-{}-{identity}",message.id))).small().outline()
+            .label("Save attachment…").accessibility_label(format!("Save public group attachment {}",attachment.name.as_deref().unwrap_or("attachment")))
+            .tooltip("Stop group observation first. Choose a new local file, review exact public attachment, then explicitly download. No private DM access or fallback.")
+            .disabled(!enabled).on_click(cx.listener(move|v,_,w,cx|if let Some(scope)=painted.as_ref(){v.choose_group_attachment_destination(scope,w,cx)})))
+    }
+    fn choose_group_attachment_destination(
+        &mut self,
+        scope: &PartScope,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if scope.group.is_none()
+            || self.history_part_review.is_some()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || !self.history_part_scope_idle(scope)
+            || !self.history_part_scope_current(scope, cx)
+        {
+            return;
+        }
+        let Ok(plan) = Plan::prepare(scope, &self.data, &self.credentials) else {
+            self.status =
+                "Public group attachment is no longer eligible. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        };
+        if plan.account() != &scope.account
+            || plan.message_id() != scope.remote
+            || plan.attachment() != &scope.attachment
+        {
+            return;
+        }
+        let Some(dirs) = directories::BaseDirs::new() else {
+            self.status = "No local home directory for the system Save chooser.".into();
+            cx.notify();
+            return;
+        };
+        let suggested = scope.attachment.name.as_deref().filter(|name| {
+            !name.is_empty()
+                && name.len() <= 240
+                && !name
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c,'/'|'\\'|'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+                && !matches!(*name, "." | "..")
+        });
+        let token = Id::new_v4();
+        self.group_history_save_picker = Some(token);
+        let response = cx.prompt_for_new_path(dirs.home_dir(), suggested);
+        let scope = scope.clone();
+        self.status = "Choose a new local output. Nothing downloaded yet.".into();
+        cx.notify();
+        cx.spawn_in(w,async move|weak,cx|{
+            let result=response.await;
+            let _=weak.update_in(cx,|v,w,cx|{
+                if v.group_history_save_picker!=Some(token){return;}
+                v.group_history_save_picker=None;
+                if v.history_part_review.is_some()||w.has_active_dialog(cx)||w.has_active_sheet(cx)||!v.history_part_scope_idle(&scope)||!v.history_part_scope_current(&scope,cx)||!plan.current(&v.data,&v.credentials){v.status="Save chooser target changed. Nothing downloaded.".into();cx.notify();return;}
+                match result {
+                    Ok(Ok(Some(path))) if path.is_absolute()=>match PinnedOutput::prepare(&path){
+                        Ok(destination)=>v.show_history_part_review(&scope,plan,destination,w,cx),
+                        Err(_)=>{v.status="Choose a new, unused local file. Nothing downloaded.".into();cx.notify();},
+                    },
+                    Ok(Ok(None))=>{v.status="Save chooser cancelled. Nothing downloaded.".into();cx.notify();},
+                    _=>{v.status="System Save chooser unavailable or invalid output. Nothing downloaded.".into();cx.notify();},
+                }
+            });
+        }).detach();
     }
     pub(super) fn history_part_buttons(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self
@@ -364,7 +604,8 @@ impl View {
         if self.history_part_review.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
-            || !self.history_part_idle(scope.account.id)
+            || scope.group.is_some()
+            || !self.history_part_scope_idle(scope)
             || !self.history_part_scope_current(scope, cx)
         {
             return;
@@ -389,6 +630,16 @@ impl View {
                 return;
             }
         };
+        self.show_history_part_review(scope, plan, destination, w, cx);
+    }
+    fn show_history_part_review(
+        &mut self,
+        scope: &PartScope,
+        plan: Plan,
+        destination: PinnedOutput,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = Id::new_v4();
         let weak = cx.weak_entity();
         let opening = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -401,8 +652,10 @@ impl View {
             let profile=d.scope.account.remote_profile.clone().unwrap_or_default();let room=d.scope.account.remote_room.clone().unwrap_or_default();
             let name=d.scope.attachment.name.clone().unwrap_or_else(||"Unnamed attachment".into());let part=d.plan.identity().to_owned();let remote=d.plan.message_id().to_owned();
             let output=d.destination.path().display().to_string();let cancel=weak.clone();let confirm=weak.clone();let closed=weak.clone();
-            dialog.title(d.scope.kind.review_title()).width(window.rem_size()*34.).overlay_closable(false)
+            let group=d.scope.group.as_ref().and_then(|g|v.data.rooms.iter().find(|r|r.id==g.pin.group()).map(|r|r.name.clone()));
+            dialog.title(if group.is_some(){"Review public group attachment save"}else{d.scope.kind.review_title()}).width(window.rem_size()*34.).overlay_closable(false)
                 .child(v_flex().id(d.scope.kind.review_element()).gap_2().test_support()
+                    .when_some(group,|p,name|p.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Group: {name} • public contribution only"))))
                     .child(div().text_sm().child(format!("Account: {account} • Workspace: {workspace}")))
                     .child(div().text_xs().child(format!("Profile: {profile} • Room: {room}")))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
@@ -428,7 +681,7 @@ impl View {
     }
     fn history_part_ready(&self, d: &PartReview, cx: &App) -> bool {
         !d.invalidated
-            && self.history_part_idle(d.scope.account.id)
+            && self.history_part_scope_idle(&d.scope)
             && self.history_part_scope_current(&d.scope, cx)
             && d.plan.current(&self.data, &self.credentials)
     }
@@ -450,6 +703,7 @@ impl View {
         }
     }
     pub(super) fn cancel_history_part_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.group_history_save_picker = None;
         if let Some((handle, id)) = self.history_part_review.as_ref().map(|d| (d.handle, d.id)) {
             self.close_history_part(handle, id, w, cx);
         }
@@ -462,11 +716,13 @@ impl View {
     pub(super) fn invalidate_history_part_path(&mut self, cx: &App) {
         let raw = self.dot_download_path.read(cx).value();
         if let Some(d) = self.history_part_review.as_mut()
+            && d.scope.group.is_none()
             && d.scope.raw_path != raw
         {
             d.invalidated = true;
         }
         if let Some(worker) = self.history_part_worker.as_ref()
+            && worker.scope.group.is_none()
             && worker.scope.raw_path != raw
         {
             worker.cancel.store(true, Ordering::Release);
@@ -509,8 +765,12 @@ impl View {
             return;
         }
         let aid = d.scope.account.id;
-        let Ok(pin) = WorkerRoutePin::capture(&self.data, &self.credentials, aid, RouteUse::Direct)
-        else {
+        let purpose = d
+            .scope
+            .group
+            .as_ref()
+            .map_or(RouteUse::Direct, |g| RouteUse::Group(g.pin.group()));
+        let Ok(pin) = WorkerRoutePin::capture(&self.data, &self.credentials, aid, purpose) else {
             return;
         };
         let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
@@ -526,6 +786,9 @@ impl View {
         };
         let cancel = pin.cancellation();
         self.busy.insert(aid, cancel.clone());
+        if let Some(group) = transfer.scope.group.as_ref() {
+            self.busy.insert(group.pin.group(), cancel.clone());
+        }
         self.history_part_worker = Some(PartWorker {
             id,
             scope: transfer.scope.clone(),
@@ -578,7 +841,12 @@ impl View {
                 && pin.owns_lease(Some(&worker.cancel))
         });
         let owns = pin.owns_lease(self.busy.get(&aid));
-        if !same || !owns {
+        let group = transfer.scope.group.as_ref().map(|g| g.pin.group());
+        let owns_group = group.is_none_or(|id| pin.owns_lease(self.busy.get(&id)));
+        if !same || !owns || !owns_group {
+            if let Some(group) = group.filter(|id| pin.owns_lease(self.busy.get(id))) {
+                self.busy.remove(&group);
+            }
             if owns {
                 self.busy.remove(&aid);
             }
@@ -609,6 +877,9 @@ impl View {
             "History attachment download cancelled or scope changed. Nothing written.".into()
         };
         self.busy.remove(&aid);
+        if let Some(group) = group {
+            self.busy.remove(&group);
+        }
         self.history_part_worker = None;
         cx.notify();
     }
@@ -641,6 +912,230 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+    #[::core::prelude::v1::test]
+    fn native_group_public_attachment_system_save_review_no_private_route() {
+        std::thread::Builder::new()
+            .name("group-public-file-save".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let dispatcher = gpui_kit::TestDispatcher::new(0);
+                let mut cx =
+                    gpui_kit::TestAppContext::build(dispatcher, Some("group-public-file-save"));
+                exercise_group_save(&mut cx);
+                cx.run_until_parked();
+                cx.quit();
+                cx.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise_group_save(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let path = store.path().to_owned();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Public attachment author",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        let id = account.id;
+        data.add_account(account.clone()).unwrap();
+        let make = |remote: &str| {
+            conclave::dot::verified_message_for_desktop_fixture(&account,&serde_json::json!({
+            "id":remote,"room_id":"fixture-room","account_user_id":"fixture-dot-member","created_at":"2026-01-02T00:00:10Z",
+            "content":{"text":"Exact assistant attachment fixture","attachments":[{"type":"file","attachment_id":"fixture-part","file_id":"CalpicoFile_fixture","file":{"id":"CalpicoFile_fixture","name":"report.txt","mime_type":"text/plain"}}]}
+        })).unwrap()
+        };
+        let private = data.append(id, make("private-before-group")).unwrap();
+        let room = data
+            .create_owned_room(
+                "Public attachment group",
+                vec![id],
+                conclave::RoomMode::Manual,
+            )
+            .unwrap();
+        data.rooms[0]
+            .member_epochs
+            .get_mut(&id)
+            .unwrap()
+            .joined_at_ms = 1;
+        let projection =
+            conclave::room_async_projection::RoomProjection::capture(&data, id, room, 1).unwrap();
+        projection
+            .merge_celsius(
+                &mut data,
+                conclave::dot_celsius::CelsiusObservation {
+                    account: id,
+                    profile: "fixture-profile".into(),
+                    room: "fixture-room".into(),
+                    event: conclave::dot_celsius::CelsiusEvent::Message {
+                        message: Box::new(make("public-attachment")),
+                        update: false,
+                    },
+                },
+            )
+            .unwrap();
+        let public = data.rooms[0].messages[0].id;
+        let source = data.rooms[0].projection_provenance[&public].source_id;
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                app,
+                move |w, app| {
+                    let v = app.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.navigate(Selection::Room(room), w, cx);
+                v.set_group_watch(None);
+                v.credentials
+                    .set(id, "synthetic-group-attachment-local-only".into())
+                    .unwrap();
+                v.history_part_fixture_transport = Some(b"exact group fixture bytes".to_vec());
+                v.room_history_limits.insert(id, 20);
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let button = SharedString::from(format!(
+            "group-attachment-save-{public}-CalpicoFile_fixture"
+        ));
+        let choose = |cx: &mut gpui_kit::TestAppContext, path: &std::path::Path| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                assert!(
+                    w.try_find(SharedString::from(format!(
+                        "group-attachment-save-{private}-CalpicoFile_fixture"
+                    )))
+                    .is_none()
+                );
+                assert!(
+                    w.try_find(SharedString::from(format!(
+                        "group-attachment-save-{source}-CalpicoFile_fixture"
+                    )))
+                    .is_none()
+                );
+                for _ in 0..8 {
+                    if w.try_find(button.clone()).is_some_and(|r| r.visible()) {
+                        break;
+                    }
+                    w.scroll(
+                        "messages",
+                        gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-180.))),
+                        app,
+                    );
+                }
+                assert!(w.find(button.clone()).visible());
+                assert_ne!(w.find(button.clone()).disabled(), Some(true));
+                w.click(button.clone(), app);
+                let v = view.read(app);
+                assert!(
+                    v.history_part_review.is_none()
+                        && v.history_part_fixture_pending.is_none()
+                        && v.busy.is_empty()
+                );
+            })
+            .unwrap();
+            assert!(cx.did_prompt_for_new_path());
+            cx.simulate_new_path_selection(|_| Some(path.to_owned()));
+            cx.run_until_parked();
+            assert!(!path.exists());
+        };
+        let output = dir.path().join("public.txt");
+        let stale = dir.path().join("stale.txt");
+        choose(cx, &output);
+        let confirm = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                let v = view.read(app);
+                let review = v.history_part_review.as_ref().unwrap();
+                assert!(
+                    review.scope.group.is_some()
+                        && review.scope.local_message == public
+                        && v.selection == Selection::Room(room)
+                );
+                assert!(v.data.require_direct_owner(id).is_err());
+                assert!(v.history_part_fixture_pending.is_none());
+                w.render_frame(app);
+                assert!(w.find("history-file-review").visible());
+                assert_ne!(w.find("history-file-confirm").disabled(), Some(true));
+                w.click("history-file-confirm", app);
+                let v = view.read(app);
+                assert!(
+                    v.history_part_fixture_pending.is_some()
+                        && v.busy.contains_key(&id)
+                        && v.busy.contains_key(&room)
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let complete = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|app| {
+                view.update(app, |v, cx| {
+                    let c = v.history_part_fixture_pending.take().unwrap();
+                    v.finish_history_part(c.pin, c.transfer, c.result, cx);
+                })
+            });
+            cx.run_until_parked();
+        };
+        confirm(cx);
+        complete(cx);
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            b"exact group fixture bytes"
+        );
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        choose(cx, &stale);
+        confirm(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.credentials.set(id, "rotated-local-fake".into()).unwrap();
+                v.invalidate_history_part_scope(w, cx);
+                cx.notify();
+            });
+        })
+        .unwrap();
+        complete(cx);
+        assert!(!stale.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(
+                v.busy.is_empty() && v.history_part_worker.is_none() && v.group_watch.is_none()
+            );
+        });
     }
     fn exercise(kind: SourceKind) {
         let dir = tempfile::tempdir().unwrap();
