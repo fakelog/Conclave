@@ -1521,7 +1521,7 @@ struct View {
     mcp_sessions: BTreeMap<Id, McpSession>,
     mcp_tools: BTreeMap<Id, Vec<McpTool>>,
     mcp_tool: Option<String>,
-    mcp_preview: Option<(Id, String, serde_json::Value)>,
+    mcp_preview: Option<conclave::mcp::CallReview>,
     mcp_result: String,
     room_members: BTreeSet<Id>,
     room_mode: RoomMode,
@@ -1961,6 +1961,17 @@ impl View {
                 .default_value("{}")
                 .placeholder("Tool arguments (JSON object)")
         });
+        cx.observe(&mcp_args, |this, input, cx| {
+            if this
+                .mcp_preview
+                .as_ref()
+                .is_some_and(|review| !review.input_matches(input.read(cx).value().as_ref()))
+            {
+                this.mcp_preview = None;
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             shortcut_focus,
             _shortcut_focus_lost: shortcut_focus_lost,
@@ -7426,17 +7437,64 @@ impl View {
         }
         cx.notify();
     }
-    fn mcp_connect(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.busy.contains_key(&id) {
+    fn mcp_scope_ok(&self) -> bool {
+        self.selection == Selection::Mcp
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && self.workbench_tool.is_none()
+            && self.command_palette.is_none()
+            && self.saved_document.is_none()
+    }
+    fn mcp_action_visible(&self, w: &mut Window, cx: &mut App) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        self.mcp_scope_ok() && !w.has_active_dialog(cx) && !w.has_active_sheet(cx)
+    }
+    fn mcp_call_context(&self, id: Id, name: &str) -> Option<(&McpSession, &McpTool)> {
+        if !self.mcp_scope_ok() || self.mcp_selected != Some(id) || self.busy.contains_key(&id) {
+            return None;
+        }
+        let session = self.mcp_sessions.get(&id)?;
+        let mut servers = self.data.mcp_servers.iter().filter(|s| s.id == id);
+        if servers.next() != Some(session.server()) || servers.next().is_some() {
+            return None;
+        }
+        let mut tools = self.mcp_tools.get(&id)?.iter().filter(|t| t.name() == name);
+        let tool = tools.next()?;
+        if tools.next().is_some() {
+            return None;
+        }
+        Some((session, tool))
+    }
+    fn mcp_review_current(&self, review: &conclave::mcp::CallReview, cx: &App) -> bool {
+        self.mcp_tool.as_deref() == Some(review.tool().name())
+            && self
+                .mcp_call_context(review.server().id, review.tool().name())
+                .is_some_and(|(session, tool)| {
+                    review.current(session, tool, self.mcp_args.read(cx).value().as_ref())
+                })
+    }
+    fn mcp_connect(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.mcp_action_visible(w, cx)
+            || self.mcp_selected != Some(id)
+            || self.busy.contains_key(&id)
+        {
             return;
         }
         let Some(server) = self.data.mcp_servers.iter().find(|s| s.id == id).cloned() else {
             return;
         };
+        // A reconnect is a new local generation, even if the server returns
+        // the same protocol session ID. Old review and tool list are retired.
+        self.mcp_preview = None;
+        self.mcp_tool = None;
+        self.mcp_sessions.remove(&id);
+        self.mcp_tools.remove(&id);
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
         self.status = "Connecting MCP and listing tools…".into();
         cx.notify();
+        let expected = server.clone();
         let task = cx.background_executor().spawn(async move {
             let session = McpSession::connect(server)?;
             let tools = session.list_tools()?;
@@ -7445,14 +7503,25 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
+                if !this
+                    .busy
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &flag))
+                {
+                    return;
+                }
                 this.busy.remove(&id);
+                if flag.load(Ordering::Acquire)
+                    || !this.data.mcp_servers.iter().any(|s| s == &expected)
+                {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok((session, tools)) => {
-                        if !flag.load(Ordering::Acquire) {
-                            this.status = format!("MCP: {} tools available", tools.len());
-                            this.mcp_sessions.insert(id, session);
-                            this.mcp_tools.insert(id, tools);
-                        }
+                        this.status = format!("MCP: {} tools available", tools.len());
+                        this.mcp_sessions.insert(id, session);
+                        this.mcp_tools.insert(id, tools);
                     }
                     Err(e) => this.status = e.to_string(),
                 }
@@ -7461,49 +7530,80 @@ impl View {
         })
         .detach();
     }
-    fn mcp_prepare(&mut self, cx: &mut Context<Self>) {
-        let (Some(id), Some(tool)) = (self.mcp_selected, self.mcp_tool.clone()) else {
-            return;
-        };
-        let text = self.mcp_args.read(cx).value().to_string();
-        if text.len() > 128 * 1024 {
-            self.status = "MCP arguments too large".into();
-            cx.notify();
+    fn mcp_choose_tool(
+        &mut self,
+        id: Id,
+        painted: &conclave::mcp::ToolPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.mcp_action_visible(w, cx)
+            || !self
+                .mcp_call_context(id, painted.name())
+                .is_some_and(|(s, t)| painted.current(s, t))
+        {
             return;
         }
-        match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(args) if args.is_object() => {
-                self.mcp_preview = Some((id, tool, args));
-                self.status = "Review exact tool and arguments, then approve once".into();
+        self.mcp_tool = Some(painted.name().to_owned());
+        self.mcp_preview = None;
+        cx.notify();
+    }
+    fn mcp_prepare(
+        &mut self,
+        id: Id,
+        painted: &conclave::mcp::ToolPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.mcp_action_visible(w, cx) || self.mcp_tool.as_deref() != Some(painted.name()) {
+            return;
+        }
+        let result = (|| -> conclave::Result<_> {
+            let (session, tool) = self
+                .mcp_call_context(id, painted.name())
+                .ok_or(Error::Conflict)?;
+            if !painted.current(session, tool) {
+                return Err(Error::Conflict);
             }
-            _ => {
-                self.mcp_preview = None;
-                self.status = "Arguments must be a JSON object".into();
+            conclave::mcp::CallReview::prepare(
+                session,
+                tool,
+                self.mcp_args.read(cx).value().as_ref(),
+            )
+        })();
+        match result {
+            Ok(review) => {
+                self.mcp_preview = Some(review);
+                self.status = "Review exact server, tool and arguments, then approve once".into();
             }
+            Err(e) => self.status = format!("MCP review unavailable: {e}. Nothing run."),
         }
         cx.notify();
     }
-    fn mcp_execute(&mut self, cx: &mut Context<Self>) {
-        let Some((id, name, args)) = self.mcp_preview.take() else {
-            return;
-        };
-        if self.busy.contains_key(&id) {
-            self.status = "MCP server busy".into();
+    fn mcp_execute(&mut self, review_id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.mcp_action_visible(w, cx)
+            || !self.mcp_preview.as_ref().is_some_and(|review| {
+                review.id() == review_id && self.mcp_review_current(review, cx)
+            })
+        {
+            self.status = "MCP review changed or unavailable. Review again; nothing run.".into();
             cx.notify();
             return;
         }
-        let Some(session) = self.mcp_sessions.get(&id).cloned() else {
+        let review = self.mcp_preview.take().unwrap();
+        let id = review.server().id;
+        let Some((session, tool)) = self.mcp_call_context(id, review.tool().name()) else {
             return;
         };
-        let Some(tool) = self
-            .mcp_tools
-            .get(&id)
-            .and_then(|ts| ts.iter().find(|t| t.name == name))
-        else {
-            return;
-        };
-        let approved = match conclave::mcp::approve(session.server(), tool, args, true) {
-            Ok(a) => a,
+        let session = session.clone();
+        let generation = session.generation();
+        let approved = match review.approve(
+            &session,
+            tool,
+            self.mcp_args.read(cx).value().as_ref(),
+            true,
+        ) {
+            Ok(approved) => approved,
             Err(e) => {
                 self.status = e.to_string();
                 cx.notify();
@@ -7521,14 +7621,29 @@ impl View {
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
+                if !this
+                    .busy
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &flag))
+                {
+                    return;
+                }
                 this.busy.remove(&id);
+                if flag.load(Ordering::Acquire)
+                    || this.mcp_selected != Some(id)
+                    || !this
+                        .mcp_sessions
+                        .get(&id)
+                        .is_some_and(|s| s.generation() == generation)
+                {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(v) => {
-                        if !flag.load(Ordering::Acquire) {
-                            this.mcp_result = serde_json::to_string_pretty(&v).unwrap_or_default();
-                            this.status =
-                                "MCP result received; not automatically sent to any agent".into();
-                        }
+                        this.mcp_result = serde_json::to_string_pretty(&v).unwrap_or_default();
+                        this.status =
+                            "MCP result received; not automatically sent to any agent".into();
                     }
                     Err(e) => this.status = e.to_string(),
                 }
@@ -7536,6 +7651,17 @@ impl View {
             });
         })
         .detach();
+    }
+    fn mcp_deny(&mut self, review_id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.mcp_action_visible(w, cx)
+            && self
+                .mcp_preview
+                .as_ref()
+                .is_some_and(|r| r.id() == review_id)
+        {
+            self.mcp_preview = None;
+            cx.notify();
+        }
     }
     fn mcp_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.mcp_selected;
@@ -7546,53 +7672,66 @@ impl View {
                 Button::new("mcp-connect")
                     .label("Connect / list tools")
                     .disabled(self.busy.contains_key(&id))
-                    .on_click(cx.listener(move |this, _, _, cx| this.mcp_connect(id, cx))),
+                    .on_click(cx.listener(move |this, _, w, cx| this.mcp_connect(id, w, cx))),
             );
-            if let Some(tools) = self.mcp_tools.get(&id) {
+            if let Some(tools) = self
+                .mcp_tools
+                .get(&id)
+                .filter(|_| self.mcp_sessions.contains_key(&id))
+            {
                 panel = panel.child(
                     div()
                         .id("mcp-tool-list")
                         .max_h(px(180.))
                         .overflow_y_scroll()
                         .child(v_flex().gap_2().children(tools.iter().map(|t| {
-                            let name = t.name.clone();
+                            let name = t.name().to_owned();
+                            let painted = t.pin();
                             let selected = self.mcp_tool.as_ref() == Some(&name);
                             v_flex()
                                 .child(
                                     Button::new(SharedString::from(format!("mcp-tool-{name}")))
                                         .label(name.clone())
                                         .when(selected, |b| b.primary())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.mcp_tool = Some(name.clone());
-                                            this.mcp_preview = None;
-                                            cx.notify()
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.mcp_choose_tool(id, &painted, w, cx);
                                         })),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(t.description.clone()),
+                                        .child(t.description().to_owned()),
                                 )
                         }))),
                 )
             }
-            if let Some(tool) = &self.mcp_tool {
+            if let Some((_, tool)) = self
+                .mcp_tool
+                .as_deref()
+                .and_then(|name| self.mcp_call_context(id, name))
+            {
+                let name = tool.name().to_owned();
+                let painted = tool.pin();
                 panel = panel
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Tool: {tool}")),
+                            .child(format!("Tool: {name}")),
                     )
                     .child(Input::new(&self.mcp_args))
-                    .child(
-                        Button::new("mcp-prepare")
-                            .label("Prepare call")
-                            .on_click(cx.listener(|this, _, _, cx| this.mcp_prepare(cx))),
-                    );
+                    .child(Button::new("mcp-prepare").label("Prepare call").on_click(
+                        cx.listener(move |this, _, w, cx| this.mcp_prepare(id, &painted, w, cx)),
+                    ));
             }
-            if let Some((_, name, args)) = &self.mcp_preview {
+            if let Some(review) = self
+                .mcp_preview
+                .as_ref()
+                .filter(|review| review.server().id == id)
+            {
+                let review_id = review.id();
+                let current = self.mcp_review_current(review, cx);
                 panel = panel.child(
                     v_flex()
                         .border_1()
@@ -7600,8 +7739,42 @@ impl View {
                         .rounded_lg()
                         .p_3()
                         .gap_2()
-                        .child(div().text_sm().child(format!("Approve once: {name}")))
-                        .child(div().text_sm().child(args.to_string()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Approve once: {}", review.tool().name())),
+                        )
+                        .child(div().text_xs().child(format!(
+                            "Server: {} — {}",
+                            review.server().name,
+                            review.server().endpoint
+                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(review.tool().description().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .id("mcp-reviewed-content")
+                                .max_h(rems(8.))
+                                .overflow_y_scroll()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .child(format!("Input schema: {}", review.tool().schema())),
+                                )
+                                .child(div().text_sm().child(review.arguments().to_string())),
+                        )
+                        .when(!current, |p| {
+                            p.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Review changed; prepare again before running."),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .gap_2()
@@ -7609,14 +7782,14 @@ impl View {
                                     Button::new("mcp-confirm")
                                         .primary()
                                         .label("Approve once & run")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.mcp_execute(cx)),
-                                        ),
+                                        .disabled(!current)
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.mcp_execute(review_id, w, cx)
+                                        })),
                                 )
                                 .child(Button::new("mcp-deny").label("Cancel").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.mcp_preview = None;
-                                        cx.notify()
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.mcp_deny(review_id, w, cx);
                                     }),
                                 )),
                         ),
@@ -15478,8 +15651,12 @@ mod desktop_smoke {
 }
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_mcp_review_smoke.rs"]
+mod desktop_mcp_review_smoke;
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_navigation_smoke.rs"]
 mod desktop_navigation_smoke;
+
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_schedule_alias_smoke.rs"]
 mod desktop_schedule_alias_smoke;
