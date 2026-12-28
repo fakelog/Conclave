@@ -44,6 +44,7 @@ jobs:
       source_sha: ${{ steps.source.outputs.sha }}
       ci_run_id: ${{ steps.ci.outputs.run_id }}
       ci_attempt: ${{ steps.ci.outputs.attempt }}
+      optional_audio: ${{ steps.source.outputs.optional_audio }}
     steps:
       - name: Require the exact reviewed main commit
         shell: bash
@@ -83,9 +84,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test -z "$(git status --porcelain)"
           python3 - <<'PY'
-          import os, re, tomllib
+          import os, pathlib, re, subprocess, tomllib
           tag = os.environ["RELEASE_TAG"]
-          version = tomllib.load(open("Cargo.toml", "rb"))["package"]["version"]
+          package = tomllib.load(open("Cargo.toml", "rb"))["package"]
+          version = package["version"]
           # Strict SemVer core and prerelease identifiers; exclude build metadata.
           num = r"(?:0|[1-9][0-9]*)"
           ident = rf"(?:{num}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
@@ -96,6 +98,34 @@ jobs:
               raise SystemExit("Tag must match the committed Cargo.toml package version")
           if "-" in tag and os.environ["PRERELEASE"] != "true":
               raise SystemExit("A prerelease version must be marked as prerelease")
+          # Only the final reviewed GUI integration may declare this marker.
+          # Selecting an older ancestor never enables its incomplete helper.
+          release = package.get("metadata", {}).get("conclave", {}).get("release", {})
+          marker = release.get("optional-audio", None)
+          if "optional-audio" not in release:
+              enabled = False
+          elif type(marker) is str and marker == "pipewire-helper-v1":
+              enabled = True
+              witnesses = (
+                  "crates/audio-helper/Cargo.toml",
+                  "crates/audio-helper/Cargo.lock",
+                  "crates/audio-helper/assets/conclave-audio.conf",
+                  "crates/audio-helper/DEPENDENCY-LICENSES.txt",
+                  "src/audio_supervisor.rs",
+                  "src/bin/conclave/saved_audio.rs",
+                  "src/gui_tests/conclave_saved_audio_smoke.rs",
+                  "packaging/linux/build_appimage.py",
+              )
+              for name in witnesses:
+                  path = pathlib.Path(name)
+                  if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                      raise SystemExit("Incomplete reviewed audio release source")
+                  subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
+                                 check=True, stdout=subprocess.DEVNULL)
+          else:
+              raise SystemExit("Unknown optional audio release protocol")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("optional_audio=" + str(enabled).lower(), file=out)
           PY
           echo "sha=$EXPECTED_SHA" >> "$GITHUB_OUTPUT"
       - name: Require successful push CI for the exact selected commit
@@ -105,6 +135,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
+          OPTIONAL_AUDIO: ${{ steps.source.outputs.optional_audio }}
         run: |
           test "$SOURCE_SHA" = "$EXPECTED_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -151,7 +182,13 @@ jobs:
           jobs = get_complete(
               f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs",
           )
-          for name in ("core (ubuntu-26.04)", "desktop (ubuntu-26.04)"):
+          required = ["core (ubuntu-26.04)", "desktop (ubuntu-26.04)"]
+          optional_audio = os.environ["OPTIONAL_AUDIO"]
+          if optional_audio == "true":
+              required.extend(["audio (ubuntu-24.04)", "audio (ubuntu-26.04)"])
+          elif optional_audio != "false":
+              raise SystemExit("Invalid optional audio selection")
+          for name in required:
               exact = [job for job in jobs if job["name"] == name]
               if len(exact) != 1 or not (
                   exact[0]["run_id"] == run_id
@@ -159,7 +196,7 @@ jobs:
                   and exact[0]["status"] == "completed"
                   and exact[0]["conclusion"] == "success"
               ):
-                  raise SystemExit("Both Linux CI jobs must pass in the same exact attempt")
+                  raise SystemExit(f"Required Linux CI job {name} must pass in the same exact attempt")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print(f"run_id={run_id}", file=out)
               print(f"attempt={attempt}", file=out)
@@ -195,6 +232,54 @@ jobs:
               exit 1
             fi
           done
+      - name: Build the optional production audio helper on Noble
+        id: audio
+        if: steps.source.outputs.optional_audio == 'true'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          # Build-time only; no PipeWire service, module or runtime install.
+          sudo apt-get install -y --no-install-recommends libclang-dev
+          work="$(mktemp -d "$RUNNER_TEMP/conclave-audio-release.XXXXXXXX")"
+          mkdir "$work/debs" "$work/root"
+          (
+            cd "$work/debs"
+            version="$(apt-cache policy libpipewire-0.3-dev | awk '/Candidate:/{print $2}')"
+            test -n "$version"
+            test "$version" != "(none)"
+            # apt authenticates the downloads against its signed archive index.
+            for package in libpipewire-0.3-dev libspa-0.2-dev libpipewire-0.3-0t64; do
+              apt-get download "$package=$version"
+            done
+            for archive in ./*.deb; do
+              dpkg-deb -f "$archive" Package Version
+              dpkg-deb -x "$archive" "$work/root"
+            done
+          )
+          sdk="$work/root"
+          libdir="$sdk/usr/lib/x86_64-linux-gnu"
+          test -f "$libdir/pkgconfig/libpipewire-0.3.pc"
+          (
+            unset PKG_CONFIG_PATH
+            export PKG_CONFIG_SYSROOT_DIR="$sdk"
+            export PKG_CONFIG_LIBDIR="$libdir/pkgconfig:$sdk/usr/share/pkgconfig"
+            export LIBRARY_PATH="$libdir"
+            export CARGO_TARGET_DIR="$work/target"
+            cd crates/audio-helper
+            cargo build --locked --release --no-default-features
+          )
+          helper="$work/target/release/conclave-audio-helper"
+          test -x "$helper"
+          needed="$(readelf -W -d "$helper")"
+          grep -F 'Shared library: [libpipewire-0.3.so.0]' <<< "$needed"
+          if grep -E '\((RPATH|RUNPATH)\)' <<< "$needed"; then
+            echo "Unexpected helper runtime search path" >&2
+            exit 1
+          fi
+          echo "helper=$helper" >> "$GITHUB_OUTPUT"
+          echo "libdir=$libdir" >> "$GITHUB_OUTPUT"
       - name: Obtain and verify pinned AppImage tooling
         shell: bash
         run: |
@@ -221,16 +306,29 @@ jobs:
         id: package
         shell: bash
         env:
+          AUDIO_HELPER: ${{ steps.audio.outputs.helper }}
+          AUDIO_LIBDIR: ${{ steps.audio.outputs.libdir }}
           RELEASE_TAG: ${{ inputs.tag }}
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
+          OPTIONAL_AUDIO: ${{ steps.source.outputs.optional_audio }}
         run: |
           test "$SOURCE_SHA" = "$EXPECTED_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           tools="$RUNNER_TEMP/conclave-appimage-tools"
           mkdir dist
+          audio_args=()
+          if [[ "$OPTIONAL_AUDIO" == true ]]; then
+            test -n "$AUDIO_HELPER"
+            test -x "$AUDIO_HELPER"
+            test -n "$AUDIO_LIBDIR"
+            test -d "$AUDIO_LIBDIR"
+            audio_args=(--audio-helper "$AUDIO_HELPER" --library-dir "$AUDIO_LIBDIR")
+          elif [[ "$OPTIONAL_AUDIO" != false ]]; then
+            exit 1
+          fi
           python3 packaging/linux/build_appimage.py \
-            --gui target/release/conclave --cli target/release/conclavectl \
+            --gui target/release/conclave --cli target/release/conclavectl "${audio_args[@]}" \
             --arch x86_64 --version "${RELEASE_TAG#v}" \
             --tool "$tools/appimagetool-x86_64.AppImage" \
             --tool-sha256 ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 \
@@ -255,13 +353,21 @@ jobs:
           elif [[ "$pdf_feature" != 0 ]]; then
             exit 1
           fi
-          python3 - "$image" "$extracted/usr/share/conclave/runtime-dependencies.json" <<'PY'
-          import hashlib, json, sys
+          if [[ "$OPTIONAL_AUDIO" == true ]]; then
+            cmp "$AUDIO_HELPER" "$extracted/usr/bin/conclave-audio-helper"
+            cmp crates/audio-helper/assets/conclave-audio.conf "$extracted/usr/bin/conclave-audio-config/conclave-audio.conf"
+            cmp crates/audio-helper/DEPENDENCY-LICENSES.txt "$extracted/usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt"
+            test -x "$extracted/usr/bin/conclave-audio-helper"
+            test ! -L "$extracted/usr/bin/conclave-audio-helper"
+          fi
+          python3 - "$image" "$extracted" <<'PY'
+          import hashlib, json, os, pathlib, re, stat, sys
           with open(sys.argv[1], "rb") as image:
               h = image.read(11)
           if h[:4] != b"\x7fELF" or h[8:11] != b"AI\x02":
               raise SystemExit("Not a Type 2 AppImage")
-          observed = json.load(open(sys.argv[2]))
+          root = pathlib.Path(sys.argv[2])
+          observed = json.loads((root / "usr/share/conclave/runtime-dependencies.json").read_text())
           floor = tuple(map(int, observed["minimum_detected_glibc"].split(".")))
           if floor > (2, 39):
               raise SystemExit("Release exceeds glibc 2.39 baseline; review build runner")
@@ -272,6 +378,42 @@ jobs:
               with open(f, "rb") as binary:
                   if hashlib.file_digest(binary, "sha256").hexdigest() != observed[name + "_sha256"]:
                       raise SystemExit("Embedded binary provenance mismatch")
+          def audio_soname(name):
+              return re.fullmatch(r"lib(?:pipewire(?:-.*)?|spa(?:-.*)?)\.so(?:\..*)?", name) is not None
+          if any(audio_soname(name) for name in observed["host_dt_needed"]):
+              raise SystemExit("Main GUI/CLI unexpectedly depends on optional audio")
+          if observed["bundled_sonames"] or list((root / "usr/lib").iterdir()):
+              raise SystemExit("Unexpected bundled runtime libraries")
+          audio = observed.get("optional_audio")
+          entries = (
+              ("helper_sha256", "usr/bin/conclave-audio-helper", 0o755),
+              ("config_sha256", "usr/bin/conclave-audio-config/conclave-audio.conf", 0o644),
+              ("licenses_sha256", "usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt", 0o644),
+          )
+          if os.environ["OPTIONAL_AUDIO"] == "true":
+              if not isinstance(audio, dict) or "libpipewire-0.3.so.0" not in audio["host_dt_needed"]:
+                  raise SystemExit("Missing independent audio helper dependency report")
+              audio_floor = tuple(map(int, audio["minimum_detected_glibc"].split(".")))
+              if audio_floor > floor:
+                  raise SystemExit("Package glibc floor excludes the audio helper")
+              config_dir = root / "usr/bin/conclave-audio-config"
+              if config_dir.is_symlink() or {p.name for p in config_dir.iterdir()} != {"conclave-audio.conf"}:
+                  raise SystemExit("Unexpected audio configuration directory")
+              for field, rel, mode in entries:
+                  path = root / rel
+                  if path.is_symlink() or not path.is_file() or stat.S_IMODE(path.stat().st_mode) != mode:
+                      raise SystemExit("Unexpected audio helper file or mode")
+                  with path.open("rb") as stream:
+                      if hashlib.file_digest(stream, "sha256").hexdigest() != audio[field]:
+                          raise SystemExit("Embedded audio helper provenance mismatch")
+          else:
+              # Historical packages may not yet contain the report key.
+              if audio is not None or any((root / rel).exists() or (root / rel).is_symlink()
+                                          for _, rel, _ in entries):
+                  raise SystemExit("Unexpected audio helper in historical release")
+              config_dir = root / "usr/bin/conclave-audio-config"
+              if config_dir.exists() or config_dir.is_symlink():
+                  raise SystemExit("Unexpected audio helper configuration directory")
           PY
           for mode in runtime extracted; do
             dir="$smoke/$mode"
@@ -349,10 +491,17 @@ jobs:
           GLIBC_FLOOR: ${{ needs.build.outputs.glibc }}
           CI_RUN_ID: ${{ needs.build.outputs.ci_run_id }}
           CI_ATTEMPT: ${{ needs.build.outputs.ci_attempt }}
+          OPTIONAL_AUDIO: ${{ needs.build.outputs.optional_audio }}
         run: |
           test "$EXPECTED_SHA" = "$INPUT_SHA"
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$CI_RUN_ID" =~ ^[1-9][0-9]*$ && "$CI_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          audio_note=""
+          if [[ "$OPTIONAL_AUDIO" == true ]]; then
+            audio_note=" Optional local WAV playback requires a compatible host PipeWire session, client library, modules and SPA plugins; none are bundled or installed. Playback is unavailable if these are absent. Audio CI used isolated null sinks only, not physical devices."
+          elif [[ "$OPTIONAL_AUDIO" != false ]]; then
+            exit 1
+          fi
           # List all releases to detect an existing draft or published tag;
           # API failure aborts, rather than treating it as "not found".
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/existing-release-tags"
@@ -374,6 +523,6 @@ jobs:
             dist/Conclave-x86_64.AppImage dist/Conclave-x86_64.AppImage.sha256 \
             --repo "$GITHUB_REPOSITORY" --target "$EXPECTED_SHA" --verify-tag \
             --title "Conclave $RELEASE_TAG" "${flags[@]}" \
-            --notes "Linux x86_64 AppImage only. Source commit: $EXPECTED_SHA. Verified push CI: https://github.com/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/attempts/$CI_ATTEMPT. SHA-256: $EXPECTED_DIGEST. Detected packaged ELF glibc floor: $GLIBC_FLOOR. Compatible host graphics, display, font and CA libraries are required. Offline package and CLI smoke verified; real Dot accounts not tested."
+            --notes "Linux x86_64 AppImage only. Source commit: $EXPECTED_SHA. Verified push CI: https://github.com/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/attempts/$CI_ATTEMPT. SHA-256: $EXPECTED_DIGEST. Detected packaged ELF glibc floor: $GLIBC_FLOOR. Compatible host graphics, display, font and CA libraries are required. Offline package and CLI smoke verified; real Dot accounts not tested.$audio_note"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')" = "$EXPECTED_SHA"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url,tagName,isPrerelease,assets
