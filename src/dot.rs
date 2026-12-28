@@ -10079,6 +10079,283 @@ mod verified_history_tests {
         credentials.set(a.id, ACCOUNT_FILE_TOKEN.into()).unwrap();
         (state, credentials, a, p, r, raw)
     }
+    fn history_part_fixture() -> (
+        Snapshot,
+        crate::Credentials,
+        Account,
+        Value,
+        Value,
+        Value,
+        Id,
+    ) {
+        let (_, credentials, a, p, r, mut raw) = account_file_fixture();
+        raw["items"][0]["content"]["attachments"] = json!([{
+            "type":"file","attachment_id":"part-generic",
+            "file":{"name":"report.txt","mime_type":"text/plain",
+                "download_url":"https://files.oaiusercontent.com/part_fixture?sig=synthetic-part-only"}
+        }]);
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        state
+            .merge_dot_page(a.id, parse_page(&a, None, MAX_PAGE, &raw).unwrap())
+            .unwrap();
+        let local = state.messages(a.id)[0].id;
+        assert!(state.messages(a.id)[0].dot_attachments[0].file_id.is_none());
+        (state, credentials, a, p, r, raw, local)
+    }
+    #[test]
+    fn explicit_history_part_latest_url_exact_storage_and_scoped_pinned_save() {
+        let (state, mut credentials, a, p, r, history, local) = history_part_fixture();
+        let baseline = serde_json::to_vec(&state).unwrap();
+        assert!(!String::from_utf8_lossy(&baseline).contains("synthetic-part-only"));
+        assert!(
+            state
+                .dot_download_target(a.id, "generic-msg", "part-generic")
+                .is_err()
+        );
+        assert!(
+            AccountFileDownloadPlan::prepare(
+                &state,
+                &credentials,
+                a.id,
+                "generic-msg",
+                "part-generic"
+            )
+            .is_err()
+        );
+        let plan =
+            HistoryPartDownloadPlan::prepare(&state, &credentials, a.id, local, "part-generic")
+                .unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (root, witness) = server_with_workspace(
+            vec![(PROFILE, p.clone()), (ROOM, r.clone()), (HISTORY, history)],
+            Some(ACCOUNT_FILE_WS),
+        );
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        let resolved = http.resolve_history_part(&plan, &cancel).unwrap();
+        witness.join().unwrap();
+        assert!(!resolved.send_bearer);
+        assert_eq!(resolved.room_declared_mime.as_deref(), Some("text/plain"));
+        assert_eq!(
+            resolved.url.as_str(),
+            "https://files.oaiusercontent.com/part_fixture?sig=synthetic-part-only"
+        );
+        // Test-only rewrite after the genuine allowlist check. Body GET is
+        // real literal loopback; no access to a provider or secret URL.
+        let (url, storage) = account_file_storage("200 OK");
+        let downloaded = history_part::finish_history_part(
+            &http,
+            &plan,
+            DownloadUrl { url, ..resolved },
+            &cancel,
+        )
+        .unwrap();
+        storage.join().unwrap();
+        let receipt = downloaded.receipt();
+        assert_eq!(receipt.message_id, "generic-msg");
+        assert_eq!(receipt.attachment_id, "part-generic");
+        assert_eq!(receipt.bytes, b"fixture exact bytes".len());
+        assert_eq!(
+            receipt.sha256,
+            ring::digest::digest(&ring::digest::SHA256, b"fixture exact bytes")
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let receipt_json = serde_json::to_value(receipt).unwrap();
+        assert!(
+            receipt_json.get("file_id").is_none() && receipt_json.get("download_url").is_none()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let output = crate::export::PinnedOutput::prepare(&dir.path().join("report.txt")).unwrap();
+        let other =
+            HistoryPartDownloadPlan::prepare(&state, &credentials, a.id, local, "part-generic")
+                .unwrap();
+        assert!(
+            downloaded
+                .save_pinned(&other, &state, &credentials, &output)
+                .is_err()
+        );
+        assert!(!output.path().exists());
+        downloaded
+            .save_pinned(&plan, &state, &credentials, &output)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(output.path()).unwrap(),
+            b"fixture exact bytes"
+        );
+        assert!(
+            downloaded
+                .save_pinned(&plan, &state, &credentials, &output)
+                .is_err()
+        );
+        let (url, storage) = account_file_storage("206 Partial Content");
+        assert!(
+            history_part::finish_history_part(
+                &http,
+                &plan,
+                DownloadUrl {
+                    url,
+                    send_bearer: false,
+                    room_declared_mime: None
+                },
+                &cancel
+            )
+            .is_err()
+        );
+        storage.join().unwrap();
+        credentials
+            .set(a.id, "replacement-synthetic".into())
+            .unwrap();
+        let stale = crate::export::PinnedOutput::prepare(&dir.path().join("stale.txt")).unwrap();
+        assert!(
+            downloaded
+                .save_pinned(&plan, &state, &credentials, &stale)
+                .is_err()
+        );
+        assert!(!stale.path().exists());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+    }
+    #[test]
+    fn explicit_history_part_rejects_collisions_scope_url_and_missing_latest_before_storage() {
+        let (state, credentials, a, p, r, history, local) = history_part_fixture();
+        let plan =
+            HistoryPartDownloadPlan::prepare(&state, &credentials, a.id, local, "part-generic")
+                .unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut cases = Vec::new();
+        for (path, value) in [
+            (
+                "/items/0/content/attachments/0/file/id",
+                json!("foreign-file"),
+            ),
+            ("/items/0/content/attachments/0/type", json!("widget")),
+            (
+                "/items/0/content/attachments/0/file/name",
+                json!("changed.txt"),
+            ),
+            (
+                "/items/0/content/attachments/0/file/download_url",
+                json!("https://files.oaiusercontent.com.attacker.invalid/file"),
+            ),
+            (
+                "/items/0/content/attachments/0/file/download_url",
+                json!("https://chatgpt.com/backend-api/files/private"),
+            ),
+            (
+                "/items/0/content/attachments/0/file/download_url",
+                json!("https://chatgpt.com/backend-api/estuary/content?id=part-generic"),
+            ),
+            (
+                "/items/0/content/attachments/0/file/download_url",
+                json!("http://files.oaiusercontent.com/file"),
+            ),
+            (
+                "/items/0/content/attachments/0/file/download_url",
+                json!("https://files.oaiusercontent.com/a\\b"),
+            ),
+        ] {
+            let mut bad = history.clone();
+            if path.ends_with("/file/id") {
+                bad["items"][0]["content"]["attachments"][0]["file"]["id"] = value;
+            } else {
+                *bad.pointer_mut(path).unwrap() = value;
+            }
+            cases.push(bad);
+        }
+        let mut bad = history.clone();
+        bad["items"][0]["content"]["attachments"][0]["url"] =
+            json!("https://files.oaiusercontent.com/other?sig=bad");
+        cases.push(bad);
+        let mut bad = history.clone();
+        bad["items"][0]["content"]["attachments"][0]["name"] = json!("contradictory.txt");
+        cases.push(bad);
+        let mut bad = history.clone();
+        bad["items"][0]["content"]["attachments"][0]["account_id"] = json!("foreign-workspace");
+        cases.push(bad);
+        let mut bad = history.clone();
+        bad["items"][0]["content"]["attachments"][0]["file"]["workspace_id"] =
+            json!("foreign-workspace");
+        cases.push(bad);
+        let mut bad = history.clone();
+        bad["items"][0]["content"]["files"] = bad["items"][0]["content"]["attachments"].clone();
+        cases.push(bad);
+        let mut bad = history.clone();
+        let mut alias = bad["items"][0].clone();
+        alias["id"] = json!("different-msg");
+        bad["items"].as_array_mut().unwrap().push(alias);
+        cases.push(bad);
+        let mut bad = history.clone();
+        bad["items"][0]["message_id"] = json!("different-id");
+        cases.push(bad);
+        let mut bad = history.clone();
+        bad["items"][0]["account_user_id"] = json!("human-member");
+        cases.push(bad);
+        let mut bad = history.clone();
+        bad["account_id"] = json!("foreign-workspace");
+        cases.push(bad);
+        cases.push(json!({"items":[{"id":"generic-msg","room_id":"fixture-room","deleted_at":"2026-01-02T00:00:00Z"}]}));
+        for wire in cases {
+            let (root, witness) = server_with_workspace(
+                vec![(PROFILE, p.clone()), (ROOM, r.clone()), (HISTORY, wire)],
+                Some(ACCOUNT_FILE_WS),
+            );
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(ACCOUNT_FILE_TOKEN),
+                root,
+            };
+            assert!(matches!(
+                http.resolve_history_part(&plan, &cancel),
+                Err(HistoryPartDownloadError::Other(_))
+            ));
+            witness.join().unwrap();
+        }
+        let mut no_url = history.clone();
+        no_url["items"][0]["content"]["attachments"][0]["file"]
+            .as_object_mut()
+            .unwrap()
+            .remove("download_url");
+        let (root, witness) = server_with_workspace(
+            vec![(PROFILE, p.clone()), (ROOM, r.clone()), (HISTORY, no_url)],
+            Some(ACCOUNT_FILE_WS),
+        );
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        assert!(matches!(
+            http.resolve_history_part(&plan, &cancel),
+            Err(HistoryPartDownloadError::MissingUrl)
+        ));
+        witness.join().unwrap();
+        let (root, witness) = server_with_workspace(
+            vec![(PROFILE, p), (ROOM, r), (HISTORY, json!({"items":[]}))],
+            Some(ACCOUNT_FILE_WS),
+        );
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        assert!(matches!(
+            http.resolve_history_part(&plan, &cancel),
+            Err(HistoryPartDownloadError::LatestPageMiss)
+        ));
+        witness.join().unwrap();
+    }
     fn account_file_plan(
         state: &Snapshot,
         credentials: &crate::Credentials,
@@ -13423,3 +13700,10 @@ mod library_url_only_tests {
         }
     }
 }
+
+#[path = "dot_history_part.rs"]
+mod history_part;
+pub use history_part::{
+    HistoryPartDownloadError, HistoryPartDownloadPlan, HistoryPartDownloadResult,
+    HistoryPartDownloaded, HistoryPartReceipt,
+};
