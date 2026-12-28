@@ -9,6 +9,7 @@ pub mod attachment;
 pub mod credential_fence;
 pub mod cue;
 pub mod dot;
+pub mod dot_account_create;
 pub mod dot_auth_status;
 pub mod dot_celsius;
 pub mod dot_credentials;

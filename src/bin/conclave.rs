@@ -1,5 +1,8 @@
 extern crate gpui_kit as gpui;
 
+#[path = "conclave/account_create.rs"]
+mod account_create;
+
 #[path = "conclave/account_install.rs"]
 mod account_install;
 
@@ -1373,9 +1376,12 @@ struct View {
     sidebar_toggle_focus: FocusHandle,
     adding: bool,
     add_dialog: Option<gpui_kit::component::dialog::DialogId>,
-    add_origin: Option<(Selection, bool, bool)>,
+    add_origin: Option<account_create::AddOrigin>,
+    add_review: Option<account_create::AddDotReview>,
+    add_review_back_focus: FocusHandle,
     add_error: Option<String>,
     add_secret: Entity<InputState>,
+    add_dot_workspace: Entity<InputState>,
     new_provider: Provider,
     name: Entity<InputState>,
     endpoint: Entity<InputState>,
@@ -1793,6 +1799,9 @@ impl View {
                 .placeholder("New account session credential")
                 .masked(true)
         });
+        cx.observe(&add_secret, |_, _, cx| cx.notify()).detach();
+        let add_dot_workspace =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional ChatGPT workspace ID"));
         let vault_pass = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Vault passphrase (12+ characters)")
@@ -1934,8 +1943,11 @@ impl View {
             adding: false,
             add_dialog: None,
             add_origin: None,
+            add_review: None,
+            add_review_back_focus: cx.focus_handle().tab_stop(true),
             add_error: None,
             add_secret,
+            add_dot_workspace,
             new_provider: Provider::Dot,
             name,
             endpoint,
@@ -2168,6 +2180,9 @@ impl View {
     }
     fn choose_provider(&mut self, p: Provider, w: &mut Window, cx: &mut Context<Self>) {
         self.new_provider = p;
+        self.add_review = None;
+        self.add_dot_workspace
+            .update(cx, |i, cx| i.set_value("", w, cx));
         self.endpoint
             .update(cx, |i, cx| i.set_value(p.default_url(), w, cx));
         self.model
@@ -2179,6 +2194,7 @@ impl View {
     fn clean_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.adding = false;
         self.add_origin = None;
+        self.add_review = None;
         self.add_error = None;
         self.name.update(cx, |i, cx| i.set_value("", w, cx));
         self.new_proxy.update(cx, |i, cx| i.set_value("", w, cx));
@@ -2214,11 +2230,7 @@ impl View {
         self.clean_add_dialog(w, cx);
         self.stop_dot_watch();
         self.adding = true;
-        self.add_origin = Some((
-            self.selection,
-            self.group_management,
-            self.app_settings_open,
-        ));
+        self.add_origin = Some(self.current_add_origin(cx));
         self.room_creating = false;
         let weak = cx.weak_entity();
         let opening_id = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -2226,26 +2238,73 @@ impl View {
         let handle = w.open_dialog(cx, move |dialog, window, app| {
             let body = weak.upgrade().map(|entity| {
                 entity.update(app, |view, cx| {
-                    view.add_form(window.viewport_size().height * 0.60, cx)
-                        .into_any_element()
+                    if opening_id_for_dialog.get().is_none()
+                        || view.add_dialog != opening_id_for_dialog.get()
+                    {
+                        return div().into_any_element();
+                    }
+                    if view.add_review.is_some() {
+                        view.add_dot_review_body(window.viewport_size().height * 0.60, cx)
+                    } else {
+                        view.add_form(window.viewport_size().height * 0.60, cx)
+                            .into_any_element()
+                    }
                 })
             });
             let footer = weak.upgrade().map(|entity| {
                 entity.update(app, |view, cx| {
+                    let Some(handle) = opening_id_for_dialog.get() else {
+                        return div().into_any_element();
+                    };
+                    let review_id = view.add_dot_review_id();
+                    let provider = view.new_provider;
+                    let review_credential =
+                        provider == Provider::Dot && !view.add_secret.read(cx).value().is_empty();
                     h_flex()
                         .gap_2()
                         .child(
-                            Button::new("cancel-add").label("Cancel").on_click(
-                                cx.listener(|this, _, w, cx| this.close_add_dialog(w, cx)),
-                            ),
+                            Button::new("cancel-add")
+                                .label("Cancel")
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if this.add_dialog == Some(handle) {
+                                        this.close_add_dialog(w, cx);
+                                    }
+                                })),
                         )
-                        .child(
-                            Button::new("save-account")
-                                .primary()
-                                .label("Save local account")
-                                .disabled(view.vault_busy)
-                                .on_click(cx.listener(|this, _, w, cx| this.add_account(w, cx))),
-                        )
+                        .when_some(review_id, |row, review_id| {
+                            row.child(
+                                Button::new("back-add-dot-review")
+                                    .label("Back to form")
+                                    .track_focus(&view.add_review_back_focus)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.back_add_dot_review(handle, review_id, w, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("confirm-add-dot")
+                                    .primary()
+                                    .label("Create reviewed Dot")
+                                    .disabled(!view.add_review_current(handle, review_id, cx))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.confirm_add_dot(handle, review_id, w, cx)
+                                    })),
+                            )
+                        })
+                        .when(review_id.is_none(), |row| {
+                            row.child(
+                                Button::new("save-account")
+                                    .primary()
+                                    .label(if review_credential {
+                                        "Review new Dot"
+                                    } else {
+                                        "Save local account"
+                                    })
+                                    .disabled(view.vault_busy)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.add_account(handle, provider, review_credential, w, cx)
+                                    })),
+                            )
+                        })
                         .into_any_element()
                 })
             });
@@ -2272,47 +2331,76 @@ impl View {
         self.add_dialog = Some(handle);
         cx.notify();
     }
-    fn add_account(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.vault_busy || !self.adding || self.add_dialog.is_none() {
+    fn add_account(
+        &mut self,
+        handle: gpui_kit::component::dialog::DialogId,
+        provider: Provider,
+        review_credential: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.add_dialog != Some(handle)
+            || self.add_review.is_some()
+            || self.vault_busy
+            || self.new_provider != provider
+            || review_credential
+                != (provider == Provider::Dot && !self.add_secret.read(cx).value().is_empty())
+        {
             return;
         }
-        let result = (|| -> conclave::Result<Id> {
-            if self.add_origin
-                != Some((
-                    self.selection,
-                    self.group_management,
-                    self.app_settings_open,
-                ))
-                || self.app_settings_has_draft(cx)
-            {
-                return Err(Error::Conflict);
+        let result = (|| -> conclave::Result<Option<Id>> {
+            if !self.add_scope_current(handle, cx) {
+                return Err(conclave::Error::Conflict);
             }
-            let n = self.name.read(cx).value().to_string();
-            let e = self.endpoint.read(cx).value().to_string();
-            let m = self.model.read(cx).value().to_string();
-            let mut a = Account::new(&n, self.new_provider, &e, &m)?;
-            a.set_proxy(self.new_proxy.read(cx).value().as_ref())?;
-            let id = a.id;
-            // Validate credential and metadata in scratch state, then save
-            // exactly once before exposing the account. No network is opened.
+            let form = self.add_form_pin(cx);
+            let account = form.account()?;
+            let id = account.id;
+            if account.provider == Provider::Dot && !self.add_secret.read(cx).value().is_empty() {
+                let prepared = {
+                    let raw = self.add_secret.read(cx).value();
+                    conclave::dot_account_create::NewDotAccountReview::prepare(
+                        &account,
+                        raw.as_bytes(),
+                    )
+                };
+                // Neither a failed parse nor a pending review leaves the
+                // masked credential or its undo history in the form.
+                self.add_secret
+                    .update(cx, |input, cx| input.set_value("", w, cx));
+                let origin = self.add_origin.clone().ok_or(conclave::Error::Conflict)?;
+                self.add_review = Some(account_create::AddDotReview::new(
+                    handle, origin, form, prepared?,
+                ));
+                self.add_error = None;
+                // The Save control was unmounted; keep keyboard focus on
+                // the safe Back action rather than default-confirming.
+                self.add_review_back_focus.focus(w, cx);
+                self.status = "Review the new Dot destination; nothing saved yet.".into();
+                return Ok(None);
+            }
+            // Preserve the existing credential-less Dot path and non-Dot
+            // configuration. A nonempty Dot credential MUST use the review.
             let mut credentials = Credentials::default();
-            credentials.set(id, self.add_secret.read(cx).value().to_string())?;
+            if account.provider != Provider::Dot {
+                credentials.set(id, self.add_secret.read(cx).value().to_string())?;
+            }
             let mut next = self.data.clone();
-            next.add_account(a)?;
+            next.add_account(account)?;
             self.store.save(&next)?;
             self.data = next;
             self.credentials.merge(credentials);
-            Ok(id)
+            Ok(Some(id))
         })();
         match result {
-            Ok(id) => {
+            Ok(Some(id)) => {
                 self.close_add_dialog(w, cx);
                 self.navigate_inner(Selection::Account(id), false, w, cx);
                 self.inspector = true;
                 self.status = "Account added locally. Credentials remain session-only.".into();
             }
-            Err(e) => {
-                self.add_error = Some(format!("Account not saved: {e}"));
+            Ok(None) => {}
+            Err(error) => {
+                self.add_error = Some(format!("Account not saved: {error}"));
                 self.status = "Account not saved. Review the local form.".into();
             }
         }
@@ -10046,8 +10134,12 @@ impl View {
                     .description("HTTP(S) / SOCKS5(H), no credentials")
                     .child(Input::new(&self.new_proxy).id("add-account-proxy")
                         .accessibility_id("conclave.add-bot.proxy").aria_label("Per-account proxy (optional)")))
+                .when(self.new_provider == Provider::Dot, |form| form.child(Field::new().label("ChatGPT workspace ID (optional)")
+                    .description("Select explicitly before importing a credential for this workspace.")
+                    .child(Input::new(&self.add_dot_workspace).id("add-dot-workspace")
+                        .accessibility_id("conclave.add-bot.dot-workspace").aria_label("ChatGPT workspace ID (optional)"))))
                 .child(Field::new().label("Credential (optional)")
-                    .description("Masked, session-only. Saved only on explicit Save.")
+                    .description(if self.new_provider==Provider::Dot {"Masked raw access token or single access-token JSON. Review the destination before creation."} else {"Masked, session-only. Saved only on explicit Save."})
                     .child(Input::new(&self.add_secret).id("add-account-credential")
                         .accessibility_id("conclave.add-bot.credential").aria_label("New account session credential (optional)")
                         .content_type(InputContentType::Password))))

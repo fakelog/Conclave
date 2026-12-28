@@ -2,8 +2,8 @@
 use super::{Selection, View};
 use conclave::{Provider, Snapshot, Store};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, Role, ScrollDelta, WindowBounds, WindowOptions, point, px,
-    size,
+    AppContext as _, Bounds, Entity, Focusable as _, Role, ScrollDelta, WindowBounds,
+    WindowOptions, point, px, size,
     test::{TestQueryExt, TestWindowExt},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -103,6 +103,12 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
                 Role::TextInput,
             ),
             (
+                "add-dot-workspace",
+                "conclave.add-bot.dot-workspace",
+                "ChatGPT workspace ID (optional)",
+                Role::TextInput,
+            ),
+            (
                 "add-account-credential",
                 "conclave.add-bot.credential",
                 "New account session credential (optional)",
@@ -130,6 +136,7 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
             "add-account-endpoint",
             "add-account-model",
             "add-account-proxy",
+            "add-dot-workspace",
             "add-account-credential",
         ] {
             w.press("tab", cx);
@@ -305,8 +312,212 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         assert!(v.busy.is_empty() && v.dot_live.is_none() && v.credentials.is_empty());
     })
     .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    exercise_reviewed_dot_creation(&mut cx, handle, &view);
     println!(
         "AddBot accessibility WGPU {:?}: native role/author/label, focus/Tab, masked pixels identical and no accessible value, explicit local save/cancel/ESC",
         frame_a.dimensions()
     );
+}
+
+fn exercise_reviewed_dot_creation(
+    cx: &mut gpui_kit::HeadlessAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<View>,
+) {
+    let baseline = cx.update(|app| std::fs::read(view.read(app).store.path()).unwrap());
+    let (old_id, old_count) = cx.update(|app| {
+        let v = view.read(app);
+        (v.data.accounts[0].id, v.data.accounts.len())
+    });
+    let enter = |cx: &mut gpui_kit::HeadlessAppContext| {
+        cx.update_window(handle, |_, w, app| {
+            w.render_frame(app);
+            w.click("add", app);
+            w.render_frame(app);
+            w.click("add-account-name", app);
+            w.input("Reviewed Dot fixture", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let type_secret = |w: &mut gpui_kit::Window, app: &mut gpui_kit::App, value: &str| {
+        let input = view.read(app).add_secret.clone();
+        input.read(app).focus_handle(app).focus(w, app);
+        w.input(value, app);
+        assert!(!input.read(app).value().is_empty());
+    };
+    enter(cx);
+    cx.update_window(handle, |_, w, app| {
+        type_secret(w, app, "rt_fixture-refresh-not-real");
+        w.click("save-account", app);
+        assert!(view.read(app).add_review.is_none());
+        assert!(view.read(app).add_error.is_some());
+        assert!(view.read(app).add_secret.read(app).value().is_empty());
+        let handle = view.read(app).add_dialog.unwrap();
+        view.update(app, |v, cx| {
+            v.add_account(handle, Provider::Dot, true, w, cx)
+        });
+        assert_eq!(
+            std::fs::read(view.read(app).store.path()).unwrap(),
+            baseline
+        );
+        type_secret(
+            w,
+            app,
+            r#"{"accessToken":"fixture-secret-wrong","chatgptAccountId":"other-workspace"}"#,
+        );
+        w.click("save-account", app);
+        assert!(view.read(app).add_review.is_none());
+        assert!(view.read(app).add_secret.read(app).value().is_empty());
+        assert_eq!(
+            std::fs::read(view.read(app).store.path()).unwrap(),
+            baseline
+        );
+        type_secret(w, app, "fixture-raw-not-real");
+        w.click("save-account", app);
+        assert!(w.find("add-dot-review").visible());
+        assert_eq!(w.find("back-add-dot-review").focused(), Some(true));
+        assert!(w.try_find("add-account-credential").is_none());
+        assert!(view.read(app).add_secret.read(app).value().is_empty());
+        assert_eq!(view.read(app).data.accounts.len(), old_count);
+        assert!(view.read(app).credentials.is_empty());
+        assert_eq!(
+            std::fs::read(view.read(app).store.path()).unwrap(),
+            baseline
+        );
+        assert!(w.elements().iter().all(|e| {
+            [e.label(), e.description(), e.value()]
+                .into_iter()
+                .flatten()
+                .all(|v| !v.contains("fixture-raw-not-real"))
+        }));
+        let old_review = view.read(app).add_dot_review_id().unwrap();
+        w.click("back-add-dot-review", app);
+        assert_eq!(w.find("add-account-credential").focused(), Some(true));
+        assert!(view.read(app).add_review.is_none());
+        assert!(view.read(app).add_secret.read(app).value().is_empty());
+        let input = view.read(app).add_secret.clone();
+        input.read(app).focus_handle(app).focus(w, app);
+        w.press("ctrl-z", app);
+        assert!(input.read(app).value().is_empty());
+        type_secret(w, app, "fixture-stale-not-real");
+        w.click("save-account", app);
+        let dialog = view.read(app).add_dialog.unwrap();
+        let current_review = view.read(app).add_dot_review_id().unwrap();
+        assert_ne!(current_review, old_review);
+        view.update(app, |v, cx| v.confirm_add_dot(dialog, old_review, w, cx));
+        assert_eq!(view.read(app).add_dot_review_id(), Some(current_review));
+        // A hidden form mutation cannot rebind the reviewed credential.
+        view.update(app, |v, cx| {
+            v.name
+                .update(cx, |i, cx| i.set_value("Changed invisible form", w, cx))
+        });
+        w.render_frame(app);
+        assert_eq!(w.find("confirm-add-dot").disabled(), Some(true));
+        view.update(app, |v, cx| {
+            v.confirm_add_dot(dialog, current_review, w, cx)
+        });
+        assert!(view.read(app).add_review.is_none());
+        assert_eq!(
+            std::fs::read(view.read(app).store.path()).unwrap(),
+            baseline
+        );
+        w.click("cancel-add", app);
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    // Opening from Settings binds exact native page/query/generation, not just
+    // the same workspace boolean. Simulate delayed navigation while modal open.
+    cx.update_window(handle, |_, w, app| {
+        w.click("app-settings-open", app);
+        crate::app_settings::click_settings_page(w, "Bot Connections", app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, app| {
+        w.click("app-settings-new-bot", app);
+        w.render_frame(app);
+        w.click("add-account-name", app);
+        w.input("Stale settings fixture", app);
+        type_secret(w, app, "fixture-settings-not-real");
+        w.click("save-account", app);
+        assert!(w.find("add-dot-review").visible());
+        let state = view.read(app).app_settings_state.clone();
+        state.update(app, |state, cx| state.set_query("Vault", w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, app| {
+        let state = view.read(app).app_settings_state.clone();
+        state.update(app, |state, cx| {
+            state.set_query("", w, cx);
+            state.set_selected_index(
+                gpui_kit::component::setting::SelectIndex {
+                    page_ix: 1,
+                    group_ix: None,
+                },
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, app| {
+        w.render_frame(app);
+        assert_eq!(w.find("confirm-add-dot").disabled(), Some(true));
+        let dialog = view.read(app).add_dialog.unwrap();
+        let review_id = view.read(app).add_dot_review_id().unwrap();
+        view.update(app, |v, cx| v.confirm_add_dot(dialog, review_id, w, cx));
+        assert!(view.read(app).add_review.is_none());
+        assert_eq!(
+            std::fs::read(view.read(app).store.path()).unwrap(),
+            baseline
+        );
+        w.click("cancel-add", app);
+        w.click("app-settings-back", app);
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    enter(cx);
+    cx.update_window(handle, |_, w, app| {
+        let input = view.read(app).add_dot_workspace.clone();
+        input.read(app).focus_handle(app).focus(w, app);
+        w.input("fixture-workspace", app);
+        type_secret(
+            w,
+            app,
+            r#"{"accessToken":"fixture-json-not-real","chatgptAccountId":"fixture-workspace"}"#,
+        );
+        w.click("save-account", app);
+        assert!(w.find("add-dot-review").visible());
+        assert_ne!(w.find("confirm-add-dot").disabled(), Some(true));
+        assert_eq!(
+            std::fs::read(view.read(app).store.path()).unwrap(),
+            baseline
+        );
+        w.click("confirm-add-dot", app);
+        let v = view.read(app);
+        assert!(v.add_dialog.is_none() && v.add_review.is_none());
+        assert!(v.add_secret.read(app).value().is_empty());
+        assert_eq!(v.data.accounts.len(), old_count + 1);
+        let Selection::Account(id) = v.selection else {
+            panic!("new Dot not selected");
+        };
+        let account = v.data.account(id).unwrap();
+        assert_eq!(account.dot_account_id.as_deref(), Some("fixture-workspace"));
+        assert_eq!(
+            v.credentials.get(id).unwrap().as_str(),
+            "fixture-json-not-real"
+        );
+        assert!(!v.credentials.contains(old_id));
+        assert!(v.busy.is_empty() && v.dot_live.is_none());
+        let saved = std::fs::read_to_string(v.store.path()).unwrap();
+        assert!(!saved.contains("fixture-json-not-real"));
+        assert_eq!(v.store.load().unwrap().account(id).unwrap(), account);
+    })
+    .unwrap();
 }
