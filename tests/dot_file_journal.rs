@@ -20,6 +20,7 @@ fn receipt(name: &str) -> FileReceipt {
         mime_type: "text/plain".into(),
         bytes: 5,
         sha256: "a".repeat(64),
+        sanitized_image: None,
     }
 }
 fn fixture(dir: &Path) -> (Store, Snapshot, Account) {

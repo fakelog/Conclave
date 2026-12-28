@@ -4,10 +4,13 @@
 //! storage implementation is test-only, never a fallback. Raw files: the
 //! caller must review their exact bytes/recipient/name before authorizing.
 //! No network requests are made by preparation or approval.
-#[cfg(test)]
 use crate::Id;
 use crate::provider::{path, validate_endpoint, validate_proxy};
-use crate::{Account, Delivery, Error, MAX_TEXT, Message, Provider, Result, Role, SendOutcome};
+use crate::{
+    Account, Credentials, Delivery, DotFileJournal, Error, MAX_TEXT, Message, Provider, Result,
+    Role, SendOutcome, Snapshot, Store,
+    attachment::{ImageReceipt, PreparedImage},
+};
 #[cfg(test)]
 use reqwest::blocking::Body;
 use reqwest::blocking::{
@@ -45,11 +48,15 @@ pub struct FileReceipt {
     pub mime_type: String,
     pub bytes: u64,
     pub sha256: String,
+    /// Only the mixed assembler can provide sanitized image bytes. Absent on
+    /// legacy generic receipts (old serialization/digest unchanged); a new
+    /// mixed receipt is not guaranteed readable by older Conclave versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitized_image: Option<ImageReceipt>,
 }
 impl FileReceipt {
     pub fn validate(&self) -> Result<()> {
         if !valid_name(&self.name)
-            || !valid_mime(&self.mime_type)
             || self.bytes == 0
             || self.bytes > MAX_FILE_BYTES
             || self.sha256.len() != 64
@@ -59,6 +66,18 @@ impl FileReceipt {
                 .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
         {
             return Err(Error::Invalid("Dot file metadata"));
+        }
+        match &self.sanitized_image {
+            None if valid_mime(&self.mime_type) => {}
+            Some(image)
+                if self.mime_type == "image/png"
+                    && self.name.ends_with(".png")
+                    && image.bytes as u64 == self.bytes
+                    && image.sha256 == self.sha256 =>
+            {
+                image.validate()?
+            }
+            _ => return Err(Error::Invalid("Dot file MIME or sanitized image metadata")),
         }
         Ok(())
     }
@@ -228,6 +247,7 @@ impl PreparedFiles {
                 mime_type: selection.mime_type.into(),
                 bytes: bytes_len,
                 sha256: hash(bytes.as_slice()),
+                sanitized_image: None,
             };
             receipt.validate()?;
             out.receipts.push(receipt);
@@ -273,6 +293,272 @@ impl PreparedFiles {
         })
     }
 }
+/// One ordered immutable attachment source. Generic contents must originate
+/// from the unchanged generic reader; images must be actual PreparedImage
+/// values produced by the bounded PNG/JPEG sanitizer, not caller-supplied
+/// raw bytes or a fabricated receipt. A JPEG becomes a reviewed PNG.
+pub enum MixedAttachment {
+    Generic(Box<PreparedFiles>),
+    SanitizedImage { name: String, image: PreparedImage },
+}
+impl MixedAttachment {
+    pub fn generic(files: PreparedFiles) -> Self {
+        Self::Generic(Box::new(files))
+    }
+}
+pub struct MixedPreparedFiles {
+    prepared: PreparedFiles,
+    generation: Id,
+    caption: Zeroizing<String>,
+}
+/// Exact displayed caption, receipt order, affirmative send approval and
+/// current in-memory owner/worker lease set.
+#[derive(Clone, Copy)]
+pub struct MixedBatchReview<'a> {
+    pub caption: &'a str,
+    pub receipts: &'a [FileReceipt],
+    pub explicit_confirm: bool,
+    pub blocked: &'a BTreeSet<Id>,
+}
+pub struct MixedFileClaim {
+    approved: ApprovedFiles,
+    generation: Id,
+}
+/// This one-shot worker owns only the exact claimed message/account and
+/// targeted credential, never the whole Snapshot or credential vault.
+pub struct MixedFileWorker {
+    approved: ApprovedFiles,
+    account: Account,
+    message: Message,
+    secret: Zeroizing<String>,
+}
+fn mixed_route<'a>(state: &'a Snapshot, id: Id, blocked: &BTreeSet<Id>) -> Result<&'a Account> {
+    crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
+    let account = state
+        .active_account(id, crate::active_route::RouteUse::Direct)?
+        .account();
+    target(account)?;
+    if state
+        .accounts
+        .iter()
+        .filter(|other| other.id == id || crate::room_dispatch_fence::dot_alias(account, other))
+        .any(|other| blocked.contains(&other.id))
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(account)
+}
+impl MixedPreparedFiles {
+    /// Assemble already-read immutable data only; no filesystem, approval,
+    /// persistence or provider calls. Must contain at least one sanitized
+    /// image, keeping ordinary generic-only preparations on the old path.
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &Credentials,
+        id: Id,
+        caption: &str,
+        parts: Vec<MixedAttachment>,
+        blocked: &BTreeSet<Id>,
+    ) -> Result<Self> {
+        if parts.is_empty() || parts.len() > MAX_FILES || caption.len() > MAX_TEXT {
+            return Err(Error::Limit);
+        }
+        let account = mixed_route(state, id, blocked)?.clone();
+        let generation = credentials.generation(id).ok_or(Error::MissingCredential)?;
+        let mut prepared = PreparedFiles {
+            account,
+            receipts: Vec::new(),
+            contents: Vec::new(),
+        };
+        let mut names = BTreeSet::new();
+        let mut total = 0u64;
+        let mut image_count = 0usize;
+        for part in parts {
+            let entries = match part {
+                MixedAttachment::Generic(files) => {
+                    if files.account != prepared.account
+                        || files.receipts.is_empty()
+                        || files.receipts.len() != files.contents.len()
+                        || files
+                            .receipts
+                            .iter()
+                            .any(|receipt| receipt.sanitized_image.is_some())
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    files
+                        .receipts
+                        .into_iter()
+                        .zip(files.contents)
+                        .collect::<Vec<_>>()
+                }
+                MixedAttachment::SanitizedImage { name, image } => {
+                    let receipt = image.receipt().clone();
+                    receipt.validate()?;
+                    let bytes = Zeroizing::new(image.png().to_vec());
+                    if image::guess_format(&bytes).ok() != Some(image::ImageFormat::Png)
+                        || bytes.len() != receipt.bytes
+                        || hash(&bytes) != receipt.sha256
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    image_count += 1;
+                    vec![(
+                        FileReceipt {
+                            name,
+                            mime_type: "image/png".into(),
+                            bytes: receipt.bytes as u64,
+                            sha256: receipt.sha256.clone(),
+                            sanitized_image: Some(receipt),
+                        },
+                        bytes,
+                    )]
+                }
+            };
+            for (receipt, bytes) in entries {
+                receipt.validate()?;
+                if receipt.bytes != bytes.len() as u64
+                    || receipt.sha256 != hash(&bytes)
+                    || !names.insert(receipt.name.clone())
+                {
+                    return Err(Error::Conflict);
+                }
+                total = total.checked_add(receipt.bytes).ok_or(Error::Limit)?;
+                if total > MAX_BATCH_BYTES || prepared.receipts.len() >= MAX_FILES {
+                    return Err(Error::Limit);
+                }
+                prepared.receipts.push(receipt);
+                prepared.contents.push(bytes);
+            }
+        }
+        if image_count == 0 {
+            return Err(Error::Invalid("mixed batch requires sanitized image"));
+        }
+        Ok(Self {
+            prepared,
+            generation,
+            caption: Zeroizing::new(caption.to_owned()),
+        })
+    }
+    pub fn target(&self) -> &Account {
+        &self.prepared.account
+    }
+    pub fn caption(&self) -> &str {
+        self.caption.as_str()
+    }
+    pub fn receipts(&self) -> &[FileReceipt] {
+        &self.prepared.receipts
+    }
+    pub fn matches_current(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        review: &MixedBatchReview<'_>,
+    ) -> bool {
+        let account = &self.prepared.account;
+        mixed_route(state, account.id, review.blocked).is_ok_and(|current| current == account)
+            && credentials.generation(account.id) == Some(self.generation)
+            && review.caption == self.caption.as_str()
+            && review.receipts == self.prepared.receipts
+    }
+    /// One explicit reviewed claim. Existing durable file journal and claim
+    /// path persist before any worker authority escapes. Bytes remain private.
+    pub fn claim(
+        self,
+        store: &Store,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        review: &MixedBatchReview<'_>,
+    ) -> Result<MixedFileClaim> {
+        if !review.explicit_confirm || !self.matches_current(state, credentials, review) {
+            return Err(Error::Conflict);
+        }
+        let account = self.prepared.account.clone();
+        let journal = DotFileJournal::new(&account, review.caption, review.receipts)?;
+        let message = Message::new_dot_file(&account, review.caption.to_owned(), journal)?;
+        let approved = self
+            .prepared
+            .approve(&account, &message, review.receipts, true)?;
+        store.claim_dot_file_message(state, account.id, message)?;
+        Ok(MixedFileClaim {
+            approved,
+            generation: self.generation,
+        })
+    }
+}
+impl MixedFileClaim {
+    pub fn message(&self) -> &Message {
+        &self.approved.message
+    }
+    /// Acquire the current exact direct route and credential just before
+    /// handing one worker to the executor. The durable Sending row prevents
+    /// local ownership switches; caller tracks cancellation and generation
+    /// changes while the worker is active. On error, settle the existing
+    /// Sending journal as Unknown rather than trying a new claim.
+    pub fn authorize(
+        self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        blocked: &BTreeSet<Id>,
+    ) -> Result<MixedFileWorker> {
+        let account = &self.approved.prepared.account;
+        let current = state
+            .active_account(account.id, crate::active_route::RouteUse::Direct)?
+            .account();
+        if current != account
+            || credentials.generation(account.id) != Some(self.generation)
+            || state.messages(account.id).last() != Some(&self.approved.message)
+            || state
+                .accounts
+                .iter()
+                .filter(|other| {
+                    other.id == account.id || crate::room_dispatch_fence::dot_alias(account, other)
+                })
+                .any(|other| {
+                    blocked.contains(&other.id)
+                        || (other.id != account.id
+                            && crate::room_dispatch_fence::pending_account(state, other.id))
+                })
+        {
+            return Err(Error::Conflict);
+        }
+        let secret = credentials
+            .get(account.id)
+            .ok_or(Error::MissingCredential)?;
+        let account = current.clone();
+        let message = self.approved.message.clone();
+        Ok(MixedFileWorker {
+            approved: self.approved,
+            account,
+            message,
+            secret,
+        })
+    }
+}
+impl MixedFileWorker {
+    pub fn message(&self) -> &Message {
+        &self.message
+    }
+    pub fn send_report(self, cancel: &AtomicBool) -> FileSendReport {
+        self.approved.send_report(
+            &self.account,
+            &self.message,
+            Some(self.secret.as_str()),
+            cancel,
+        )
+    }
+    #[cfg(test)]
+    fn send_fixture(self, cancel: &AtomicBool, root: Url) -> FileSendReport {
+        self.approved.send_room_inner_report(
+            &self.account,
+            &self.message,
+            Some(self.secret.as_str()),
+            cancel,
+            root,
+        )
+    }
+}
+
 /// Only bounded counts and closed categories; no filenames, request bodies,
 /// provider diagnostic strings, remote identifiers, URLs or credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

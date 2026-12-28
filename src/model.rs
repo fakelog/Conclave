@@ -392,7 +392,7 @@ pub enum Delivery {
     Cancelled,
     Unknown,
 }
-/// Durable metadata for one explicitly approved generic Dot upload. No source
+/// Durable metadata for one explicitly approved Dot file batch (generic or sanitized mixed). No source
 /// paths, bytes, credentials, upload URLs, or remote file capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

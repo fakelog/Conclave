@@ -159,6 +159,22 @@ fn room_fixture(
     cancel: std::sync::Arc<AtomicBool>,
     caption: &'static str,
 ) -> (Url, thread::JoinHandle<Vec<Request>>) {
+    room_fixture_expected(
+        mode,
+        cancel,
+        caption,
+        [
+            ("reviewed.txt", "text/plain", b"fixture one".to_vec()),
+            ("table.csv", "text/csv", b"a,b\n1,2\n".to_vec()),
+        ],
+    )
+}
+fn room_fixture_expected(
+    mode: RoomFixture,
+    cancel: std::sync::Arc<AtomicBool>,
+    caption: &'static str,
+    files: [(&'static str, &'static str, Vec<u8>); 2],
+) -> (Url, thread::JoinHandle<Vec<Request>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let root = Url::parse(&format!(
@@ -241,11 +257,7 @@ fn room_fixture(
                         .contains("content-type: multipart/form-data; boundary=")
                 );
                 let bytes = &req.body;
-                let (name, mime, content) = if step == 0 {
-                    ("reviewed.txt", "text/plain", b"fixture one".as_slice())
-                } else {
-                    ("table.csv", "text/csv", b"a,b\n1,2\n".as_slice())
-                };
+                let (name, mime, content) = &files[step];
                 let header = String::from_utf8_lossy(bytes);
                 assert!(header.contains(&format!("name=\"file\"; filename=\"{name}\"")));
                 assert!(
@@ -258,7 +270,10 @@ fn room_fixture(
                 let mut tail = b"\r\n".to_vec();
                 tail.extend_from_slice(&bytes[..first_line]);
                 tail.extend_from_slice(b"--\r\n");
-                assert_eq!(&bytes[body_at..bytes.len() - tail.len()], content);
+                assert_eq!(
+                    &bytes[body_at..bytes.len() - tail.len()],
+                    content.as_slice()
+                );
                 assert_eq!(&bytes[bytes.len() - tail.len()..], tail.as_slice());
                 assert!(
                     !header.contains("private-original")
@@ -336,6 +351,356 @@ fn room_fixture(
     });
     (root, worker)
 }
+fn mixed_image() -> PreparedImage {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(3, 2, image::Rgb([13, 77, 123]))
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .unwrap();
+    PreparedImage::decode(out.get_ref()).unwrap()
+}
+fn mixed_setup() -> (tempfile::TempDir, Store, Snapshot, Account, Credentials) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut state = Snapshot::default();
+    let a = account();
+    state.add_account(a.clone()).unwrap();
+    store.save(&state).unwrap();
+    let mut credentials = Credentials::default();
+    credentials.set(a.id, "fixture-room-token".into()).unwrap();
+    (dir, store, state, a, credentials)
+}
+fn one_generic(a: &Account, dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> PreparedFiles {
+    let p = dir.path().join("private-original.txt");
+    std::fs::write(&p, bytes).unwrap();
+    let root = crate::workspace::Scope::new(&[dir.path().to_owned()]).unwrap();
+    PreparedFiles::open(
+        &root,
+        a,
+        &[FileSelection {
+            path: &p,
+            name,
+            mime_type: "text/plain",
+        }],
+        true,
+    )
+    .unwrap()
+}
+fn mixed_prepare(
+    state: &Snapshot,
+    credentials: &Credentials,
+    a: &Account,
+    dir: &tempfile::TempDir,
+    caption: &str,
+    image: PreparedImage,
+) -> MixedPreparedFiles {
+    MixedPreparedFiles::prepare(
+        state,
+        credentials,
+        a.id,
+        caption,
+        vec![
+            MixedAttachment::SanitizedImage {
+                name: "screenshot.png".into(),
+                image,
+            },
+            MixedAttachment::generic(one_generic(a, dir, "reviewed.txt", b"fixture one")),
+        ],
+        &BTreeSet::new(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn mixed_attachment_exact_sanitized_order_and_one_strict_message_no_fallback() {
+    for mode in [
+        RoomFixture::Success,
+        RoomFixture::SecondDuplicate,
+        RoomFixture::SecondHttp,
+        RoomFixture::StaleProfile,
+        RoomFixture::MissingRequestEcho,
+    ] {
+        let (dir, store, mut state, a, credentials) = mixed_setup();
+        let image = mixed_image();
+        let expected_png = image.png().to_vec();
+        let prepared = mixed_prepare(
+            &state,
+            &credentials,
+            &a,
+            &dir,
+            "mixed literal caption",
+            image,
+        );
+        let receipts = prepared.receipts().to_vec();
+        assert_eq!(receipts[0].mime_type, "image/png");
+        assert_eq!(
+            receipts[0].sanitized_image.as_ref().unwrap().sha256,
+            hash(&expected_png)
+        );
+        assert!(receipts[1].sanitized_image.is_none());
+        // Changing the original file after immutable local preparation has no
+        // effect on the exact reviewed upload.
+        std::fs::write(
+            dir.path().join("private-original.txt"),
+            b"changed after review",
+        )
+        .unwrap();
+        let review = MixedBatchReview {
+            caption: "mixed literal caption",
+            receipts: &receipts,
+            explicit_confirm: true,
+            blocked: &BTreeSet::new(),
+        };
+        let claim = prepared
+            .claim(&store, &mut state, &credentials, &review)
+            .unwrap();
+        let message = claim.message().clone();
+        assert_eq!(state.messages(a.id).last(), Some(&message));
+        let serialized = serde_json::to_string(&message).unwrap();
+        assert!(!serialized.contains("private-original"));
+        assert!(!serialized.contains("fixture-room-token"));
+        assert!(!serialized.contains("upload_url"));
+        let worker = claim
+            .authorize(&state, &credentials, &BTreeSet::new())
+            .unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let (root, witness) = room_fixture_expected(
+            mode,
+            cancel.clone(),
+            "mixed literal caption",
+            [
+                ("screenshot.png", "image/png", expected_png.clone()),
+                ("reviewed.txt", "text/plain", b"fixture one".to_vec()),
+            ],
+        );
+        let report = worker.send_fixture(&cancel, root);
+        let requests = witness.join().unwrap();
+        let successful = matches!(mode, RoomFixture::Success);
+        let message_post = requests
+            .iter()
+            .any(|r| r.line.contains("/messages HTTP/1.1"));
+        assert_eq!(
+            message_post,
+            successful || matches!(mode, RoomFixture::MissingRequestEcho)
+        );
+        assert_eq!(report.diagnostic().is_none(), successful);
+        let result = store.finish_dot_file_report(&mut state, a.id, &message, report);
+        assert_eq!(result.is_ok(), successful);
+        assert_eq!(
+            state.messages(a.id).last().unwrap().delivery,
+            if successful {
+                Delivery::Accepted
+            } else {
+                Delivery::Unknown
+            }
+        );
+    }
+}
+
+#[test]
+fn mixed_attachment_stale_scope_manifest_credential_and_raw_bypass_rejected() {
+    let (dir, store, mut state, a, credentials) = mixed_setup();
+    let original = std::fs::read(store.path()).unwrap();
+    let make = || mixed_prepare(&state, &credentials, &a, &dir, "caption", mixed_image());
+    let prepared = make();
+    let receipts = prepared.receipts().to_vec();
+    let mut bad = receipts.clone();
+    bad.reverse();
+    let empty = BTreeSet::new();
+    let blocked = BTreeSet::from([a.id]);
+    let review = MixedBatchReview {
+        caption: "caption",
+        receipts: &receipts,
+        explicit_confirm: true,
+        blocked: &empty,
+    };
+    assert!(prepared.matches_current(&state, &credentials, &review));
+    assert!(!prepared.matches_current(
+        &state,
+        &credentials,
+        &MixedBatchReview {
+            caption: "new caption",
+            ..review
+        }
+    ));
+    assert!(!prepared.matches_current(
+        &state,
+        &credentials,
+        &MixedBatchReview {
+            receipts: &bad,
+            ..review
+        }
+    ));
+    assert!(!prepared.matches_current(
+        &state,
+        &credentials,
+        &MixedBatchReview {
+            blocked: &blocked,
+            ..review
+        }
+    ));
+    let mut changed = credentials.clone();
+    changed.set(a.id, "fixture-replacement".into()).unwrap();
+    assert!(!prepared.matches_current(&state, &changed, &review));
+    // Typed sanitized metadata cannot be fabricated into the generic path.
+    let png = mixed_image();
+    let path = dir.path().join("hidden.png");
+    std::fs::write(&path, png.png()).unwrap();
+    let scope = crate::workspace::Scope::new(&[dir.path().to_owned()]).unwrap();
+    for mime in ["image/png", "application/octet-stream"] {
+        assert!(
+            PreparedFiles::open(
+                &scope,
+                &a,
+                &[FileSelection {
+                    path: &path,
+                    name: "hidden.png",
+                    mime_type: mime
+                }],
+                true
+            )
+            .is_err()
+        );
+    }
+    let mut forged = receipts[0].clone();
+    forged.sanitized_image = None;
+    assert!(forged.validate().is_err());
+    forged.sanitized_image = receipts[0].sanitized_image.clone();
+    forged.sha256 = "0".repeat(64);
+    assert!(forged.validate().is_err());
+    let mut changed_state = state.clone();
+    changed_state.account_mut(a.id).unwrap().remote_room = Some("another-room".into());
+    assert!(!prepared.matches_current(&changed_state, &credentials, &review));
+    let mut grouped = state.clone();
+    grouped
+        .create_owned_room("Group", vec![a.id], crate::RoomMode::Manual)
+        .unwrap();
+    assert!(!prepared.matches_current(&grouped, &credentials, &review));
+    assert!(
+        prepared
+            .claim(
+                &store,
+                &mut state,
+                &credentials,
+                &MixedBatchReview {
+                    explicit_confirm: false,
+                    ..review
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(std::fs::read(store.path()).unwrap(), original);
+
+    let prepared = mixed_prepare(&state, &credentials, &a, &dir, "caption", mixed_image());
+    let receipts = prepared.receipts().to_vec();
+    let claim = prepared
+        .claim(
+            &store,
+            &mut state,
+            &credentials,
+            &MixedBatchReview {
+                receipts: &receipts,
+                ..review
+            },
+        )
+        .unwrap();
+    let original_claim = claim.message().clone();
+    assert!(claim.authorize(&state, &changed, &BTreeSet::new()).is_err());
+    assert_eq!(state.messages(a.id).last(), Some(&original_claim));
+    // No authorization or network occurred; settle original one-shot
+    // journal as Unknown rather than silently falling back.
+    assert!(
+        store
+            .finish_dot_file_message(&mut state, a.id, &original_claim, Err(Error::Conflict))
+            .is_err()
+    );
+    assert_eq!(
+        state.messages(a.id).last().unwrap().delivery,
+        Delivery::Unknown
+    );
+}
+
+#[test]
+fn mixed_attachment_total_caps_and_legacy_generic_receipt_serialization() {
+    let (dir, _store, state, a, credentials) = mixed_setup();
+    let generic = one_generic(&a, &dir, "fixture.txt", b"abc");
+    let receipt = generic.receipts()[0].clone();
+    assert_eq!(
+        serde_json::to_value(&receipt).unwrap(),
+        json!({"name":"fixture.txt","mime_type":"text/plain","bytes":3,"sha256":hash(b"abc")})
+    );
+    let old_json = serde_json::to_string(&receipt).unwrap();
+    assert_eq!(
+        serde_json::from_str::<FileReceipt>(&old_json).unwrap(),
+        receipt
+    );
+    let blocked = BTreeSet::new();
+    assert!(
+        MixedPreparedFiles::prepare(
+            &state,
+            &credentials,
+            a.id,
+            "",
+            vec![MixedAttachment::generic(generic)],
+            &blocked
+        )
+        .is_err()
+    );
+    let duplicates = vec![
+        MixedAttachment::SanitizedImage {
+            name: "same.png".into(),
+            image: mixed_image(),
+        },
+        MixedAttachment::SanitizedImage {
+            name: "same.png".into(),
+            image: mixed_image(),
+        },
+    ];
+    assert!(
+        MixedPreparedFiles::prepare(&state, &credentials, a.id, "", duplicates, &blocked).is_err()
+    );
+    let too_many = (0..=MAX_FILES)
+        .map(|i| MixedAttachment::SanitizedImage {
+            name: format!("image-{i}.png"),
+            image: mixed_image(),
+        })
+        .collect();
+    assert!(matches!(
+        MixedPreparedFiles::prepare(&state, &credentials, a.id, "", too_many, &blocked),
+        Err(Error::Limit)
+    ));
+    let bytes = vec![b'x'; MAX_FILE_BYTES as usize];
+    let first = one_generic(&a, &dir, "first.txt", &bytes);
+    let second = one_generic(&a, &dir, "second.txt", &bytes);
+    let parts = vec![
+        MixedAttachment::generic(first),
+        MixedAttachment::generic(second),
+        MixedAttachment::SanitizedImage {
+            name: "image.png".into(),
+            image: mixed_image(),
+        },
+    ];
+    assert!(matches!(
+        MixedPreparedFiles::prepare(&state, &credentials, a.id, "", parts, &blocked),
+        Err(Error::Limit)
+    ));
+    assert!(
+        MixedPreparedFiles::prepare(
+            &state,
+            &credentials,
+            a.id,
+            "",
+            vec![MixedAttachment::SanitizedImage {
+                name: "wrong.jpeg".into(),
+                image: mixed_image()
+            }],
+            &blocked
+        )
+        .is_err()
+    );
+}
+
 #[test]
 fn picker_exact_paths_multiple_folders_no_scope_widening() {
     let a = account();

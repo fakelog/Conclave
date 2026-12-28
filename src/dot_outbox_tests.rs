@@ -54,6 +54,7 @@ fn per_target_view_keeps_receipts_and_never_calls_assistant_ack() {
         mime_type: "application/pdf".into(),
         bytes: 456,
         sha256: "b".repeat(64),
+        sanitized_image: None,
     }];
     file.dot_file_upload =
         Some(DotFileJournal::new(s.account(aid).unwrap(), &file.text, &receipts).unwrap());
@@ -140,6 +141,7 @@ fn local_archive_preserves_unknown_and_file_evidence_across_restart() {
                 mime_type: "text/plain".into(),
                 bytes: 5,
                 sha256: "c".repeat(64),
+                sanitized_image: None,
             }],
         )
         .unwrap(),

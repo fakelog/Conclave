@@ -38,6 +38,7 @@ fn file_message(a: &Account) -> Message {
             mime_type: "text/plain".into(),
             bytes: 1,
             sha256: "a".repeat(64),
+            sanitized_image: None,
         }],
     )
     .unwrap();

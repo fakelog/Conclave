@@ -66,6 +66,7 @@ fn durable_native_claim_blocks_calpico_files_and_manual_schedules_and_skips_time
                 mime_type: "text/plain".into(),
                 bytes: 1,
                 sha256: "a".repeat(64),
+                sanitized_image: None,
             }],
         )
         .unwrap(),

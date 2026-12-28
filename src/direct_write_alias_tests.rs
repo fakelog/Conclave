@@ -59,6 +59,7 @@ fn first_durable_schedule_fences_reverse_direct_alias_text_image_and_files() {
             mime_type: "text/plain".into(),
             bytes: 5,
             sha256: "b".repeat(64),
+            sanitized_image: None,
         }];
         let files = Message::new_dot_file(
             &b,
