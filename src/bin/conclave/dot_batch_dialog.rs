@@ -367,3 +367,259 @@ fn plain_clipboard_text(item: ClipboardItem) -> Option<Zeroizing<String>> {
     }
     if count == 1 { result } else { None }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn native_dot_batch_clipboard_review_and_stale_scope() {
+        std::thread::Builder::new()
+            .name("dot-batch-local-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise() {
+        const FIRST: &str = "synthetic-private-alpha-token";
+        const SECOND: &str = "synthetic-private-beta-token";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let data = Snapshot::default();
+        store.save(&data).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1024.), px(768.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        // An actual Settings page and native row action. Separate event
+        // boundaries allow canonical native page/query scope observer delivery.
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("app-settings-open", app);
+            crate::app_settings::click_settings_page(w, "ChatGPT Dot accounts", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert!(w.find("app-settings-dot-batch").visible());
+            app.write_to_clipboard(ClipboardItem::new_string(format!("{FIRST}\n{SECOND}")));
+            w.click("app-settings-dot-batch", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (handle, old_input_id) = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                assert!(w.find("dot-batch-body").visible());
+                assert_eq!(
+                    w.find("dot-batch-workspace").label(),
+                    Some("Shared ChatGPT workspace ID (optional)")
+                );
+                let d = view.read(app).dot_batch_dialog.as_ref().unwrap();
+                assert!(d.review.is_none(), "opening must not read clipboard");
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                (d.handle, d.input_id)
+            })
+            .unwrap();
+        cx.update_window(window, |_, w, app| {
+            // Metadata-bearing clipboard and refresh-shaped input both reject
+            // without a local account or key. Only the paste click reads text.
+            app.write_to_clipboard(ClipboardItem::new_string_with_metadata(
+                format!("{FIRST}\n{SECOND}"),
+                "fixture-metadata".into(),
+            ));
+            w.click("dot-batch-paste", app);
+            assert!(
+                view.read(app)
+                    .dot_batch_dialog
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .is_none()
+            );
+            app.write_to_clipboard(ClipboardItem::new_string(format!("{FIRST}\nrt_fixture")));
+            w.click("dot-batch-paste", app);
+            assert!(
+                view.read(app)
+                    .dot_batch_dialog
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .is_none()
+            );
+            assert!(view.read(app).credentials.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let old_review = cx
+            .update_window(window, |_, w, app| {
+                app.write_to_clipboard(ClipboardItem::new_string(format!("{FIRST}\n{SECOND}")));
+                // Old rendered input callback may not acquire clipboard again.
+                view.update(app, |v, cx| {
+                    v.paste_dot_batch(handle, old_input_id, &SharedString::default(), w, cx)
+                });
+                assert!(
+                    view.read(app)
+                        .dot_batch_dialog
+                        .as_ref()
+                        .unwrap()
+                        .review
+                        .is_none()
+                );
+                w.render_frame(app);
+                w.click("dot-batch-paste", app);
+                let d = view.read(app).dot_batch_dialog.as_ref().unwrap();
+                let review = d.review.as_ref().unwrap();
+                assert_eq!(review.accounts().len(), 2);
+                assert!(view.read(app).credentials.is_empty());
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert!(w.elements().iter().all(|e| {
+                    [e.label(), e.description(), e.value()]
+                        .into_iter()
+                        .flatten()
+                        .all(|s| !s.contains(FIRST) && !s.contains(SECOND))
+                }));
+                review.id()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let current_review = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                assert_eq!(w.find("dot-batch-cancel").focused(), Some(true));
+                w.click("dot-batch-back", app);
+                assert!(
+                    view.read(app)
+                        .dot_batch_dialog
+                        .as_ref()
+                        .unwrap()
+                        .review
+                        .is_none()
+                );
+                w.click("dot-batch-paste", app);
+                let fresh = view
+                    .read(app)
+                    .dot_batch_dialog
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .as_ref()
+                    .unwrap()
+                    .id();
+                assert_ne!(old_review, fresh);
+                view.update(app, |v, cx| v.confirm_dot_batch(handle, old_review, w, cx));
+                assert_eq!(
+                    view.read(app)
+                        .dot_batch_dialog
+                        .as_ref()
+                        .unwrap()
+                        .review
+                        .as_ref()
+                        .unwrap()
+                        .id(),
+                    fresh
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                fresh
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // Native Settings route changes can originate outside a modal (e.g.
+        // programmatic action). They must immediately drop staged credentials.
+        cx.update_window(window, |_, _, app| {
+            let state = view.read(app).app_settings_state.clone();
+            state.update(app, |s, cx| {
+                s.set_selected_index(
+                    gpui_kit::component::setting::SelectIndex {
+                        page_ix: 3,
+                        group_ix: None,
+                    },
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            assert!(view.read(app).dot_batch_dialog.is_none());
+            view.update(app, |v, cx| {
+                v.confirm_dot_batch(handle, current_review, w, cx)
+            });
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            crate::app_settings::click_settings_page(w, "ChatGPT Dot accounts", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("app-settings-dot-batch", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let expected = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                app.write_to_clipboard(ClipboardItem::new_string(format!("{FIRST}\n{SECOND}")));
+                w.click("dot-batch-paste", app);
+                let d = view.read(app).dot_batch_dialog.as_ref().unwrap();
+                let expected: Vec<_> = d
+                    .review
+                    .as_ref()
+                    .unwrap()
+                    .accounts()
+                    .iter()
+                    .map(|r| r.account().clone())
+                    .collect();
+                w.click("dot-batch-confirm", app);
+                expected
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(v.dot_batch_dialog.is_none());
+            assert!(v.app_settings_open);
+            assert_eq!(v.data.accounts, expected);
+            assert_eq!(v.credentials.get(expected[0].id).unwrap().as_str(), FIRST);
+            assert_eq!(v.credentials.get(expected[1].id).unwrap().as_str(), SECOND);
+            assert!(v.busy.is_empty());
+        });
+        let disk = std::fs::read_to_string(path).unwrap();
+        assert!(!disk.contains(FIRST) && !disk.contains(SECOND));
+    }
+}
