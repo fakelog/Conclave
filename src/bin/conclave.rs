@@ -17115,6 +17115,10 @@ mod desktop_add_form_accessibility_smoke;
 mod desktop_virtual_direct_smoke;
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_group_scroller_layout_probe.rs"]
+mod desktop_group_scroller_layout_probe;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_saved_document_smoke.rs"]
 mod desktop_saved_document_smoke;
 
