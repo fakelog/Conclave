@@ -8,6 +8,8 @@ mod account_install;
 
 #[path = "conclave/app_settings.rs"]
 mod app_settings;
+#[path = "conclave/dot_batch_dialog.rs"]
+mod dot_batch_dialog;
 #[path = "conclave/live_notices.rs"]
 mod live_notices;
 #[path = "conclave/workspace_metadata_dialog.rs"]
@@ -1422,6 +1424,7 @@ struct View {
     artifact_open: Option<conclave::artifact_gallery::Key>,
     group_final_dialog: Option<group_reply::GroupFinalDialog>,
     metadata_dialog: Option<workspace_metadata_dialog::MetadataDialog>,
+    dot_batch_dialog: Option<dot_batch_dialog::DotBatchDialog>,
     room_caps_dialog: Option<room_caps::RoomCapsDialog>,
     room_rename_dialog: Option<room_rename::RoomRenameDialog>,
     artifact_final_path: Entity<InputState>,
@@ -1804,6 +1807,7 @@ impl View {
                 this.app_settings_scope_observed = scope;
                 this.app_settings_scope_generation = Id::new_v4();
                 this.clear_quarantine_settings();
+                this.close_dot_batch_dialog(window, cx);
                 cx.notify();
             }
         })
@@ -1998,6 +2002,7 @@ impl View {
             artifact_open: None,
             group_final_dialog: None,
             metadata_dialog: None,
+            dot_batch_dialog: None,
             room_caps_dialog: None,
             room_rename_dialog: None,
             artifact_final_path,
@@ -2249,6 +2254,7 @@ impl View {
     fn open_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
         if self.add_dialog.is_some()
+            || self.dot_batch_dialog.is_some()
             || self.command_palette.is_some()
             || self.saved_document.is_some()
             || self.rename_dialog.is_some()
@@ -9333,6 +9339,7 @@ impl View {
         };
         // Do not bury a modal decision or discard any pending chat draft.
         if self.command_palette.is_some()
+            || self.dot_batch_dialog.is_some()
             || self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.install_account_dialog.is_some()
@@ -13029,6 +13036,7 @@ impl View {
             || self.clear_account_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.metadata_dialog.is_some()
+            || self.dot_batch_dialog.is_some()
             || self.group_final_dialog.is_some()
             || self.room_caps_dialog.is_some()
             || self.room_rename_dialog.is_some()

@@ -28,6 +28,7 @@ impl View {
             && self.room_rename_dialog.is_none()
             && self.saved_document.is_none()
             && self.memory_migration_dialog.is_none()
+            && self.dot_batch_dialog.is_none()
     }
     fn metadata_dialog_matches(&self, handle: DialogId) -> bool {
         self.metadata_dialog

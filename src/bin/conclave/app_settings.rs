@@ -161,6 +161,7 @@ impl View {
             .update(cx, |input, cx| input.set_value("", w, cx));
     }
     pub(super) fn leave_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_dot_batch_dialog(w, cx);
         if self.app_settings_open {
             self.discard_vault_passphrase(w, cx);
             self.app_settings_scope_generation = Id::new_v4();
@@ -179,6 +180,7 @@ impl View {
             && self.clear_account_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.metadata_dialog.is_none()
+            && self.dot_batch_dialog.is_none()
             && self.saved_document.is_none()
             && self.group_final_dialog.is_none()
             && self.room_caps_dialog.is_none()
@@ -340,6 +342,7 @@ impl View {
             && self.clear_account_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.metadata_dialog.is_none()
+            && self.dot_batch_dialog.is_none()
             && self.group_final_dialog.is_none()
             && self.room_caps_dialog.is_none()
             && self.room_rename_dialog.is_none()
@@ -372,6 +375,7 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_dot_batch_dialog(w, cx);
         self.clear_quarantine_settings();
         self.app_settings_scope_generation = Id::new_v4();
         self.app_settings_state.update(cx, |state, cx| {
@@ -752,6 +756,19 @@ impl View {
                 .keywords([page.title(), "new bot", "local accounts"]),
             );
         if page == AppSettingsPage::DotAccounts {
+            let batch_weak = weak.clone();
+            header = header.item(SettingItem::new(
+                "Import multiple Dot accounts",
+                SettingField::render(move |_, _, app| {
+                    let pin = batch_weak.upgrade().map(|entity| entity.read(app).app_settings_scope_pin(app));
+                    Button::new("app-settings-dot-batch").small().label("Import batch")
+                        .disabled(pin.is_none())
+                        .on_click(settings_click(&batch_weak, move |v, w, cx| {
+                            if let Some(pin) = &pin { v.open_dot_batch_dialog(pin, w, cx); }
+                        }))
+                }),
+            ).id("settings-dot-batch").description("Review a pasted batch of access-token credentials; create new local accounts only.")
+             .keywords(["Dot Accounts", "import", "batch", "credentials"]));
             header = header.item(Self::settings_action(
                 "Bot Connections",
                 "Return to all locally configured bots.",
