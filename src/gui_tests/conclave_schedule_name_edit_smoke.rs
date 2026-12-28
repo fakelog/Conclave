@@ -46,6 +46,16 @@ fn exercise() {
     let bid = sb.id;
     state.add_schedule(sa.clone()).unwrap();
     state.add_schedule(sb).unwrap();
+    assert_eq!(
+        conclave::room_dispatch_fence::prepare_acquisition(
+            &mut state,
+            None,
+            &[b.id],
+            &std::collections::BTreeSet::new()
+        )
+        .unwrap(),
+        1
+    );
     state
         .create_owned_room("Fixture group", vec![b.id], RoomMode::Manual)
         .unwrap();
