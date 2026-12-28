@@ -972,4 +972,242 @@ mod tests {
             "Native calendar timing edit {width}x{height}: original account despite different creation target; explicit helper cancellation/navigation and reviewed replacement only; no network"
         );
     }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[::core::prelude::v1::test]
+    fn native_once_civil_helper_explicit_date_time_zone_and_exact_copy() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                for (width, height) in [(1440., 900.), (1024., 768.)] {
+                    exercise_native_once(width, height);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_native_once(width: f32, height: f32) {
+        use gpui_kit::{base::test_support::texts, component::IndexPath, test::TestWindowExt};
+        use std::{cell::RefCell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("once-helper.json"))
+            .lock()
+            .unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Fixture Dot",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("once-fixture-profile".into());
+        account.remote_room = Some("once-fixture-room".into());
+        let aid = account.id;
+        data.add_account(account.clone()).unwrap();
+        // Previously used recurring schedule remains paused; helper must
+        // never offer Once in its timing editor.
+        let now = conclave::now_ms();
+        let schedule = conclave::schedule::Schedule::new(
+            account,
+            "Historical",
+            "Fixture",
+            now - 600_000,
+            1,
+            Some(5),
+        )
+        .unwrap();
+        let sid = data.add_schedule(schedule).unwrap();
+        store.save(&data).unwrap();
+        assert!(
+            store
+                .claim_due(&mut data, sid, now - 180_000, false, true)
+                .unwrap()
+                .is_none()
+        );
+        data.pause_schedule(sid).unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(store.path()).unwrap();
+        let today = jiff::tz::TimeZone::UTC
+            .to_datetime(jiff::Timestamp::from_millisecond(now as i64).unwrap())
+            .date();
+        let first = today.last_of_month().tomorrow().unwrap();
+        let date = jiff::civil::Date::new(first.year(), first.month(), 15).unwrap();
+        let week_index = (first.weekday().to_sunday_zero_offset() as usize + 14) / 7;
+        let day_id = SharedString::from(format!("calendar-{date}-0-{week_index}"));
+        let expected =
+            conclave::schedule_once::resolve_civil_once(date, "09:30", "Europe/Berlin").unwrap();
+        assert!(expected.instant().timestamp_ms() > now);
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let choose_once = |w: &mut Window, cx: &mut App| {
+            w.click("schedule-calendar-frequency", cx);
+            w.render_frame(cx);
+            w.click(
+                SharedString::from(format!("list-item-{}", IndexPath::new(3))),
+                cx,
+            );
+            w.render_frame(cx);
+        };
+        let enter = |w: &mut Window, id: &str, value: &str, cx: &mut App| {
+            w.click(SharedString::from(id.to_owned()), cx);
+            w.press("ctrl-a", cx);
+            w.input(value, cx);
+            w.render_frame(cx);
+        };
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Schedules, w, cx);
+                v.schedule_name
+                    .update(cx, |i, cx| i.set_value("Civil once fixture", w, cx));
+                v.schedule_prompt
+                    .update(cx, |i, cx| i.set_value("Synthetic prompt", w, cx));
+                v.schedule_repeat
+                    .update(cx, |i, cx| i.set_value("daily@09:00Z", w, cx));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("schedule-target-{aid}")), cx);
+            w.click("schedule-calendar-open", cx);
+            choose_once(w, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let helper = view.read(cx).schedule_calendar.as_ref().unwrap();
+            assert_eq!(helper.frequency(cx), Some("Once"));
+            assert_eq!(helper.once_date.read(cx).date(), PickerDate::Single(None));
+            assert!(helper.once_clock.read(cx).value().is_empty());
+            assert!(helper.zone.read(cx).value().is_empty());
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            w.click("schedule-calendar-once-date", cx);
+            w.render_frame(cx);
+            assert!(w.find("calendar-next").visible());
+            w.click("calendar-next", cx);
+            w.render_frame(cx);
+            assert!(w.find(day_id.clone()).visible());
+            w.click(day_id.clone(), cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .schedule_calendar
+                    .as_ref()
+                    .unwrap()
+                    .once_date
+                    .read(cx)
+                    .date(),
+                PickerDate::Single(Some(date))
+            );
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            enter(w, "schedule-calendar-once-clock", "09:30", cx);
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            enter(w, "schedule-calendar-zone", "Local", cx);
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            enter(w, "schedule-calendar-zone", "Europe/Berlin", cx);
+            let helper = view.read(cx).schedule_calendar.as_ref().unwrap();
+            let session = helper.id;
+            let pin = helper.once_pin(cx).unwrap();
+            assert_eq!(pin.preview, expected);
+            assert!(texts(w).iter().any(|t| t.text() == expected.rule_text()));
+            assert!(
+                texts(w)
+                    .iter()
+                    .any(|t| t.text().contains("Europe/Berlin (tzdb"))
+            );
+            assert_ne!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            // Same UTC result but a changed explicit zone spelling is not
+            // the same authoring witness; a stale Apply must do nothing.
+            enter(w, "schedule-calendar-zone", "europe/berlin", cx);
+            view.update(cx, |v, cx| {
+                v.apply_schedule_calendar(session, expected.rule_text(), Some(&pin), w, cx)
+            });
+            assert_eq!(
+                view.read(cx).schedule_repeat.read(cx).value().as_ref(),
+                "daily@09:00Z"
+            );
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            w.render_frame(cx);
+            w.click("schedule-calendar-apply", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).schedule_repeat.read(cx).value().as_ref(),
+                expected.rule_text()
+            );
+            assert!(view.read(cx).schedule_create_review.is_none());
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            w.click("review-schedule-create", cx);
+            w.render_frame(cx);
+            let candidate = view
+                .read(cx)
+                .schedule_create_review
+                .as_ref()
+                .unwrap()
+                .candidate();
+            assert_eq!(candidate.absolute_once, Some(expected.instant()));
+            assert_eq!(
+                candidate.next_at_ms,
+                Some(expected.instant().timestamp_ms())
+            );
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            w.click("cancel-schedule-create", cx);
+            w.render_frame(cx);
+            // Timing edit of prior-used schedule only permits recurrence.
+            view.update(cx, |v, cx| v.begin_schedule_timing_edit(sid, w, cx));
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).schedule_timing_edit, Some(sid));
+            w.click("schedule-calendar-open", cx);
+            w.render_frame(cx);
+            assert!(!view.read(cx).schedule_calendar.as_ref().unwrap().allow_once);
+            w.click("schedule-calendar-frequency", cx);
+            w.render_frame(cx);
+            assert!(
+                w.try_find(SharedString::from(format!(
+                    "list-item-{}",
+                    IndexPath::new(3)
+                )))
+                .is_none()
+            );
+            w.press("escape", cx);
+            w.render_frame(cx);
+            w.click("schedule-calendar-cancel", cx);
+            w.render_frame(cx);
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            assert!(view.read(cx).data.messages(aid).is_empty());
+            assert!(view.read(cx).credentials.is_empty());
+            assert!(view.read(cx).busy.is_empty());
+        })
+        .unwrap();
+    }
 }
