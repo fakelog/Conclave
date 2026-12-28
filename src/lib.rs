@@ -79,6 +79,7 @@ pub mod room_ownership;
 pub mod room_pending_observation;
 mod room_pin;
 pub mod room_projected_provenance;
+pub mod room_remove_empty;
 pub mod room_rename;
 pub mod room_sync_dispatch;
 pub mod room_watch_cursor;

@@ -88,6 +88,12 @@ impl Snapshot {
         Ok(record)
     }
 
+    /// Includes a revision-only record left after a note is removed. An
+    /// empty-room removal must not silently dispose of this history.
+    pub(crate) fn has_room_note_record(&self, room: Id) -> Result<bool> {
+        Ok(self.room_note_record(room)?.is_some())
+    }
+
     /// Local display only, including archived groups. No provider memory.
     pub fn room_note(&self, room: Id) -> Result<Option<&str>> {
         Ok(self.room_note_record(room)?.and_then(|r| r.text.as_deref()))
