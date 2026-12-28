@@ -392,6 +392,71 @@ pub enum Delivery {
     Cancelled,
     Unknown,
 }
+/// Separate combined reply+generic-file intent. The target digest pins
+/// exact historical local evidence; no target text, files or credential
+/// bytes are duplicated in the durable journal. Version 1 is one-shot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyFileIntent {
+    version: u8,
+    request: Id,
+    target: Id,
+    remote_target: String,
+    target_sha256: String,
+}
+impl ReplyFileIntent {
+    fn target_digest(target: &Message) -> Result<String> {
+        let bytes = serde_json::to_vec(&("conclave.dot-reply-file-target.v1", target))
+            .map_err(|_| Error::Local)?;
+        Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+    fn new(request: Id, target: &Message) -> Result<Self> {
+        if request.is_nil() || request == target.id || !crate::dot_reply_send::text_target(target) {
+            return Err(Error::Conflict);
+        }
+        let intent = Self {
+            version: 1,
+            request,
+            target: target.id,
+            remote_target: target.remote_id.clone().ok_or(Error::Conflict)?,
+            target_sha256: Self::target_digest(target)?,
+        };
+        intent.validate()?;
+        Ok(intent)
+    }
+    fn validate(&self) -> Result<()> {
+        if self.version != 1
+            || self.request.is_nil()
+            || self.target.is_nil()
+            || self.request == self.target
+            || !crate::dot::valid_id(&self.remote_target)
+            || self.target_sha256.len() != 64
+            || !self
+                .target_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub fn target_id(&self) -> Id {
+        self.target
+    }
+    pub fn remote_target(&self) -> &str {
+        &self.remote_target
+    }
+    pub(crate) fn matches_target(&self, target: &Message) -> bool {
+        target.id == self.target
+            && target.remote_id.as_deref() == Some(self.remote_target.as_str())
+            && crate::dot_reply_send::text_target(target)
+            && Self::target_digest(target).is_ok_and(|digest| digest == self.target_sha256)
+    }
+}
 /// Durable metadata for one explicitly approved Dot file batch (generic or sanitized mixed). No source
 /// paths, bytes, credentials, upload URLs, or remote file capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +468,10 @@ pub struct DotFileJournal {
     pub workspace: Option<String>,
     pub files: Vec<crate::dot_upload::FileReceipt>,
     pub approval_sha256: String,
+    /// Explicit combined reply+generic-files domain; absent for every
+    /// legacy and ordinary file journal, preserving their exact bytes/digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_intent: Option<ReplyFileIntent>,
     /// Last observed attempt only; absent for legacy Unknown and interrupted
     /// workers. Not authorization to retry or proof of delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,8 +515,65 @@ impl DotFileJournal {
             workspace: a.dot_account_id.clone(),
             files: files.to_vec(),
             approval_sha256,
+            reply_intent: None,
             last_failure: None,
         })
+    }
+    fn reply_digest(
+        a: &Account,
+        prompt: &str,
+        files: &[crate::dot_upload::FileReceipt],
+        intent: &ReplyFileIntent,
+    ) -> Result<String> {
+        let bytes = serde_json::to_vec(&(
+            "conclave.dot-reply-file-approval.v1",
+            a,
+            prompt,
+            files,
+            intent,
+        ))
+        .map_err(|_| Error::Local)?;
+        Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+    fn new_reply(
+        a: &Account,
+        prompt: &str,
+        files: &[crate::dot_upload::FileReceipt],
+        request: Id,
+        target: &Message,
+    ) -> Result<Self> {
+        if files.iter().any(|file| file.sanitized_image.is_some()) {
+            return Err(Error::Conflict);
+        }
+        let mut journal = Self::new(a, prompt, files)?;
+        let intent = ReplyFileIntent::new(request, target)?;
+        journal.approval_sha256 = Self::reply_digest(a, prompt, files, &intent)?;
+        journal.reply_intent = Some(intent);
+        journal.validate()?;
+        Ok(journal)
+    }
+    /// Ordinary files keep the original v1 equality; a combined intent
+    /// needs its own exact outbound UUID and independently versioned digest.
+    pub(crate) fn matches_outbound(&self, a: &Account, message: &Message) -> Result<bool> {
+        let Some(intent) = self.reply_intent.as_ref() else {
+            return self.matches(a, &message.text, &self.files);
+        };
+        self.validate()?;
+        a.validate()?;
+        Ok(a.provider == Provider::Dot
+            && self.account == a.id
+            && a.remote_profile.as_deref() == Some(self.profile.as_str())
+            && a.remote_room.as_deref() == Some(self.room.as_str())
+            && a.dot_account_id == self.workspace
+            && message.id == intent.request
+            && message.id != intent.target
+            && message.text.len() <= MAX_TEXT
+            && self.last_failure.is_none()
+            && Self::reply_digest(a, &message.text, &self.files, intent)? == self.approval_sha256)
     }
     fn validate_files(files: &[crate::dot_upload::FileReceipt]) -> Result<()> {
         if files.is_empty() || files.len() > crate::dot_upload::MAX_FILES {
@@ -469,6 +595,12 @@ impl DotFileJournal {
     }
     pub fn validate(&self) -> Result<()> {
         Self::validate_files(&self.files)?;
+        if let Some(intent) = &self.reply_intent {
+            intent.validate()?;
+            if self.files.iter().any(|file| file.sanitized_image.is_some()) {
+                return Err(Error::Conflict);
+            }
+        }
         if let Some(diagnostic) = &self.last_failure {
             diagnostic.validate(self.files.len())?;
         }
@@ -621,6 +753,27 @@ impl Message {
         }
         let mut message = Self::validated(Role::User, text, None, Delivery::Sending);
         message.dot_file_upload = Some(journal);
+        Ok(message)
+    }
+    /// Combined reply + reviewed generic files. Only the explicit scoped
+    /// claim constructor can mint this separate durable journal domain.
+    pub(crate) fn new_dot_reply_file(
+        account: &Account,
+        text: String,
+        files: &[crate::dot_upload::FileReceipt],
+        target: &Message,
+    ) -> Result<Self> {
+        if text.len() > MAX_TEXT {
+            return Err(Error::Limit);
+        }
+        let mut message = Self::validated(Role::User, text, None, Delivery::Sending);
+        message.dot_file_upload = Some(DotFileJournal::new_reply(
+            account,
+            &message.text,
+            files,
+            message.id,
+            target,
+        )?);
         Ok(message)
     }
     /// One sanitized Dot image with literal optional caption. No fake
@@ -806,7 +959,7 @@ impl Snapshot {
                 m.delivery == Delivery::Sending
                     && m.dot_file_upload
                         .as_ref()
-                        .is_some_and(|j| !j.matches(a, &m.text, &j.files).unwrap_or(false))
+                        .is_some_and(|j| !j.matches_outbound(a, m).unwrap_or(false))
             }) {
                 return Err(Error::Conflict);
             }
@@ -895,7 +1048,13 @@ impl Snapshot {
             }) {
                 return Err(Error::Conflict);
             }
-            if c.messages
+            if c.messages.iter().any(|m| {
+                m.delivery == Delivery::Sending
+                    && m.dot_file_upload
+                        .as_ref()
+                        .is_some_and(|j| j.reply_intent.is_some())
+            }) || c
+                .messages
                 .iter()
                 .filter_map(|m| m.dot_file_upload.as_ref())
                 .any(|j| {
@@ -1170,6 +1329,9 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
             })
             || m.dot_file_upload.as_ref().is_some_and(|j| {
                 j.validate().is_err()
+                    || j.reply_intent
+                        .as_ref()
+                        .is_some_and(|intent| intent.request != m.id || intent.target == m.id)
                     || (j.last_failure.is_some() && m.delivery == Delivery::Sending)
                     || !ids.contains(&j.account)
                     || m.role != Role::User
@@ -1391,6 +1553,42 @@ impl crate::Store {
         *state = next;
         Ok(())
     }
+    pub(crate) fn claim_dot_reply_file_message(
+        &self,
+        state: &mut Snapshot,
+        id: Id,
+        message: Message,
+        target: &Message,
+    ) -> Result<()> {
+        crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
+        let account = state
+            .active_account(id, crate::active_route::RouteUse::Direct)?
+            .account();
+        let journal = message.dot_file_upload.as_ref().ok_or(Error::Conflict)?;
+        let intent = journal.reply_intent.as_ref().ok_or(Error::Conflict)?;
+        if message.delivery != Delivery::Sending
+            || message.role != Role::User
+            || message.member.is_some()
+            || message.remote_id.is_some()
+            || message.image.is_some()
+            || message.dot_image_approval.is_some()
+            || message.dot_reply_send.is_some()
+            || message.dot_observation.is_some()
+            || message.outbox_reviewed_at_ms.is_some()
+            || message.final_deliverable
+            || !message.dot_attachments.is_empty()
+            || !journal.matches_outbound(account, &message)?
+            || !intent.matches_target(target)
+            || crate::dot_reply_send::exact_target(state, account, target.id)? != target
+        {
+            return Err(Error::Conflict);
+        }
+        let mut next = state.clone();
+        next.append(id, message)?;
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
     /// Correlate only the original pending journal. Every unconfirmed network
     /// result becomes Unknown, never automatically retried. If persistence
     /// fails, the durable Sending row recovers as Unknown after restart.
@@ -1401,6 +1599,13 @@ impl crate::Store {
         expected: &Message,
         result: Result<crate::SendOutcome>,
     ) -> Result<crate::SendOutcome> {
+        if expected
+            .dot_file_upload
+            .as_ref()
+            .is_some_and(|j| j.reply_intent.is_some())
+        {
+            return Err(Error::Conflict);
+        }
         self.finish_dot_file_message_inner(state, id, expected, result, None)
     }
     pub fn finish_dot_file_report(
@@ -1410,13 +1615,18 @@ impl crate::Store {
         expected: &Message,
         report: crate::dot_upload::FileSendReport,
     ) -> Result<crate::SendOutcome> {
-        if !report.matches(expected) {
+        if !report.matches(expected)
+            || expected
+                .dot_file_upload
+                .as_ref()
+                .is_some_and(|j| j.reply_intent.is_some())
+        {
             return Err(Error::Conflict);
         }
         let (result, diagnostic) = report.split();
         self.finish_dot_file_message_inner(state, id, expected, result, diagnostic)
     }
-    fn finish_dot_file_message_inner(
+    pub(crate) fn finish_dot_file_message_inner(
         &self,
         state: &mut Snapshot,
         id: Id,
@@ -1435,7 +1645,7 @@ impl crate::Store {
             .is_ok_and(|active| {
                 expected.dot_file_upload.as_ref().is_some_and(|journal| {
                     journal
-                        .matches(active.account(), &expected.text, &journal.files)
+                        .matches_outbound(active.account(), expected)
                         .unwrap_or(false)
                 })
             });

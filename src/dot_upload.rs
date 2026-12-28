@@ -154,6 +154,8 @@ pub struct PreparedFiles {
 pub struct ApprovedFiles {
     prepared: PreparedFiles,
     message: Message,
+    // Only the separate combined reply-file claim can mint this field.
+    reply_target: Option<Message>,
 }
 impl PreparedFiles {
     pub fn open(
@@ -290,6 +292,7 @@ impl PreparedFiles {
         Ok(ApprovedFiles {
             prepared: self,
             message: latest.clone(),
+            reply_target: None,
         })
     }
 }
@@ -567,6 +570,329 @@ impl MixedFileWorker {
     }
 }
 
+/// Independent explicit generic reply+files preparation. Text-only reply and
+/// ordinary/sanitized file builders cannot consume this combined intent.
+pub struct ReplyFilePrepared {
+    draft: crate::dot_reply_send::ReplyDraft,
+    prepared: PreparedFiles,
+    caption: Zeroizing<String>,
+    aliases: Vec<Account>,
+}
+#[derive(Clone, Copy)]
+pub struct ReplyFileReview<'a> {
+    pub target: Id,
+    pub caption: &'a str,
+    pub receipts: &'a [FileReceipt],
+    pub explicit_confirm: bool,
+    pub blocked: &'a BTreeSet<Id>,
+}
+pub struct ReplyFileClaim {
+    draft: crate::dot_reply_send::ReplyDraft,
+    aliases: Vec<Account>,
+    approved: ApprovedFiles,
+}
+pub struct ReplyFileWorker {
+    claim: ReplyFileClaim,
+    secret: Zeroizing<String>,
+}
+pub struct ReplyFileCompletion {
+    draft: crate::dot_reply_send::ReplyDraft,
+    aliases: Vec<Account>,
+    expected: Message,
+    credential_sha: Option<ring::digest::Digest>,
+    report: FileSendReport,
+}
+fn reply_file_aliases(state: &Snapshot, account: &Account) -> Vec<Account> {
+    state
+        .accounts
+        .iter()
+        .filter(|other| crate::room_dispatch_fence::dot_alias(account, other))
+        .cloned()
+        .collect()
+}
+/// The claim itself is the sole allowed pending row. Reject a new direct or
+/// alias claim, observer lease, schedule or Native work before authorization.
+fn reply_file_claim_current(
+    state: &Snapshot,
+    credentials: &Credentials,
+    draft: &crate::dot_reply_send::ReplyDraft,
+    aliases: &[Account],
+    message: &Message,
+    blocked: &BTreeSet<Id>,
+) -> bool {
+    let account = draft.account();
+    let id = account.id;
+    draft.current(state, credentials)
+        && reply_file_aliases(state, account) == aliases
+        && state.messages(id).last() == Some(message)
+        && !blocked.contains(&id)
+        && !state.native_journal.active_account(id)
+        && !state.messages(id).iter().any(|row| {
+            row.id != message.id && matches!(row.delivery, Delivery::Pending | Delivery::Sending)
+        })
+        && !state
+            .saved_sessions
+            .values()
+            .filter(|c| c.account == id)
+            .any(|c| {
+                c.messages
+                    .iter()
+                    .any(|row| matches!(row.delivery, Delivery::Pending | Delivery::Sending))
+            })
+        && !state
+            .schedules
+            .iter()
+            .any(|s| s.target.id == id && s.pending())
+        && !aliases.iter().any(|other| {
+            blocked.contains(&other.id)
+                || crate::room_dispatch_fence::pending_account(state, other.id)
+        })
+}
+impl ReplyFilePrepared {
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &Credentials,
+        draft: crate::dot_reply_send::ReplyDraft,
+        prepared: PreparedFiles,
+        caption: &str,
+        blocked: &BTreeSet<Id>,
+    ) -> Result<Self> {
+        let account = mixed_route(state, draft.account_id(), blocked)?;
+        if caption.len() > MAX_TEXT
+            || account != draft.account()
+            || &prepared.account != account
+            || !draft.current(state, credentials)
+            || prepared.receipts.is_empty()
+            || prepared.receipts.len() != prepared.contents.len()
+            || prepared
+                .receipts
+                .iter()
+                .any(|file| file.sanitized_image.is_some())
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(Self {
+            aliases: reply_file_aliases(state, account),
+            draft,
+            prepared,
+            caption: Zeroizing::new(caption.to_owned()),
+        })
+    }
+    pub fn account(&self) -> &Account {
+        self.draft.account()
+    }
+    pub fn target_id(&self) -> Id {
+        self.draft.target_id()
+    }
+    pub fn target_preview(&self) -> String {
+        self.draft.preview()
+    }
+    pub fn caption(&self) -> &str {
+        self.caption.as_str()
+    }
+    pub fn receipts(&self) -> &[FileReceipt] {
+        &self.prepared.receipts
+    }
+    pub fn matches_current(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        review: &ReplyFileReview<'_>,
+    ) -> bool {
+        mixed_route(state, self.account().id, review.blocked).is_ok_and(|a| a == self.account())
+            && self.draft.current(state, credentials)
+            && reply_file_aliases(state, self.account()) == self.aliases
+            && review.target == self.target_id()
+            && review.caption == self.caption()
+            && review.receipts == self.receipts()
+    }
+    pub fn claim(
+        self,
+        store: &Store,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        review: &ReplyFileReview<'_>,
+    ) -> Result<ReplyFileClaim> {
+        if !review.explicit_confirm || !self.matches_current(state, credentials, review) {
+            return Err(Error::Conflict);
+        }
+        let account = self.account().clone();
+        let message = Message::new_dot_reply_file(
+            &account,
+            review.caption.to_owned(),
+            review.receipts,
+            self.draft.target(),
+        )?;
+        let approved = ApprovedFiles {
+            prepared: self.prepared,
+            message: message.clone(),
+            reply_target: Some(self.draft.target().clone()),
+        };
+        store.claim_dot_reply_file_message(state, account.id, message, self.draft.target())?;
+        Ok(ReplyFileClaim {
+            draft: self.draft,
+            aliases: self.aliases,
+            approved,
+        })
+    }
+}
+impl ReplyFileClaim {
+    pub fn message(&self) -> &Message {
+        &self.approved.message
+    }
+    fn fail(self, error: Error) -> ReplyFileCompletion {
+        let expected = self.approved.message.clone();
+        let report =
+            FileProgress::new(self.approved.prepared.receipts.len(), &expected).finish(Err(error));
+        ReplyFileCompletion {
+            draft: self.draft,
+            aliases: self.aliases,
+            expected,
+            credential_sha: None,
+            report,
+        }
+    }
+    /// Failed authorization returns a completion for that same durable
+    /// Sending row, not a reusable request.
+    pub fn authorize(
+        self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        blocked: &BTreeSet<Id>,
+    ) -> std::result::Result<ReplyFileWorker, Box<ReplyFileCompletion>> {
+        if !reply_file_claim_current(
+            state,
+            credentials,
+            &self.draft,
+            &self.aliases,
+            &self.approved.message,
+            blocked,
+        ) {
+            return Err(Box::new(self.fail(Error::Conflict)));
+        }
+        let Some(secret) = credentials.get(self.draft.account_id()) else {
+            return Err(Box::new(self.fail(Error::MissingCredential)));
+        };
+        Ok(ReplyFileWorker {
+            claim: self,
+            secret,
+        })
+    }
+    pub fn cancel_before_transport(self) -> ReplyFileCompletion {
+        self.fail(Error::Cancelled)
+    }
+}
+impl ReplyFileWorker {
+    pub fn message(&self) -> &Message {
+        self.claim.message()
+    }
+    pub fn send(self, cancel: &AtomicBool) -> ReplyFileCompletion {
+        let Self { claim, secret } = self;
+        let ReplyFileClaim {
+            draft,
+            aliases,
+            approved,
+        } = claim;
+        let expected = approved.message.clone();
+        let credential_sha = Some(ring::digest::digest(
+            &ring::digest::SHA256,
+            secret.as_bytes(),
+        ));
+        let report =
+            approved.send_report(draft.account(), &expected, Some(secret.as_str()), cancel);
+        ReplyFileCompletion {
+            draft,
+            aliases,
+            expected,
+            credential_sha,
+            report,
+        }
+    }
+    #[cfg(test)]
+    fn send_fixture(self, cancel: &AtomicBool, root: Url) -> ReplyFileCompletion {
+        let Self { claim, secret } = self;
+        let ReplyFileClaim {
+            draft,
+            aliases,
+            approved,
+        } = claim;
+        let expected = approved.message.clone();
+        let credential_sha = Some(ring::digest::digest(
+            &ring::digest::SHA256,
+            secret.as_bytes(),
+        ));
+        let report = approved.send_room_inner_report(
+            draft.account(),
+            &expected,
+            Some(secret.as_str()),
+            cancel,
+            root,
+        );
+        ReplyFileCompletion {
+            draft,
+            aliases,
+            expected,
+            credential_sha,
+            report,
+        }
+    }
+}
+impl ReplyFileCompletion {
+    pub fn message(&self) -> &Message {
+        &self.expected
+    }
+    pub fn diagnostic(&self) -> Option<&FileSendDiagnostic> {
+        self.report.diagnostic()
+    }
+}
+impl Store {
+    /// Only this opaque completion may settle the combined intent. Stale
+    /// route/target/credential or ambiguous remote receipt becomes Unknown.
+    pub fn finish_dot_reply_files(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        completion: ReplyFileCompletion,
+    ) -> Result<SendOutcome> {
+        let ReplyFileCompletion {
+            draft,
+            aliases,
+            expected,
+            credential_sha,
+            report,
+        } = completion;
+        let id = draft.account_id();
+        if !report.matches(&expected)
+            || expected
+                .dot_file_upload
+                .as_ref()
+                .is_none_or(|j| j.reply_intent.is_none())
+            || !state.messages(id).iter().any(|row| row == &expected)
+        {
+            return Err(Error::Conflict);
+        }
+        let (mut result, diagnostic) = report.split();
+        if result.is_ok()
+            && (!reply_file_claim_current(
+                state,
+                credentials,
+                &draft,
+                &aliases,
+                &expected,
+                &BTreeSet::new(),
+            ) || !credential_sha.as_ref().is_some_and(|digest| {
+                credentials.get(id).is_some_and(|key| {
+                    ring::digest::digest(&ring::digest::SHA256, key.as_bytes()).as_ref()
+                        == digest.as_ref()
+                })
+            }))
+        {
+            result = Err(Error::Conflict);
+        }
+        self.finish_dot_file_message_inner(state, id, &expected, result, diagnostic)
+    }
+}
+
 /// Only bounded counts and closed categories; no filenames, request bodies,
 /// provider diagnostic strings, remote identifiers, URLs or credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -815,6 +1141,15 @@ impl ApprovedFiles {
         if account != &self.prepared.account || latest != &self.message {
             return Err(Error::Conflict);
         }
+        let journal = latest.dot_file_upload.as_ref().ok_or(Error::Conflict)?;
+        match (&self.reply_target, &journal.reply_intent) {
+            (None, None) => {}
+            (Some(target), Some(intent))
+                if journal.matches_outbound(account, latest)?
+                    && intent.matches_target(target)
+                    && journal.files.iter().all(|r| r.sanitized_image.is_none()) => {}
+            _ => return Err(Error::Conflict),
+        }
         let key = crate::Adapter::cred(account, secret)?;
         cancelled(cancel)?;
         // Re-read the selected active profile and exact DM membership before
@@ -828,6 +1163,23 @@ impl ApprovedFiles {
         if !proof.matches(account, key) {
             return Err(Error::Conflict);
         }
+        let initial_scope = if let Some(target) = &self.reply_target {
+            #[cfg(not(test))]
+            let scope =
+                adapter.dot_verify_reply_file_target(account, secret, &proof, target, cancel)?;
+            #[cfg(test)]
+            let scope = adapter.dot_verify_reply_file_target_fixture(
+                account,
+                secret,
+                &proof,
+                target,
+                cancel,
+                root.clone(),
+            )?;
+            scope
+        } else {
+            None
+        };
         cancelled(cancel)?;
         let room = proof.room();
         let client = client(account)?;
@@ -861,15 +1213,67 @@ impl ApprovedFiles {
         progress.phase = FileSendPhase::BeforeMessage;
         cancelled(cancel)?;
         let rid = latest.id.to_string();
-        let request = authenticated_post(&client, account, key, send).json(
-            &json!({"content":{"text":latest.text,"attachments":attachments},
-                "request_id":rid,"idempotency_token":rid}),
-        );
+        let mut body = json!({"content":{"text":latest.text,"attachments":attachments},
+            "request_id":rid,"idempotency_token":rid});
+        // Upload may take time. A combined reply requires a second fresh
+        // exact DM/target read before its one final POST. Orphan uploads
+        // may remain after refusal; never delete, retry or send plain files.
+        let final_proof = if let Some(target) = &self.reply_target {
+            #[cfg(not(test))]
+            let fresh = adapter.dot_verify_room(account, secret, cancel)?;
+            #[cfg(test)]
+            let fresh = adapter.dot_verify_room_fixture(account, secret, cancel, root.clone())?;
+            if !fresh.matches(account, key)
+                || fresh.profile() != proof.profile()
+                || fresh.room() != room
+                || fresh.dot_member() != proof.dot_member()
+                || fresh.human_member() != proof.human_member()
+            {
+                return Err(Error::Conflict);
+            }
+            #[cfg(not(test))]
+            let fresh_scope =
+                adapter.dot_verify_reply_file_target(account, secret, &fresh, target, cancel)?;
+            #[cfg(test)]
+            let fresh_scope = adapter.dot_verify_reply_file_target_fixture(
+                account,
+                secret,
+                &fresh,
+                target,
+                cancel,
+                root.clone(),
+            )?;
+            if fresh_scope != initial_scope {
+                return Err(Error::Conflict);
+            }
+            body["reply_to"] =
+                json!({"message_id":target.remote_id.as_deref().ok_or(Error::Conflict)?});
+            Some(fresh)
+        } else {
+            None
+        };
+        cancelled(cancel)?;
+        let request = authenticated_post(&client, account, key, send).json(&body);
         progress.phase = FileSendPhase::MessagePost;
         let response = crate::Adapter::checked_dot(request.send())?;
         progress.phase = FileSendPhase::MessageReceipt;
         let result = read_response(response)?;
-        let remote = crate::dot::accepted_verified_message(&result, &proof, latest.id)?;
+        let remote = crate::dot::accepted_verified_message(
+            &result,
+            final_proof.as_ref().unwrap_or(&proof),
+            latest.id,
+        )?;
+        if let Some(target) = &self.reply_target
+            && (result
+                .pointer("/reply_to/message_id")
+                .and_then(Value::as_str)
+                != target.remote_id.as_deref()
+                || result
+                    .pointer("/reply_to/room_id")
+                    .is_some_and(|v| v.as_str() != Some(room)))
+        {
+            return Err(Error::Protocol);
+        }
         Ok(SendOutcome::Accepted {
             remote_id: Some(remote),
         })
@@ -887,6 +1291,9 @@ impl ApprovedFiles {
         root: Url,
         policy: StoragePolicy,
     ) -> Result<SendOutcome> {
+        if self.reply_target.is_some() {
+            return Err(Error::Conflict);
+        }
         let room = target(account)?;
         if account != &self.prepared.account || latest != &self.message {
             return Err(Error::Conflict);

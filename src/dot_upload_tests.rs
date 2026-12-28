@@ -1313,3 +1313,594 @@ fn file_diagnostic_is_bound_to_exact_claim_and_legacy_unknown_remains_unspecifie
             .is_none()
     );
 }
+
+#[derive(Clone, Copy)]
+enum ReplyFilesFixture {
+    Success,
+    ChangedBeforeUpload,
+    DeletedBeforeUpload,
+    AliasBeforeUpload,
+    PartialUpload,
+    ChangedAfterUpload,
+    ChangedMembersAfterUpload,
+    ChangedDefaultScopeAfterUpload,
+    MissingDefaultScopeAfterUpload,
+    DefaultStableScope,
+    MissingReplyEcho,
+    WrongReplyEcho,
+    WrongRequestEcho,
+}
+fn reply_files_fixture(
+    mode: ReplyFilesFixture,
+    caption: &'static str,
+    request: Id,
+) -> (Url, thread::JoinHandle<Vec<Request>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let root = Url::parse(&format!(
+        "http://{}/backend-api",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let worker = thread::spawn(move || {
+        let count = match mode {
+            ReplyFilesFixture::ChangedBeforeUpload
+            | ReplyFilesFixture::DeletedBeforeUpload
+            | ReplyFilesFixture::AliasBeforeUpload => 3,
+            ReplyFilesFixture::PartialUpload => 5,
+            ReplyFilesFixture::ChangedMembersAfterUpload => 7,
+            ReplyFilesFixture::ChangedAfterUpload
+            | ReplyFilesFixture::ChangedDefaultScopeAfterUpload
+            | ReplyFilesFixture::MissingDefaultScopeAfterUpload => 8,
+            _ => 9,
+        };
+        let mut witnessed = Vec::new();
+        for step in 0..count {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("reply files fixture {step}: {e}"),
+                }
+            };
+            let req = read(&mut socket);
+            assert!(
+                req.headers
+                    .contains("authorization: bearer fixture-room-token")
+            );
+            let default_scope = matches!(
+                mode,
+                ReplyFilesFixture::ChangedDefaultScopeAfterUpload
+                    | ReplyFilesFixture::MissingDefaultScopeAfterUpload
+                    | ReplyFilesFixture::DefaultStableScope
+            );
+            if default_scope {
+                assert!(!req.headers.contains("chatgpt-account-id:"));
+                assert!(!req.headers.contains("x-openai-expected-account-id:"));
+            } else {
+                assert!(
+                    req.headers
+                        .contains("chatgpt-account-id: workspace-fixture")
+                );
+                assert!(
+                    req.headers
+                        .contains("x-openai-expected-account-id: workspace-fixture")
+                );
+            }
+            match step {
+                0 | 5 => {
+                    assert_eq!(req.line, "GET /backend-api/tbo/profile-fixture HTTP/1.1");
+                    response(
+                        &mut socket,
+                        "200 OK",
+                        Some(
+                            json!({"id":"profile-fixture","display_name":"Dot","messaging_room_id":"room-fixture","active_root_thread_id":"root-fixture","status":"active"}),
+                        ),
+                    );
+                }
+                1 | 6 => {
+                    assert_eq!(
+                        req.line,
+                        "GET /backend-api/messaging/rooms/room-fixture HTTP/1.1"
+                    );
+                    let human = if step == 6
+                        && matches!(mode, ReplyFilesFixture::ChangedMembersAfterUpload)
+                    {
+                        "different-human"
+                    } else {
+                        "fixture-human"
+                    };
+                    response(
+                        &mut socket,
+                        "200 OK",
+                        Some(
+                            json!({"type":"DM","app_source":"chatgpt:messaging","id":"room-fixture","aeon_id":"profile-fixture","members":[{"account_user_id":"fixture-dot","aeon_id":"profile-fixture"},{"account_user_id":human}]}),
+                        ),
+                    );
+                }
+                2 | 7 => {
+                    assert_eq!(
+                        req.line,
+                        "GET /backend-api/messaging/rooms/room-fixture/messages?limit=32&around=reply-target-fixture HTTP/1.1"
+                    );
+                    let text = if step == 2
+                        && matches!(mode, ReplyFilesFixture::ChangedBeforeUpload)
+                        || step == 7 && matches!(mode, ReplyFilesFixture::ChangedAfterUpload)
+                    {
+                        "Changed source"
+                    } else {
+                        "Exact source text"
+                    };
+                    let mut row = json!({"id":"reply-target-fixture","room_id":"room-fixture","account_user_id":"fixture-dot","role":"assistant","content":{"text":text,"attachments":[]}});
+                    if step == 2 && matches!(mode, ReplyFilesFixture::DeletedBeforeUpload) {
+                        row["deleted_at"] = json!("2026-01-01T00:00:00Z");
+                    }
+                    let rows = if step == 2 && matches!(mode, ReplyFilesFixture::AliasBeforeUpload)
+                    {
+                        vec![
+                            row,
+                            json!({"id":"foreign","message_id":"reply-target-fixture","room_id":"room-fixture","account_user_id":"fixture-dot","content":{"text":"foreign"}}),
+                        ]
+                    } else {
+                        vec![row]
+                    };
+                    let mut page = json!({"room_id":"room-fixture","items":rows});
+                    if default_scope
+                        && !(step == 7
+                            && matches!(mode, ReplyFilesFixture::MissingDefaultScopeAfterUpload))
+                    {
+                        page["account_id"] = json!(if step == 7
+                            && matches!(mode, ReplyFilesFixture::ChangedDefaultScopeAfterUpload)
+                        {
+                            "reported-other-scope"
+                        } else {
+                            "reported-default-scope"
+                        });
+                    }
+                    response(&mut socket, "200 OK", Some(page));
+                }
+                3 | 4 => {
+                    assert_eq!(
+                        req.line,
+                        "POST /backend-api/messaging/rooms/room-fixture/files HTTP/1.1"
+                    );
+                    assert!(
+                        req.headers
+                            .contains("content-type: multipart/form-data; boundary=")
+                    );
+                    let (name, mime, bytes) = if step == 3 {
+                        ("reviewed.txt", "text/plain", b"fixture one".as_slice())
+                    } else {
+                        ("table.csv", "text/csv", b"a,b\n1,2\n".as_slice())
+                    };
+                    let first_line = req.body.windows(2).position(|b| b == b"\r\n").unwrap();
+                    let body_at = req.body.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
+                    let header = String::from_utf8_lossy(&req.body[..body_at]);
+                    assert!(header.contains(&format!("name=\"file\"; filename=\"{name}\"")));
+                    assert!(
+                        header
+                            .to_ascii_lowercase()
+                            .contains(&format!("content-type: {mime}"))
+                    );
+                    let mut tail = b"\r\n".to_vec();
+                    tail.extend_from_slice(&req.body[..first_line]);
+                    tail.extend_from_slice(b"--\r\n");
+                    assert_eq!(&req.body[body_at..req.body.len() - tail.len()], bytes);
+                    assert_eq!(&req.body[req.body.len() - tail.len()..], tail.as_slice());
+                    if step == 4 && matches!(mode, ReplyFilesFixture::PartialUpload) {
+                        response(&mut socket, "500 Bad", None);
+                    } else {
+                        response(
+                            &mut socket,
+                            "200 OK",
+                            Some(json!({"id":format!("file-{}",step-2),"room_id":"room-fixture"})),
+                        );
+                    }
+                }
+                8 => {
+                    assert_eq!(
+                        req.line,
+                        "POST /backend-api/messaging/rooms/room-fixture/messages HTTP/1.1"
+                    );
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let rid = request.to_string();
+                    assert_eq!(
+                        body,
+                        json!({"content":{"text":caption,"attachments":[{"type":"file","file_id":"file-1"},{"type":"file","file_id":"file-2"}]},"request_id":rid,"idempotency_token":rid,"reply_to":{"message_id":"reply-target-fixture"}})
+                    );
+                    let mut ack = json!({"id":"combined-reply-message","request_id":rid,"idempotency_token":rid,"room_id":"room-fixture","account_user_id":"fixture-human","role":"user","reply_to":{"message_id":"reply-target-fixture","room_id":"room-fixture"}});
+                    match mode {
+                        ReplyFilesFixture::MissingReplyEcho => {
+                            ack.as_object_mut().unwrap().remove("reply_to");
+                        }
+                        ReplyFilesFixture::WrongReplyEcho => {
+                            ack["reply_to"]["message_id"] = json!("wrong-source");
+                        }
+                        ReplyFilesFixture::WrongRequestEcho => {
+                            ack["request_id"] = json!("wrong-request");
+                        }
+                        _ => {}
+                    }
+                    response(&mut socket, "200 OK", Some(ack));
+                }
+                _ => unreachable!(),
+            }
+            witnessed.push(req);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                listener.accept().is_err(),
+                "unexpected retry, fallback, or partial message"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        witnessed
+    });
+    (root, worker)
+}
+fn reply_files_setup() -> (tempfile::TempDir, Store, Snapshot, Account, Credentials, Id) {
+    let (dir, store, mut state, a, credentials) = mixed_setup();
+    let mut source = Message::new(
+        Role::Assistant,
+        "Exact source text".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    source.remote_id = Some("reply-target-fixture".into());
+    let target = source.id;
+    state.append(a.id, source).unwrap();
+    store.save(&state).unwrap();
+    (dir, store, state, a, credentials, target)
+}
+fn reply_files_prepared(
+    dir: &tempfile::TempDir,
+    state: &Snapshot,
+    a: &Account,
+    credentials: &Credentials,
+    target: Id,
+    caption: &str,
+) -> ReplyFilePrepared {
+    let reply =
+        crate::dot_reply_send::ReplyDraft::prepare(state, credentials, a.id, target).unwrap();
+    ReplyFilePrepared::prepare(
+        state,
+        credentials,
+        reply,
+        draft(a, dir),
+        caption,
+        &BTreeSet::new(),
+    )
+    .unwrap()
+}
+fn reply_files_claim(
+    dir: &tempfile::TempDir,
+    store: &Store,
+    state: &mut Snapshot,
+    a: &Account,
+    credentials: &Credentials,
+    target: Id,
+    caption: &str,
+) -> ReplyFileClaim {
+    let prepared = reply_files_prepared(dir, state, a, credentials, target, caption);
+    let receipts = prepared.receipts().to_vec();
+    prepared
+        .claim(
+            store,
+            state,
+            credentials,
+            &ReplyFileReview {
+                target,
+                caption,
+                receipts: &receipts,
+                explicit_confirm: true,
+                blocked: &BTreeSet::new(),
+            },
+        )
+        .unwrap()
+}
+#[test]
+fn combined_reply_files_exact_one_post_and_two_fresh_target_proofs() {
+    for caption in ["Literal reply caption", ""] {
+        let (dir, store, mut state, a, credentials, target) = reply_files_setup();
+        let claim = reply_files_claim(&dir, &store, &mut state, &a, &credentials, target, caption);
+        let expected = claim.message().clone();
+        let journal = expected.dot_file_upload.as_ref().unwrap();
+        assert_eq!(journal.reply_intent.as_ref().unwrap().target_id(), target);
+        assert_eq!(
+            journal.reply_intent.as_ref().unwrap().remote_target(),
+            "reply-target-fixture"
+        );
+        assert!(expected.dot_reply_send.is_none() && expected.image.is_none());
+        let ordinary = DotFileJournal::new(&a, caption, &journal.files).unwrap();
+        assert_ne!(ordinary.approval_sha256, journal.approval_sha256);
+        assert!(
+            serde_json::to_value(&ordinary)
+                .unwrap()
+                .get("reply_intent")
+                .is_none()
+        );
+        assert!(
+            draft(&a, &dir)
+                .approve(&a, &expected, &journal.files, true)
+                .is_err()
+        );
+        assert!(
+            store
+                .finish_dot_file_message(
+                    &mut state,
+                    a.id,
+                    &expected,
+                    Ok(SendOutcome::Accepted {
+                        remote_id: Some("forged".into())
+                    })
+                )
+                .is_err()
+        );
+        let raw = std::fs::read(store.path()).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("private-original"));
+        assert!(!String::from_utf8_lossy(&raw).contains("fixture-room-token"));
+        assert_eq!(
+            store
+                .load()
+                .unwrap()
+                .messages(a.id)
+                .last()
+                .unwrap()
+                .delivery,
+            Delivery::Unknown
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+        let worker = claim
+            .authorize(&state, &credentials, &BTreeSet::new())
+            .ok()
+            .unwrap();
+        let (root, witness) = reply_files_fixture(ReplyFilesFixture::Success, caption, expected.id);
+        let completion = worker.send_fixture(&AtomicBool::new(false), root);
+        assert!(completion.diagnostic().is_none());
+        assert_eq!(witness.join().unwrap().len(), 9);
+        let accepted = store
+            .finish_dot_reply_files(&mut state, &credentials, completion)
+            .unwrap();
+        assert!(
+            matches!(accepted,SendOutcome::Accepted{remote_id:Some(ref remote)} if remote=="combined-reply-message")
+        );
+        let final_row = state.messages(a.id).last().unwrap();
+        assert_eq!(final_row.delivery, Delivery::Accepted);
+        assert_eq!(
+            final_row.dot_file_upload.as_ref().unwrap().reply_intent,
+            journal.reply_intent
+        );
+        assert_eq!(state.messages(a.id)[0].id, target);
+        state.validate().unwrap();
+    }
+}
+#[test]
+fn combined_reply_files_rejects_stale_target_partial_upload_or_uncorrelated_ack_without_fallback() {
+    for (mode, phase, uploads) in [
+        (
+            ReplyFilesFixture::ChangedBeforeUpload,
+            FileSendPhase::Preflight,
+            0,
+        ),
+        (
+            ReplyFilesFixture::DeletedBeforeUpload,
+            FileSendPhase::Preflight,
+            0,
+        ),
+        (
+            ReplyFilesFixture::AliasBeforeUpload,
+            FileSendPhase::Preflight,
+            0,
+        ),
+        (
+            ReplyFilesFixture::PartialUpload,
+            FileSendPhase::Multipart,
+            1,
+        ),
+        (
+            ReplyFilesFixture::ChangedAfterUpload,
+            FileSendPhase::BeforeMessage,
+            2,
+        ),
+        (
+            ReplyFilesFixture::ChangedMembersAfterUpload,
+            FileSendPhase::BeforeMessage,
+            2,
+        ),
+        (
+            ReplyFilesFixture::MissingReplyEcho,
+            FileSendPhase::MessageReceipt,
+            2,
+        ),
+        (
+            ReplyFilesFixture::WrongReplyEcho,
+            FileSendPhase::MessageReceipt,
+            2,
+        ),
+        (
+            ReplyFilesFixture::WrongRequestEcho,
+            FileSendPhase::MessageReceipt,
+            2,
+        ),
+    ] {
+        let (dir, store, mut state, a, credentials, target) = reply_files_setup();
+        let claim = reply_files_claim(
+            &dir,
+            &store,
+            &mut state,
+            &a,
+            &credentials,
+            target,
+            "caption",
+        );
+        let expected = claim.message().clone();
+        let worker = claim
+            .authorize(&state, &credentials, &BTreeSet::new())
+            .ok()
+            .unwrap();
+        let (root, witness) = reply_files_fixture(mode, "caption", expected.id);
+        let result = worker.send_fixture(&AtomicBool::new(false), root);
+        let diag = *result.diagnostic().unwrap();
+        assert_eq!(diag.phase, phase);
+        assert_eq!(diag.confirmed_uploads, uploads);
+        witness.join().unwrap();
+        assert!(
+            store
+                .finish_dot_reply_files(&mut state, &credentials, result)
+                .is_err()
+        );
+        let row = state.messages(a.id).last().unwrap();
+        assert_eq!(row.id, expected.id);
+        assert_eq!(row.delivery, Delivery::Unknown);
+        assert!(row.remote_id.is_none());
+        assert_eq!(
+            row.dot_file_upload.as_ref().unwrap().last_failure,
+            Some(diag)
+        );
+        assert!(row.dot_file_upload.as_ref().unwrap().reply_intent.is_some());
+        state.validate().unwrap();
+    }
+}
+#[test]
+fn combined_reply_files_review_generation_alias_and_ordinary_claim_fences() {
+    let (dir, store, mut state, a, mut credentials, target) = reply_files_setup();
+    let prepared = reply_files_prepared(&dir, &state, &a, &credentials, target, "caption");
+    let files = prepared.receipts().to_vec();
+    let blocked = BTreeSet::new();
+    let review = ReplyFileReview {
+        target,
+        caption: "caption",
+        receipts: &files,
+        explicit_confirm: true,
+        blocked: &blocked,
+    };
+    assert!(prepared.matches_current(&state, &credentials, &review));
+    let before = std::fs::read(store.path()).unwrap();
+    let mut changed = files.clone();
+    changed.reverse();
+    assert!(!prepared.matches_current(
+        &state,
+        &credentials,
+        &ReplyFileReview {
+            receipts: &changed,
+            ..review
+        }
+    ));
+    let mut alias =
+        Account::new("idle alias", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    alias.remote_profile = a.remote_profile.clone();
+    alias.remote_room = a.remote_room.clone();
+    let mut aliased = state.clone();
+    aliased.add_account(alias).unwrap();
+    assert!(!prepared.matches_current(&aliased, &credentials, &review));
+    credentials.set(a.id, "rotated-token".into()).unwrap();
+    credentials.set(a.id, "fixture-room-token".into()).unwrap();
+    assert!(!prepared.matches_current(&state, &credentials, &review));
+    assert!(
+        prepared
+            .claim(&store, &mut state, &credentials, &review)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(store.path()).unwrap(), before);
+    let claim = reply_files_claim(
+        &dir,
+        &store,
+        &mut state,
+        &a,
+        &credentials,
+        target,
+        "caption",
+    );
+    let expected = claim.message().clone();
+    credentials.set(a.id, "rotated-after-claim".into()).unwrap();
+    let Err(completion) = claim.authorize(&state, &credentials, &BTreeSet::new()) else {
+        panic!("stale claim authorized")
+    };
+    assert!(
+        store
+            .finish_dot_reply_files(&mut state, &credentials, *completion)
+            .is_err()
+    );
+    assert_eq!(
+        state.messages(a.id).last().unwrap().delivery,
+        Delivery::Unknown
+    );
+    assert_eq!(state.messages(a.id).last().unwrap().id, expected.id);
+    // No provider call or local reauthorization can reuse this completed row.
+    assert!(
+        store
+            .claim_dot_file_message(&mut state, a.id, expected)
+            .is_err()
+    );
+    state.validate().unwrap();
+}
+
+#[test]
+fn combined_reply_files_default_scope_evidence_is_pinned_without_header_inference() {
+    for (mode, success) in [
+        (ReplyFilesFixture::DefaultStableScope, true),
+        (ReplyFilesFixture::ChangedDefaultScopeAfterUpload, false),
+        (ReplyFilesFixture::MissingDefaultScopeAfterUpload, false),
+    ] {
+        let (dir, store, source, a, credentials, target) = reply_files_setup();
+        let mut a = a;
+        a.dot_account_id = None;
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        state
+            .append(a.id, source.messages(a.id)[0].clone())
+            .unwrap();
+        store.save(&state).unwrap();
+        let claim = reply_files_claim(
+            &dir,
+            &store,
+            &mut state,
+            &a,
+            &credentials,
+            target,
+            "caption",
+        );
+        let request = claim.message().id;
+        let worker = claim
+            .authorize(&state, &credentials, &BTreeSet::new())
+            .ok()
+            .unwrap();
+        let (root, witness) = reply_files_fixture(mode, "caption", request);
+        let completion = worker.send_fixture(&AtomicBool::new(false), root);
+        witness.join().unwrap();
+        if success {
+            assert!(
+                store
+                    .finish_dot_reply_files(&mut state, &credentials, completion)
+                    .is_ok()
+            );
+            assert_eq!(
+                state.messages(a.id).last().unwrap().delivery,
+                Delivery::Accepted
+            );
+        } else {
+            assert_eq!(
+                completion.diagnostic().unwrap().phase,
+                FileSendPhase::BeforeMessage
+            );
+            assert!(
+                store
+                    .finish_dot_reply_files(&mut state, &credentials, completion)
+                    .is_err()
+            );
+            assert_eq!(
+                state.messages(a.id).last().unwrap().delivery,
+                Delivery::Unknown
+            );
+        }
+        assert!(state.account(a.id).unwrap().dot_account_id.is_none());
+    }
+}

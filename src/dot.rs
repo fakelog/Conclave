@@ -3307,6 +3307,116 @@ impl<'a> DotHttp<'a> {
             remote_id: Some(remote_id),
         })
     }
+    /// Combined reply+files verifies the exact source before the first
+    /// upload and again before the final POST. Same independently observed
+    /// around route as text reply; no lookup by filename or guessed ID.
+    fn verify_reply_file_target(
+        &self,
+        proof: &crate::dot_room_proof::DotRoomProof,
+        target: &Message,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>> {
+        let secret = Adapter::cred(self.account, self.secret)?;
+        if !proof.matches(self.account, secret) || !crate::dot_reply_send::text_target(target) {
+            return Err(Error::Conflict);
+        }
+        let remote = target.remote_id.as_deref().ok_or(Error::Conflict)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let mut around = path(
+            &self.root,
+            &["messaging", "rooms", proof.room(), "messages"],
+        )?;
+        around
+            .query_pairs_mut()
+            .append_pair("limit", "32")
+            .append_pair("around", remote);
+        let observed = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            around,
+            reqwest::Method::GET,
+            None,
+        )?)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if observed
+            .get("room_id")
+            .is_some_and(|v| v.as_str() != Some(proof.room()))
+            || observed.get("data").is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let items = observed
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or(Error::Protocol)?;
+        if items.len() > MAX_PAGE {
+            return Err(Error::Limit);
+        }
+        // A contradictory secondary alias or tombstone in any matching row
+        // must not disappear behind legacy normalization.
+        let mut raw = None;
+        for row in items {
+            let aliases = [row.get("id"), row.get("message_id")];
+            let normalized = aliases.map(|value| {
+                value.and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+            });
+            if !normalized.iter().any(|id| id.as_deref() == Some(remote)) {
+                continue;
+            }
+            if aliases
+                .iter()
+                .zip(normalized.iter())
+                .any(|(raw, id)| raw.is_some() && id.as_deref() != Some(remote))
+                || raw.replace(row).is_some()
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        let raw = raw.ok_or(Error::NotFound)?;
+        if has_deletion_marker(raw) {
+            return Err(Error::Conflict);
+        }
+        // A reported scope is a transient equality witness, never a
+        // routing selector or authority to infer a workspace header.
+        let mut reported_scope = self.account.dot_account_id.as_deref();
+        for doc in [&observed, raw] {
+            if let Some(scope) = doc.get("account_id") {
+                let scope = scope
+                    .as_str()
+                    .filter(|v| valid_id(v))
+                    .ok_or(Error::Protocol)?;
+                if reported_scope.is_some_and(|expected| expected != scope) {
+                    return Err(Error::Conflict);
+                }
+                reported_scope = Some(scope);
+            }
+        }
+        let fresh = verified_live_message(proof, raw)?;
+        if fresh.remote_id != target.remote_id
+            || fresh.role != target.role
+            || fresh.text != target.text
+            || fresh.dot_attachments != target.dot_attachments
+            || !crate::dot_reply_send::text_target(&fresh)
+            || crate::dot_observation::older_revision(
+                crate::dot_observation::message_revision(&fresh),
+                crate::dot_observation::message_revision(target),
+            )
+        {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Ok(reported_scope.map(str::to_owned))
+    }
     fn send_reply(
         &self,
         claim: &crate::dot_reply_send::ReplyClaim,
@@ -4549,6 +4659,38 @@ impl Adapter {
             root,
         }
         .verify_room(cancel)
+    }
+    #[cfg(not(test))]
+    pub(crate) fn dot_verify_reply_file_target(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        proof: &crate::dot_room_proof::DotRoomProof,
+        target: &Message,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>> {
+        DotHttp::new(self, a, secret)?.verify_reply_file_target(proof, target, cancel)
+    }
+    #[cfg(test)]
+    pub(crate) fn dot_verify_reply_file_target_fixture(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        proof: &crate::dot_room_proof::DotRoomProof,
+        target: &Message,
+        cancel: &AtomicBool,
+        root: url::Url,
+    ) -> Result<Option<String>> {
+        if root.scheme() != "http" || root.host_str() != Some("127.0.0.1") {
+            return Err(Error::Conflict);
+        }
+        DotHttp {
+            adapter: self,
+            account: a,
+            secret,
+            root,
+        }
+        .verify_reply_file_target(proof, target, cancel)
     }
     /// Fresh profile + DM room verification, then one strict read of that
     /// room. No fallback to legacy heuristic attribution.

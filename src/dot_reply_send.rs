@@ -245,7 +245,11 @@ pub fn text_target(message: &Message) -> bool {
                 })
         })
 }
-fn exact_target<'a>(state: &'a Snapshot, account: &Account, id: Id) -> Result<&'a Message> {
+pub(crate) fn exact_target<'a>(
+    state: &'a Snapshot,
+    account: &Account,
+    id: Id,
+) -> Result<&'a Message> {
     state.active_account_for(account, RouteUse::Direct)?;
     if account.provider != Provider::Dot
         || account.remote_profile.is_none()
@@ -295,6 +299,12 @@ impl ReplyDraft {
             target,
             generation,
         })
+    }
+    pub(crate) fn account(&self) -> &Account {
+        &self.account
+    }
+    pub(crate) fn target(&self) -> &Message {
+        &self.target
     }
     pub fn account_id(&self) -> Id {
         self.account.id
