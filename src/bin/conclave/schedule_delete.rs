@@ -18,6 +18,7 @@ impl View {
             && self.schedule_edit.is_none()
             && self.schedule_timing_edit.is_none()
             && self.schedule_calendar.is_none()
+            && self.schedule_retarget_dialog.is_none()
             && self.command_palette.is_none()
             && self.workbench_tool.is_none()
     }

@@ -136,6 +136,8 @@ mod schedule_delete;
 mod schedule_name_edit;
 #[path = "conclave/schedule_paused_run.rs"]
 mod schedule_paused_run;
+#[path = "conclave/schedule_retarget.rs"]
+mod schedule_retarget;
 #[path = "conclave/schedule_row_action.rs"]
 mod schedule_row_action;
 #[path = "conclave/selected_export.rs"]
@@ -1663,6 +1665,7 @@ struct View {
     schedule_timing_session: Option<Id>,
     schedule_timing_review: Option<conclave::schedule::ScheduleTimingEditReview>,
     schedule_delete_dialog: Option<schedule_delete::ScheduleDeleteDialog>,
+    schedule_retarget_dialog: Option<schedule_retarget::ScheduleRetargetDialog>,
     paused_schedule_run_dialog: Option<schedule_paused_run::PausedScheduleRunDialog>,
     #[cfg(all(test, feature = "desktop-smoke"))]
     schedule_test_hold_worker: bool,
@@ -2458,6 +2461,7 @@ impl View {
             schedule_timing_session: None,
             schedule_timing_review: None,
             schedule_delete_dialog: None,
+            schedule_retarget_dialog: None,
             paused_schedule_run_dialog: None,
             #[cfg(all(test, feature = "desktop-smoke"))]
             schedule_test_hold_worker: false,
@@ -8645,6 +8649,7 @@ impl View {
             && self.rename_dialog.is_none()
             && self.metadata_dialog.is_none()
             && self.schedule_delete_dialog.is_none()
+            && self.schedule_retarget_dialog.is_none()
             && self.paused_schedule_run_dialog.is_none()
     }
     fn schedule_review_action_allowed(&self, w: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -8959,6 +8964,7 @@ impl View {
         cx.notify();
     }
     fn invalidate_schedule_authorization(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_current_schedule_retarget(w, cx);
         self.invalidate_schedule_name_edit(w, cx);
         self.schedule_create_review = None;
         self.schedule_calendar = None;
@@ -9111,6 +9117,7 @@ impl View {
                     .child(div().text_xs().child(s.history.last().map_or("No runs yet".into(),|r|format!("Last: {}",r.history_slot_label()))))
                     .child(h_flex().w_full().min_w_0().flex_wrap().gap_1()
                         .child(self.schedule_name_edit_button(s,cx))
+                        .when(conclave::schedule_retarget::schedule_retarget_eligible(&self.data,s,now),|row|row.child(self.schedule_retarget_button(s,cx)))
                         .child(Button::new(SharedString::from(format!("timing-local-schedule-{id}"))).label("Change timing").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||!s.timing_edit_eligible()||self.vault_busy||self.schedule_calendar.is_some()||self.data.active_account_for(&s.target,conclave::active_route::RouteUse::Direct).is_err()).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_timing_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_delete_dialog.is_some()||!self.schedule_delete_scope_idle()||enabled||s.pending()).on_click(cx.listener(move |this,_,w,cx|this.open_schedule_delete(id,w,cx))))
                         .when(!enabled&&!s.is_recurring()&&s.absolute_once.is_none()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(rearm_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=&rearm_pin{this.execute_schedule_row_action(pin,w,cx)})))))
