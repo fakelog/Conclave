@@ -369,6 +369,12 @@ mod tests {
         cx.update_window(handle, |_, w, cx| {
             view.update(cx, |v, cx| {
                 v.navigate(Selection::Room(room), w, cx);
+                // Navigation intentionally starts a read-only group observer.
+                // Isolate the goal strip from that independent timer; with no
+                // credentials, neither member can have obtained a lease.
+                assert!(v.group_watch.is_some_and(|(id, _, _, _)| id == room));
+                assert!(v.credentials.is_empty() && v.group_observation_leases.is_empty());
+                v.set_group_watch(None);
                 v.inspector = false;
                 cx.notify();
             });
@@ -457,7 +463,10 @@ mod tests {
             assert!(w.find("send").visible());
             assert_eq!(std::fs::read(&path).unwrap(), claimed);
             let v = view.read(cx);
-            assert!(v.credentials.is_empty() && v.busy.is_empty() && v.group_watch.is_none());
+            assert!(v.credentials.is_empty());
+            assert!(v.busy.is_empty());
+            assert!(v.group_observation_leases.is_empty());
+            assert!(v.group_watch.is_none());
             assert_eq!(v.data.rooms[0].active.as_ref().unwrap().id, first);
             assert_eq!(v.data.rooms[0].queue.front().unwrap().id, second);
         })
