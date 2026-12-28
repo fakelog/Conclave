@@ -313,9 +313,7 @@ impl View {
                                                 colors.surface_foreground,
                                             )?;
                                         let pin = paint.reply_scope?.pin(m)?;
-                                        if pin.current_dot_author(&self.data).is_none() {
-                                            return None;
-                                        }
+                                        pin.current_dot_author(&self.data)?;
                                         Some(
                                             div().w_full().child(
                                                 rich.id(SharedString::from(format!(
