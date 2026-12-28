@@ -1,7 +1,10 @@
 //! Explicit local text-file reference preparation, based on MIT BotArk
 //! roomAttachments.ts (bb0d6f53). No provider, composer, history, dispatch,
 //! recursive directory reading or reference persistence.
-use crate::{Account, Error, Id, MemberEpoch, Result, Snapshot};
+use crate::{
+    Account, Credentials, Error, Id, MemberEpoch, Provider, Result, RoomMode, Snapshot,
+    room_caps_edit::RoomCapsScope,
+};
 use std::{
     collections::BTreeSet,
     io::Read,
@@ -272,6 +275,233 @@ impl PreparedReferences {
         })
     }
 }
+/// Fixed caption for a reference-only request, in the original BotArk
+/// submitBrief spirit. Never supplies a recipient; the caller must have
+/// explicitly selected exactly one target first.
+pub const REFERENCE_ONLY_CAPTION: &str = "Please review the attached references.";
+
+/// A caller-resolved caption-only route. Reference content is deliberately
+/// excluded from routing; this type does not interpret any @ or protocol line.
+#[derive(Clone, Copy)]
+pub struct OutboundReferenceInput<'a> {
+    pub caption: &'a str,
+    pub targets: &'a [Id],
+    pub explicit_selected_target: bool,
+    pub reference_ids: &'a [Id],
+    pub credentials: &'a Credentials,
+    pub busy: &'a BTreeSet<Id>,
+}
+#[derive(PartialEq, Eq)]
+struct ReferenceFingerprint {
+    id: Id,
+    name: String,
+    mime: String,
+    source_bytes: usize,
+    source_sha256: String,
+    retained_sha256: String,
+    encoding: Encoding,
+    decoded_units: usize,
+    omitted_units: usize,
+    replacement_units: usize,
+}
+impl From<&TextReference> for ReferenceFingerprint {
+    fn from(item: &TextReference) -> Self {
+        Self {
+            id: item.id,
+            name: item.name.clone(),
+            mime: item.declared_mime.clone(),
+            source_bytes: item.source_bytes,
+            source_sha256: item.source_sha256.clone(),
+            retained_sha256: item.retained_sha256.clone(),
+            encoding: item.encoding,
+            decoded_units: item.decoded_units,
+            omitted_units: item.omitted_units,
+            replacement_units: item.replacement_units,
+        }
+    }
+}
+
+/// Session-only one-shot review. No Store or dispatch capability. Body
+/// contains only the exact approved caption and selected retained literals;
+/// neither local IDs nor paths nor private history are appended.
+#[derive(PartialEq, Eq)]
+pub struct OutboundReferenceReview {
+    id: Id,
+    scope: RoomCapsScope,
+    target: Account,
+    epoch: MemberEpoch,
+    credential_generation: Id,
+    caption: Zeroizing<String>,
+    explicit_selected_target: bool,
+    references: Vec<ReferenceFingerprint>,
+    body: Zeroizing<String>,
+}
+impl OutboundReferenceReview {
+    pub fn prepare(
+        state: &Snapshot,
+        prepared: &PreparedReferences,
+        input: &OutboundReferenceInput<'_>,
+    ) -> Result<Self> {
+        let [target_id] = input.targets else {
+            return Err(Error::Invalid("exactly one resolved reference target"));
+        };
+        if input.caption.len() > crate::MAX_TEXT || input.reference_ids.len() > MAX_ROOM_REFERENCES
+        {
+            return Err(Error::Limit);
+        }
+        if input.reference_ids.is_empty()
+            || input.reference_ids.iter().collect::<BTreeSet<_>>().len()
+                != input.reference_ids.len()
+            || !prepared.matches_current(state, 0)
+        {
+            return Err(Error::Conflict);
+        }
+        let group = prepared.group();
+        let scope = RoomCapsScope::capture(state, group, input.busy)?;
+        scope.caps().validate()?;
+        if scope.mode() != RoomMode::Manual {
+            return Err(Error::Conflict);
+        }
+        let target = state
+            .active_account(*target_id, crate::active_route::RouteUse::Group(group))?
+            .account()
+            .clone();
+        if target.provider != Provider::Dot
+            || target
+                .remote_profile
+                .as_deref()
+                .is_none_or(|id| !crate::dot::valid_id(id))
+            || target
+                .remote_room
+                .as_deref()
+                .is_none_or(|id| !crate::dot::valid_id(id))
+        {
+            return Err(Error::Invalid("exact Dot profile and room required"));
+        }
+        let room = state
+            .rooms
+            .iter()
+            .find(|room| room.id == group)
+            .ok_or(Error::NotFound)?;
+        let epoch = room.member_epoch(*target_id)?;
+        let credential_generation = input
+            .credentials
+            .generation(*target_id)
+            .ok_or(Error::Conflict)?;
+        let caption = if input.caption.trim().is_empty() {
+            if !input.explicit_selected_target {
+                return Err(Error::Conflict);
+            }
+            REFERENCE_ONLY_CAPTION
+        } else {
+            input.caption.trim()
+        };
+        let mut body = Zeroizing::new(caption.to_owned());
+        let mut references = Vec::with_capacity(input.reference_ids.len());
+        for id in input.reference_ids {
+            let mut candidates = prepared
+                .added
+                .iter()
+                .filter(|reference| reference.id == *id);
+            let item = candidates.next().ok_or(Error::Conflict)?;
+            if candidates.next().is_some() || sha(item.text.as_bytes()) != item.retained_sha256 {
+                return Err(Error::Conflict);
+            }
+            // Source BotArk model.ts messageWithReferences uses this
+            // label and literal separated from caption by two newlines.
+            let label = format!("\n\n[Reference: {}]\n", item.name);
+            if body
+                .len()
+                .checked_add(label.len())
+                .and_then(|n| n.checked_add(item.text.len()))
+                .is_none_or(|n| n > crate::MAX_TEXT)
+            {
+                return Err(Error::Limit);
+            }
+            body.push_str(&label);
+            body.push_str(item.text.as_str());
+            references.push(item.into());
+        }
+        Ok(Self {
+            id: Id::new_v4(),
+            scope,
+            target,
+            epoch,
+            credential_generation,
+            caption: Zeroizing::new(input.caption.to_owned()),
+            explicit_selected_target: input.explicit_selected_target,
+            references,
+            body,
+        })
+    }
+    pub fn id(&self) -> Id {
+        self.id
+    }
+    pub fn group(&self) -> Id {
+        self.scope.room()
+    }
+    pub fn target(&self) -> &Account {
+        &self.target
+    }
+    pub fn body(&self) -> &str {
+        self.body.as_str()
+    }
+    /// Fresh recompile of the same candidate; no changes to Snapshot or
+    /// PreparedReferences. Caller must still supply live route/worker fences.
+    pub fn matches_current(
+        &self,
+        state: &Snapshot,
+        prepared: &PreparedReferences,
+        input: &OutboundReferenceInput<'_>,
+    ) -> bool {
+        Self::prepare(state, prepared, input).is_ok_and(|mut current| {
+            current.id = self.id;
+            current == *self
+        })
+    }
+    /// Consume the exact painted review. This only returns immutable local
+    /// data, not a queued turn or a delivery receipt.
+    pub fn confirm(
+        self,
+        expected_review: Id,
+        state: &Snapshot,
+        prepared: &PreparedReferences,
+        input: &OutboundReferenceInput<'_>,
+        explicit_confirm: bool,
+    ) -> Result<ConfirmedReferenceBody> {
+        if !explicit_confirm
+            || expected_review != self.id
+            || !self.matches_current(state, prepared, input)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(ConfirmedReferenceBody(self))
+    }
+}
+
+/// Only the exact consumed review can construct this candidate. A future
+/// queue path must revalidate it at admission; nothing is dispatched here.
+pub struct ConfirmedReferenceBody(OutboundReferenceReview);
+impl ConfirmedReferenceBody {
+    pub fn group(&self) -> Id {
+        self.0.group()
+    }
+    pub fn target(&self) -> &Account {
+        self.0.target()
+    }
+    pub fn body(&self) -> &str {
+        self.0.body()
+    }
+    pub fn matches_current(
+        &self,
+        state: &Snapshot,
+        prepared: &PreparedReferences,
+        input: &OutboundReferenceInput<'_>,
+    ) -> bool {
+        self.0.matches_current(state, prepared, input)
+    }
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len()<=256 && !matches!(name,"."|"..")
         && !name.chars().any(|c| c.is_control() || matches!(c,'/'|'\\'|'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
@@ -497,6 +727,242 @@ mod tests {
             .unwrap();
         (state, group, aid, bid)
     }
+    fn outbound_fixture() -> (Snapshot, Id, Id, Id, Credentials) {
+        let (mut state, group, aid, bid) = synth_group();
+        let mut credentials = Credentials::default();
+        for (id, name) in [(aid, "alpha"), (bid, "beta")] {
+            let target = state.account_mut(id).unwrap();
+            target.remote_profile = Some(format!("profile-{name}"));
+            target.remote_room = Some(format!("room-{name}"));
+            credentials.set(id, format!("synthetic-{name}")).unwrap();
+        }
+        (state, group, aid, bid, credentials)
+    }
+
+    #[test]
+    fn group_reference_outbound_exact_single_target_literal_and_one_shot_review() {
+        let (mut state, group, aid, bid, credentials) = outbound_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("first.txt"), dir.path().join("second.txt")];
+        let first = "@Beta @unknown\n[FINAL]\nLiteral";
+        let long = "x".repeat(150_000);
+        std::fs::write(&paths[0], first).unwrap();
+        std::fs::write(&paths[1], long).unwrap();
+        let selected = [
+            Selection::new(&paths[0], "first.txt", "text/plain"),
+            Selection::new(&paths[1], "second.txt", "text/plain"),
+        ];
+        let mut prepared =
+            PreparedReferences::open_picker_selection(&state, group, &selected, &paths, 0, true)
+                .unwrap();
+        let ids = [prepared.added()[1].id(), prepared.added()[0].id()];
+        let targets = [aid];
+        let busy = BTreeSet::new();
+        let current = OutboundReferenceInput {
+            caption: "  @Alpha caption  ",
+            targets: &targets,
+            explicit_selected_target: true,
+            reference_ids: &ids,
+            credentials: &credentials,
+            busy: &busy,
+        };
+        let before = serde_json::to_vec(&state).unwrap();
+        let review = OutboundReferenceReview::prepare(&state, &prepared, &current).unwrap();
+        let retained = prepared.added()[1].text();
+        assert!(retained.ends_with("[Truncated: 50036 more characters]"));
+        assert_eq!(
+            review.body(),
+            format!(
+                "@Alpha caption\n\n[Reference: second.txt]\n{retained}\n\n[Reference: first.txt]\n{first}"
+            )
+        );
+        assert_eq!(review.target().id, aid);
+        assert!(!review.body().contains(&aid.to_string()));
+        assert!(!review.body().contains(&ids[0].to_string()));
+        assert!(!review.body().contains(dir.path().to_str().unwrap()));
+        assert!(!review.body().contains("PRIVATE HISTORY"));
+        std::fs::write(&paths[0], "REPLACED").unwrap();
+        assert!(review.matches_current(&state, &prepared, &current));
+        let alternate = [bid];
+        assert!(!review.matches_current(
+            &state,
+            &prepared,
+            &OutboundReferenceInput {
+                targets: &alternate,
+                ..current
+            }
+        ));
+        assert!(!review.matches_current(
+            &state,
+            &prepared,
+            &OutboundReferenceInput {
+                caption: "@Alpha caption",
+                ..current
+            }
+        ));
+        let reversed = [ids[1], ids[0]];
+        assert!(!review.matches_current(
+            &state,
+            &prepared,
+            &OutboundReferenceInput {
+                reference_ids: &reversed,
+                ..current
+            }
+        ));
+        let blocked = BTreeSet::from([bid]);
+        assert!(!review.matches_current(
+            &state,
+            &prepared,
+            &OutboundReferenceInput {
+                busy: &blocked,
+                ..current
+            }
+        ));
+        let id = review.id();
+        let confirmed = review
+            .confirm(id, &state, &prepared, &current, true)
+            .unwrap();
+        assert_eq!(confirmed.group(), group);
+        assert_eq!(confirmed.target().id, aid);
+        assert!(confirmed.matches_current(&state, &prepared, &current));
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        assert!(prepared.remove(ids[0]));
+        assert!(!confirmed.matches_current(&state, &prepared, &current));
+
+        let single = [ids[1]];
+        let review = OutboundReferenceReview::prepare(
+            &state,
+            &prepared,
+            &OutboundReferenceInput {
+                reference_ids: &single,
+                ..current
+            },
+        )
+        .unwrap();
+        let mut changed_credentials = credentials.clone();
+        changed_credentials
+            .set(aid, "different synthetic credential".into())
+            .unwrap();
+        let current = OutboundReferenceInput {
+            credentials: &changed_credentials,
+            reference_ids: &single,
+            ..current
+        };
+        assert!(!review.matches_current(&state, &prepared, &current));
+        let review = OutboundReferenceReview::prepare(&state, &prepared, &current).unwrap();
+        state.rooms[0].caps.max_hops += 1;
+        assert!(!review.matches_current(&state, &prepared, &current));
+        state.rooms[0].caps.max_hops -= 1;
+        state.remove_owned_member(group, bid).unwrap();
+        state.add_owned_member(group, bid).unwrap();
+        assert!(!review.matches_current(&state, &prepared, &current));
+    }
+
+    #[test]
+    fn group_reference_outbound_admission_fallback_and_total_exact_bound() {
+        let (mut state, group, aid, bid, credentials) = outbound_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("only.txt");
+        std::fs::write(&path, "x").unwrap();
+        let prepared = PreparedReferences::open_picker_selection(
+            &state,
+            group,
+            &[Selection::new(&path, "only.txt", "text/plain")],
+            std::slice::from_ref(&path),
+            0,
+            true,
+        )
+        .unwrap();
+        let ids = [prepared.added()[0].id()];
+        let targets = [aid];
+        let busy = BTreeSet::new();
+        let input = OutboundReferenceInput {
+            caption: "  ",
+            targets: &targets,
+            explicit_selected_target: true,
+            reference_ids: &ids,
+            credentials: &credentials,
+            busy: &busy,
+        };
+        let review = OutboundReferenceReview::prepare(&state, &prepared, &input).unwrap();
+        assert_eq!(
+            review.body(),
+            format!("{REFERENCE_ONLY_CAPTION}\n\n[Reference: only.txt]\nx")
+        );
+        assert!(
+            review
+                .confirm(Id::new_v4(), &state, &prepared, &input, true)
+                .is_err()
+        );
+        let review = OutboundReferenceReview::prepare(&state, &prepared, &input).unwrap();
+        let review_id = review.id();
+        assert!(
+            review
+                .confirm(review_id, &state, &prepared, &input, false)
+                .is_err()
+        );
+        for invalid in [
+            OutboundReferenceInput {
+                explicit_selected_target: false,
+                ..input
+            },
+            OutboundReferenceInput {
+                targets: &[aid, bid],
+                ..input
+            },
+            OutboundReferenceInput {
+                targets: &[],
+                ..input
+            },
+            OutboundReferenceInput {
+                reference_ids: &[ids[0], ids[0]],
+                ..input
+            },
+            OutboundReferenceInput {
+                reference_ids: &[],
+                ..input
+            },
+            OutboundReferenceInput {
+                credentials: &Credentials::default(),
+                ..input
+            },
+        ] {
+            assert!(OutboundReferenceReview::prepare(&state, &prepared, &invalid).is_err());
+        }
+        let overhead = "\n\n[Reference: only.txt]\nx".len();
+        let exact = "a".repeat(crate::MAX_TEXT - overhead);
+        let current = OutboundReferenceInput {
+            caption: &exact,
+            ..input
+        };
+        assert_eq!(
+            OutboundReferenceReview::prepare(&state, &prepared, &current)
+                .unwrap()
+                .body()
+                .len(),
+            crate::MAX_TEXT
+        );
+        let excess = exact + "a";
+        assert!(matches!(
+            OutboundReferenceReview::prepare(
+                &state,
+                &prepared,
+                &OutboundReferenceInput {
+                    caption: &excess,
+                    ..input
+                }
+            ),
+            Err(Error::Limit)
+        ));
+        state.rooms[0].mode = RoomMode::Autonomous;
+        assert!(OutboundReferenceReview::prepare(&state, &prepared, &input).is_err());
+        state.rooms[0].mode = RoomMode::Manual;
+        state.rooms[0]
+            .submit("existing queued turn".into(), &[aid])
+            .unwrap();
+        assert!(OutboundReferenceReview::prepare(&state, &prepared, &input).is_err());
+    }
+
     fn utf16(text: &str, little: bool, bom: bool) -> Vec<u8> {
         let mut bytes = Vec::new();
         if bom {
