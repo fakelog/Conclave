@@ -16,6 +16,8 @@ mod details_shortcut;
 mod dot_batch_dialog;
 #[path = "conclave/dot_delete_ui.rs"]
 mod dot_delete_ui;
+#[path = "conclave/dot_starters.rs"]
+mod dot_starters;
 #[path = "conclave/live_notices.rs"]
 mod live_notices;
 #[path = "conclave/live_runs.rs"]
@@ -1691,6 +1693,8 @@ struct View {
     vault_pass: Entity<InputState>,
     vault_busy: bool,
     composer: Entity<TextareaState>,
+    dot_starter_draft_revision: Id,
+    dot_starter_draft_empty: bool,
     kept_drafts: conclave::local_drafts::DraftStore,
     kept_drafts_open: bool,
     restored_draft: Option<(conclave::local_drafts::RoutePin, bool)>,
@@ -2183,6 +2187,11 @@ impl View {
         });
         let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a message…"));
         cx.observe(&composer, |this, _, cx| {
+            let empty = this.composer.read(cx).value().is_empty();
+            if this.dot_starter_draft_empty != empty {
+                this.dot_starter_draft_empty = empty;
+                this.dot_starter_draft_revision = Id::new_v4();
+            }
             this.invalidate_room_note_prompt_draft(cx);
             this.invalidate_reply_files_caption(cx);
             this.invalidate_signed_fields(cx);
@@ -2214,6 +2223,10 @@ impl View {
         // a newline; ordinary Enter and Shift+Enter keep their edit behavior.
         cx.subscribe_in(&composer, window, |this, input, event, window, cx| {
             use gpui_kit::component::{WindowExt as _, input::InputEvent};
+            if matches!(event, InputEvent::Change) {
+                this.dot_starter_draft_revision = Id::new_v4();
+                return;
+            }
             if !matches!(
                 event,
                 InputEvent::PressEnter {
@@ -2494,6 +2507,8 @@ impl View {
             vault_pass,
             vault_busy: false,
             composer,
+            dot_starter_draft_revision: Id::new_v4(),
+            dot_starter_draft_empty: true,
             kept_drafts: Default::default(),
             kept_drafts_open: false,
             restored_draft: None,
@@ -12393,6 +12408,7 @@ impl View {
         .then(|| self.data.account(id).ok())
         .flatten();
         let empty_history_pin = empty_history_account.and_then(|_| self.dot_empty_history_pin(id));
+        let starter_pin = empty_history_account.and_then(|_| self.dot_starter_pin(id, cx));
         let group_unready = room
             && self.data.rooms.iter().find(|r| r.id == id).is_none_or(|r| {
                 r.members.is_empty()
@@ -12572,6 +12588,7 @@ impl View {
                     .items_center()
                     .px(px(32.)).py(px(if room {20.} else {24.}))
                     .when(!room,|list|list.track_scroll(&self.direct_search_scroll))
+                    .when_some(starter_pin,|list,pin|list.justify_center().child(self.dot_starter_panel(pin,cx)))
                     .when(room,|list|list.track_scroll(&self.group_find_scroll))
                         .when(room,|list|{
                             let room_data=self.data.rooms.iter().find(|r|r.id==id);
