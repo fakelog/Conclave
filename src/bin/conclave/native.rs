@@ -332,6 +332,12 @@ struct NativeItemReadPin {
     item_page: usize,
     item_id: String,
 }
+struct NativeItemReaderSession {
+    handle: gpui_kit::component::dialog::DialogId,
+    nonce: Id,
+    focus: FocusHandle,
+    pin: NativeItemReadPin,
+}
 #[derive(Clone)]
 struct NativeItemPage {
     row: NativeJournalRowPin,
@@ -436,6 +442,7 @@ pub(super) struct NativeViewState {
     tool_roster_nonce: Id,
     item_page: Option<NativeItemPage>,
     item_page_nonce: Id,
+    item_reader: Option<NativeItemReaderSession>,
 }
 impl NativeViewState {
     pub(super) fn new(w: &mut Window, cx: &mut Context<View>) -> Self {
@@ -491,6 +498,7 @@ impl NativeViewState {
             tool_roster_nonce: Id::new_v4(),
             item_page: None,
             item_page_nonce: Id::new_v4(),
+            item_reader: None,
         }
     }
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -525,6 +533,7 @@ impl NativeViewState {
         self.tool_roster_nonce = Id::new_v4();
     }
     fn clear_item_page(&mut self) {
+        self.item_reader = None;
         self.item_page = None;
         self.item_page_nonce = Id::new_v4();
     }
@@ -1643,6 +1652,51 @@ impl View {
         Some(&item.text)
     }
 
+    fn native_copy_item_reader(
+        &mut self,
+        handle: gpui_kit::component::dialog::DialogId,
+        nonce: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        if !w.has_active_dialog(cx) || w.has_active_sheet(cx) {
+            return false;
+        }
+        let Some(open) = self.native.item_reader.as_ref().filter(|reader| {
+            reader.handle == handle && reader.nonce == nonce && reader.focus.contains_focused(w, cx)
+        }) else {
+            return false;
+        };
+        let Some(text) = self
+            .native_current_item_text(&open.pin, cx)
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        // Only the exact complete item shown in this local modal, never
+        // neighboring journal items, prompt, path or remote data.
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = "Native assistant item copy requested locally".into();
+        cx.notify();
+        true
+    }
+    fn native_clear_item_reader(
+        &mut self,
+        handle: gpui_kit::component::dialog::DialogId,
+        nonce: Id,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .native
+            .item_reader
+            .as_ref()
+            .is_some_and(|reader| reader.handle == handle && reader.nonce == nonce)
+        {
+            self.native.item_reader = None;
+            cx.notify();
+        }
+    }
     fn native_open_item_reader(
         &mut self,
         pin: &NativeItemReadPin,
@@ -1657,64 +1711,113 @@ impl View {
             return false;
         }
         let weak = cx.weak_entity();
-        let pin = pin.clone();
+        let expected_pin = pin.clone();
+        let nonce = Id::new_v4();
+        let previous_focus = w.focused(cx);
         let opening = std::rc::Rc::new(std::cell::Cell::new(None));
         let close = opening.clone();
-        let handle = w.open_dialog(cx, move |dialog, window, app| {
-            // Re-resolve the immutable local row for every render, never
-            // capture a second copy of private output in the modal closure.
-            let body = weak.upgrade().and_then(|entity| {
-                entity
-                    .read(app)
-                    .native_current_item_text(&pin, app)
-                    .map(|text| {
-                        v_flex()
-                            .id("native-item-reader")
-                            .min_w_0()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .child("Exact completed assistant item · local journal only"),
-                            )
-                            .child(
-                                div()
-                                    .id("native-item-reader-scroll")
-                                    .max_h(window.viewport_size().height * 0.56)
+        let handle =
+            w.open_dialog(cx, move |dialog, window, app| {
+                // Re-resolve the immutable local row for every render, never
+                // capture a second copy of private output in the modal closure.
+                let body =
+                    weak.upgrade().and_then(|entity| {
+                        let view = entity.read(app);
+                        let session = view.native.item_reader.as_ref().filter(|open| {
+                            Some(open.handle) == close.get() && open.nonce == nonce
+                        })?;
+                        view.native_current_item_text(&session.pin, app)
+                            .map(|text| {
+                                v_flex()
+                                    .id("native-item-reader")
                                     .min_w_0()
-                                    .overflow_y_scroll()
+                                    .gap_2()
+                                    .child(div().text_xs().child(
+                                        "Exact completed assistant item · local journal only",
+                                    ))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .child(text.to_owned().test_text(text.to_owned())),
+                                            .id("native-item-reader-scroll")
+                                            .max_h(window.viewport_size().height * 0.56)
+                                            .min_w_0()
+                                            .overflow_y_scroll()
+                                            .child(
+                                                div().text_sm().child(
+                                                    text.to_owned().test_text(text.to_owned()),
+                                                ),
+                                            )
+                                            .test_support(),
                                     )
-                                    .test_support(),
-                            )
-                            .test_support()
+                                    .test_support()
+                                    .into_any_element()
+                            })
+                    });
+                let available = body.is_some();
+                let close = close.clone();
+                let copy_handle = close.clone();
+                let on_close = close.clone();
+                let copy_owner = weak.clone();
+                let close_owner = weak.clone();
+                let on_close_owner = weak.clone();
+                dialog
+                    .title("Native assistant item")
+                    .width((window.viewport_size().width - px(48.)).clamp(px(300.), px(780.)))
+                    .overlay_closable(false)
+                    .child(body.unwrap_or_else(|| {
+                        div()
+                            .child("The exact local item is no longer available.")
                             .into_any_element()
+                    }))
+                    .footer(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .when_some(copy_handle.get().filter(|_| available), |footer, id| {
+                                footer.child(Button::new("native-item-reader-copy")
+                                .label("Copy full item")
+                                .tooltip("Copy only the complete observed assistant item locally")
+                                .on_click(move|_,w,app|{let _=copy_owner.update(app,|view,cx|{
+                                    view.native_copy_item_reader(id,nonce,w,cx)
+                                });}))
+                            })
+                            .child(
+                                Button::new("native-item-reader-close")
+                                    .label("Close")
+                                    .on_click(move |_, w, app| {
+                                        if let Some(id) = close.get() {
+                                            let _ = close_owner.update(app, |view, cx| {
+                                                view.native_clear_item_reader(id, nonce, cx)
+                                            });
+                                            w.close_dialog_by_id(id, app);
+                                        }
+                                    }),
+                            ),
+                    )
+                    .on_close(move |_, _, app| {
+                        if let Some(id) = on_close.get() {
+                            let _ = on_close_owner.update(app, |view, cx| {
+                                view.native_clear_item_reader(id, nonce, cx)
+                            });
+                        }
                     })
             });
-            let close = close.clone();
-            dialog
-                .title("Native assistant item")
-                .width((window.viewport_size().width - px(48.)).clamp(px(300.), px(780.)))
-                .overlay_closable(false)
-                .child(body.unwrap_or_else(|| {
-                    div()
-                        .child("The exact local item is no longer available.")
-                        .into_any_element()
-                }))
-                .footer(
-                    Button::new("native-item-reader-close")
-                        .label("Close")
-                        .on_click(move |_, w, app| {
-                            if let Some(id) = close.get() {
-                                w.close_dialog_by_id(id, app)
-                            }
-                        }),
-                )
-        });
         opening.set(Some(handle));
+        // GPUI WindowState::open_dialog synchronously focuses the newly
+        // allocated dialog shell. Capture that real focus scope, not a new
+        // synthetic handle. A different/nested/closed dialog cannot copy.
+        let Some(focus) = w
+            .focused(cx)
+            .filter(|focus| previous_focus.as_ref() != Some(focus))
+        else {
+            w.close_dialog_by_id(handle, cx);
+            return false;
+        };
+        self.native.item_reader = Some(NativeItemReaderSession {
+            handle,
+            nonce,
+            focus,
+            pin: expected_pin,
+        });
         cx.notify();
         true
     }
@@ -3245,7 +3348,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        let old = cx
+        let (old, old_handle, old_nonce) = cx
             .update_window(window, |_, w, cx| {
                 w.render_frame(cx);
                 let read = SharedString::from(format!("native-item-read-{rid}-fixture-full"));
@@ -3283,10 +3386,46 @@ mod tests {
                 assert!(w.find("native-item-reader").visible());
                 assert!(texts(w).iter().any(|t| t.text() == text.as_str()));
                 assert!(w.find("native-item-reader-scroll").visible());
+                let (old_handle, old_nonce) = {
+                    let open = view.read(cx).native.item_reader.as_ref().unwrap();
+                    (open.handle, open.nonce)
+                };
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("SENTINEL".into()));
+                w.click("native-item-reader-copy", cx);
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                    Some(text.as_str())
+                );
                 w.click("native-item-reader-close", cx);
-                pin
+                assert!(view.read(cx).native.item_reader.is_none());
+                (pin, old_handle, old_nonce)
             })
             .unwrap();
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                assert!(!v.native_copy_item_reader(old_handle, old_nonce, w, cx));
+                assert!(v.native_open_item_reader(&old, w, cx));
+            });
+            w.render_frame(cx);
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("NEW SENTINEL".into()));
+            view.update(cx, |v, cx| {
+                assert!(!v.native_copy_item_reader(old_handle, old_nonce, w, cx))
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("NEW SENTINEL")
+            );
+            w.click("native-item-reader-copy", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some(text.as_str())
+            );
+            w.click("native-item-reader-close", cx);
+        })
+        .unwrap();
+        cx.advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
         cx.update_window(window, |_, w, cx| {
             view.update(cx, |v, cx| {
@@ -3485,6 +3624,11 @@ mod tests {
                 w.render_frame(cx);
                 assert!(w.find("native-item-reader").visible());
                 assert!(texts(w).iter().any(|t| t.text() == last.as_str()));
+                w.click("native-item-reader-copy", cx);
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                    Some(last.as_str())
+                );
                 w.click("native-item-reader-close", cx);
                 (old, action)
             })
