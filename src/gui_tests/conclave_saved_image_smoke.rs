@@ -1,4 +1,4 @@
-//! Exact saved PNG/JPEG normalized snapshot in the native local-only image
+//! Exact saved PNG/JPEG/BMP24 normalized snapshot in the native local-only image
 //! viewer. No provider call, arbitrary path open, external resource, or reread.
 use super::{DotPane, DotSavedPreview, Selection, View};
 use conclave::{
@@ -25,6 +25,31 @@ fn image_fixture(format: image::ImageFormat) -> Vec<u8> {
     let mut output = std::io::Cursor::new(Vec::new());
     image.write_to(&mut output, format).unwrap();
     output.into_inner()
+}
+// Independent minimal BMP24 bottom-up fixture with four known quadrants.
+// No image crate BMP decoder or provider involved.
+fn bmp_fixture() -> Vec<u8> {
+    let stride = (WIDTH as usize * 3 + 3) & !3;
+    let length = 54 + stride * HEIGHT as usize;
+    let mut bytes = vec![0; length];
+    bytes[..2].copy_from_slice(b"BM");
+    bytes[2..6].copy_from_slice(&(length as u32).to_le_bytes());
+    bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bytes[18..22].copy_from_slice(&(WIDTH as i32).to_le_bytes());
+    bytes[22..26].copy_from_slice(&(HEIGHT as i32).to_le_bytes());
+    bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+    bytes[34..38].copy_from_slice(&((length - 54) as u32).to_le_bytes());
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let index = usize::from(x >= WIDTH / 2) + 2 * usize::from(y >= HEIGHT / 2);
+            let [r, g, b] = COLORS[index];
+            let offset = 54 + (HEIGHT - 1 - y) as usize * stride + x as usize * 3;
+            bytes[offset..offset + 3].copy_from_slice(&[b, g, r]);
+        }
+    }
+    bytes
 }
 fn saved(path: &std::path::Path, mime: &str, bytes: &[u8]) -> SavedPreview {
     let output = PinnedOutput::prepare(path).unwrap();
@@ -159,6 +184,20 @@ fn exercise(width: u32, height: u32) {
     let jpeg_path = dir.path().join("actual.jpg");
     let png_saved = saved(&png_path, "image/png", &png);
     let jpeg_saved = saved(&jpeg_path, "image/jpeg", &jpeg);
+    let bmp_path = dir.path().join("actual.bmp");
+    let bmp = bmp_fixture();
+    assert!(PreparedImage::decode(&bmp).is_err());
+    let bmp_saved = saved(&bmp_path, "image/bmp", &bmp);
+    let expected_bmp = match &bmp_saved {
+        SavedPreview::Image(image) => {
+            assert_eq!(image.mime_type(), "image/bmp");
+            assert_eq!(image.dimensions(), (WIDTH, HEIGHT));
+            image.png().to_vec()
+        }
+        _ => panic!("BMP24 saved image missing"),
+    };
+    std::fs::write(&bmp_path, b"DISK_REPLACED_BMP").unwrap();
+
     // These are the exact normalized source bytes already captured by the
     // real pinned-save operation. Replace both files afterwards.
     std::fs::write(&png_path, b"DISK_REPLACED_PNG").unwrap();
@@ -309,12 +348,46 @@ fn exercise(width: u32, height: u32) {
         assert_eq!(w.find("dot-saved-image-fit").selected(), Some(true));
         // Same route, new exact saved generation, old modal closes.
         view.update(cx, |v, cx| {
-            v.dot_saved_preview = Some(DotSavedPreview::new(target.clone(), jpeg_saved));
+            v.dot_saved_preview = Some(DotSavedPreview::new(target.clone(), bmp_saved));
             cx.notify();
         });
         w.render_frame(cx);
         assert!(view.read(cx).saved_document.is_none());
         assert!(w.try_find("dot-saved-image-fit-frame").is_none());
+    })
+    .unwrap();
+    finish_motion(&mut cx, handle);
+    cx.update_window(handle, |_, w, cx| {
+        reveal(w, "dot-saved-image-open", cx);
+        w.click("dot-saved-image-open", cx);
+        assert!(w.find("dot-saved-image-fit-frame").visible());
+        assert_eq!(
+            view.read(cx)
+                .saved_document
+                .as_ref()
+                .unwrap()
+                .normalized_image_bytes()
+                .unwrap(),
+            expected_bmp
+        );
+        w.click("dot-saved-image-actual", cx);
+        assert_eq!(
+            w.find("dot-saved-image-pixels").bounds().size,
+            size(px(WIDTH as f32), px(HEIGHT as f32))
+        );
+        w.click("dot-saved-image-fit", cx);
+    })
+    .unwrap();
+    // Actual native pixels must show the four independently defined
+    // quadrants even after replacing the original saved BMP path.
+    screenshot(&mut cx, handle, "bmp-fit", width, height, true);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.dot_saved_preview = Some(DotSavedPreview::new(target.clone(), jpeg_saved));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).saved_document.is_none());
     })
     .unwrap();
     finish_motion(&mut cx, handle);

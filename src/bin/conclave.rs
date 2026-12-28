@@ -14907,7 +14907,7 @@ impl View {
                                     let is_literal=matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()!="text/markdown");
                                     let snapshot_id=saved.snapshot_id;
                                     panel
-                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if is_image {"Last saved PNG/JPEG image"} else if is_pdf {"Last saved PDF file"} else if is_audio {"Last saved WAV file"} else {"Last saved plaintext file"}))
+                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if is_image {"Last saved image"} else if is_pdf {"Last saved PDF file"} else if is_audio {"Last saved WAV file"} else {"Last saved plaintext file"}))
                                         .child(div().text_xs().child(saved.snapshot.path().display().to_string()))
                                         .child(div().text_xs().child(format!("Source SHA-256: {}",saved.snapshot.sha256())))
                                         .when_some(match &saved.snapshot {SavedPreview::Image(p)=>Some(p),_=>None}, |panel,image| {
