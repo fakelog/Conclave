@@ -10,6 +10,8 @@ mod account_install;
 mod app_settings;
 #[path = "conclave/dot_batch_dialog.rs"]
 mod dot_batch_dialog;
+#[path = "conclave/dot_delete_ui.rs"]
+mod dot_delete_ui;
 #[path = "conclave/live_notices.rs"]
 mod live_notices;
 #[path = "conclave/quick_brief.rs"]
@@ -1758,7 +1760,9 @@ struct View {
     dot_create_name: Entity<InputState>,
     dot_create_color: Entity<InputState>,
     dot_create_draft: Option<conclave::dot::ProfileCreateDraft>,
-    dot_delete_draft: Option<conclave::dot::DeleteDraft>,
+    dot_delete_draft: Option<dot_delete_ui::DeleteUiReview>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    dot_delete_fixture: Option<dot_delete_ui::DeleteUiFixture>,
     dot_page_title: Entity<InputState>,
     dot_page_layout: conclave::dot::PageLayout,
     dot_page_draft: Option<conclave::dot::PageDraft>,
@@ -2435,6 +2439,8 @@ impl View {
             dot_create_color,
             dot_create_draft: None,
             dot_delete_draft: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            dot_delete_fixture: None,
             dot_page_title,
             dot_page_layout: conclave::dot::PageLayout::Document,
             dot_page_draft: None,
@@ -3661,108 +3667,6 @@ impl View {
                 this.status=match result{Ok(r)=>format!("Dot creation acknowledged: {} • {} • requested color {:?}, observed {:?}. Discover profiles then select explicitly.",r.id,r.observed_name,r.requested_color,r.observed_color),Err(e)=>format!("Creation not confirmed: {e}. Discover profiles before retrying manually; no automatic retry.")};cx.notify();
             });
         }).detach();
-    }
-    fn preview_dot_delete(
-        &mut self,
-        id: Id,
-        kind: conclave::dot::DeleteKind,
-        target_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(a) = self.data.account(id).cloned() else {
-            return;
-        };
-        let Some(secret) = self.credentials.get(id) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        self.dot_delete_draft = None;
-        self.status = "Reading exact remote deletion target…".into();
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
-        cx.notify();
-        let expected = a.clone();
-        let expected_pane = self.dot_pane;
-        let worker = flag.clone();
-        let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_preview_delete(
-                &a,
-                Some(secret.as_str()),
-                kind,
-                &target_id,
-                &worker,
-            )
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                this.busy.remove(&id);
-                if !flag.load(Ordering::Acquire)
-                    && this.selection == Selection::Account(id)
-                    && this.dot_pane == expected_pane
-                    && this.data.account(id).ok() == Some(&expected)
-                {
-                    this.status = match result.and_then(|draft| {
-                        this.data.check_dot_delete_unpinned(&draft)?;
-                        Ok(draft)
-                    }) {
-                        Ok(draft) => {
-                            this.dot_delete_draft = Some(draft);
-                            "Review permanent remote deletion. No mutation sent.".into()
-                        }
-                        Err(e) => format!("Deletion preview blocked: {e}"),
-                    };
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    fn apply_dot_delete(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(a) = self.data.account(id).cloned() else {
-            return;
-        };
-        let Some(draft) = self.dot_delete_draft.take() else {
-            return;
-        };
-        if !draft.matches(&a)
-            || self.data.check_dot_delete_unpinned(&draft).is_err()
-            || !matches!(
-                (self.dot_pane, draft.kind()),
-                (DotPane::Profiles, conclave::dot::DeleteKind::Profile)
-                    | (DotPane::Library, conclave::dot::DeleteKind::Page)
-            )
-        {
-            self.status = "Deletion target changed or is locally pinned; review again".into();
-            cx.notify();
-            return;
-        }
-        let Some(secret) = self.credentials.get(id) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
-        self.dots.remove(&id);
-        self.roomless_dots.remove(&id);
-        self.dot_library_observed = None;
-        self.status = "Rechecking target before one reviewed DELETE…".into();
-        cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_delete_reviewed(&a, Some(secret.as_str()), draft, &flag)
-        });
-        cx.spawn(async move|weak,cx|{let result=task.await;let _=weak.update(cx,|this,cx|{
-            this.busy.remove(&id);
-            this.status=match result{Ok(r)=>format!("Deletion request accepted (HTTP {}), completion not proven. Refresh roster; no automatic selection.",r.http_status),Err(e)=>format!("Deletion not confirmed: {e}. Refresh roster before any manual retry.")};cx.notify();
-        });}).detach();
     }
     fn dot_memory_edit_route(&self, id: Id) -> bool {
         self.selection == Selection::Account(id)
@@ -15812,13 +15716,9 @@ impl View {
                                 })))
                                 .when_some(self.other_profile_runtime_draft.as_ref().filter(|draft|draft.account_id()==id&&self.other_profile_runtime_review_current()),|panel,draft|panel.child(self.other_profile_runtime_review_view(id,draft,cx)))
                                 .child(v_flex().gap_1().children(self.dots.get(&id).filter(|rows|rows.len()>1).into_iter().flatten().filter(|d|!d.primary&&a.remote_profile.as_deref()!=Some(d.id.as_str())).map(|d|{
-                                    let target=d.id.clone();
-                                    Button::new(SharedString::from(format!("review-delete-profile-{}",d.id))).label(format!("Review delete {}",d.name)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_delete(id,conclave::dot::DeleteKind::Profile,target.clone(),cx)))
+                                    self.dot_delete_row_button(id,dot_delete_ui::DeleteUiRow::Profile(d.clone()),cx)
                                 })))
-                                .when_some(self.dot_delete_draft.as_ref().filter(|draft|draft.matches(a)&&draft.kind()==conclave::dot::DeleteKind::Profile),|panel,draft|panel
-                                    .child(div().text_xs().child(format!("Permanently delete Dot {:?} ({:?}) in account {:?}, workspace {:?}. No local history deletion.",draft.title(),draft.id(),a.name,a.dot_account_id.as_deref().unwrap_or("credential default"))))
-                                    .child(Button::new("delete-profile-confirm").primary().label("Delete reviewed Dot once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_delete(id,cx))))
-                                    .child(Button::new("delete-profile-cancel").label("Discard deletion review").on_click(cx.listener(|this,_,_,cx|{this.dot_delete_draft=None;cx.notify();}))))
+                                .when_some(self.dot_delete_review_panel(id,conclave::dot::DeleteKind::Profile,cx),|panel,review|panel.child(review))
                                 .when(!self.observed_roomless_profiles(a).is_empty(), |panel|panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Discover again to observe a room before reviewing profile creation.")))
                                 .child(Input::new(&self.dot_create_name))
                                 .child(Input::new(&self.dot_create_color))
@@ -16193,13 +16093,9 @@ impl View {
                                 })).children(roster.items.iter().filter(|node|node.url_only_downloadable&&node.file_id.is_none()).map(|node|self.library_url_save_button(id,node,cx))))))
                             .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
                                 .child(v_flex().gap_1().children(roster.items.iter().filter(|n|n.file_id.is_none()&&n.kind.as_deref().is_none_or(|k|matches!(k,"page"|"document"|"spatial"))).map(|n|{
-                                    let target=n.id.clone();
-                                    Button::new(SharedString::from(format!("review-delete-page-{}",n.id))).label(format!("Review delete {}",n.title)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_delete(id,conclave::dot::DeleteKind::Page,target.clone(),cx)))
+                                    self.dot_delete_row_button(id,dot_delete_ui::DeleteUiRow::Page(n.clone()),cx)
                                 }))))
-                            .when_some(self.dot_delete_draft.as_ref().filter(|draft|draft.matches(a)&&draft.kind()==conclave::dot::DeleteKind::Page),|panel,draft|panel
-                                .child(div().text_xs().child(format!("Permanently delete page {:?} ({:?}) in account {:?}, workspace {:?}.",draft.title(),draft.id(),a.name,a.dot_account_id.as_deref().unwrap_or("credential default"))))
-                                .child(Button::new("delete-page-confirm").primary().label("Delete reviewed page once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_delete(id,cx))))
-                                .child(Button::new("delete-page-cancel").label("Discard deletion review").on_click(cx.listener(|this,_,_,cx|{this.dot_delete_draft=None;cx.notify();}))))
+                            .when_some(self.dot_delete_review_panel(id,conclave::dot::DeleteKind::Page,cx),|panel,review|panel.child(review))
                             .child(Input::new(&self.dot_page_title))
                             .child(h_flex().gap_1()
                                 .child(Button::new("dot-page-doc").label(if self.dot_page_layout==conclave::dot::PageLayout::Document{"✓ Document"}else{"Document"}).on_click(cx.listener(|this,_,_,cx|{this.dot_page_layout=conclave::dot::PageLayout::Document;this.dot_page_draft=None;cx.notify();})))
@@ -16714,6 +16610,7 @@ impl Render for View {
         self.reconcile_verified_memory_path(cx);
         self.invalidate_native_completion_watch(cx);
         self.invalidate_native_tool_roster(cx);
+        self.invalidate_dot_delete_review();
         self.invalidate_paused_schedule_run_review();
         if !self.workspace_artifacts || !self.artifact_route_ok() {
             if self.artifact_open.is_some() || self.artifact_final_target.is_some() {

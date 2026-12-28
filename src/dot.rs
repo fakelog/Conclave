@@ -2817,6 +2817,30 @@ impl DeleteDraft {
             DeleteObservation::Page(p) => &p.title,
         }
     }
+    /// Exact typed target and preflight roster, no bearer or wire URL.
+    pub fn target_digest(&self) -> Result<[u8; 32]> {
+        let bytes = match &self.target {
+            DeleteObservation::Profile(profile, roster) => {
+                serde_json::to_vec(&("profile", profile, roster))
+            }
+            DeleteObservation::Page(page) => serde_json::to_vec(&("page", page)),
+        }
+        .map_err(|_| Error::Local)?;
+        ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .try_into()
+            .map_err(|_| Error::Local)
+    }
+    pub fn matches_observed_profile(&self, profile: &Profile) -> bool {
+        matches!(&self.target, DeleteObservation::Profile(row, _) if row == profile)
+    }
+    pub fn matches_observed_page(&self, page: &LibraryNode) -> bool {
+        matches!(&self.target, DeleteObservation::Page(row) if row == page)
+    }
+    pub fn matches_credential(&self, secret: &str) -> bool {
+        self.credential_digest.as_ref()
+            == ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()).as_ref()
+    }
 }
 /// HTTP acceptance is not proof that asynchronous remote deletion completed.
 #[derive(Debug, Serialize)]
@@ -2893,6 +2917,45 @@ fn deletion_page(a: &Account, id: &str, v: &Value) -> Result<LibraryNode> {
         return Err(Error::Conflict);
     }
     Ok(row)
+}
+/// Local synthetic parser witness for desktop tests. No HTTP call or provider
+/// receipt; production preview still requires the fresh authenticated reads.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn delete_draft_for_desktop_fixture(
+    a: &Account,
+    secret: &str,
+    kind: DeleteKind,
+    id: &str,
+    value: &Value,
+) -> Result<DeleteDraft> {
+    base(a)?;
+    let target = match kind {
+        DeleteKind::Profile => {
+            let (profile, roster) = deletion_profile(a, id, value)?;
+            DeleteObservation::Profile(profile, roster)
+        }
+        DeleteKind::Page => DeleteObservation::Page(deletion_page(a, id, value)?),
+    };
+    Ok(DeleteDraft {
+        account: a.clone(),
+        target,
+        credential_digest: ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
+    })
+}
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn delete_library_roster_for_desktop_fixture(
+    a: &Account,
+    secret: &str,
+    value: &Value,
+) -> Result<LibraryRoster> {
+    let mut roster = parse_library(a, 25, value)?;
+    roster.credential_pin = Some(LibraryCredentialPin(ring::digest::digest(
+        &ring::digest::SHA256,
+        secret.as_bytes(),
+    )));
+    Ok(roster)
 }
 impl Snapshot {
     /// UI/CLI must not delete a profile still pinned by any local account or
