@@ -109,6 +109,17 @@ def main(tmp):
                     if set(source) == set(sink) == {"FL", "FR"}:
                         break
                     if time.monotonic() >= deadline:
+                        related = []
+                        for obj in graph:
+                            props = obj.get("info", {}).get("props", {})
+                            if str(props.get("node.id")) in {str(node), str(target["node"])}:
+                                related.append({
+                                    "id": obj["id"],
+                                    "direction": props.get("port.direction"),
+                                    "channel": props.get("audio.channel"),
+                                    "node": props.get("node.id"),
+                                })
+                        print("Private fixture port identities:", json.dumps(related[:16]), file=sys.stderr)
                         raise RuntimeError("Exact private stereo ports unavailable")
                     time.sleep(.05)
                 for channel in ("FL", "FR"):
@@ -127,6 +138,13 @@ try:
     with tempfile.TemporaryDirectory(prefix="conclave-null-", dir="/tmp") as tmp:
         try:
             main(Path(tmp))
+        except BaseException:
+            for name in ("daemon.log", "helper.err"):
+                path = Path(tmp) / name
+                if path.is_file():
+                    with path.open("rb") as log:
+                        print(f"Private fixture {name}:", log.read(16384).decode("utf-8", "replace"), file=sys.stderr)
+            raise
         finally:
             for process in reversed(procs):
                 terminate(process)

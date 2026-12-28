@@ -21,7 +21,9 @@ fn iterate(loop_: &pw::loop_::Loop) -> Result<()> {
     Ok(())
 }
 fn route(graph: &Graph, pin: &SinkPin, node: u32, fixture: bool) -> bool {
-    node != u32::MAX && graph.exact_sink(pin, fixture) && graph.linked_only_to(node, pin.node)
+    node != u32::MAX
+        && graph.exact_sink(pin, fixture)
+        && graph.linked_only_to_count(node, pin.node, if fixture { 2 } else { 1 })
 }
 pub fn play(
     core: &pw::core::Core,
@@ -36,20 +38,25 @@ pub fn play(
     let channels = req.header.channels as u32;
     let frames = req.header.frames;
     let stride = channels as usize * 2;
-    let stream = pw::stream::StreamBox::new(
-        core,
-        "Conclave saved audio",
-        properties! {
-            *pw::keys::MEDIA_TYPE => "Audio",
-            *pw::keys::MEDIA_CATEGORY => "Playback",
-            *pw::keys::MEDIA_ROLE => "Media",
-            "node.name" => "conclave-reviewed-playback",
-            "target.object" => pin.serial.to_string(),
-            "node.dont-fallback" => "true",
-            "node.dont-move" => "true",
-            "node.dont-reconnect" => "true",
-        },
-    )?;
+    let mut props = properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Playback",
+        *pw::keys::MEDIA_ROLE => "Media",
+        "node.name" => "conclave-reviewed-playback",
+        "target.object" => pin.serial.to_string(),
+        "node.dont-fallback" => "true",
+        "node.dont-move" => "true",
+        "node.dont-reconnect" => "true",
+    };
+    // Only the isolated no-session-manager fixture needs to configure its
+    // own adapter DSP ports. The production stream keeps host policy.
+    if fixture && cfg!(feature = "fixture-null") {
+        props.insert(
+            "adapter.auto-port-config",
+            "{ mode = dsp monitor = false control = false position = preserve }",
+        );
+    }
+    let stream = pw::stream::StreamBox::new(core, "Conclave saved audio", props)?;
     let gate = Rc::new(Cell::new(false));
     let format = Rc::new(Cell::new(false));
     let offset = Rc::new(Cell::new(0usize));

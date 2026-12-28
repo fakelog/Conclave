@@ -142,10 +142,13 @@ impl Graph {
     /// At least one link from the playback stream, all to the reviewed node.
     /// No claim acoustic output; the same-user host daemon remains trusted.
     pub fn linked_only_to(&self, stream: u32, sink: u32) -> bool {
-        if self.invalid {
+        self.linked_only_to_count(stream, sink, 1)
+    }
+    pub fn linked_only_to_count(&self, stream: u32, sink: u32, minimum: usize) -> bool {
+        if self.invalid || minimum == 0 {
             return false;
         }
-        let mut found = false;
+        let mut found = 0;
         for e in self.objects.values() {
             if e.kind == ObjectType::Link
                 && int::<u32>(&e.props, "link.output.node") == Some(stream)
@@ -153,10 +156,10 @@ impl Graph {
                 if int::<u32>(&e.props, "link.input.node") != Some(sink) {
                     return false;
                 }
-                found = true;
+                found += 1;
             }
         }
-        found
+        found >= minimum
     }
 }
 
@@ -226,6 +229,14 @@ mod tests {
             &[("link.output.node", "4"), ("link.input.node", "2")],
         );
         assert!(g.linked_only_to(4, 2));
+        assert!(!g.linked_only_to_count(4, 2, 2));
+        put(
+            &mut g,
+            7,
+            ObjectType::Link,
+            &[("link.output.node", "4"), ("link.input.node", "2")],
+        );
+        assert!(g.linked_only_to_count(4, 2, 2));
         put(
             &mut g,
             6,
