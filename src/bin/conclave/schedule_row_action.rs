@@ -10,6 +10,7 @@ enum ScheduleRowCommand {
     Pause,
     Resume,
     Rearm { delay: String },
+    ManualRun,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -54,6 +55,20 @@ impl View {
                         && row.calendar_available()
                         && !row.pending()
                         && (row.is_recurring() || row.can_resume_absolute(conclave::now_ms()))
+                        && self
+                            .data
+                            .active_account_for(&row.target, RouteUse::Direct)
+                            .is_ok()
+                }
+                ScheduleRowCommand::ManualRun => {
+                    row.next_at_ms.is_some()
+                        && self.schedule_edit.is_none()
+                        && self.schedule_timing_edit.is_none()
+                        && self.schedule_calendar.is_none()
+                        && row.absolute_once.is_none()
+                        && row.calendar_available()
+                        && !row.pending()
+                        && !self.schedule_route_busy(row.target.id)
                         && self
                             .data
                             .active_account_for(&row.target, RouteUse::Direct)
@@ -116,6 +131,33 @@ impl View {
         )
     }
 
+    pub(super) fn schedule_manual_pin(&self, row: &Schedule) -> Option<ScheduleRowActionPin> {
+        self.schedule_row_action_pin(row, ScheduleRowCommand::ManualRun)
+    }
+
+    // The only GUI path to a manual enabled run reaches this method after
+    // validating the painted snapshot, account, owner, credential and view.
+    fn claim_manual_schedule_row(&mut self, row: &Schedule, cx: &mut Context<Self>) {
+        let aid = row.target.id;
+        let available = self.credentials.contains(aid)
+            || (row.target.provider == Provider::Hermes
+                && row.target.base_url.starts_with("http://127.0.0.1:"));
+        let busy = self.schedule_route_busy(aid);
+        match self
+            .store
+            .claim_manual(&mut self.data, row.id, conclave::now_ms(), busy, available)
+        {
+            Ok(dispatch) => {
+                self.schedule_row_action_generation = Id::new_v4();
+                self.dispatch_schedule(dispatch, cx);
+            }
+            Err(e) => {
+                self.status = format!("Manual schedule blocked: {e}");
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn execute_schedule_row_action(
         &mut self,
         pin: &ScheduleRowActionPin,
@@ -135,9 +177,14 @@ impl View {
         {
             return;
         }
+        if pin.command == ScheduleRowCommand::ManualRun {
+            self.claim_manual_schedule_row(&pin.original, cx);
+            return;
+        }
         let result = (|| -> conclave::Result<()> {
             let mut next = self.data.clone();
             match &pin.command {
+                ScheduleRowCommand::ManualRun => return Err(Error::Conflict),
                 ScheduleRowCommand::Pause => next.pause_schedule(pin.original.id)?,
                 ScheduleRowCommand::Resume => {
                     next.resume_schedule(pin.original.id, conclave::now_ms())?
@@ -158,6 +205,9 @@ impl View {
             Ok(()) => {
                 self.reconcile_local_drafts();
                 match &pin.command {
+                    ScheduleRowCommand::ManualRun => {
+                        unreachable!("manual run is dispatched separately")
+                    }
                     ScheduleRowCommand::Pause => {
                         "Schedule paused; any in-flight dispatch is unchanged."
                     }

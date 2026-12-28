@@ -4275,6 +4275,217 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
 }
 
 #[test]
+fn native_enabled_schedule_run_exact_painted_scope_no_transport() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("enabled-run-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_enabled_schedule_manual_run(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_enabled_schedule_manual_run(width: f32, height: f32) {
+    use conclave::{
+        Delivery,
+        schedule::{Outcome, Schedule},
+    };
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("enabled-run-fixture.json"))
+        .lock()
+        .unwrap();
+    let path = store.path().to_path_buf();
+    let mut data = Snapshot::default();
+    // Even if the cancellation gate regresses, this fixture has no remote
+    // provider endpoint or real credentials. Only literal loopback.
+    let account = Account::new(
+        "Enabled local fixture",
+        Provider::OpenAiCompatible,
+        "http://127.0.0.1:1/v1",
+        "fixture-model",
+    )
+    .unwrap();
+    let aid = account.id;
+    data.add_account(account.clone()).unwrap();
+    let job = Schedule::new(
+        account.clone(),
+        "Enabled interval fixture",
+        "Exact original manual prompt",
+        conclave::now_ms(),
+        1440,
+        Some(60),
+    )
+    .unwrap();
+    let sid = job.id;
+    data.add_schedule(job.clone()).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let button = SharedString::from(format!("run-schedule-{sid}"));
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate(Selection::Schedules, w, cx);
+            v.schedule_test_hold_worker = true;
+            v.credentials
+                .set(aid, "synthetic-fixture-token-never-sent".into())
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find(button.clone()).visible());
+        assert_ne!(w.find(button.clone()).disabled(), Some(true));
+
+        let original = view.read(cx).schedule_manual_pin(&job).unwrap();
+        view.update(cx, |v, cx| {
+            v.navigate(Selection::Workspace, w, cx);
+            v.execute_schedule_row_action(&original, w, cx);
+            v.navigate(Selection::Schedules, w, cx);
+            v.execute_schedule_row_action(&original, w, cx);
+            assert!(v.schedule_test_worker.is_none());
+            assert_eq!(v.data.schedules[0], job);
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+
+        let credential_pin = view.read(cx).schedule_manual_pin(&job).unwrap();
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(aid, "synthetic-rotated-fixture".into())
+                .unwrap();
+            v.reconcile_local_drafts();
+            v.credentials
+                .set(aid, "synthetic-fixture-token-never-sent".into())
+                .unwrap();
+            v.reconcile_local_drafts();
+            v.execute_schedule_row_action(&credential_pin, w, cx);
+            assert!(v.schedule_test_worker.is_none());
+            assert_eq!(v.data.schedules[0], job);
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+
+        let old_prompt = view.read(cx).schedule_manual_pin(&job).unwrap();
+        // Same schedule ID and route, but an edited and re-enabled prompt.
+        // The replacement row must not inherit an already painted command.
+        view.update(cx, |v, cx| {
+            let mut next = v.data.clone();
+            next.edit_schedule(
+                sid,
+                "Edited enabled fixture",
+                "Exact replacement manual prompt",
+            )
+            .unwrap();
+            next.resume_schedule(sid, conclave::now_ms()).unwrap();
+            v.store.save(&next).unwrap();
+            v.data = next;
+            cx.notify();
+        });
+        let updated = view.read(cx).data.schedules[0].clone();
+        let updated_bytes = std::fs::read(&path).unwrap();
+        view.update(cx, |v, cx| {
+            v.execute_schedule_row_action(&old_prompt, w, cx);
+            assert_eq!(v.data.schedules[0], updated);
+            assert!(v.schedule_test_worker.is_none());
+            assert!(v.data.messages(aid).is_empty());
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), updated_bytes);
+
+        w.render_frame(cx);
+        let fresh = view.read(cx).schedule_manual_pin(&updated).unwrap();
+        click_schedule_list_control(w, button.clone(), cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.schedule_test_worker.is_some());
+        assert_eq!(v.data.schedules[0].next_at_ms, updated.next_at_ms);
+        assert_eq!(v.data.schedules[0].history.len(), 1);
+        assert!(v.data.schedules[0].pending());
+        assert!(v.data.schedules[0].history[0].manual);
+        let run = v.data.schedules[0].history[0].id;
+        assert_eq!(v.data.messages(aid).len(), 1);
+        assert_eq!(v.data.messages(aid)[0].id, run);
+        assert_eq!(v.data.messages(aid)[0].text, updated.prompt);
+        assert_eq!(v.data.messages(aid)[0].delivery, Delivery::Sending);
+        let durable: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(durable.schedules, v.data.schedules);
+        assert_eq!(durable.messages(aid), v.data.messages(aid));
+        let claimed_bytes = std::fs::read(&path).unwrap();
+        view.update(cx, |v, cx| {
+            v.execute_schedule_row_action(&fresh, w, cx);
+            v.execute_schedule_row_action(&old_prompt, w, cx);
+            assert!(v.schedule_test_worker.is_some());
+            assert_eq!(v.data.schedules[0].history.len(), 1);
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), claimed_bytes);
+
+        // Cancel the held durable worker before transport. The exact
+        // original claim becomes Unknown and is never retried.
+        view.update(cx, |v, cx| {
+            v.busy.get(&aid).unwrap().store(true, Ordering::Release);
+            let worker = v.schedule_test_worker.take().unwrap();
+            let completion = worker.send();
+            assert_eq!(
+                v.store
+                    .complete_schedule_worker(
+                        &mut v.data,
+                        &v.credentials,
+                        &mut v.busy,
+                        completion,
+                        conclave::now_ms(),
+                    )
+                    .unwrap(),
+                Outcome::Unknown
+            );
+            v.schedule_tick(cx);
+            let terminal = std::fs::read(&path).unwrap();
+            v.execute_schedule_row_action(&fresh, w, cx);
+            assert_eq!(std::fs::read(&path).unwrap(), terminal);
+            cx.notify();
+        });
+        let v = view.read(cx);
+        assert!(v.busy.is_empty() && v.schedule_test_worker.is_none());
+        assert_eq!(v.data.schedules[0].history.len(), 1);
+        assert_eq!(v.data.schedules[0].history[0].id, run);
+        assert_eq!(v.data.schedules[0].history[0].outcome, Outcome::Unknown);
+        assert_eq!(v.data.messages(aid).len(), 1);
+        assert_eq!(v.data.messages(aid)[0].delivery, Delivery::Unknown);
+        let loaded = v.store.load().unwrap();
+        assert_eq!(loaded.schedules, v.data.schedules);
+        assert_eq!(loaded.messages(aid), v.data.messages(aid));
+    })
+    .unwrap();
+}
+
+#[test]
 fn native_paused_schedule_run_exact_review_no_transport() {
     for (width, height) in [(1440., 900.), (1024., 768.)] {
         std::thread::Builder::new()

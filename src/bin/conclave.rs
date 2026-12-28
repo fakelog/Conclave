@@ -8803,36 +8803,6 @@ impl View {
             self.dispatch_schedule(d, cx);
         }
     }
-    fn manual_schedule(&mut self, sid: Id, cx: &mut Context<Self>) {
-        if self.vault_busy {
-            return;
-        }
-
-        let Some(aid) = self
-            .data
-            .schedules
-            .iter()
-            .find(|s| s.id == sid)
-            .map(|s| s.target.id)
-        else {
-            return;
-        };
-        let busy = self.schedule_route_busy(aid);
-        let available = self.credentials.contains(aid)
-            || self.data.account(aid).is_ok_and(|a| {
-                a.provider == Provider::Hermes && a.base_url.starts_with("http://127.0.0.1:")
-            });
-        match self
-            .store
-            .claim_manual(&mut self.data, sid, conclave::now_ms(), busy, available)
-        {
-            Ok(d) => self.dispatch_schedule(d, cx),
-            Err(e) => {
-                self.status = format!("Manual schedule blocked: {e}");
-                cx.notify();
-            }
-        }
-    }
     fn dispatch_schedule(&mut self, d: conclave::schedule::Dispatch, cx: &mut Context<Self>) {
         let worker = match self.store.admit_schedule_worker(
             &mut self.data,
@@ -9360,6 +9330,7 @@ impl View {
                 let expanded=self.schedule_history_expanded.contains(&id);
                 let toggle_pin=self.schedule_toggle_pin(s);
                 let rearm_pin=self.schedule_rearm_pin(s,cx);
+                let manual_pin=self.schedule_manual_pin(s);
                 v_flex().gap_1().p_3().border_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} → {}",s.name,s.target.name)))
                     .child(div().text_xs().child(format!("{} • {}",s.recurrence_label(),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
@@ -9373,7 +9344,7 @@ impl View {
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_delete_dialog.is_some()||!self.schedule_delete_scope_idle()||enabled||s.pending()).on_click(cx.listener(move |this,_,w,cx|this.open_schedule_delete(id,w,cx))))
                         .when(!enabled&&!s.is_recurring()&&s.absolute_once.is_none()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(rearm_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=&rearm_pin{this.execute_schedule_row_action(pin,w,cx)})))))
                     .when(!enabled&&s.is_recurring(),|row| row.child(Button::new(SharedString::from(format!("review-run-paused-{id}"))).label("Run now (review)").disabled(!self.paused_schedule_run_available(s)).on_click(cx.listener(move|this,_,w,cx|this.open_paused_schedule_run(id,w,cx)))))
-                    .when(enabled||!s.is_recurring(),|row| row.child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.absolute_once.is_some()||!s.calendar_available()||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx)))))
+                    .when(enabled||!s.is_recurring(),|row| row.child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(manual_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=&manual_pin{this.execute_schedule_row_action(pin,w,cx)}))))
                     .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else if s.absolute_once.is_some(){"Resume exact instant"}else{"Resume recurring"}).disabled(toggle_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=&toggle_pin{this.execute_schedule_row_action(pin,w,cx)})))
                     .child(Button::new(SharedString::from(format!("schedule-history-toggle-{id}"))).small().ghost()
                         .label(if expanded{"Hide run history".into()}else{format!("Run history ({})",s.history.len())})
