@@ -14,6 +14,8 @@ mod dot_batch_dialog;
 mod live_notices;
 #[path = "conclave/quick_brief.rs"]
 mod quick_brief;
+#[path = "conclave/workspace_accounts.rs"]
+mod workspace_accounts;
 #[path = "conclave/workspace_metadata_dialog.rs"]
 mod workspace_metadata_dialog;
 #[path = "conclave/workspace_rooms.rs"]
@@ -12353,7 +12355,8 @@ impl View {
                                             .when(item.pending,|row|row.child(div().text_xs().child("Previous local result pending.".to_owned().test_text("Previous local result pending."))))
                                             .when(item.due_or_elapsed,|row|row.child(div().text_xs().child("Due or elapsed recorded slot.".to_owned().test_text("Due or elapsed recorded slot."))))
                                     })),
-                            ),
+                            )
+                            .child(self.workspace_accounts_setup_card(cx)),
                     ),
             )
     }
@@ -17231,6 +17234,10 @@ mod desktop_workspace_dashboard_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_workspace_dashboard_layout_smoke.rs"]
 mod desktop_workspace_dashboard_layout_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_workspace_accounts_setup_smoke.rs"]
+mod desktop_workspace_accounts_setup_smoke;
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_layout_smoke.rs"]

@@ -417,6 +417,31 @@ impl View {
             .focus(w, cx);
         cx.notify();
     }
+    /// Workspace card opens the native management surface only. In
+    /// particular, it never navigates to a grouped bot's private chat or
+    /// starts a watch; the exact account is found by its local UUID.
+    pub(super) fn open_workspace_dot_accounts_settings(
+        &mut self,
+        account: Option<Id>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_settings_open || self.selection != Selection::Workspace {
+            return;
+        }
+        self.open_app_settings(w, cx);
+        if !self.app_settings_open {
+            return;
+        }
+        self.select_app_settings(AppSettingsPage::DotAccounts, w, cx);
+        if let Some(id) = account {
+            self.app_settings_state.update(cx, |state, cx| {
+                state.set_query(id.to_string(), w, cx);
+            });
+        }
+        cx.notify();
+    }
+
     fn select_app_settings(
         &mut self,
         page: AppSettingsPage,
