@@ -124,6 +124,8 @@ mod schedule_row_action;
 mod selected_export;
 #[path = "conclave/short_direct_jump.rs"]
 mod short_direct_jump;
+#[path = "conclave/sidebar_preview.rs"]
+mod sidebar_preview;
 #[path = "conclave/unsent.rs"]
 mod unsent;
 #[path = "conclave/virtual_direct.rs"]
@@ -10590,25 +10592,7 @@ impl View {
         let group_count = rooms.len();
         // Same local message rows used by the transcript; only one line.
         // Never read credentials, other chats, or remote history for previews.
-        let preview = |text: &str| {
-            let mut out = String::new();
-            let mut seen_space = false;
-            for ch in text.chars().take(192) {
-                if ch.is_whitespace() || ch.is_control() {
-                    if !out.is_empty() {
-                        seen_space = true;
-                    }
-                } else if !matches!(ch,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                {
-                    if seen_space {
-                        out.push(' ');
-                        seen_space = false;
-                    }
-                    out.push(ch);
-                }
-            }
-            out
-        };
+        let preview = sidebar_preview::snippet;
         // Upstream SidebarRow uses a 54px row and a short relative timestamp.
         // Only use a real local journal timestamp; no synthesized activity.
         let now = conclave::now_ms();
@@ -10638,16 +10622,7 @@ impl View {
             let stamp = last
                 .map(|m| short_time(m.created_at_ms))
                 .unwrap_or_default();
-            let secondary = last
-                .map(|m| {
-                    let visible = conclave::export::current_transcript_row(
-                        &self.data,
-                        conclave::export_html::TranscriptTarget::DirectAccount(id),
-                        m,
-                    );
-                    preview(&visible.text)
-                })
-                .filter(|s| !s.is_empty())
+            let secondary = sidebar_preview::direct(&self.data, id)
                 .unwrap_or_else(|| "No local messages".into());
             let muted = if selected {
                 cx.theme().button_primary_foreground
