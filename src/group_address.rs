@@ -20,7 +20,8 @@ fn resolve_explicit(state: &Snapshot, room: Id, text: &str) -> Result<Vec<Id>> {
         .iter()
         .find(|r| r.id == room)
         .ok_or(Error::NotFound)?;
-    let mut selected = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut selected = Vec::new();
     for raw in text.split_whitespace() {
         let Some(alias) = raw.trim_start_matches(LEADING).strip_prefix('@') else {
             continue;
@@ -41,9 +42,11 @@ fn resolve_explicit(state: &Snapshot, room: Id, text: &str) -> Result<Vec<Id>> {
             return Err(Error::Invalid("ambiguous group @recipient"));
         }
         state.require_group_owner(room, member)?;
-        selected.insert(member);
+        if seen.insert(member) {
+            selected.push(member);
+        }
     }
-    Ok(selected.into_iter().collect())
+    Ok(selected)
 }
 
 /// A sole member is the only safe implicit destination and the UI names it
@@ -121,9 +124,14 @@ mod tests {
             vec![a]
         );
         let both = group_user_targets(&s, group, "@Agent_Two @Agent_One").unwrap();
+        assert_eq!(both, vec![b, a]);
         assert_eq!(
-            both.into_iter().collect::<BTreeSet<_>>(),
-            BTreeSet::from([a, b])
+            group_user_targets(&s, group, "@Agent_One @Agent_Two @Agent_One").unwrap(),
+            vec![a, b]
+        );
+        assert_eq!(
+            group_relay_targets(&s, group, "@Agent_Two @Agent_One @Agent_Two").unwrap(),
+            vec![b, a]
         );
     }
     #[test]

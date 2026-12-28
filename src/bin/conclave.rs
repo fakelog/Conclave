@@ -110,11 +110,11 @@ mod group_navigation_tests {
     #[test]
     fn group_composer_uuid_selection_and_mentions_fail_closed() {
         use super::{GroupRecipients, composer_group_targets};
-        use std::collections::BTreeSet;
         let mut data = Snapshot::default();
         let mut members = Vec::new();
-        for name in ["Same Bot", "Same_Bot", "Unique"] {
-            let a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        for (value, name) in [(3, "Same Bot"), (1, "Same_Bot"), (2, "Unique")] {
+            let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.id = conclave::Id::from_u128(value);
             let id = a.id;
             data.add_account(a).unwrap();
             members.push(id);
@@ -143,11 +143,8 @@ mod group_navigation_tests {
         }
         chosen.select_all();
         assert_eq!(
-            composer_group_targets(&data, room, "all selected", Some(&chosen))
-                .unwrap()
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from([a, b, c])
+            composer_group_targets(&data, room, "all selected", Some(&chosen)).unwrap(),
+            vec![a, b, c]
         );
         data.remove_owned_member(room, b).unwrap();
         assert!(composer_group_targets(&data, room, "stale membership", Some(&chosen)).is_err());
@@ -162,6 +159,52 @@ mod group_navigation_tests {
             vec![a]
         );
         assert!(data.rooms[0].messages.is_empty() && data.rooms[0].queue.is_empty());
+    }
+    #[test]
+    fn next_group_target_pin_rejects_changed_head_route_and_credential() {
+        use super::GroupNextTurnPin;
+        use conclave::{Credentials, Id};
+        let mut data = Snapshot::default();
+        let mut members = Vec::new();
+        for (i, name) in [(3, "Third"), (1, "First")] {
+            let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.id = Id::from_u128(i);
+            a.remote_profile = Some(format!("profile-{i}"));
+            a.remote_room = Some(format!("room-{i}"));
+            members.push(a.id);
+            data.add_account(a).unwrap();
+        }
+        let room = data
+            .create_owned_room("ordered", members.clone(), RoomMode::Manual)
+            .unwrap();
+        data.rooms[0]
+            .submit("reviewed prompt".into(), &members)
+            .unwrap();
+        let mut credentials = Credentials::default();
+        let pin = GroupNextTurnPin::capture(&data, &credentials, room).unwrap();
+        assert_eq!(pin.turn.member, members[0]);
+        assert_eq!(pin.account.name, "Third");
+        assert!(pin.current(&data, &credentials));
+        let mut changed = data.clone();
+        changed.rooms[0].queue.front_mut().unwrap().prompt.push('!');
+        assert!(!pin.current(&changed, &credentials));
+        changed = data.clone();
+        changed.rooms[0].queue.pop_front();
+        assert!(!pin.current(&changed, &credentials));
+        changed = data.clone();
+        changed
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == members[0])
+            .unwrap()
+            .remote_room = Some("other-room".into());
+        assert!(!pin.current(&changed, &credentials));
+        credentials
+            .set(members[0], "synthetic-not-used".into())
+            .unwrap();
+        assert!(!pin.current(&data, &credentials));
+        assert_eq!(data.rooms[0].queue.len(), 2);
+        assert!(data.rooms[0].active.is_none());
     }
     #[test]
     fn group_owned_route_resolves_and_restores() {
@@ -814,6 +857,8 @@ struct GroupRecipients {
     room: Id,
     roster: BTreeMap<Id, (Account, conclave::MemberEpoch)>,
     selected: BTreeSet<Id>,
+    // The visible row order is part of the exact presentation.
+    order: Vec<Id>,
 }
 impl GroupRecipients {
     fn capture(data: &Snapshot, room: Id) -> conclave::Result<Self> {
@@ -838,18 +883,22 @@ impl GroupRecipients {
             room,
             roster,
             selected: BTreeSet::new(),
+            order: r.members.clone(),
         })
     }
     fn matches(&self, data: &Snapshot, room: Id) -> bool {
         self.room == room
-            && Self::capture(data, room).is_ok_and(|fresh| fresh.roster == self.roster)
+            && Self::capture(data, room)
+                .is_ok_and(|fresh| fresh.roster == self.roster && fresh.order == self.order)
     }
     /// Exact roster and selected chips shown in one frame. A stale retained
     /// selection is not displayed, but is never silently replaced by a
     /// callback captured for an earlier roster or earlier selected set.
     fn presented(data: &Snapshot, room: Id, selection: Option<&Self>) -> conclave::Result<Self> {
         let mut pin = Self::capture(data, room)?;
-        if let Some(previous) = selection.filter(|s| s.room == room && s.roster == pin.roster) {
+        if let Some(previous) =
+            selection.filter(|s| s.room == room && s.roster == pin.roster && s.order == pin.order)
+        {
             pin.selected = previous.selected.clone();
         }
         Ok(pin)
@@ -894,7 +943,52 @@ fn composer_group_targets(
     for member in &selection.selected {
         data.require_group_owner(room, *member)?;
     }
-    Ok(selection.selected.iter().copied().collect())
+    Ok(selection
+        .order
+        .iter()
+        .copied()
+        .filter(|id| selection.selected.contains(id))
+        .collect())
+}
+/// One exact painted queue head; never dispatch a replacement turn through
+/// a stale button. This local pin includes the owning membership and account
+/// route and current credential generation, never credential bytes.
+#[derive(PartialEq, Eq)]
+struct GroupNextTurnPin {
+    room: Id,
+    turn: conclave::room::RoomTurn,
+    account: Account,
+    epoch: conclave::MemberEpoch,
+    credential_generation: Option<Id>,
+}
+impl GroupNextTurnPin {
+    fn capture(data: &Snapshot, credentials: &Credentials, room: Id) -> conclave::Result<Self> {
+        let r = data
+            .rooms
+            .iter()
+            .find(|r| r.id == room)
+            .ok_or(Error::NotFound)?;
+        if r.active.is_some() || r.paused.is_some() {
+            return Err(Error::Conflict);
+        }
+        let turn = r.queue.front().ok_or(Error::NotFound)?.clone();
+        let account = data
+            .active_account(turn.member, conclave::active_route::RouteUse::Group(room))?
+            .account()
+            .clone();
+        let epoch = r.member_epoch(turn.member)?;
+        let credential_generation = credentials.generation(turn.member);
+        Ok(Self {
+            room,
+            turn,
+            account,
+            epoch,
+            credential_generation,
+        })
+    }
+    fn current(&self, data: &Snapshot, credentials: &Credentials) -> bool {
+        Self::capture(data, credentials, self.room).is_ok_and(|fresh| fresh == *self)
+    }
 }
 /// BotArk TranscriptSearchBar / findMessageMatchIds local direct transcript
 /// search. Match only the currently selected account's visible transcript.
@@ -7054,6 +7148,24 @@ impl View {
                 cx.notify();
             });
         }).detach();
+    }
+    fn dispatch_painted_group_target(
+        &mut self,
+        pin: &GroupNextTurnPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.group_forward_action_visible(pin.room, w, cx)
+            || self.vault_busy
+            || self.busy.contains_key(&pin.room)
+            || self.busy.contains_key(&pin.turn.member)
+            || !pin.current(&self.data, &self.credentials)
+        {
+            self.status="Queued target changed or is unavailable; review the current group queue. Nothing sent.".into();
+            cx.notify();
+            return;
+        }
+        self.drive_room(pin.room, cx);
     }
     fn drive_room(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.busy.contains_key(&id) {
@@ -13556,14 +13668,22 @@ impl View {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_group_watch(id, cx))),
             )
-            .when(
-                !r.queue.is_empty() && r.active.is_none() && r.paused.is_none(),
-                |p| {
+            .when_some(
+                GroupNextTurnPin::capture(&self.data, &self.credentials, id).ok(),
+                |p, pin| {
+                    let label = format!("Send next: {}", pin.account.name);
                     p.child(
                         Button::new("next-group-target")
-                            .label("Send next queued target")
-                            .disabled(self.busy.contains_key(&id))
-                            .on_click(cx.listener(move |this, _, _, cx| this.drive_room(id, cx))),
+                            .label(label.clone())
+                            .accessibility_label(label)
+                            .disabled(
+                                self.vault_busy
+                                    || self.busy.contains_key(&id)
+                                    || self.busy.contains_key(&pin.turn.member),
+                            )
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.dispatch_painted_group_target(&pin, w, cx)
+                            })),
                     )
                 },
             );

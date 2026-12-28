@@ -51,7 +51,7 @@ pub enum PauseReason {
     DeliveryUnknown,
     ProviderError,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomTurn {
     pub id: Id,
@@ -215,7 +215,14 @@ impl Room {
         if prompt.trim().is_empty() || prompt.len() > crate::MAX_TEXT {
             return Err(Error::Invalid("room prompt"));
         }
-        let unique = targets.iter().copied().collect::<BTreeSet<_>>();
+        // BotArk queues targets in first mention occurrence. IDs are only
+        // for deduplication; their random order must not reorder execution.
+        let mut seen = BTreeSet::new();
+        let unique = targets
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect::<Vec<_>>();
         if unique.len() > usize::from(self.caps.max_turns) {
             return Err(Error::Limit);
         }
@@ -286,10 +293,11 @@ impl Room {
             return Ok(());
         }
         let depth = t.depth.saturating_add(1);
-        let mut allowed = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut allowed = Vec::new();
         for &target in targets {
-            if target != t.member && self.members.contains(&target) {
-                allowed.insert(target);
+            if target != t.member && self.members.contains(&target) && seen.insert(target) {
+                allowed.push(target);
             }
         }
         if allowed.is_empty() {
@@ -309,7 +317,7 @@ impl Room {
         if !self.caps.allow_return
             && let Some(from) = t.invoked_by
         {
-            allowed.remove(&from);
+            allowed.retain(|member| *member != from);
         }
         if allowed.is_empty() {
             self.paused = Some(PauseReason::RelayReturn);
@@ -421,6 +429,33 @@ mod tests {
         r.finish(t.id, "[FINAL] done".into(), &[b]).unwrap();
         assert!(r.queue.is_empty());
         assert!(r.messages.last().unwrap().final_deliverable);
+    }
+    #[test]
+    fn group_turn_fifo_preserves_first_occurrence_and_caps() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+        let mut r = Room::new("ordered", vec![a, b, c], RoomMode::Autonomous).unwrap();
+        r.caps.max_turns = 2;
+        assert!(r.submit("too many".into(), &[c, b, a, c]).is_err());
+        assert!(r.messages.is_empty() && r.queue.is_empty());
+        r.submit("first".into(), &[c, b, c, b]).unwrap();
+        assert_eq!(
+            r.queue.iter().map(|t| t.member).collect::<Vec<_>>(),
+            vec![c, b]
+        );
+        let t = r.next_turn().unwrap().unwrap();
+        assert_eq!(t.member, c);
+        r.finish(t.id, "done".into(), &[]).unwrap();
+        assert_eq!(r.next_turn().unwrap().unwrap().member, b);
+        let mut r = Room::new("relay", vec![a, b, c], RoomMode::Autonomous).unwrap();
+        r.submit("first".into(), &[a]).unwrap();
+        let t = r.next_turn().unwrap().unwrap();
+        r.finish(t.id, "delegate".into(), &[c, b, c, a]).unwrap();
+        assert_eq!(
+            r.queue.iter().map(|t| t.member).collect::<Vec<_>>(),
+            vec![c, b]
+        );
     }
     #[test]
     fn rejects_unknown_and_manual_does_not_relay() {
