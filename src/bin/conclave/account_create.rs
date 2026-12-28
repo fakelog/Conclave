@@ -79,7 +79,7 @@ impl View {
                 "Invalid workspace ID in credential JSON. Use the exact account ID, or paste only accessToken.".into(),
             Error::Limit => "Credential exceeds the local limit (64 KiB JSON / 16 KiB access token).".into(),
             Error::Invalid("Dot access token") =>
-                "Invalid access token. Paste the accessToken value without quotes or Bearer prefix, or a supported ChatGPT session JSON. Refresh tokens are unsupported.".into(),
+                "Invalid access token. Paste the accessToken value without quotes (optional Bearer prefix), or a supported ChatGPT session JSON. Refresh tokens are unsupported.".into(),
             Error::Invalid("Dot session JSON") =>
                 "Invalid ChatGPT session JSON. Expected accessToken and account.id; refresh tokens, cookies and extra credential fields are unsupported. Alternatively paste only accessToken.".into(),
             Error::Invalid("Dot credential JSON") =>

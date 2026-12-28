@@ -89,7 +89,7 @@ impl View {
                     Error::Invalid("Dot credential JSON") =>
                         "Credential not changed: invalid credential JSON. Paste one access-token record or session object, not a bundle.".into(),
                     Error::Invalid("Dot access token") =>
-                        "Credential not changed: paste accessToken without quotes or Bearer prefix, or supported ChatGPT session JSON. No refresh tokens.".into(),
+                        "Credential not changed: paste accessToken without quotes (optional Bearer prefix), or supported ChatGPT session JSON. No refresh tokens.".into(),
                     _ => format!("Credential not changed: {e}"),
                 };
                 cx.notify();

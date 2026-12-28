@@ -55,11 +55,16 @@ impl NewDotAccountReview {
     pub fn prepare_pasted(account: &Account, raw: &[u8]) -> Result<Self> {
         Self::validate_new_account(account)?;
         let kind = NewDotCredentialKind::classify_pasted(raw)?;
-        if kind == NewDotCredentialKind::SessionJson {
-            let import = CredentialImport::prepare_new_session_candidate(account, raw)?;
-            return Ok(Self { import, kind });
-        }
-        Self::prepare_kind(account, raw, kind)
+        let import = match kind {
+            NewDotCredentialKind::AccessToken => {
+                CredentialImport::prepare_pasted_access_token(account, raw)?
+            }
+            NewDotCredentialKind::MinimalJson => CredentialImport::prepare(account, raw)?,
+            NewDotCredentialKind::SessionJson => {
+                CredentialImport::prepare_new_session_candidate(account, raw)?
+            }
+        };
+        Ok(Self { import, kind })
     }
 
     /// The New bot form explicitly selects one parser. Full session JSON
@@ -312,6 +317,18 @@ mod tests {
         assert_eq!(credentials.get(a.id).unwrap().as_str(), "fixture-pasted");
         let saved = std::fs::read_to_string(store.path()).unwrap();
         assert!(!saved.contains("fixture-pasted") && !saved.contains("Discard me"));
+    }
+    #[test]
+    fn pasted_new_account_bearer_retains_only_exact_token_after_approval() {
+        let a = account();
+        let raw = b" \tBearer fixture-new-raw \r\n";
+        assert!(NewDotAccountReview::prepare(&a, raw).is_err());
+        let prepared = NewDotAccountReview::prepare_pasted(&a, raw).unwrap();
+        assert!(prepared.kind() == NewDotCredentialKind::AccessToken);
+        assert_eq!(prepared.account(), &a);
+        let mut credentials = Credentials::default();
+        prepared.stage(&mut credentials).unwrap();
+        assert_eq!(credentials.get(a.id).unwrap().as_str(), "fixture-new-raw");
     }
     #[test]
     fn approval_and_locked_commit_never_persist_secret_or_change_other_account() {

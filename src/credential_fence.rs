@@ -168,7 +168,9 @@ impl InstallSessionReview {
         use crate::dot_account_create::NewDotCredentialKind as Kind;
         let kind = Kind::classify_pasted(raw)?;
         let review = match kind {
-            Kind::AccessToken => Self::prepare(state, credentials, id, raw, false)?,
+            Kind::AccessToken => Self::prepare_with(state, credentials, id, |a| {
+                crate::dot_credentials::CredentialImport::prepare_pasted_access_token(a, raw)
+            })?,
             Kind::MinimalJson => Self::prepare(state, credentials, id, raw, true)?,
             Kind::SessionJson => Self::prepare_session_record(state, credentials, id, raw)?,
         };

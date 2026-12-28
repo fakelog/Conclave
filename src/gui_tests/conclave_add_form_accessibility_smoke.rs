@@ -417,7 +417,7 @@ fn exercise_reviewed_dot_creation(
         );
         w.click("back-add-dot-review", app);
         assert!(view.read(app).add_secret.read(app).value().is_empty());
-        type_secret(w, app, "fixture-raw-not-real");
+        type_secret(w, app, "  Bearer fixture-raw-not-real  ");
         w.click("save-account", app);
         assert!(w.find("add-dot-review").visible());
         assert_eq!(w.find("back-add-dot-review").focused(), Some(true));

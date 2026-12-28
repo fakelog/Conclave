@@ -101,7 +101,7 @@ fn exercise() {
             view.read(cx).credentials.get(a).unwrap().as_str(),
             "synthetic-old-A"
         );
-        set_input(w, cx, "synthetic-new-A");
+        set_input(w, cx, "  Bearer synthetic-new-A  ");
         w.click("unlock", cx);
         w.render_frame(cx);
         assert!(w.find("account-install-confirm").visible());

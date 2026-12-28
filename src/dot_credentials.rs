@@ -495,6 +495,31 @@ impl CredentialImport {
         })
     }
 
+    /// Only an explicit, single-field paste may have a harmless outer
+    /// whitespace / one Bearer envelope. Borrow the exact slice, never search
+    /// arbitrary text for tokens or normalize JSON credential values.
+    pub(crate) fn prepare_pasted_access_token(account: &Account, raw: &[u8]) -> Result<Self> {
+        // Bound the original input before trimming, allowing only a small
+        // envelope above the original individual access-token limit.
+        if raw.len() > MAX_DOT_ACCESS_TOKEN + 256 {
+            return Err(Error::Limit);
+        }
+        let raw = raw.trim_ascii();
+        let token = if raw
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Bearer "))
+        {
+            &raw[7..]
+        } else {
+            raw
+        };
+        // A bare scheme, including after a second scheme, is not a token.
+        if token.eq_ignore_ascii_case(b"Bearer") {
+            return Err(Error::Invalid("Dot access token"));
+        }
+        Self::prepare_access_token(account, token)
+    }
+
     /// A bounded manually supplied input (e.g. explicit stdin). The caller
     /// must present/import the selected target account for explicit approval.
     /// Allocated JSON/token buffers owned by this module are zeroizing; parser
@@ -1042,6 +1067,11 @@ mod tests {
         for raw in [&mismatch, &duplicate, &malformed] {
             let json = record(raw);
             assert!(CredentialImport::prepare_access_token(&account, raw.as_bytes()).is_err());
+            let enveloped = format!("Bearer {raw}");
+            assert!(
+                CredentialImport::prepare_pasted_access_token(&account, enveloped.as_bytes())
+                    .is_err()
+            );
             assert!(CredentialImport::prepare(&account, &json).is_err());
             assert!(NewDotAccountReview::prepare(&account, raw.as_bytes()).is_err());
             assert!(NewDotAccountReview::prepare(&account, &json).is_err());
@@ -1128,6 +1158,58 @@ mod tests {
                 ))
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn pasted_raw_bearer_envelope_is_exact_and_manual_only() {
+        let account = dot();
+        for raw in [
+            b"fixture-token".as_slice(),
+            b"  fixture-token\r\n",
+            b"Bearer fixture-token",
+            b"\t bEaReR fixture-token \r\n",
+        ] {
+            let import = CredentialImport::prepare_pasted_access_token(&account, raw).unwrap();
+            let mut credentials = Credentials::default();
+            import.install(&account, &mut credentials, true).unwrap();
+            assert_eq!(
+                credentials.get(account.id).unwrap().as_str(),
+                "fixture-token"
+            );
+        }
+        for rejected in [
+            b"Bearer".as_slice(),
+            b"Bearer ",
+            b"Bearer Bearer",
+            b"Bearer Bearer fixture-token",
+            b"Bearer  fixture-token",
+            b"Bearer\tfixture-token",
+            b"Bearer fixture-token second-token",
+            b"Bearer fixture-token\r\nCookie: x",
+            b"Authorization: Bearer fixture-token",
+            b"Cookie: fixture-token",
+            b"Bearer rt_fixture",
+            b"rt_fixture",
+            b"first-token\nsecond-token",
+            b"Bearer \"fixture-token\"",
+            br#"Bearer {"accessToken":"fixture-token"}"#,
+            b"fixture-token\0",
+        ] {
+            assert!(CredentialImport::prepare_pasted_access_token(&account, rejected).is_err());
+        }
+        assert!(matches!(
+            CredentialImport::prepare_pasted_access_token(
+                &account,
+                &vec![b' '; MAX_DOT_ACCESS_TOKEN + 257]
+            ),
+            Err(Error::Limit)
+        ));
+        // No relaxation of the strict parser or JSON token field.
+        assert!(CredentialImport::prepare_access_token(&account, b"Bearer fixture-token").is_err());
+        assert!(CredentialImport::prepare_access_token(&account, b" fixture-token ").is_err());
+        assert!(
+            CredentialImport::prepare(&account, br#"{"accessToken":"Bearer fixture-token"}"#)
+                .is_err()
         );
     }
 }

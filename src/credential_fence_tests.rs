@@ -735,6 +735,7 @@ fn one_pasted_existing_credential_never_infers_or_replaces_workspace() {
 
     for (raw, kind) in [
         (b"fixture-raw".as_slice(), Kind::AccessToken),
+        (b" \tBearer fixture-raw \r\n".as_slice(), Kind::AccessToken),
         (
             br#"{"accessToken":"fixture-minimal","chatgptAccountId":"fixture-workspace"}"#,
             Kind::MinimalJson,
@@ -777,5 +778,16 @@ fn one_pasted_existing_credential_never_infers_or_replaces_workspace() {
         "fixture-old"
     );
     assert!(!next.contains(unbound.id));
+    let (review, kind) = InstallSessionReview::prepare_pasted(
+        &state,
+        &credentials,
+        explicit.id,
+        b" \tBearer fixture-raw \r\n",
+    )
+    .unwrap();
+    assert!(kind == Kind::AccessToken);
+    let next = review.candidate(&state, &credentials, true).unwrap();
+    assert_eq!(next.get(explicit.id).unwrap().as_str(), "fixture-raw");
+    assert_eq!(credentials.generation(explicit.id), old_generation);
     assert_eq!(state.account(explicit.id).unwrap(), &explicit);
 }

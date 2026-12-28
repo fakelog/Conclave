@@ -10809,7 +10809,7 @@ impl View {
                     .child(Input::new(&self.add_dot_workspace).id("add-dot-workspace")
                         .accessibility_id("conclave.add-bot.dot-workspace").aria_label("ChatGPT workspace ID (optional)"))))
                 .child(Field::new().label("Credential (optional)")
-                    .description(if dot {"Paste accessToken or ChatGPT session JSON. No refresh tokens."} else {"Masked, session-only. Saved only on explicit Save."})
+                    .description(if dot {"Paste accessToken (Bearer optional) or ChatGPT session JSON. No refresh tokens."} else {"Masked, session-only. Saved only on explicit Save."})
                     .child(Input::new(&self.add_secret).id("add-account-credential")
                         .accessibility_id("conclave.add-bot.credential").aria_label("New account session credential (optional)")
                         .content_type(InputContentType::Password))))
@@ -15133,7 +15133,7 @@ impl View {
                             }))
                             .when(a.provider == Provider::Dot, |panel| panel.child(
                                 div().text_xs().text_color(cx.theme().muted_foreground)
-                                    .child("Paste accessToken or ChatGPT session JSON. Existing workspace must match.")
+                                    .child("Paste accessToken (Bearer optional) or ChatGPT session JSON. Existing workspace must match.")
                             ))
                             .child(Input::new(&self.secret))
                             .child(
