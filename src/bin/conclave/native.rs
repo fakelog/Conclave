@@ -3603,7 +3603,10 @@ mod tests {
                 assert!(w.try_find(row(0)).is_none() && w.try_find(row(15)).is_none());
                 assert!(w.try_find(row(16)).is_some() && w.try_find(row(17)).is_some());
                 assert_eq!(w.find(next.clone()).disabled(), Some(true));
-                assert_eq!(w.find(previous).disabled(), Some(false));
+                // GPUI's observed accessibility snapshot records the
+                // disabled bit only when set (enabled = None). The actual
+                // Previous pointer click below additionally proves activation.
+                assert_eq!(w.find(previous).disabled(), None);
                 view.update(cx, |v, cx| {
                     assert!(!v.native_change_item_page(&action, 1, w, cx));
                     assert!(!v.native_open_item_reader(&old, w, cx));
