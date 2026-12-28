@@ -848,7 +848,12 @@ impl SavedDocumentDialog {
     target_arch = "x86_64"
 ))]
 mod pdf_lifecycle_tests {
-    use super::*;
+    use super::{PdfPending, PdfWorkerLease, SavedPdfView};
+    use conclave::Id;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     #[test]
     fn saved_pdf_lease_waits_for_background_return_even_after_dialog_drop() {
         let mut lease = PdfWorkerLease::default();
