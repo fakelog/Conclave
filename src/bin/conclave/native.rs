@@ -2062,6 +2062,37 @@ impl View {
             },
         );
         let painted_page = page.page;
+        // Only currently selected bounded pages of completed assistant items.
+        // Share the ordinary direct transcript's 64-item/256KiB frame cap.
+        // The journal page is newest-first here; the final map renders it
+        // chronologically. Keep item indices rather than copying private text.
+        let mut rich_budget = conclave_markdown::RichBudget::default();
+        let mut rich_items = BTreeSet::new();
+        'records: for r in &page.rows {
+            if r.state() != NativeState::Completed {
+                continue;
+            }
+            let start = self
+                .native
+                .item_page
+                .as_ref()
+                .filter(|selection| {
+                    selection.row.record == r.id() && self.native_item_page_current(cx)
+                })
+                .map_or(0, |selection| {
+                    selection.page.saturating_mul(NATIVE_ITEM_PAGE_SIZE)
+                });
+            let end = (start + NATIVE_ITEM_PAGE_SIZE).min(r.messages().len());
+            for (index, m) in r.messages().iter().enumerate().take(end).skip(start).rev() {
+                if m.text.is_empty() || m.text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_some() {
+                    continue;
+                }
+                if !rich_budget.admit(m.text.len()) {
+                    break 'records;
+                }
+                rich_items.insert((r.id(), index));
+            }
+        }
         body.children(page.rows.into_iter().rev().map(|r| {
             let rid = r.id();
             let final_items = r.state() == NativeState::Completed;
@@ -2214,7 +2245,10 @@ impl View {
                             .disabled(item_end>=messages.len())
                             .on_click(cx.listener(move|this,_,w,cx|{this.native_change_item_page(&action,item_page+1,w,cx);}))))
                 })
-                .children(messages.iter().skip(item_start).take(NATIVE_ITEM_PAGE_SIZE).map(|m| {
+                .children(messages.iter().enumerate().skip(item_start).take(NATIVE_ITEM_PAGE_SIZE).map(|(index,m)| {
+                    let rendered=rich_items.contains(&(rid,index))
+                        .then(||conclave_markdown::render_passive_if_parsed(&m.text,cx.theme().color_tokens(),cx.theme().foreground)).flatten();
+                    let has_rendered=rendered.is_some();
                     h_flex()
                         .id(SharedString::from(format!("native-item-row-{rid}-{}",m.item_id)))
                         .w_full()
@@ -2262,7 +2296,13 @@ impl View {
                                         .bg(cx.theme().background)
                                         .text_color(cx.theme().foreground)
                                         .text_sm()
-                                        .child(preview_text(&m.text, NATIVE_ITEM_PREVIEW_CHARS)),
+                                        .when_some(rendered,|bubble,rendered|bubble.child(
+                                            div().id(SharedString::from(format!("native-item-markdown-{rid}-{}",m.item_id)))
+                                                .child(rendered).test_support()
+                                        ))
+                                        // Clipped, nonfinal, over-budget or unparseable
+                                        // items preserve the existing literal preview.
+                                        .when(!has_rendered,|bubble|bubble.child(preview_text(&m.text,NATIVE_ITEM_PREVIEW_CHARS))),
                                 )
                                 .when_some(reader_scope.as_ref().filter(|_|!m.text.is_empty()&&m.text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_none()), |item,row|{
                                     let pin=NativeItemReadPin{row:row.clone(),view_nonce:self.native.item_page_nonce,item_page,item_id:m.item_id.clone()};
@@ -3895,7 +3935,8 @@ mod tests {
         use std::{cell::RefCell, rc::Rc};
         let (mut data, one, two) = fixture();
         let account = data.account(one).unwrap().clone();
-        let literal = "Exact literal 日本語 Ω\n  indented **not rendered** ";
+        let literal = "## Exact literal 日本語 Ω\n\n**Bold** and [inert](https://example.invalid/no-fetch).\n\n```txt\n  keep this indentation\n``` ";
+        let rejected = "*".repeat(513);
         let boundary = "Ω".repeat(super::NATIVE_ITEM_PREVIEW_CHARS);
         let too_long = format!("{boundary}x");
         let claim = data
@@ -3942,6 +3983,10 @@ mod tests {
                         NativeMessageObservation {
                             item_id: "too-long".into(),
                             text: too_long.clone(),
+                        },
+                        NativeMessageObservation {
+                            item_id: "parser-fallback".into(),
+                            text: rejected,
                         },
                     ],
                     tools: vec![],
@@ -4010,6 +4055,17 @@ mod tests {
                     );
                 }
                 assert!(w.find(copy.clone()).visible());
+                let rich =
+                    |id: &str| SharedString::from(format!("native-item-markdown-{rid}-{id}"));
+                assert!(w.try_find(rich("visible-short")).is_some());
+                assert!(w.try_find(rich("too-long")).is_none());
+                assert!(w.try_find(rich("parser-fallback")).is_none());
+                // Passive native Markdown never supplies the direct/group
+                // interactive code-copy button builder.
+                assert!(
+                    w.try_find(SharedString::from(format!("direct-copy-code-{rid}-0")))
+                        .is_none()
+                );
                 assert!(
                     w.try_find(SharedString::from(format!(
                         "native-item-copy-{rid}-boundary"

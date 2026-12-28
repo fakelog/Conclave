@@ -23,18 +23,32 @@ const MAX_COLUMNS: usize = 12;
 const MAX_RICH_MESSAGES: usize = 64;
 const MAX_RICH_BYTES_PER_FRAME: usize = 256 * 1024;
 
+/// Shared aggregate cap for transcript rich rendering. Newest-first callers
+/// stop at the first non-admitted item; older text remains literal.
+#[derive(Default)]
+pub(super) struct RichBudget {
+    count: usize,
+    bytes: usize,
+}
+impl RichBudget {
+    pub(super) fn admit(&mut self, source_bytes: usize) -> bool {
+        let next = self.bytes.saturating_add(source_bytes);
+        if self.count >= MAX_RICH_MESSAGES || next > MAX_RICH_BYTES_PER_FRAME {
+            return false;
+        }
+        self.count += 1;
+        self.bytes = next;
+        true
+    }
+}
+
 /// Only the bounded recent tail is rich-rendered. All older messages retain
 /// original plain text until transcript virtualization is implemented.
 pub(super) fn rich_start(messages: &[conclave::Message]) -> usize {
-    let mut bytes = 0usize;
-    let mut count = 0usize;
+    let mut budget = RichBudget::default();
     for (i, m) in messages.iter().enumerate().rev() {
-        if m.role == conclave::Role::Assistant {
-            bytes = bytes.saturating_add(m.text.len());
-            count += 1;
-            if bytes > MAX_RICH_BYTES_PER_FRAME || count > MAX_RICH_MESSAGES {
-                return i + 1;
-            }
+        if m.role == conclave::Role::Assistant && !budget.admit(m.text.len()) {
+            return i + 1;
         }
     }
     0
@@ -361,6 +375,23 @@ pub(super) fn render(source: &str, colors: ColorTokens, foreground: Hsla) -> Div
     render_direct(source, colors, foreground, None)
 }
 
+/// Native completed items use the same bounded parser with no action
+/// builder. Return None for an unrenderable item so its exact literal body
+/// remains unchanged; URLs/images/HTML are inert source, never resources.
+pub(super) fn render_passive_if_parsed(
+    source: &str,
+    colors: ColorTokens,
+    foreground: Hsla,
+) -> Option<Div> {
+    let tree = parse(source)?;
+    Some(block(
+        &tree,
+        source,
+        MarkdownColors::new(colors, foreground),
+        None,
+    ))
+}
+
 /// The direct transcript supplies an exact current-row action. All other
 /// readers and bounded/partial article previews remain passive.
 pub(super) fn render_direct(
@@ -488,6 +519,21 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(rich_start(&big), 2);
         assert_eq!(rich_start(&many[..3]), 0);
+    }
+
+    #[test]
+    fn shared_rich_budget_never_exceeds_existing_item_or_byte_caps() {
+        let mut items = RichBudget::default();
+        for _ in 0..MAX_RICH_MESSAGES {
+            assert!(items.admit(1));
+        }
+        assert!(!items.admit(1));
+        let mut bytes = RichBudget::default();
+        for _ in 0..4 {
+            assert!(bytes.admit(MAX_RICH_BYTES_PER_FRAME / 4));
+        }
+        assert!(!bytes.admit(1));
+        assert!(!RichBudget::default().admit(MAX_RICH_BYTES_PER_FRAME + 1));
     }
 
     #[test]
