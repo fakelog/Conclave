@@ -153,6 +153,45 @@ fn exercise(width: f32, height: f32) {
         w.within(section_el(work)).click(account(a), app);
         assert!(view.read(app).selection == Selection::Account(a));
         assert_eq!(w.find(account(a)).selected(), Some(true));
+        let toggle = SharedString::from(format!("sidebar-section-toggle-{work}"));
+        let prior_revision = view.read(app).data.local_sections().revision();
+        assert_eq!(w.find(toggle.clone()).role(), Some(gpui_kit::Role::Button));
+        assert_eq!(w.find(toggle.clone()).expanded(), Some(true));
+        w.click(toggle.clone(), app);
+        assert_eq!(w.find(toggle.clone()).expanded(), Some(false));
+        // Only one unpinned direct account is hidden, not the grouped member.
+        assert_eq!(w.find(toggle.clone()).label(), Some("Work, 1 hidden"));
+        assert!(w.try_find(account(a)).is_none());
+        assert!(w.try_find(account(d)).is_none());
+        assert!(w.within("sidebar-pinned-grid").find(account(c)).visible());
+        assert!(w.within("sidebar-pinned-grid").find(room.clone()).visible());
+        assert!(view.read(app).selection == Selection::Account(a));
+        view.update(app, |v, cx| {
+            let saved = v.store.load().unwrap().local_sections().clone();
+            assert!(saved.section(work).unwrap().collapsed());
+            // Old rendered callback cannot resurrect its old revision.
+            v.toggle_sidebar_section(work, prior_revision, false, cx);
+            assert_eq!(v.data.local_sections(), &saved);
+            assert_eq!(v.store.load().unwrap().local_sections(), &saved);
+            v.data = v.store.load().unwrap();
+            cx.notify();
+        });
+        w.render_frame(app);
+        assert_eq!(w.find(toggle.clone()).expanded(), Some(false));
+        for _ in 0..64 {
+            if w.find(toggle.clone()).focused() == Some(true) {
+                break;
+            }
+            w.press("tab", app);
+        }
+        assert_eq!(w.find(toggle.clone()).focused(), Some(true));
+        w.press("enter", app);
+        assert_eq!(w.find(toggle.clone()).expanded(), Some(true));
+        assert!(w.within(section_el(work)).find(account(a)).visible());
+        assert_eq!(w.find(toggle.clone()).focused(), Some(true));
+        w.press("space", app);
+        assert_eq!(w.find(toggle.clone()).expanded(), Some(false));
+        assert!(view.read(app).selection == Selection::Account(a));
         w.click("sidebar-collapse", app);
         assert!(w.try_find(section_el(work)).is_none());
         assert!(w.try_find("sidebar-section-default").is_none());
@@ -162,6 +201,33 @@ fn exercise(width: f32, height: f32) {
         assert!(w.within("sidebar-direct-list").find(room.clone()).visible());
         assert!(w.try_find(account(d)).is_none());
         w.click("sidebar-expand", app);
+        assert_eq!(w.find(toggle.clone()).expanded(), Some(false));
+        assert!(w.try_find(account(a)).is_none());
+        w.click("command-palette", app);
+        w.render_frame(app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| w.input("Work account", app))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| {
+        let command = view.read(app).command_palette.as_ref().unwrap().1.clone();
+        assert_eq!(command.read(app).matched_count(), 1);
+        w.press("enter", app);
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, app| {
+        assert!(view.read(app).selection == Selection::Account(a));
+        assert!(view.read(app).command_palette.is_none());
+        w.render_frame(app);
+        let toggle = SharedString::from(format!("sidebar-section-toggle-{work}"));
+        assert_eq!(w.find(toggle.clone()).expanded(), Some(false));
+        w.click(toggle.clone(), app);
+        assert_eq!(w.find(toggle).expanded(), Some(true));
+        assert!(w.within(section_el(work)).find(account(a)).visible());
         w.click("workspace", app);
         // Joining a collaboration removes the direct route from its local
         // display section without altering the stored display preference.
