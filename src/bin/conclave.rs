@@ -67,6 +67,7 @@ mod other_profile_runtime;
 mod page_create;
 #[path = "conclave/profile_create.rs"]
 mod profile_create;
+#[path = "conclave/selected_runtime.rs"]
 mod selected_runtime;
 
 #[path = "conclave/account_file_save.rs"]
