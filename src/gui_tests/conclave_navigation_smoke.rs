@@ -3452,7 +3452,7 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
         account,
         "Previously run",
         "Fixture prompt",
-        conclave::now_ms() - 2 * 86_400_000,
+        conclave::now_ms() - 3 * 86_400_000,
         old_rule,
     )
     .unwrap();
@@ -3466,6 +3466,14 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
             .is_none()
     );
     assert_eq!(state.schedules[0].history[0].outcome, Outcome::Missed);
+    let second_slot = state.schedules[0].next_at_ms.unwrap();
+    assert!(
+        store
+            .claim_due(&mut state, sid, second_slot + 120_000, false, true)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.schedules[0].history[1].outcome, Outcome::Missed);
     state.pause_schedule(sid).unwrap();
     store.save(&state).unwrap();
     let original = state.schedules[0].clone();
@@ -3544,9 +3552,16 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
             .unwrap()
             .candidate()
             .clone();
-        let mut old_run = original.history[0].clone();
-        old_run.archived_rule = Some(ArchivedRecurrence::Calendar(old_rule));
-        assert_eq!(expected.history, vec![old_run]);
+        let old_runs: Vec<_> = original
+            .history
+            .iter()
+            .cloned()
+            .map(|mut run| {
+                run.archived_rule = Some(ArchivedRecurrence::Calendar(old_rule));
+                run
+            })
+            .collect();
+        assert_eq!(expected.history, old_runs);
         assert_eq!(expected.id, sid);
         assert!(expected.next_at_ms.unwrap() > conclave::now_ms());
         assert!(
@@ -3559,11 +3574,55 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
         w.render_frame(cx);
         assert_eq!(view.read(cx).data.schedules[0], expected);
         assert_eq!(view.read(cx).store.load().unwrap().schedules[0], expected);
+        // BotArk's history disclosure is collapsed by default. Opening
+        // and closing it only changes the selected schedule's local view.
+        let records = SharedString::from(format!("schedule-history-records-{sid}"));
+        let toggle = SharedString::from(format!("schedule-history-toggle-{sid}"));
+        assert!(w.try_find(records.clone()).is_none());
+        let after_confirm = std::fs::read(&path).unwrap();
+        w.click(toggle.clone(), cx);
+        w.render_frame(cx);
+        assert!(w.try_find(records.clone()).is_some());
+        assert_eq!(
+            view.read(cx)
+                .schedule_history_expanded
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![sid]
+        );
+        let labels = gpui_kit::base::test_support::texts(w);
+        let newest = expected.history[1].history_slot_label();
+        let older = expected.history[0].history_slot_label();
+        let newest_index = labels.iter().position(|t| t.text() == newest).unwrap();
+        let older_index = labels.iter().position(|t| t.text() == older).unwrap();
+        assert!(newest_index < older_index);
+        for run in &expected.history {
+            assert!(
+                labels
+                    .iter()
+                    .any(|t| t.text() == run.history_finished_label())
+            );
+        }
         assert!(
-            gpui_kit::base::test_support::texts(w)
+            labels
                 .iter()
                 .any(|t| t.text().contains("Previous cadence: Daily 09:30 UTC"))
         );
+        assert_eq!(std::fs::read(&path).unwrap(), after_confirm);
+        w.click(toggle.clone(), cx);
+        w.render_frame(cx);
+        assert!(w.try_find(records.clone()).is_none());
+        assert!(view.read(cx).schedule_history_expanded.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), after_confirm);
+        w.click(toggle, cx);
+        w.render_frame(cx);
+        view.update(cx, |v, cx| v.navigate(Selection::Workspace, w, cx));
+        assert!(view.read(cx).schedule_history_expanded.is_empty());
+        view.update(cx, |v, cx| v.navigate(Selection::Schedules, w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find(records).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), after_confirm);
         assert!(view.read(cx).data.messages(aid).is_empty());
         assert!(view.read(cx).busy.is_empty());
     })
