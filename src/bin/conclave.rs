@@ -58,6 +58,8 @@ mod quarantine;
 mod reply_send;
 #[path = "conclave/room_caps.rs"]
 mod room_caps;
+#[path = "conclave/room_member_move.rs"]
+mod room_member_move;
 #[path = "conclave/room_rename.rs"]
 mod room_rename;
 #[path = "conclave/saved_document.rs"]
@@ -1454,6 +1456,7 @@ struct View {
     dot_batch_dialog: Option<dot_batch_dialog::DotBatchDialog>,
     room_caps_dialog: Option<room_caps::RoomCapsDialog>,
     room_rename_dialog: Option<room_rename::RoomRenameDialog>,
+    room_move_dialog: Option<room_member_move::RoomMoveDialog>,
     artifact_final_path: Entity<InputState>,
     artifact_final_target: Option<conclave::artifact_gallery::Key>,
     artifact_final_review: Option<conclave::artifact_gallery::FinalExportReview>,
@@ -2053,6 +2056,7 @@ impl View {
             dot_batch_dialog: None,
             room_caps_dialog: None,
             room_rename_dialog: None,
+            room_move_dialog: None,
             artifact_final_path,
             artifact_final_target: None,
             artifact_final_review: None,
@@ -9552,6 +9556,7 @@ impl View {
         self.close_mcp_remove_dialog(w, cx);
         self.close_room_caps(w, cx);
         self.close_room_rename(w, cx);
+        self.close_room_move(w, cx);
         let changed = self.selection != selection || self.group_management != management;
         self.leave_app_settings(w, cx);
         self.selection = selection;
@@ -13608,6 +13613,7 @@ impl View {
             || self.group_final_dialog.is_some()
             || self.room_caps_dialog.is_some()
             || self.room_rename_dialog.is_some()
+            || self.room_move_dialog.is_some()
             || self.memory_migration_dialog.is_some()
         {
             return;
@@ -14527,6 +14533,7 @@ impl View {
                                 .child(h_flex().flex_wrap().gap_1()
                                     .child(Button::new(SharedString::from(format!("manage-member-{member}"))).small().label("Settings").disabled(!exact||locked).on_click(cx.listener(move|this,_,w,cx|this.manage_group_account(id,member,w,cx))))
                                     .child(Button::new(SharedString::from(format!("history-member-{member}"))).small().label("Local history").disabled(!exact).on_click(cx.listener(move|this,_,_,cx|{this.room_history_member=if this.room_history_member==Some(member){None}else{Some(member)};cx.notify();})))
+                                    .child(self.room_move_button(id,member,cx))
                                     .child(Button::new(SharedString::from(format!("leave-member-{member}"))).small().label("Leave / DM").disabled(locked||self.busy.contains_key(&member)).on_click(cx.listener(move|this,_,_,cx|this.change_group_member(id,member,false,cx)))))
                         }))
                         .when_some(self.room_history_member.filter(|member|self.data.require_group_owner(id,*member).is_ok()),|p,member|{
