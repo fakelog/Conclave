@@ -692,6 +692,26 @@ impl Schedule {
         }
         Ok(())
     }
+    /// Show only the persisted next slot, never recompute recurrence or
+    /// imply that an elapsed slot is eligible to send. UTC is canonical.
+    pub fn recorded_next_slot_label(&self, now: u64) -> String {
+        match self.next_at_ms {
+            Some(slot) => {
+                let status = match slot.cmp(&now) {
+                    std::cmp::Ordering::Less => "Overdue".into(),
+                    std::cmp::Ordering::Equal => "Due now".into(),
+                    std::cmp::Ordering::Greater => {
+                        format!("Future (in {} min)", (slot - now).div_ceil(MINUTE))
+                    }
+                };
+                format!("Recorded next slot: {} • {status}", slot_label(slot))
+            }
+            None if !self.is_recurring() && !self.history.is_empty() => {
+                "One-time slot consumed • No upcoming run".into()
+            }
+            None => "Paused • No upcoming run".into(),
+        }
+    }
     pub fn due(&self, now: u64) -> bool {
         self.next_at_ms.is_some_and(|t| t <= now)
     }
@@ -2751,6 +2771,58 @@ mod tests {
         assert_eq!(s.schedules[0].history[3].outcome, Outcome::TargetChanged);
         assert_eq!(s.schedules[0].next_at_ms, None);
         assert!(s.messages(aid).is_empty());
+    }
+    #[test]
+    fn recorded_next_slot_label_observes_exact_persisted_utc_and_state() {
+        let (mut recurring, id, _) = state(Some(10));
+        let row = &recurring.schedules[0];
+        let original = row.clone();
+        let prefix = "Recorded next slot: 1970-01-01 00:01:00.000 UTC";
+        assert_eq!(
+            row.recorded_next_slot_label(0),
+            format!("{prefix} • Future (in 1 min)")
+        );
+        assert_eq!(
+            row.recorded_next_slot_label(MINUTE - 1),
+            format!("{prefix} • Future (in 1 min)")
+        );
+        assert_eq!(
+            row.recorded_next_slot_label(MINUTE),
+            format!("{prefix} • Due now")
+        );
+        assert_eq!(
+            row.recorded_next_slot_label(MINUTE + 1),
+            format!("{prefix} • Overdue")
+        );
+        assert_eq!(
+            row.recorded_next_slot_label(u64::MAX),
+            format!("{prefix} • Overdue")
+        );
+        assert_eq!(row, &original);
+        // Display does not silently move an elapsed slot or imply a claim.
+        assert_eq!(recurring.schedules[0].next_at_ms, Some(MINUTE));
+        recurring.pause_schedule(id).unwrap();
+        assert_eq!(
+            recurring.schedules[0].recorded_next_slot_label(MINUTE),
+            "Paused • No upcoming run"
+        );
+        let (mut once, id, _) = state(None);
+        let before = once.schedules[0].clone();
+        once.pause_schedule(id).unwrap();
+        assert_eq!(
+            once.schedules[0].recorded_next_slot_label(MINUTE),
+            "Paused • No upcoming run"
+        );
+        once.schedules[0] = before;
+        assert!(
+            once.claim_schedule(id, MINUTE, true, false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            once.schedules[0].recorded_next_slot_label(MINUTE),
+            "One-time slot consumed • No upcoming run"
+        );
     }
     #[test]
     fn once_is_consumed_and_history_finalization_is_exact() {
