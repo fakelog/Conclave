@@ -10343,6 +10343,145 @@ impl View {
                     .unwrap_or_default(),
             }
         };
+        // Named sections are a local display preference only. Apply them to
+        // the exact already-filtered regular direct accounts: never render a
+        // grouped DM or duplicate a pinned account from the mixed pin grid.
+        // Reuse the same Button, ID, accessibility label and 54px hitbox.
+        let render_regular = |a: Account, cx: &mut Context<Self>| {
+            let id = a.id;
+            let selected = self.selection == Selection::Account(id);
+            let last = self.data.messages(id).last();
+            let stamp = last
+                .map(|m| short_time(m.created_at_ms))
+                .unwrap_or_default();
+            let secondary = last
+                .map(|m| preview(&m.text))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "No local messages".into());
+            let muted = if selected {
+                cx.theme().button_primary_foreground
+            } else {
+                cx.theme().muted_foreground
+            };
+            Button::new(SharedString::from(format!("account-{id}")))
+                .ghost()
+                .w_full()
+                .min_w_0()
+                .h(px(54.))
+                .px_2()
+                .rounded(px(11.))
+                .accessibility_label(a.name.clone())
+                .accessibility_id(format!("conclave.sidebar.account.{id}"))
+                .aria_selected(selected)
+                .tooltip(a.name.clone())
+                .when(selected, |b| b.primary())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            Avatar::new()
+                                .name(a.name.clone())
+                                .with_size(px(38.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .truncate()
+                                                .child(a.name),
+                                        )
+                                        .when(!stamp.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(stamp),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(secondary),
+                                ),
+                        ),
+                )
+                .on_click(
+                    cx.listener(move |this, _, w, cx| this.navigate(Selection::Account(id), w, cx)),
+                )
+                .into_any_element()
+        };
+        let sections = self.data.local_sections();
+        let regular_rows: Vec<AnyElement> = if sections.sections().is_empty() {
+            // Untouched/default workspaces retain the original flat tree.
+            accounts
+                .into_iter()
+                .map(|a| render_regular(a, cx))
+                .collect()
+        } else {
+            let mut by_section = BTreeMap::<Option<Id>, Vec<Account>>::new();
+            for a in accounts {
+                let section = sections
+                    .assigned_section(a.id)
+                    .filter(|id| sections.section(*id).is_some());
+                by_section.entry(section).or_default().push(a);
+            }
+            let mut rows = Vec::new();
+            let mut render_section = |id: Option<Id>, name: &str, accounts: Vec<Account>| {
+                let element_id = id.map_or_else(
+                    || "sidebar-section-default".to_owned(),
+                    |id| format!("sidebar-section-{id}"),
+                );
+                // There are no added navigation targets or nested scroll
+                // containers. The existing sidebar list still owns scrolling.
+                v_flex()
+                    .id(SharedString::from(element_id))
+                    .role(gpui_kit::Role::Group)
+                    .aria_label(format!("Local section: {name}"))
+                    .gap_0()
+                    .test_support()
+                    .child(
+                        h_flex().h(px(28.)).px_2().items_center().child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .child(name.to_owned()),
+                        ),
+                    )
+                    .children(accounts.into_iter().map(|a| render_regular(a, cx)))
+                    .into_any_element()
+            };
+            if let Some(accounts) = by_section.remove(&None) {
+                rows.push(render_section(None, "Bots", accounts));
+            }
+            for section in sections.sections() {
+                if let Some(accounts) = by_section.remove(&Some(section.id())) {
+                    rows.push(render_section(Some(section.id()), section.name(), accounts));
+                }
+            }
+            rows
+        };
         // Independent scroll regions preserve the groups directly above the footer.
         let group_height = px(28. + 54. * group_count as f32);
         v_flex().w(px(248.)).h_full().min_h_0().flex_shrink_0()
@@ -10395,26 +10534,7 @@ impl View {
                                     }))
                                     .children((row.len()..columns).map(|_|div().flex_1().min_w_0()))
                             }))))
-                        .children(accounts.into_iter().map(|a|{
-                            let id=a.id;
-                            let selected=self.selection==Selection::Account(id);
-                            let last=self.data.messages(id).last();
-                            let stamp=last.map(|m|short_time(m.created_at_ms)).unwrap_or_default();
-                            let secondary=last.map(|m|preview(&m.text)).filter(|s|!s.is_empty()).unwrap_or_else(||"No local messages".into());
-                            let muted=if selected{cx.theme().button_primary_foreground}else{cx.theme().muted_foreground};
-                            Button::new(SharedString::from(format!("account-{id}"))).ghost().w_full().min_w_0().h(px(54.)).px_2().rounded(px(11.))
-                                .accessibility_label(a.name.clone()).accessibility_id(format!("conclave.sidebar.account.{id}"))
-                                .aria_selected(selected).tooltip(a.name.clone())
-                                .when(selected,|b|b.primary())
-                                .child(h_flex().w_full().min_w_0().items_center().gap(px(10.))
-                                    .child(Avatar::new().name(a.name.clone()).with_size(px(38.)).flex_shrink_0())
-                                    .child(v_flex().flex_1().min_w_0().gap_0()
-                                        .child(h_flex().items_center().min_w_0().gap_1()
-                                            .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(a.name))
-                                            .when(!stamp.is_empty(),|row|row.child(div().flex_shrink_0().text_xs().text_color(muted).child(stamp))))
-                                        .child(div().text_xs().text_color(muted).truncate().child(secondary))))
-                                .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Account(id),w,cx)))
-                        })).test_support())))
+                        .children(regular_rows).test_support())))
                 .child(v_flex().gap_0().min_h_0().flex_shrink_0()
                     .when(group_count>0,|s|s.h(group_height).max_h(relative(0.4)))
                     .child(h_flex().h(px(28.)).px_2().border_t_1().border_color(cx.theme().sidebar_border).flex_shrink_0().items_center().justify_between()
