@@ -14,7 +14,7 @@ pub enum SavedPreview {
     Text(SavedTextPreview),
     Image(SavedImagePreview),
     #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
-    Pdf(SavedPdfSource),
+    Pdf(Box<SavedPdfSource>),
 }
 impl SavedPreview {
     pub(crate) fn after_save(path: &Path, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
@@ -26,10 +26,13 @@ impl SavedPreview {
     }
     pub fn is_pdf(&self) -> bool {
         #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
-        if matches!(self, Self::Pdf(_)) {
-            return true;
+        {
+            matches!(self, Self::Pdf(_))
         }
-        false
+        #[cfg(not(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64")))]
+        {
+            false
+        }
     }
     pub fn path(&self) -> &Path {
         match self {

@@ -853,7 +853,9 @@ fn save_with_pdf_candidate(
     {
         return download
             .save_pinned_with_pdf_candidate(destination, scope)
-            .map(|candidate| candidate.map(conclave::download_preview::SavedPreview::Pdf));
+            .map(|candidate| {
+                candidate.map(|pdf| conclave::download_preview::SavedPreview::Pdf(Box::new(pdf)))
+            });
     }
     download.save_pinned_with_preview(destination)
 }

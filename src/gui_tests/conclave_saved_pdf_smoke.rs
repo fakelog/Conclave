@@ -106,7 +106,10 @@ fn saved_pdf_native_pointer_open_requires_explicit_render_and_closes_stale_scope
         assert!(view.read(cx).dot_pane == DotPane::Media);
         view.update(cx, |v, cx| {
             v.credentials = credentials;
-            v.dot_saved_preview = Some(DotSavedPreview::new(account, SavedPreview::Pdf(candidate)));
+            v.dot_saved_preview = Some(DotSavedPreview::new(
+                account,
+                SavedPreview::Pdf(Box::new(candidate)),
+            ));
             cx.notify();
         });
         w.render_frame(cx);
