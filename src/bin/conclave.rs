@@ -52,6 +52,8 @@ mod conclave_native;
 mod direct_copy;
 #[path = "conclave/direct_reader.rs"]
 mod direct_reader;
+#[path = "conclave/library_url_save.rs"]
+mod library_url_save;
 #[path = "conclave/older_history.rs"]
 mod older_history;
 #[path = "conclave/prompt_actions.rs"]
@@ -1642,6 +1644,12 @@ struct View {
     dot_goal_draft: Entity<TextareaState>,
     dot_goal_change: Option<(Account, conclave::dot_goal::GoalChange)>,
     dot_library_observed: Option<conclave::dot::LibraryRoster>,
+    library_url_review_dialog: Option<library_url_save::LibraryUrlReviewDialog>,
+    library_url_worker: Option<library_url_save::LibraryUrlWorker>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    library_url_test_transport: Option<Vec<u8>>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    library_url_test_pending: Option<library_url_save::LibraryUrlTestCompletion>,
     dot_create_name: Entity<InputState>,
     dot_create_color: Entity<InputState>,
     dot_create_draft: Option<conclave::dot::ProfileCreateDraft>,
@@ -1999,6 +2007,11 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional ChatGPT workspace ID"));
         let dot_download_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("Explicit new output file path"));
+        cx.observe(&dot_download_path, |this, _, cx| {
+            this.invalidate_library_url_path(cx);
+            cx.notify();
+        })
+        .detach();
         let dot_memory_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("New absolute private .md path"));
         let dot_memory_source_path =
@@ -2260,6 +2273,12 @@ impl View {
             dot_goal_draft,
             dot_goal_change: None,
             dot_library_observed: None,
+            library_url_review_dialog: None,
+            library_url_worker: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            library_url_test_transport: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            library_url_test_pending: None,
             dot_create_name,
             dot_create_color,
             dot_create_draft: None,
@@ -2384,6 +2403,7 @@ impl View {
             || self.sections_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
+            || self.library_url_review_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.vault_busy
         {
@@ -4270,7 +4290,11 @@ impl View {
         .detach();
     }
     fn read_dot_library(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
+        if self.library_url_review_dialog.is_some()
+            || self.selection != Selection::Account(id)
+            || self.proxy_locked(id)
+            || self.vault_busy
+        {
             return;
         }
         self.dot_delete_draft = None;
@@ -5879,7 +5903,8 @@ impl View {
         file: String,
         cx: &mut Context<Self>,
     ) {
-        if self.selection != Selection::Account(id)
+        if self.library_url_review_dialog.is_some()
+            || self.selection != Selection::Account(id)
             || self.proxy_locked(id)
             || self.vault_busy
             || self.busy.contains_key(&id)
@@ -9653,6 +9678,7 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_library_url_scope(w, cx);
         self.close_room_note_prompt(w, cx);
         if self.selection != selection || self.group_management != management {
             if self.reply_intent_pending()
@@ -9845,6 +9871,7 @@ impl View {
             || self.sections_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
+            || self.library_url_review_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.adding
             || self.room_creating
@@ -12156,6 +12183,7 @@ impl View {
             return;
         }
         if self.inspector {
+            self.cancel_library_url_scope(w, cx);
             self.close_room_note_prompt(w, cx);
             self.close_empty_room_removal(w, cx);
             self.discard_dot_credential_draft(w, cx);
@@ -13940,6 +13968,7 @@ impl View {
             || self.room_notes_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
+            || self.library_url_review_dialog.is_some()
             || self.group_text_reference_active()
             || self.mixed_attachment_active()
             || self.memory_migration_dialog.is_some()
@@ -14269,6 +14298,7 @@ impl View {
                         .accessibility_label("Close details")
                         .disabled(self.group_management)
                         .on_click(cx.listener(|this, _, w, cx| {
+                            this.cancel_library_url_scope(w, cx);
                             this.close_room_note_prompt(w, cx);
                             this.close_empty_room_removal(w, cx);
                             this.discard_dot_credential_draft(w, cx);
@@ -14584,6 +14614,9 @@ impl View {
                         // but a hidden credential input must not be reusable.
                         if pane == DotPane::Settings {
                             this.discard_dot_credential_draft(w, cx);
+                        }
+                        if pane == DotPane::Library {
+                            this.cancel_library_url_scope(w, cx);
                         }
                         this.workbench_section_closed = Some((this.selection, this.dot_pane, page));
                         cx.notify();
@@ -15462,7 +15495,7 @@ impl View {
                                 .child(div().id("dot-library-file-buttons").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().filter_map(|node|node.file_id.as_ref().map(|file|(node,file))).enumerate().map(|(n,(node,file))|{
                                     let node_id=node.id.clone();let file_id=file.clone();
                                     Button::new(SharedString::from(format!("lib-download-{n}"))).label(format!("Save {} ({})",node.title,file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_library_file(id,node_id.clone(),file_id.clone(),cx)))
-                                })))))
+                                })).children(roster.items.iter().filter(|node|node.url_only_downloadable&&node.file_id.is_none()).map(|node|self.library_url_save_button(id,node,cx))))))
                             .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
                                 .child(v_flex().gap_1().children(roster.items.iter().filter(|n|n.file_id.is_none()&&n.kind.as_deref().is_none_or(|k|matches!(k,"page"|"document"|"spatial"))).map(|n|{
                                     let target=n.id.clone();
@@ -16062,6 +16095,7 @@ impl Render for View {
         self.invalidate_memory_migration(window, cx);
         self.invalidate_saved_document(window, cx);
         self.invalidate_selected_export(window, cx);
+        self.invalidate_library_url_scope(window, cx);
         self.invalidate_group_text_reference(window, cx);
         self.invalidate_mixed_attachment(window, cx);
         if self.group_forward.as_ref().is_some_and(|review| {

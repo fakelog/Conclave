@@ -554,6 +554,9 @@ impl View {
             return false;
         }
         if self.dot_pane != pane {
+            if self.dot_pane == DotPane::Library {
+                self.cancel_library_url_scope(w, cx);
+            }
             if self.dot_pane == DotPane::Settings {
                 self.discard_dot_credential_draft(w, cx);
             }

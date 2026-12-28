@@ -1218,6 +1218,50 @@ impl LibraryUrlOnlyDownloaded {
         output.write(&self.bytes, MAX_DOWNLOAD as usize)
     }
 }
+/// Synthetic authenticated-shape roster for native pointer tests only.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn library_url_only_roster_for_desktop_fixture(
+    a: &Account,
+    secret: &str,
+) -> Result<LibraryRoster> {
+    let mut row = json!({"node_id":"libfile_native_fixture","title":"Native fixture file","node_type":"file","download_url":"https://files.oaiusercontent.com/synthetic-only"});
+    if let Some(workspace) = &a.dot_account_id {
+        row["account_id"] = json!(workspace);
+    }
+    let mut roster = parse_library(a, 25, &json!({"items":[row]}))?;
+    roster.credential_pin = Some(LibraryCredentialPin(ring::digest::digest(
+        &ring::digest::SHA256,
+        secret.as_bytes(),
+    )));
+    Ok(roster)
+}
+/// Synthetic byte result for the same native callback/lease/save path.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn library_url_only_downloaded_for_desktop_fixture(
+    target: &LibraryUrlOnlyTarget,
+    bytes: Vec<u8>,
+) -> Result<LibraryUrlOnlyDownloaded> {
+    if bytes.len() as u64 > MAX_DOWNLOAD {
+        return Err(Error::Limit);
+    }
+    let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(LibraryUrlOnlyDownloaded {
+        receipt: LibraryUrlOnlyReceipt {
+            library_node_id: target.node_id().to_owned(),
+            bytes: bytes.len(),
+            sha256,
+            mime_type: Some("application/octet-stream".into()),
+            transport_mime_type: Some("application/octet-stream".into()),
+        },
+        bytes,
+    })
+}
 /// Test-only synthetic saved-text bridge. It cannot contact a provider; the
 /// desktop smoke must still use the real exclusive pinned save operation.
 #[cfg(feature = "desktop-smoke")]
