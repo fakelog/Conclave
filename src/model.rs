@@ -472,6 +472,10 @@ pub struct DotFileJournal {
     /// legacy and ordinary file journal, preserving their exact bytes/digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_intent: Option<ReplyFileIntent>,
+    /// Explicit BotArk signed generic upload, bound to the outbound UUID.
+    /// Absent means the original Beeper room multipart transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub botark_signed_request: Option<Id>,
     /// Last observed attempt only; absent for legacy Unknown and interrupted
     /// workers. Not authorization to retry or proof of delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,6 +520,7 @@ impl DotFileJournal {
             files: files.to_vec(),
             approval_sha256,
             reply_intent: None,
+            botark_signed_request: None,
             last_failure: None,
         })
     }
@@ -556,9 +561,46 @@ impl DotFileJournal {
         journal.validate()?;
         Ok(journal)
     }
+    fn signed_digest(
+        a: &Account,
+        prompt: &str,
+        files: &[crate::dot_upload::FileReceipt],
+        request: Id,
+    ) -> Result<String> {
+        let bytes = serde_json::to_vec(&(
+            "conclave.dot-botark-signed-file-approval.v1",
+            a,
+            prompt,
+            files,
+            request,
+        ))
+        .map_err(|_| Error::Local)?;
+        Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+    fn new_signed(
+        a: &Account,
+        prompt: &str,
+        files: &[crate::dot_upload::FileReceipt],
+        request: Id,
+    ) -> Result<Self> {
+        let mut journal = Self::new(a, prompt, files)?;
+        journal.botark_signed_request = Some(request);
+        journal.approval_sha256 = Self::signed_digest(a, prompt, files, request)?;
+        journal.validate()?;
+        Ok(journal)
+    }
     /// Ordinary files keep the original v1 equality; a combined intent
     /// needs its own exact outbound UUID and independently versioned digest.
     pub(crate) fn matches_outbound(&self, a: &Account, message: &Message) -> Result<bool> {
+        if let Some(request) = self.botark_signed_request {
+            self.validate()?;
+            return Ok(message.id == request
+                && self == &Self::new_signed(a, &message.text, &self.files, request)?);
+        }
         let Some(intent) = self.reply_intent.as_ref() else {
             return self.matches(a, &message.text, &self.files);
         };
@@ -601,8 +643,28 @@ impl DotFileJournal {
                 return Err(Error::Conflict);
             }
         }
+        if self.botark_signed_request.is_some_and(|request| {
+            request.is_nil()
+                || self.reply_intent.is_some()
+                || self.files.iter().any(|f| f.sanitized_image.is_some())
+        }) {
+            return Err(Error::Conflict);
+        }
         if let Some(diagnostic) = &self.last_failure {
             diagnostic.validate(self.files.len())?;
+            use crate::dot_upload::FileSendPhase;
+            if (self.botark_signed_request.is_none()
+                && matches!(
+                    diagnostic.phase,
+                    FileSendPhase::SignedInitialize
+                        | FileSendPhase::SignedStoragePut
+                        | FileSendPhase::SignedFinalize
+                ))
+                || (self.botark_signed_request.is_some()
+                    && diagnostic.phase == FileSendPhase::Multipart)
+            {
+                return Err(Error::Conflict);
+            }
         }
         if !crate::dot::valid_id(&self.profile)
             || !crate::dot::valid_id(&self.room)
@@ -773,6 +835,23 @@ impl Message {
             files,
             message.id,
             target,
+        )?);
+        Ok(message)
+    }
+    pub(crate) fn new_dot_signed_file(
+        account: &Account,
+        text: String,
+        files: &[crate::dot_upload::FileReceipt],
+    ) -> Result<Self> {
+        if text.len() > MAX_TEXT {
+            return Err(Error::Limit);
+        }
+        let mut message = Self::validated(Role::User, text, None, Delivery::Sending);
+        message.dot_file_upload = Some(DotFileJournal::new_signed(
+            account,
+            &message.text,
+            files,
+            message.id,
         )?);
         Ok(message)
     }
@@ -1054,9 +1133,9 @@ impl Snapshot {
             }
             if c.messages.iter().any(|m| {
                 m.delivery == Delivery::Sending
-                    && m.dot_file_upload
-                        .as_ref()
-                        .is_some_and(|j| j.reply_intent.is_some())
+                    && m.dot_file_upload.as_ref().is_some_and(|j| {
+                        j.reply_intent.is_some() || j.botark_signed_request.is_some()
+                    })
             }) || c
                 .messages
                 .iter()
@@ -1337,6 +1416,8 @@ pub(crate) fn validate_messages(messages: &[Message], ids: &BTreeSet<Id>) -> Res
                     || j.reply_intent
                         .as_ref()
                         .is_some_and(|intent| intent.request != m.id || intent.target == m.id)
+                    || j.botark_signed_request
+                        .is_some_and(|request| request != m.id)
                     || (j.last_failure.is_some() && m.delivery == Delivery::Sending)
                     || !ids.contains(&j.account)
                     || m.role != Role::User
@@ -1558,6 +1639,33 @@ impl crate::Store {
         *state = next;
         Ok(())
     }
+    pub(crate) fn claim_dot_signed_file_message(
+        &self,
+        state: &mut Snapshot,
+        id: Id,
+        message: Message,
+    ) -> Result<()> {
+        crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
+        let account = state
+            .active_account(id, crate::active_route::RouteUse::Direct)?
+            .account();
+        let journal = message.dot_file_upload.as_ref().ok_or(Error::Conflict)?;
+        if message.delivery != Delivery::Sending
+            || message.role != Role::User
+            || message.remote_id.is_some()
+            || !message.dot_attachments.is_empty()
+            || journal.botark_signed_request != Some(message.id)
+            || journal.reply_intent.is_some()
+            || !journal.matches_outbound(account, &message)?
+        {
+            return Err(Error::Conflict);
+        }
+        let mut next = state.clone();
+        next.append(id, message)?;
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
     pub(crate) fn claim_dot_reply_file_message(
         &self,
         state: &mut Snapshot,
@@ -1607,7 +1715,7 @@ impl crate::Store {
         if expected
             .dot_file_upload
             .as_ref()
-            .is_some_and(|j| j.reply_intent.is_some())
+            .is_some_and(|j| j.reply_intent.is_some() || j.botark_signed_request.is_some())
         {
             return Err(Error::Conflict);
         }
@@ -1624,7 +1732,7 @@ impl crate::Store {
             || expected
                 .dot_file_upload
                 .as_ref()
-                .is_some_and(|j| j.reply_intent.is_some())
+                .is_some_and(|j| j.reply_intent.is_some() || j.botark_signed_request.is_some())
         {
             return Err(Error::Conflict);
         }

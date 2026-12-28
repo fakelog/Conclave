@@ -1,7 +1,7 @@
 //! Explicit generic Dot room attachment upload. The room multipart wire
 //! shape is independently documented by Beeper chatgpt-dots media.go and
 //! also matches our sanitized-image route. The previous BotArk signed
-//! storage implementation is test-only, never a fallback. Raw files: the
+//! storage implementation is an explicit separate generic-only transport, never a fallback. Raw files: the
 //! caller must review their exact bytes/recipient/name before authorizing.
 //! No network requests are made by preparation or approval.
 use crate::Id;
@@ -11,7 +11,6 @@ use crate::{
     Role, SendOutcome, Snapshot, Store,
     attachment::{ImageReceipt, PreparedImage},
 };
-#[cfg(test)]
 use reqwest::blocking::Body;
 use reqwest::blocking::{
     Client, RequestBuilder, Response,
@@ -915,6 +914,9 @@ impl Store {
 pub enum FileSendPhase {
     Preflight,
     Multipart,
+    SignedInitialize,
+    SignedStoragePut,
+    SignedFinalize,
     BeforeMessage,
     MessagePost,
     MessageReceipt,
@@ -986,7 +988,10 @@ impl FileSendDiagnostic {
         }
         let count_ok = match self.phase {
             FileSendPhase::Preflight => self.confirmed_uploads == 0,
-            FileSendPhase::Multipart => self.confirmed_uploads < total,
+            FileSendPhase::Multipart
+            | FileSendPhase::SignedInitialize
+            | FileSendPhase::SignedStoragePut
+            | FileSendPhase::SignedFinalize => self.confirmed_uploads < total,
             FileSendPhase::BeforeMessage
             | FileSendPhase::MessagePost
             | FileSendPhase::MessageReceipt => self.confirmed_uploads == total,
@@ -1007,6 +1012,21 @@ impl FileSendDiagnostic {
             FileSendPhase::Preflight => "Room verification/preflight".into(),
             FileSendPhase::Multipart => format!(
                 "Multipart upload {}/{}",
+                self.confirmed_uploads + 1,
+                self.total_files
+            ),
+            FileSendPhase::SignedInitialize => format!(
+                "Signed file initialization {}/{}",
+                self.confirmed_uploads + 1,
+                self.total_files
+            ),
+            FileSendPhase::SignedStoragePut => format!(
+                "Signed storage PUT {}/{}",
+                self.confirmed_uploads + 1,
+                self.total_files
+            ),
+            FileSendPhase::SignedFinalize => format!(
+                "Signed file registration {}/{}",
                 self.confirmed_uploads + 1,
                 self.total_files
             ),
@@ -1157,6 +1177,9 @@ impl ApprovedFiles {
             return Err(Error::Conflict);
         }
         let journal = latest.dot_file_upload.as_ref().ok_or(Error::Conflict)?;
+        if journal.botark_signed_request.is_some() {
+            return Err(Error::Conflict);
+        }
         match (&self.reply_target, &journal.reply_intent) {
             (None, None) => {}
             (Some(target), Some(intent))
@@ -1310,7 +1333,12 @@ impl ApprovedFiles {
         root: Url,
         policy: StoragePolicy,
     ) -> Result<SendOutcome> {
-        if self.reply_target.is_some() {
+        if self.reply_target.is_some()
+            || latest
+                .dot_file_upload
+                .as_ref()
+                .is_some_and(|j| j.botark_signed_request.is_some())
+        {
             return Err(Error::Conflict);
         }
         let room = target(account)?;
@@ -1490,13 +1518,11 @@ fn read_response(r: Response) -> Result<Value> {
     }
     serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)
 }
-#[cfg(test)]
 enum StoragePolicy {
     Production,
     #[cfg(test)]
     Fixture(Url),
 }
-#[cfg(test)]
 fn signed_url(raw: &str, policy: &StoragePolicy) -> Result<(Url, bool)> {
     if raw.is_empty()
         || raw.len() > 8192
@@ -1550,3 +1576,9 @@ fn signed_url(raw: &str, policy: &StoragePolicy) -> Result<(Url, bool)> {
 #[cfg(test)]
 #[path = "dot_upload_tests.rs"]
 mod tests;
+
+#[path = "dot_signed_upload.rs"]
+mod signed;
+pub use signed::{
+    SignedFileClaim, SignedFileCompletion, SignedFilePrepared, SignedFileReview, SignedFileWorker,
+};

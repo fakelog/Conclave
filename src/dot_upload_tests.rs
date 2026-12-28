@@ -1931,3 +1931,420 @@ fn combined_reply_files_default_scope_evidence_is_pinned_without_header_inferenc
         assert!(state.account(a.id).unwrap().dot_account_id.is_none());
     }
 }
+
+#[derive(Clone, Copy)]
+enum SignedMode {
+    Accepted,
+    UnsafeStorage,
+    PutPartial,
+    FinalizeFailed,
+    ChangedDm,
+    BadAck,
+    ScopeMismatch,
+}
+fn signed_transport_fixture(
+    mode: SignedMode,
+    caption: &'static str,
+) -> (Url, thread::JoinHandle<Vec<Request>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let root = Url::parse(&format!("{origin}/backend-api")).unwrap();
+    let worker = thread::spawn(move || {
+        let count = match mode {
+            SignedMode::UnsafeStorage | SignedMode::ScopeMismatch => 3,
+            SignedMode::PutPartial => 4,
+            SignedMode::FinalizeFailed => 5,
+            SignedMode::ChangedDm => 10,
+            _ => 11,
+        };
+        let mut observed = Vec::new();
+        for step in 0..count {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("signed fixture {step}: {e}"),
+                }
+            };
+            let req = read(&mut socket);
+            if matches!(step, 3 | 6) {
+                for header in [
+                    "authorization:",
+                    "chatgpt-account-id:",
+                    "x-openai-expected-account-id:",
+                    "origin:",
+                    "referer:",
+                    "cookie:",
+                ] {
+                    assert!(
+                        !req.headers.contains(header),
+                        "storage must not receive {header}"
+                    );
+                }
+            } else {
+                assert!(
+                    req.headers
+                        .contains("authorization: bearer fixture-room-token")
+                );
+                assert!(
+                    req.headers
+                        .contains("chatgpt-account-id: workspace-fixture")
+                );
+                assert!(
+                    req.headers
+                        .contains("x-openai-expected-account-id: workspace-fixture")
+                );
+            }
+            match step {
+                0 | 8 => {
+                    assert_eq!(req.line, "GET /backend-api/tbo/profile-fixture HTTP/1.1");
+                    response(
+                        &mut socket,
+                        "200 OK",
+                        Some(
+                            json!({"id":"profile-fixture","display_name":"Dot","messaging_room_id":"room-fixture","active_root_thread_id":"root-fixture","status":"active"}),
+                        ),
+                    );
+                }
+                1 | 9 => {
+                    assert_eq!(
+                        req.line,
+                        "GET /backend-api/messaging/rooms/room-fixture HTTP/1.1"
+                    );
+                    let human = if step == 9 && matches!(mode, SignedMode::ChangedDm) {
+                        "other-human"
+                    } else {
+                        "fixture-human"
+                    };
+                    response(
+                        &mut socket,
+                        "200 OK",
+                        Some(
+                            json!({"type":"DM","app_source":"chatgpt:messaging","id":"room-fixture","aeon_id":"profile-fixture","members":[{"account_user_id":"fixture-dot","aeon_id":"profile-fixture"},{"account_user_id":human}]}),
+                        ),
+                    );
+                }
+                2 | 5 => {
+                    let i = if step == 2 { 0 } else { 1 };
+                    assert_eq!(req.line, "POST /backend-api/files HTTP/1.1");
+                    let value: Value = serde_json::from_slice(&req.body).unwrap();
+                    let (name, size) = if i == 0 {
+                        ("reviewed.txt", 11)
+                    } else {
+                        ("table.csv", 8)
+                    };
+                    assert_eq!(
+                        value,
+                        json!({"file_name":name,"file_size":size,"use_case":"my_files","timezone_offset_min":0})
+                    );
+                    let url = if matches!(mode, SignedMode::UnsafeStorage) {
+                        "http://127.0.0.1:1/never?sig=bad".into()
+                    } else {
+                        format!("{origin}/storage/{i}?sig=synthetic")
+                    };
+                    let mut value = json!({"file_id":format!("file_signed_{i}"),"upload_url":url});
+                    if matches!(mode, SignedMode::ScopeMismatch) {
+                        value["workspace_id"] = json!("foreign-workspace");
+                    }
+                    response(&mut socket, "200 OK", Some(value));
+                }
+                3 | 6 => {
+                    let i = if step == 3 { 0 } else { 1 };
+                    assert_eq!(req.line, format!("PUT /storage/{i}?sig=synthetic HTTP/1.1"));
+                    let (mime, body) = if i == 0 {
+                        ("text/plain", b"fixture one".as_slice())
+                    } else {
+                        ("text/csv", b"a,b\n1,2\n".as_slice())
+                    };
+                    assert!(req.headers.contains(&format!("content-type: {mime}")));
+                    assert!(req.headers.contains("x-ms-blob-type: blockblob"));
+                    assert_eq!(req.body, body);
+                    response(
+                        &mut socket,
+                        if matches!(mode, SignedMode::PutPartial) {
+                            "206 Partial Content"
+                        } else {
+                            "201 Created"
+                        },
+                        None,
+                    );
+                }
+                4 | 7 => {
+                    let i = if step == 4 { 0 } else { 1 };
+                    assert_eq!(
+                        req.line,
+                        format!("POST /backend-api/files/file_signed_{i}/uploaded HTTP/1.1")
+                    );
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&req.body).unwrap(),
+                        json!({})
+                    );
+                    response(
+                        &mut socket,
+                        if matches!(mode, SignedMode::FinalizeFailed) {
+                            "500 Failure"
+                        } else {
+                            "200 OK"
+                        },
+                        Some(json!({})),
+                    );
+                }
+                10 => {
+                    assert_eq!(
+                        req.line,
+                        "POST /backend-api/messaging/rooms/room-fixture/messages HTTP/1.1"
+                    );
+                    let value: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(value.pointer("/content/text"), Some(&json!(caption)));
+                    let attachments = value
+                        .pointer("/content/attachments")
+                        .unwrap()
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(attachments.len(), 2);
+                    for (i, row) in attachments.iter().enumerate() {
+                        let (name, mime, size) = if i == 0 {
+                            ("reviewed.txt", "text/plain", 11)
+                        } else {
+                            ("table.csv", "text/csv", 8)
+                        };
+                        let id = format!("file_signed_{i}");
+                        assert_eq!(row["type"], json!("file"));
+                        assert_eq!(row["file_id"], json!(id));
+                        assert_eq!(
+                            row["file"],
+                            json!({"id":id,"name":name,"mime_type":mime,"size":size})
+                        );
+                        assert!(Id::parse_str(row["attachment_id"].as_str().unwrap()).is_ok());
+                    }
+                    assert_ne!(
+                        attachments[0]["attachment_id"],
+                        attachments[1]["attachment_id"]
+                    );
+                    assert_eq!(value["request_id"], value["idempotency_token"]);
+                    assert!(value.get("reply_to").is_none());
+                    let mut ack = json!({"id":"accepted-signed","room_id":"room-fixture","request_id":value["request_id"],"account_user_id":"fixture-human"});
+                    if matches!(mode, SignedMode::BadAck) {
+                        ack["request_id"] = json!("other");
+                    }
+                    response(&mut socket, "200 OK", Some(ack));
+                }
+                _ => unreachable!(),
+            }
+            observed.push(req);
+        }
+        // No retry/fallback traffic after any terminal result.
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Ok(_) => panic!("unexpected retry/fallback"),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        observed
+    });
+    (root, worker)
+}
+
+#[test]
+fn explicit_botark_signed_batches_exact_scope_bytes_and_no_fallback() {
+    for (mode, expected_phase, confirmed) in [
+        (SignedMode::Accepted, None, 2),
+        (
+            SignedMode::UnsafeStorage,
+            Some(FileSendPhase::SignedInitialize),
+            0,
+        ),
+        (
+            SignedMode::ScopeMismatch,
+            Some(FileSendPhase::SignedInitialize),
+            0,
+        ),
+        (
+            SignedMode::PutPartial,
+            Some(FileSendPhase::SignedStoragePut),
+            0,
+        ),
+        (
+            SignedMode::FinalizeFailed,
+            Some(FileSendPhase::SignedFinalize),
+            0,
+        ),
+        (SignedMode::ChangedDm, Some(FileSendPhase::BeforeMessage), 2),
+        (SignedMode::BadAck, Some(FileSendPhase::MessageReceipt), 2),
+    ] {
+        let (dir, store, mut state, a, credentials) = mixed_setup();
+        let prepared = SignedFilePrepared::prepare(
+            &state,
+            &credentials,
+            draft(&a, &dir),
+            "caption",
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let receipts = prepared.receipts().to_vec();
+        let claim = prepared
+            .claim(
+                &store,
+                &mut state,
+                &credentials,
+                &SignedFileReview {
+                    caption: "caption",
+                    receipts: &receipts,
+                    explicit_signed_transport: true,
+                    blocked: &BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let expected = claim.message().clone();
+        let journal = expected.dot_file_upload.as_ref().unwrap();
+        assert_eq!(journal.botark_signed_request, Some(expected.id));
+        assert!(journal.reply_intent.is_none());
+        assert_ne!(
+            journal.approval_sha256,
+            DotFileJournal::new(&a, "caption", &receipts)
+                .unwrap()
+                .approval_sha256
+        );
+        assert!(
+            store
+                .finish_dot_file_message(&mut state, a.id, &expected, Err(Error::Cancelled))
+                .is_err()
+        );
+        let worker = claim
+            .authorize(&state, &credentials, &BTreeSet::new())
+            .ok()
+            .unwrap();
+        let (root, witness) = signed_transport_fixture(mode, "caption");
+        let completion = worker.send_fixture(&AtomicBool::new(false), root);
+        if let Some(phase) = expected_phase {
+            let diagnostic = completion.diagnostic().unwrap();
+            assert_eq!(diagnostic.phase, phase);
+            assert_eq!(diagnostic.confirmed_uploads, confirmed);
+        } else {
+            assert!(completion.diagnostic().is_none());
+        }
+        let requests = witness.join().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.line.contains("/messages "))
+                .count(),
+            usize::from(matches!(mode, SignedMode::Accepted | SignedMode::BadAck))
+        );
+        let accepted = store.finish_dot_signed_files(&mut state, &credentials, completion);
+        assert_eq!(accepted.is_ok(), expected_phase.is_none());
+        let row = state.messages(a.id).last().unwrap();
+        assert_eq!(
+            row.delivery,
+            if expected_phase.is_none() {
+                Delivery::Accepted
+            } else {
+                Delivery::Unknown
+            }
+        );
+        assert_eq!(
+            row.dot_file_upload.as_ref().unwrap().botark_signed_request,
+            Some(expected.id)
+        );
+        state.validate().unwrap();
+    }
+}
+#[test]
+fn explicit_botark_signed_review_is_not_ordinary_multipart_and_stale_scope_refuses() {
+    let (dir, store, mut state, a, mut credentials) = mixed_setup();
+    let prepared =
+        SignedFilePrepared::prepare(&state, &credentials, draft(&a, &dir), "", &BTreeSet::new())
+            .unwrap();
+    let receipts = prepared.receipts().to_vec();
+    let blocked = BTreeSet::new();
+    let review = SignedFileReview {
+        caption: "",
+        receipts: &receipts,
+        explicit_signed_transport: true,
+        blocked: &blocked,
+    };
+    assert!(prepared.matches_current(&state, &credentials, &review));
+    assert!(!prepared.matches_current(
+        &state,
+        &credentials,
+        &SignedFileReview {
+            explicit_signed_transport: false,
+            ..review
+        }
+    ));
+    let mut reversed = receipts.clone();
+    reversed.reverse();
+    let review = SignedFileReview {
+        caption: "",
+        receipts: &receipts,
+        explicit_signed_transport: true,
+        blocked: &blocked,
+    };
+    assert!(!prepared.matches_current(
+        &state,
+        &credentials,
+        &SignedFileReview {
+            receipts: &reversed,
+            ..review
+        }
+    ));
+    let review = SignedFileReview {
+        caption: "",
+        receipts: &receipts,
+        explicit_signed_transport: true,
+        blocked: &blocked,
+    };
+    credentials
+        .set(a.id, "replacement-synthetic".into())
+        .unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    assert!(
+        prepared
+            .claim(&store, &mut state, &credentials, &review)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(store.path()).unwrap(), baseline);
+    let prepared =
+        SignedFilePrepared::prepare(&state, &credentials, draft(&a, &dir), "", &blocked).unwrap();
+    let claim = prepared
+        .claim(&store, &mut state, &credentials, &review)
+        .unwrap();
+    let expected = claim.message().clone();
+    assert!(
+        draft(&a, &dir)
+            .approve(&a, &expected, &receipts, true)
+            .is_err()
+    );
+    credentials.set(a.id, "newer-synthetic".into()).unwrap();
+    let completion = claim
+        .authorize(&state, &credentials, &blocked)
+        .err()
+        .unwrap();
+    assert!(
+        store
+            .finish_dot_signed_files(&mut state, &credentials, *completion)
+            .is_err()
+    );
+    assert_eq!(
+        state.messages(a.id).last().unwrap().delivery,
+        Delivery::Unknown
+    );
+    let original = DotFileJournal::new(&a, "", &receipts).unwrap();
+    assert!(
+        serde_json::to_value(original)
+            .unwrap()
+            .get("botark_signed_request")
+            .is_none()
+    );
+}
