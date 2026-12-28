@@ -8,6 +8,62 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const MAX_ATTACHMENT: u64 = 1024 * 1024;
+/// Optional one-based inclusive excerpt of a bounded UTF-8 file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineRange {
+    start: usize,
+    end: usize,
+}
+impl LineRange {
+    pub fn parse(input: &str) -> Result<Option<Self>> {
+        let input = input.trim();
+        if input.is_empty() {
+            return Ok(None);
+        }
+        let parse_number = |s: &str| -> Result<usize> {
+            let s = s.trim();
+            if s.is_empty() || s.len() > 7 || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::Invalid("line range format: 1-80"));
+            }
+            let n = s.parse::<usize>().map_err(|_| Error::Limit)?;
+            // At most one line per byte plus the final empty line.
+            if n == 0 || n > MAX_ATTACHMENT as usize + 1 {
+                return Err(Error::Invalid("line number outside file limit"));
+            }
+            Ok(n)
+        };
+        let (start, end) = input
+            .split_once('-')
+            .ok_or(Error::Invalid("line range format: 1-80"))?;
+        let (start, end) = (parse_number(start)?, parse_number(end)?);
+        if end < start {
+            return Err(Error::Invalid("line range ends before it starts"));
+        }
+        Ok(Some(Self { start, end }))
+    }
+    /// Match upstream newline-delimited excerpts, including a trailing
+    /// empty line, but reject out-of-file ranges rather than silently clamp.
+    pub fn excerpt(self, text: &str) -> Result<String> {
+        if text.len() as u64 > MAX_ATTACHMENT {
+            return Err(Error::Limit);
+        }
+        let mut lines = text.split('\n').skip(self.start - 1);
+        let mut output = String::new();
+        for i in self.start..=self.end {
+            let line = lines
+                .next()
+                .ok_or(Error::Invalid("line range exceeds end of file"))?;
+            if i != self.start {
+                output.push('\n');
+            }
+            output.push_str(line);
+        }
+        Ok(output)
+    }
+    pub fn label(self) -> String {
+        format!("{}-{}", self.start, self.end)
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Scope {
     roots: Vec<PathBuf>,
@@ -107,6 +163,37 @@ pub(crate) fn read_pinned(path: &Path) -> Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_exact_inclusive_line_ranges() {
+        assert_eq!(LineRange::parse(" ").unwrap(), None);
+        let range = LineRange::parse(" 2 - 3 ").unwrap().unwrap();
+        assert_eq!(range.label(), "2-3");
+        assert_eq!(
+            range.excerpt("first\nβeta\n第三\nlast").unwrap(),
+            "βeta\n第三"
+        );
+        assert_eq!(
+            LineRange::parse("3-3")
+                .unwrap()
+                .unwrap()
+                .excerpt("a\nb\n")
+                .unwrap(),
+            ""
+        );
+        assert!(range.excerpt("a\nb").is_err());
+        for invalid in [
+            "0-1",
+            "2-1",
+            "1",
+            "1-2-3",
+            "+1-2",
+            "1.0-2",
+            "1-1048578",
+            "999999999999-999999999999",
+        ] {
+            assert!(LineRange::parse(invalid).is_err(), "{invalid}");
+        }
+    }
     #[test]
     fn approval_and_scope() {
         let d = tempfile::tempdir().unwrap();

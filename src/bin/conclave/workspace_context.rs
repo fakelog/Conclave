@@ -2,7 +2,7 @@
 //! runReadOrList, Composer append). Never reads a replacement path or drafts
 //! into another conversation. No transport or hidden group context.
 use super::*;
-use conclave::active_route::RouteUse;
+use conclave::{active_route::RouteUse, workspace::LineRange};
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
 use std::path::{Path, PathBuf};
 
@@ -31,6 +31,8 @@ struct ReadPin {
     root: PathBuf,
     file: PathBuf,
     caption: String,
+    range_input: String,
+    range: Option<LineRange>,
 }
 impl View {
     fn context_read_pin(&self, cx: &App) -> Option<ReadPin> {
@@ -133,6 +135,8 @@ impl View {
         if !root.is_absolute() || !file.is_absolute() || caption.len() > conclave::MAX_TEXT {
             return None;
         }
+        let range_input = self.workspace_line_range.read(cx).value().to_string();
+        let range = LineRange::parse(&range_input).ok()?;
         Some(ReadPin {
             owner,
             navigation: self.profile_switch_route_generation,
@@ -141,13 +145,24 @@ impl View {
             root,
             file,
             caption,
+            range_input,
+            range,
+        })
+    }
+    pub(super) fn context_line_range_feedback(&self, cx: &App) -> impl IntoElement {
+        let input = self.workspace_line_range.read(cx).value();
+        let invalid = LineRange::parse(input.as_ref()).is_err();
+        div().when(invalid, |d| {
+            d.text_xs()
+                .text_color(cx.theme().danger)
+                .child("Enter a valid line range, e.g. 1-80.")
         })
     }
     pub(super) fn context_read_button(&self, cx: &mut Context<Self>) -> Button {
         let pin = self.context_read_pin(cx);
         Button::new("read-context")
             .label("Read into composer (no send)")
-            .tooltip("Read one exact UTF-8 file under the specified local workspace; review the resulting draft before sending")
+            .tooltip("Read an exact line range, or the whole bounded UTF-8 file if blank; review the resulting draft before sending")
             .disabled(pin.is_none())
             .on_click(cx.listener(move|v,_,w,cx|if let Some(pin)=pin.as_ref(){v.read_context(pin,w,cx)}))
     }
@@ -177,11 +192,19 @@ impl View {
                 _ => {}
             }
             let text = read(&pin.root, &pin.file)?;
+            let text = match pin.range {
+                Some(range) => range.excerpt(&text)?,
+                None => text,
+            };
             let name = pin
                 .file
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("attachment");
+            let name = match pin.range {
+                Some(range) => format!("{name}:{}", range.label()),
+                None => name.to_owned(),
+            };
             let block = format!("\n\n[Local file: {name}]\n{text}\n[End local file]");
             // Group routing parses the caption. Do not turn standalone
             // mentions in a local file/name into new recipient authority.
@@ -240,7 +263,11 @@ mod tests {
         let other = root.join("other.txt");
         let mention = root.join("mention.txt");
         std::fs::write(&file, "Exact local context").unwrap();
-        std::fs::write(&other, "Never read by stale action").unwrap();
+        std::fs::write(
+            &other,
+            "Excluded line\nSelected βeta\nSelected third\nExcluded end",
+        )
+        .unwrap();
         std::fs::write(&mention, "@Group_Beta must not override caption routing").unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
@@ -320,6 +347,25 @@ mod tests {
                 assert_eq!(std::fs::read(v.store.path()).unwrap(),baseline);
             });w.render_frame(cx);w.click("read-context",cx);
             assert_eq!(view.read(cx).composer.read(cx).value().as_ref(),"Exact draft\n\n[Local file: reviewed.txt]\nExact local context\n[End local file]");
+            view.update(cx,|v,cx|{
+                set_fields(v,w,cx,&other,"Range draft");
+                v.workspace_line_range.update(cx,|i,cx|i.set_value("2-3",w,cx));
+            });w.render_frame(cx);
+            let old_range=view.read(cx).context_read_pin(cx).unwrap();
+            view.update(cx,|v,cx|{
+                v.workspace_line_range.update(cx,|i,cx|i.set_value("2-2",w,cx));
+                v.read_context_with(&old_range,w,cx,stale_reader);
+                assert_eq!(v.composer.read(cx).value().as_ref(),"Range draft");
+                v.workspace_line_range.update(cx,|i,cx|i.set_value("3-2",w,cx));
+            });w.render_frame(cx);assert_eq!(w.find("read-context").disabled(),Some(true));
+            view.update(cx,|v,cx|v.workspace_line_range.update(cx,|i,cx|i.set_value("2-5",w,cx)));
+            w.render_frame(cx);w.click("read-context",cx);
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(),"Range draft");
+            assert!(view.read(cx).status.contains("end of file"));
+            view.update(cx,|v,cx|v.workspace_line_range.update(cx,|i,cx|i.set_value("2-3",w,cx)));
+            w.render_frame(cx);w.click("read-context",cx);
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(),"Range draft\n\n[Local file: other.txt:2-3]\nSelected βeta\nSelected third\n[End local file]");
+            view.update(cx,|v,cx|v.workspace_line_range.update(cx,|i,cx|i.set_value("",w,cx)));
             w.click("workbench-tool-close",cx);assert!(view.read(cx).workbench_tool.is_none());old
         }).unwrap();
         app.advance_clock(Duration::from_secs(1));

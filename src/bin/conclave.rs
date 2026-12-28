@@ -1697,6 +1697,7 @@ struct View {
     workspace_root: Entity<InputState>,
     workspace_file: Entity<InputState>,
     workspace_context_generation: Id,
+    workspace_line_range: Entity<InputState>,
     dot_files_input: Entity<TextareaState>,
     dot_workspace_id: Entity<InputState>,
     dot_download_path: Entity<InputState>,
@@ -2248,6 +2249,10 @@ impl View {
         let workspace_file =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
         cx.observe(&workspace_file, |_, _, cx| cx.notify()).detach();
+        let workspace_line_range =
+            cx.new(|cx| InputState::new(window, cx).placeholder("1-80 (optional)"));
+        cx.observe(&workspace_line_range, |_, _, cx| cx.notify())
+            .detach();
         let dot_files_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("/absolute/file | report.pdf | application/pdf")
@@ -2495,6 +2500,7 @@ impl View {
             workspace_root,
             workspace_file,
             workspace_context_generation: Id::new_v4(),
+            workspace_line_range,
             dot_files_input,
             dot_workspace_id,
             dot_download_path,
@@ -13988,6 +13994,13 @@ impl View {
                 )
                 .child(Input::new(&self.workspace_root))
                 .child(Input::new(&self.workspace_file))
+                .child(div().text_xs().child("Line range (optional)"))
+                .child(
+                    Input::new(&self.workspace_line_range)
+                        .accessibility_id("conclave.workspace.context.line-range")
+                        .aria_label("Line range, one-based inclusive"),
+                )
+                .child(self.context_line_range_feedback(cx))
                 .child(self.context_read_button(cx));
         }
         if page == WorkbenchPage::Export {
