@@ -15,7 +15,7 @@ struct Scope {
 /// Retain a digest, not a second copy of the private message in the callback.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct DirectCopyPin {
-    scope: Rc<Scope>,
+    scope: Arc<Scope>,
     message: Id,
     revision: [u8; 32],
 }
@@ -28,7 +28,7 @@ pub(super) struct DirectAttachmentPin {
 #[derive(Clone)]
 pub(super) struct CopyRowAction {
     owner: WeakEntity<View>,
-    scope: Rc<Scope>,
+    scope: Arc<Scope>,
     expanded: Rc<BTreeMap<Id, DirectCopyPin>>,
     attachment_generation: Option<Id>,
     attachment_navigation: Id,
@@ -284,7 +284,7 @@ impl View {
     pub(super) fn direct_copy_action(&self, id: Id, cx: &Context<Self>) -> Option<CopyRowAction> {
         Some(CopyRowAction {
             owner: cx.weak_entity(),
-            scope: Rc::new(Scope {
+            scope: Arc::new(Scope {
                 account: self.direct_copy_route(id)?.clone(),
                 scroll_generation: self.direct_scroll_generation,
                 settings_generation: self.app_settings_scope_generation,
