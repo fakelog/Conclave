@@ -9938,22 +9938,164 @@ impl View {
         };
         cx.notify();
     }
+    fn toggle_room_pin(&mut self, id: Id, expected: bool, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        if self.selection != Selection::Room(id)
+            || self.group_management
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.vault_busy
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+        {
+            return;
+        }
+        self.status = match self
+            .store
+            .save_room_pin(&mut self.data, id, expected, !expected)
+        {
+            Ok(()) if !expected => "Pinned this group locally.".into(),
+            Ok(()) => "Unpinned this group locally.".into(),
+            Err(e) => format!("Group pin not changed: {e}"),
+        };
+        cx.notify();
+    }
+    fn pinned_room_avatar(
+        &self,
+        r: &conclave::Room,
+        single: Pixels,
+        multiple: Pixels,
+    ) -> AnyElement {
+        use gpui_kit::component::avatar::{Avatar, AvatarGroup};
+        let avatars: Vec<_> = r
+            .members
+            .iter()
+            .filter_map(|id| self.data.account(*id).ok())
+            .map(|a| Avatar::new().name(a.name.clone()))
+            .collect();
+        if avatars.is_empty() {
+            Avatar::new()
+                .name("Group")
+                .with_size(single)
+                .into_any_element()
+        } else if avatars.len() == 1 {
+            avatars
+                .into_iter()
+                .next()
+                .unwrap()
+                .with_size(single)
+                .into_any_element()
+        } else {
+            AvatarGroup::new()
+                .children(avatars)
+                .with_size(multiple)
+                .limit(2)
+                .into_any_element()
+        }
+    }
+    fn collapsed_account_button(&self, a: &Account, cx: &mut Context<Self>) -> Button {
+        use gpui_kit::component::avatar::Avatar;
+        let id = a.id;
+        Button::new(SharedString::from(format!("account-{id}")))
+            .ghost()
+            .size(px(44.))
+            .p_0()
+            .rounded(px(11.))
+            .accessibility_label(if self.data.is_account_pinned(id) {
+                format!("{} · pinned", a.name)
+            } else {
+                a.name.clone()
+            })
+            .accessibility_id(format!("conclave.sidebar.account.{id}"))
+            .aria_selected(self.selection == Selection::Account(id))
+            .tooltip(a.name.clone())
+            .when(self.selection == Selection::Account(id), |b| b.primary())
+            .child(Avatar::new().name(a.name.clone()).with_size(px(34.)))
+            .on_click(
+                cx.listener(move |this, _, w, cx| this.navigate(Selection::Account(id), w, cx)),
+            )
+    }
+    fn collapsed_room_button(&self, r: &conclave::Room, cx: &mut Context<Self>) -> Button {
+        let id = r.id;
+        let pinned = self.data.is_room_pinned(id);
+        Button::new(SharedString::from(format!("room-{id}")))
+            .ghost()
+            .size(px(44.))
+            .p_0()
+            .rounded(px(11.))
+            .accessibility_label(format!(
+                "{} · {} members{}",
+                r.name,
+                r.members.len(),
+                if pinned { " · pinned" } else { "" }
+            ))
+            .accessibility_id(format!("conclave.sidebar.room.{id}"))
+            .aria_selected(self.selection == Selection::Room(id))
+            .tooltip(r.name.clone())
+            .when(self.selection == Selection::Room(id), |b| b.primary())
+            .child(self.pinned_room_avatar(r, px(34.), px(19.)))
+            .on_click(cx.listener(move |this, _, w, cx| this.navigate(Selection::Room(id), w, cx)))
+    }
+    fn pinned_room_tile(&self, r: &conclave::Room, cx: &mut Context<Self>) -> Button {
+        let id = r.id;
+        Button::new(SharedString::from(format!("room-{id}")))
+            .flex_1()
+            .min_w_0()
+            .h(px(98.))
+            .rounded(px(16.))
+            .accessibility_label(format!("{} · {} members · pinned", r.name, r.members.len()))
+            .accessibility_id(format!("conclave.sidebar.room.{id}"))
+            .aria_selected(self.selection == Selection::Room(id))
+            .tooltip(r.name.clone())
+            .when(self.selection == Selection::Room(id), |b| b.primary())
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .h(px(48.))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(self.pinned_room_avatar(r, px(48.), px(26.))),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_center()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(r.name.clone()),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, w, cx| this.navigate(Selection::Room(id), w, cx)))
+    }
     // Keep the established sidebar hit frames separate from Button's
     // semantic icon scale. Sizable custom pixels also enlarge the glyph;
     // stock Small content stays compact without reducing the click target.
     fn collapsed_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_kit::component::{
-            IconName,
-            avatar::{Avatar, AvatarGroup},
-        };
-        let rooms = &self.data.rooms;
-        let mut direct_accounts: Vec<_> = self
+        use gpui_kit::component::{IconName, avatar::Avatar};
+        let (pinned_rooms, rooms): (Vec<_>, Vec<_>) = self
+            .data
+            .rooms
+            .iter()
+            .partition(|r| self.data.is_room_pinned(r.id));
+        let (pinned_direct, direct_accounts): (Vec<_>, Vec<_>) = self
             .data
             .accounts
             .iter()
             .filter(|a| self.data.require_direct_owner(a.id).is_ok())
-            .collect();
-        direct_accounts.sort_by_key(|a| !self.data.is_account_pinned(a.id));
+            .partition(|a| self.data.is_account_pinned(a.id));
         v_flex()
             .id("sidebar-collapsed-rail")
             .test_support()
@@ -9999,27 +10141,21 @@ impl View {
                             .flex_1()
                             .items_center()
                             .overflow_y_scroll()
-                            .children(direct_accounts.into_iter().map(|a| {
-                                let id = a.id;
-                                Button::new(SharedString::from(format!("account-{id}")))
-                                    .ghost()
-                                    .size(px(44.))
-                                    .p_0()
-                                    .rounded(px(11.))
-                                    .accessibility_label(if self.data.is_account_pinned(id) {
-                                        format!("{} · pinned", a.name)
-                                    } else {
-                                        a.name.clone()
-                                    })
-                                    .accessibility_id(format!("conclave.sidebar.account.{id}"))
-                                    .aria_selected(self.selection == Selection::Account(id))
-                                    .tooltip(a.name.clone())
-                                    .when(self.selection == Selection::Account(id), |b| b.primary())
-                                    .child(Avatar::new().name(a.name.clone()).with_size(px(34.)))
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        this.navigate(Selection::Account(id), w, cx)
-                                    }))
-                            })),
+                            .children(
+                                pinned_direct
+                                    .into_iter()
+                                    .map(|a| self.collapsed_account_button(a, cx)),
+                            )
+                            .children(
+                                pinned_rooms
+                                    .into_iter()
+                                    .map(|r| self.collapsed_room_button(r, cx)),
+                            )
+                            .children(
+                                direct_accounts
+                                    .into_iter()
+                                    .map(|a| self.collapsed_account_button(a, cx)),
+                            ),
                     )
                     .when(!rooms.is_empty(), |rail| {
                         rail.child(
@@ -10036,54 +10172,9 @@ impl View {
                                 .pt_1()
                                 .border_t_1()
                                 .border_color(cx.theme().sidebar_border)
-                                .children(rooms.iter().map(|r| {
-                                    let id = r.id;
-                                    let avatars: Vec<_> = r
-                                        .members
-                                        .iter()
-                                        .filter_map(|id| self.data.account(*id).ok())
-                                        .map(|a| Avatar::new().name(a.name.clone()))
-                                        .collect();
-                                    let avatar = if avatars.len() == 1 {
-                                        avatars
-                                            .into_iter()
-                                            .next()
-                                            .unwrap()
-                                            .with_size(px(34.))
-                                            .into_any_element()
-                                    } else if avatars.is_empty() {
-                                        Avatar::new()
-                                            .name("Group")
-                                            .with_size(px(34.))
-                                            .into_any_element()
-                                    } else {
-                                        AvatarGroup::new()
-                                            .children(avatars)
-                                            .with_size(px(19.))
-                                            .limit(2)
-                                            .into_any_element()
-                                    };
-                                    Button::new(SharedString::from(format!("room-{id}")))
-                                        .ghost()
-                                        .size(px(44.))
-                                        .p_0()
-                                        .rounded(px(11.))
-                                        .accessibility_label(format!(
-                                            "{} · {} members",
-                                            r.name,
-                                            r.members.len()
-                                        ))
-                                        .accessibility_id(format!("conclave.sidebar.room.{id}"))
-                                        .aria_selected(self.selection == Selection::Room(id))
-                                        .tooltip(r.name.clone())
-                                        .when(self.selection == Selection::Room(id), |b| {
-                                            b.primary()
-                                        })
-                                        .child(avatar)
-                                        .on_click(cx.listener(move |this, _, w, cx| {
-                                            this.navigate(Selection::Room(id), w, cx)
-                                        }))
-                                })),
+                                .children(
+                                    rooms.into_iter().map(|r| self.collapsed_room_button(r, cx)),
+                                ),
                         )
                     }),
             )
@@ -10183,14 +10274,27 @@ impl View {
             .filter(|a| self.data.require_direct_owner(a.id).is_ok())
             .cloned()
             .collect();
-        let rooms = self.data.rooms.clone();
+        let (pinned_rooms, rooms): (Vec<_>, Vec<_>) = self
+            .data
+            .rooms
+            .iter()
+            .partition(|r| self.data.is_room_pinned(r.id));
         let direct_count = accounts.len();
         let (pinned, accounts): (Vec<_>, Vec<_>) = accounts
             .into_iter()
             .partition(|a| self.data.is_account_pinned(a.id));
-        // Source BotList.tsx excludes pinned bots from all regular sections.
-        // Show a card grid only if a real local pin exists.
-        let columns = if pinned.len() <= 2 { 2 } else { 3 };
+        // BotArk BotList.tsx: pinned local bots, then pinned groups; no
+        // duplicated regular row or hidden grid when every bot is grouped.
+        enum PinnedTile<'a> {
+            Account(&'a Account),
+            Room(&'a conclave::Room),
+        }
+        let pinned_tiles: Vec<_> = pinned
+            .iter()
+            .map(PinnedTile::Account)
+            .chain(pinned_rooms.iter().copied().map(PinnedTile::Room))
+            .collect();
+        let columns = if pinned_tiles.len() <= 2 { 2 } else { 3 };
         let group_count = rooms.len();
         // Same local message rows used by the transcript; only one line.
         // Never read credentials, other chats, or remote history for previews.
@@ -10261,12 +10365,14 @@ impl View {
                     .when(self.selection==Selection::Workspace,|b|b.primary())
                     .on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Workspace,w,cx))))
                 .child(v_flex().min_h_0().flex_1()
-                    .when(direct_count==0,|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No direct chats")))
-                    .when(direct_count>0,|s|s.child(v_flex().id("sidebar-direct-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
-                        .when(!pinned.is_empty(),|list|list.child(v_flex().id("sidebar-pinned-grid").test_support().gap_1().pb_2()
-                            .children(pinned.chunks(columns).map(|row|{
+                    .when(direct_count==0&&pinned_tiles.is_empty(),|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No direct chats")))
+                    .when(direct_count>0||!pinned_tiles.is_empty(),|s|s.child(v_flex().id("sidebar-direct-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
+                        .when(!pinned_tiles.is_empty(),|list|list.child(v_flex().id("sidebar-pinned-grid").test_support().gap_1().pb_2()
+                            .children(pinned_tiles.chunks(columns).map(|row|{
                                 h_flex().gap_1().items_center()
-                                    .children(row.iter().map(|a|{
+                                    .children(row.iter().map(|tile|match tile{
+                                        PinnedTile::Room(room)=>self.pinned_room_tile(room,cx),
+                                        PinnedTile::Account(a)=>{
                                         let id=a.id;
                                         Button::new(SharedString::from(format!("account-{id}"))).flex_1().min_w_0().h(px(98.)).rounded(px(16.))
                                             .accessibility_label(format!("{} · pinned",a.name))
@@ -10277,6 +10383,7 @@ impl View {
                                                 .child(Avatar::new().name(a.name.clone()).with_size(px(48.)))
                                                 .child(div().w_full().min_w_0().text_center().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(a.name.clone())))
                                             .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Account(id),w,cx)))
+                                        }
                                     }))
                                     .children((row.len()..columns).map(|_|div().flex_1().min_w_0()))
                             }))))
@@ -10313,7 +10420,7 @@ impl View {
                                 this.close_add_dialog(w,cx);
                                 this.stop_dot_watch();this.discard_dot_credential_draft(w,cx);this.leave_app_settings(w,cx);this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
                             }))))
-                    .when(group_count==0,|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No group chats")))
+                    .when(group_count==0,|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child(if pinned_rooms.is_empty(){"No group chats"}else{"All group chats pinned"})))
                     .when(group_count>0,|s|s.child(v_flex().id("sidebar-group-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
                         .children(rooms.into_iter().map(|r|{
                             let id=r.id;
@@ -10336,7 +10443,7 @@ impl View {
                                     }else{AvatarGroup::new().children(avatars).with_size(px(22.)).limit(2).into_any_element()}))
                                     .child(v_flex().flex_1().min_w_0().gap_0()
                                         .child(h_flex().items_center().min_w_0().gap_1()
-                                            .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(r.name))
+                                            .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(r.name.clone()))
                                             .when(!stamp.is_empty(),|row|row.child(div().flex_shrink_0().text_xs().text_color(muted).child(stamp))))
                                         .child(div().text_xs().text_color(muted).truncate().child(secondary))))
                                 .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Room(id),w,cx)))
@@ -11672,12 +11779,11 @@ impl View {
         // Control frames and gap share the same rem scale. The action lane
         // keeps its intrinsic minimum so narrow layouts yield the left spacer
         // rather than cover the identity or clip keyboard focus.
-        let action_count = 2 + usize::from(is_dot) + 2 + usize::from(busy || dot_unready);
-        let action_min_width = rems(
-            2. * action_count as f32
-                + 0.25 * action_count.saturating_sub(1) as f32
-                + if room { 0. } else { 0.75 },
-        );
+        let action_count =
+            2 + usize::from(is_dot) + 2 + usize::from(busy || dot_unready) + usize::from(room);
+        let action_min_width =
+            rems(2. * action_count as f32 + 0.25 * action_count.saturating_sub(1) as f32 + 0.75);
+        let room_pinned = room && self.data.is_room_pinned(id);
         let search = self.direct_search.as_ref().filter(|pin| {
             !room
                 && self
@@ -11791,6 +11897,13 @@ impl View {
                         .accessibility_label(if self.data.is_account_pinned(id){"Unpin account"}else{"Pin account"})
                         .disabled(self.data.require_direct_owner(id).is_err())
                         .on_click(cx.listener(move|this,_,_,cx|this.toggle_account_pin(id,cx)))))
+                    .when(room&&!self.group_management,|bar|bar.child(Button::new("pin-room").ghost().small().compact().w(rems(2.75)).h(rems(2.))
+                        .label(if room_pinned{"Unpin"}else{"Pin"})
+                        .accessibility_label(if room_pinned{"Unpin group"}else{"Pin group"})
+                        .aria_selected(room_pinned)
+                        .tooltip(if room_pinned{"Unpin from sidebar"}else{"Pin to sidebar"})
+                        .disabled(self.vault_busy)
+                        .on_click(cx.listener(move|this,_,w,cx|this.toggle_room_pin(id,room_pinned,w,cx)))))
                     .child(self.inspector_toggle_button(cx))
                     )
                     .test_support(),
@@ -15844,6 +15957,9 @@ mod desktop_mcp_review_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_navigation_smoke.rs"]
 mod desktop_navigation_smoke;
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_room_pin_smoke.rs"]
+mod desktop_room_pin_smoke;
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_schedule_alias_smoke.rs"]
