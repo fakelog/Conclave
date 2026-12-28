@@ -29,6 +29,8 @@ mod group_brief;
 mod group_find;
 #[path = "conclave/group_reply.rs"]
 mod group_reply;
+#[path = "conclave/mcp_import_dialog.rs"]
+mod mcp_import_dialog;
 #[path = "conclave/memory_migration.rs"]
 mod memory_migration;
 
@@ -1540,6 +1542,7 @@ struct View {
     mcp_tools: BTreeMap<Id, Vec<McpTool>>,
     mcp_tool: Option<String>,
     mcp_preview: Option<conclave::mcp::CallReview>,
+    mcp_import_dialog: Option<mcp_import_dialog::McpImportDialog>,
     mcp_result: String,
     room_members: BTreeSet<Id>,
     room_mode: RoomMode,
@@ -2128,6 +2131,7 @@ impl View {
             mcp_tools: BTreeMap::new(),
             mcp_tool: None,
             mcp_preview: None,
+            mcp_import_dialog: None,
             mcp_result: String::new(),
             room_members: BTreeSet::new(),
             room_mode: RoomMode::Manual,
@@ -7738,7 +7742,9 @@ impl View {
     }
     fn mcp_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.mcp_selected;
-        let mut panel=v_flex().size_full().p_6().gap_3().child(div().text_xl().font_weight(FontWeight::BOLD).child("MCP Workspace")).child(div().text_sm().text_color(cx.theme().muted_foreground).child("Explicit loopback Streamable HTTP servers. Every tool invocation requires an exact one-time approval.")).child(Input::new(&self.mcp_name)).child(Input::new(&self.mcp_endpoint)).child(Button::new("mcp-add").primary().label("Add MCP server").on_click(cx.listener(|this,_,w,cx|this.mcp_add(w,cx))))
+        let mut panel=v_flex().size_full().p_6().gap_3().child(div().text_xl().font_weight(FontWeight::BOLD).child("MCP Workspace")).child(div().text_sm().text_color(cx.theme().muted_foreground).child("Explicit loopback Streamable HTTP servers. Every tool invocation requires an exact one-time approval.")).child(Input::new(&self.mcp_name)).child(Input::new(&self.mcp_endpoint)).child(h_flex().gap_2().flex_wrap()
+            .child(Button::new("mcp-add").primary().label("Add MCP server").on_click(cx.listener(|this,_,w,cx|this.mcp_add(w,cx))))
+            .child(Button::new("mcp-import-open").label("Import MCP JSON").on_click(cx.listener(|this,_,w,cx|this.open_mcp_import_dialog(w,cx)))))
         .child(h_flex().gap_2().children(self.data.mcp_servers.iter().map(|s|{let id=s.id;Button::new(SharedString::from(format!("mcp-{id}"))).label(s.name.clone()).when(selected==Some(id),|b|b.primary()).on_click(cx.listener(move|this,_,_,cx|{this.mcp_selected=Some(id);this.mcp_tool=None;this.mcp_preview=None;cx.notify()}))})));
         if let Some(id) = selected {
             panel = panel.child(
@@ -9503,6 +9509,7 @@ impl View {
         self.close_workbench_tool(w, cx);
         self.close_group_final_dialog(w, cx);
         self.close_metadata_dialog(w, cx);
+        self.close_mcp_import_dialog(w, cx);
         self.close_room_caps(w, cx);
         self.close_room_rename(w, cx);
         let changed = self.selection != selection || self.group_management != management;
