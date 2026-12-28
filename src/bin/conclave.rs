@@ -60,6 +60,8 @@ mod reply_send;
 mod room_caps;
 #[path = "conclave/room_member_move.rs"]
 mod room_member_move;
+#[path = "conclave/room_notes.rs"]
+mod room_notes;
 #[path = "conclave/room_rename.rs"]
 mod room_rename;
 #[path = "conclave/saved_document.rs"]
@@ -1459,6 +1461,7 @@ struct View {
     room_caps_dialog: Option<room_caps::RoomCapsDialog>,
     room_rename_dialog: Option<room_rename::RoomRenameDialog>,
     room_move_dialog: Option<room_member_move::RoomMoveDialog>,
+    room_notes_dialog: Option<room_notes::RoomNotesDialog>,
     artifact_final_path: Entity<InputState>,
     artifact_final_target: Option<conclave::artifact_gallery::Key>,
     artifact_final_review: Option<conclave::artifact_gallery::FinalExportReview>,
@@ -1644,6 +1647,7 @@ struct View {
     workbench_section_closed: Option<(Selection, DotPane, WorkbenchPage)>,
     room_dispatch_closed: Option<Id>,
     room_members_closed: Option<Id>,
+    room_notes_closed: Option<Id>,
     app_settings_open: bool,
     app_settings_state: Entity<gpui_kit::component::setting::SettingsState>,
     app_settings_scope_observed: (AppSettingsPage, SharedString),
@@ -2060,6 +2064,7 @@ impl View {
             room_caps_dialog: None,
             room_rename_dialog: None,
             room_move_dialog: None,
+            room_notes_dialog: None,
             artifact_final_path,
             artifact_final_target: None,
             artifact_final_review: None,
@@ -2238,6 +2243,7 @@ impl View {
             workbench_section_closed: None,
             room_dispatch_closed: None,
             room_members_closed: None,
+            room_notes_closed: None,
             app_settings_open: false,
             app_settings_state,
             app_settings_scope_observed: (AppSettingsPage::Overview, SharedString::default()),
@@ -9561,6 +9567,7 @@ impl View {
         self.close_room_caps(w, cx);
         self.close_room_rename(w, cx);
         self.close_room_move(w, cx);
+        self.close_room_notes(w, cx);
         let changed = self.selection != selection || self.group_management != management;
         self.leave_app_settings(w, cx);
         self.selection = selection;
@@ -13725,6 +13732,7 @@ impl View {
             || self.room_caps_dialog.is_some()
             || self.room_rename_dialog.is_some()
             || self.room_move_dialog.is_some()
+            || self.room_notes_dialog.is_some()
             || self.memory_migration_dialog.is_some()
         {
             return;
@@ -14457,7 +14465,8 @@ impl View {
                             self.inspector_card("room-members-card", cx),
                             cx,
                         )),
-                );
+                )
+                .child(self.room_notes_section(id, exact_page, cx));
         } else {
             scroll = scroll.child(
                 self.inspector_contextual_panel(self.inspector_card("workbench-section", cx), cx),
