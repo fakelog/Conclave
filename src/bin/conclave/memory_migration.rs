@@ -580,7 +580,7 @@ impl View {
         // ambiguous. Drop offline text review and close the dialog. A new
         // user-invoked goal read/review is required on any failed attempt.
         self.dot_goal_observed = None;
-        self.dot_goal_change = None;
+        self.invalidate_goal_editor_registration();
         self.close_memory_migration(w, cx);
         self.status="Rechecking destination root and exact prior goal, then at most one approved goal set. Memory text will not be sent.".into();
         cx.notify();

@@ -1,0 +1,630 @@
+//! Exact one-shot Goal editor admission. Existing account goal observations
+//! used by memory migration are not interchangeable with an editor read.
+use super::*;
+use conclave::{
+    MemberEpoch,
+    active_route::{RouteUse, WorkerRoutePin},
+    dot_goal::{GoalChange, GoalObservation},
+    room_ownership::RoomOwner,
+};
+use gpui_kit::component::WindowExt as _;
+
+#[derive(Clone, PartialEq, Eq)]
+struct GoalScope {
+    account: Account,
+    owner: RoomOwner,
+    epoch: Option<MemberEpoch>,
+    credential_generation: Id,
+    navigation: Id,
+    settings: Id,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GoalReadActionPin {
+    scope: GoalScope,
+    operation: Id,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GoalReadPin {
+    scope: GoalScope,
+    observation: Id,
+    prior: GoalObservation,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct GoalPreviewPin {
+    observed: GoalReadPin,
+    preview_generation: Id,
+    form_revision: Id,
+    literal: String,
+    clear: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct GoalReviewUiPin {
+    id: Id,
+    preview: GoalPreviewPin,
+    desired: Option<String>,
+}
+
+struct GoalOperation {
+    scope: GoalScope,
+    id: Id,
+    cancel: Arc<AtomicBool>,
+}
+
+pub(super) struct GoalEditor {
+    operation: Id,
+    pending: Option<GoalOperation>,
+    observation: Option<GoalReadPin>,
+    review: Option<GoalReviewUiPin>,
+    preview_generation: Id,
+    form_revision: Id,
+    form_literal: String,
+}
+impl Default for GoalEditor {
+    fn default() -> Self {
+        Self {
+            operation: Id::new_v4(),
+            pending: None,
+            observation: None,
+            review: None,
+            preview_generation: Id::new_v4(),
+            form_revision: Id::new_v4(),
+            form_literal: String::new(),
+        }
+    }
+}
+
+impl View {
+    fn goal_scope(&self, id: Id) -> Option<GoalScope> {
+        if self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Goals
+            || !self.inspector
+            || self.workbench_page != WorkbenchPage::Chat
+            || self.workbench_section_closed.is_some()
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.direct_reader.is_some()
+            || self.memory_migration_dialog.is_some()
+            || self.vault_busy
+        {
+            return None;
+        }
+        let active = self.data.active_account(id, RouteUse::Management).ok()?;
+        let a = active.account();
+        if a.provider != Provider::Dot
+            || a.proxy.is_some()
+            || a.dot_account_id.is_some()
+            || !a
+                .remote_profile
+                .as_deref()
+                .is_some_and(conclave::dot::valid_id)
+            || !a
+                .remote_room
+                .as_deref()
+                .is_some_and(conclave::dot::valid_id)
+        {
+            return None;
+        }
+        let epoch = match active.owner() {
+            RoomOwner::Direct if !self.group_management => None,
+            RoomOwner::Group(room) if self.group_management => Some(
+                self.data
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == room)?
+                    .member_epoch(id)
+                    .ok()?,
+            ),
+            _ => return None,
+        };
+        Some(GoalScope {
+            account: a.clone(),
+            owner: active.owner(),
+            epoch,
+            credential_generation: self.credentials.generation(id)?,
+            navigation: self.profile_switch_route_generation,
+            settings: self.app_settings_scope_generation,
+        })
+    }
+
+    /// Drop editor authority on actual route transitions, but preserve the
+    /// existing separate memory migration observation cache. Cancel only our
+    /// own pending worker, retaining its busy lease until actual return.
+    pub(super) fn invalidate_goal_editor_registration(&mut self) {
+        self.goal_editor.operation = Id::new_v4();
+        if let Some(pending) = self.goal_editor.pending.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        self.goal_editor.observation = None;
+        self.clear_goal_review();
+    }
+
+    fn clear_goal_review(&mut self) {
+        self.goal_editor.preview_generation = Id::new_v4();
+        self.goal_editor.review = None;
+        self.dot_goal_change = None;
+    }
+
+    pub(super) fn goal_editor_form_changed(&mut self, cx: &App) {
+        let literal = self.dot_goal_draft.read(cx).value().to_string();
+        if self.goal_editor.form_literal != literal {
+            self.goal_editor.form_literal = literal;
+            self.goal_editor.form_revision = Id::new_v4();
+            self.clear_goal_review();
+        }
+    }
+
+    fn goal_observation_current(&self, id: Id) -> Option<&GoalReadPin> {
+        let observed = self.goal_editor.observation.as_ref()?;
+        (self.goal_scope(id).as_ref() == Some(&observed.scope)
+            && self
+                .dot_goal_observed
+                .as_ref()
+                .is_some_and(|(account, prior)| {
+                    account == &observed.scope.account && prior == &observed.prior
+                }))
+        .then_some(observed)
+    }
+
+    pub(super) fn reconcile_goal_editor_scope(&mut self) {
+        let stale_pending = self
+            .goal_editor
+            .pending
+            .as_ref()
+            .is_some_and(|p| self.goal_scope(p.scope.account.id).as_ref() != Some(&p.scope));
+        let stale_observation = self
+            .goal_editor
+            .observation
+            .as_ref()
+            .is_some_and(|p| self.goal_observation_current(p.scope.account.id).is_none());
+        if stale_pending || stale_observation {
+            self.invalidate_goal_editor_registration();
+        } else if self.goal_editor.review.as_ref().is_some_and(|p| {
+            !self
+                .dot_goal_change
+                .as_ref()
+                .is_some_and(|(account, change)| {
+                    account == &p.preview.observed.scope.account
+                        && change.before() == &p.preview.observed.prior
+                        && change.desired() == p.desired.as_deref()
+                })
+        }) {
+            self.clear_goal_review();
+        }
+    }
+
+    fn goal_read_action_pin(&self, id: Id) -> Option<GoalReadActionPin> {
+        if self.outbound_session_busy(id, false) || self.goal_editor.pending.is_some() {
+            return None;
+        }
+        Some(GoalReadActionPin {
+            scope: self.goal_scope(id)?,
+            operation: self.goal_editor.operation,
+        })
+    }
+
+    fn goal_install_observation(
+        &mut self,
+        scope: GoalScope,
+        prior: GoalObservation,
+    ) -> conclave::Result<()> {
+        if self.goal_scope(scope.account.id).as_ref() != Some(&scope)
+            || scope.account.remote_profile.as_deref() != Some(prior.profile.as_str())
+            || scope.account.remote_room.as_deref() != Some(prior.room.as_str())
+            || !conclave::dot::valid_id(&prior.thread)
+            || prior.goal.as_ref().is_some_and(|g| g.len() > 64 * 1024)
+        {
+            return Err(Error::Conflict);
+        }
+        self.dot_goal_observed = Some((scope.account.clone(), prior.clone()));
+        self.goal_editor.observation = Some(GoalReadPin {
+            scope,
+            observation: Id::new_v4(),
+            prior,
+        });
+        Ok(())
+    }
+
+    fn begin_goal_operation(&mut self, scope: GoalScope, pin: &WorkerRoutePin) -> Id {
+        self.invalidate_goal_editor_registration();
+        self.dot_goal_observed = None;
+        let id = self.goal_editor.operation;
+        let cancel = pin.cancellation();
+        self.busy.insert(scope.account.id, cancel.clone());
+        self.goal_editor.pending = Some(GoalOperation { scope, id, cancel });
+        id
+    }
+    fn retire_goal_operation(
+        &mut self,
+        pin: &WorkerRoutePin,
+        scope: &GoalScope,
+        operation: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(current) = pin.retire_callback(&self.data, &self.credentials, &mut self.busy)
+        else {
+            return false;
+        };
+        if !self.goal_editor.pending.as_ref().is_some_and(|p| {
+            p.id == operation && p.scope == *scope && pin.owns_lease(Some(&p.cancel))
+        }) {
+            cx.notify();
+            return false;
+        }
+        self.goal_editor.pending = None;
+        if current.is_err()
+            || self.goal_editor.operation != operation
+            || self.goal_scope(scope.account.id).as_ref() != Some(scope)
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+        {
+            self.invalidate_goal_editor_registration();
+            self.status="Goal operation ended outside its approved scope. Read the exact goal before any further change; no retry.".into();
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn read_dot_goal(
+        &mut self,
+        expected: &GoalReadActionPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = expected.scope.clone();
+        let id = scope.account.id;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self.goal_read_action_pin(id).as_ref() != Some(expected)
+        {
+            return;
+        }
+        let Ok(pin) =
+            WorkerRoutePin::capture(&self.data, &self.credentials, id, RouteUse::Management)
+        else {
+            return;
+        };
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
+            return;
+        };
+        let operation = self.begin_goal_operation(scope.clone(), &pin);
+        self.status = "Reading goal of freshly verified root thread…".into();
+        cx.notify();
+        let cancel = pin.cancellation();
+        #[cfg(test)]
+        let fixture = self.goal_editor_fixture_read.clone();
+        let task = cx.background_executor().spawn(async move {
+            #[cfg(test)]
+            let result = {
+                drop(secret);
+                if cancel.load(Ordering::Acquire) {
+                    Err(Error::Cancelled)
+                } else {
+                    fixture.ok_or(Error::Unsupported)
+                }
+            };
+            #[cfg(not(test))]
+            let result = pin.adapter().and_then(|adapter| {
+                adapter.dot_goal(pin.account(), Some(secret.as_str()), &cancel)
+            });
+            (pin, result)
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let (pin, result) = task.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                if !this.retire_goal_operation(&pin, &scope, operation, w, cx) {
+                    return;
+                }
+                this.status =
+                    match result.and_then(|prior| this.goal_install_observation(scope, prior)) {
+                        Ok(()) => "Goal read from exact root thread".into(),
+                        Err(e) => format!("Goal not observed: {e}. Read again before changing."),
+                    };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn goal_preview_pin(&self, id: Id, clear: bool, cx: &App) -> Option<GoalPreviewPin> {
+        Some(GoalPreviewPin {
+            observed: self.goal_observation_current(id)?.clone(),
+            preview_generation: self.goal_editor.preview_generation,
+            form_revision: self.goal_editor.form_revision,
+            literal: self.dot_goal_draft.read(cx).value().to_string(),
+            clear,
+        })
+    }
+    pub(super) fn preview_dot_goal(
+        &mut self,
+        expected: &GoalPreviewPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = expected.observed.scope.account.id;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self.outbound_session_busy(id, false)
+            || self.goal_preview_pin(id, expected.clear, cx).as_ref() != Some(expected)
+        {
+            return;
+        }
+        let before = expected.observed.prior.clone();
+        let change = if expected.clear {
+            GoalChange::clear(before)
+        } else {
+            GoalChange::set(before, &expected.literal)
+        };
+        // A new explicit review replaces the old one only after validating the
+        // exact observed source and literal input. A failed attempt expires it.
+        self.clear_goal_review();
+        self.status = match change {
+            Ok(change) => {
+                self.goal_editor.review = Some(GoalReviewUiPin {
+                    id: Id::new_v4(),
+                    preview: expected.clone(),
+                    desired: change.desired().map(str::to_owned),
+                });
+                self.dot_goal_change = Some((expected.observed.scope.account.clone(), change));
+                "Goal change prepared locally. Review old and new value; no write yet.".into()
+            }
+            Err(e) => e.to_string(),
+        };
+        cx.notify();
+    }
+    fn goal_review_current(&self, expected: &GoalReviewUiPin, cx: &App) -> bool {
+        self.goal_editor.review.as_ref() == Some(expected)
+            && self.goal_observation_current(expected.preview.observed.scope.account.id)
+                == Some(&expected.preview.observed)
+            && self.goal_editor.form_revision == expected.preview.form_revision
+            && self.dot_goal_draft.read(cx).value().as_ref() == expected.preview.literal.as_str()
+            && self
+                .dot_goal_change
+                .as_ref()
+                .is_some_and(|(account, change)| {
+                    account == &expected.preview.observed.scope.account
+                        && change.before() == &expected.preview.observed.prior
+                        && change.desired() == expected.desired.as_deref()
+                })
+    }
+    pub(super) fn goal_review_pin(&self, cx: &App) -> Option<GoalReviewUiPin> {
+        self.goal_editor
+            .review
+            .as_ref()
+            .filter(|p| self.goal_review_current(p, cx))
+            .cloned()
+    }
+    pub(super) fn discard_dot_goal_review(
+        &mut self,
+        expected: &GoalReviewUiPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && self.goal_review_current(expected, cx)
+        {
+            self.clear_goal_review();
+            cx.notify();
+        }
+    }
+    pub(super) fn apply_dot_goal(
+        &mut self,
+        expected: &GoalReviewUiPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = expected.preview.observed.scope.clone();
+        let id = scope.account.id;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self.outbound_session_busy(id, false)
+            || !self.goal_review_current(expected, cx)
+        {
+            return;
+        }
+        let Ok(pin) =
+            WorkerRoutePin::capture(&self.data, &self.credentials, id, RouteUse::Management)
+        else {
+            return;
+        };
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
+            return;
+        };
+        let Some((_, change)) = self.dot_goal_change.take() else {
+            return;
+        };
+        let desired = expected.desired.clone();
+        let before = expected.preview.observed.prior.clone();
+        let operation = self.begin_goal_operation(scope.clone(), &pin);
+        self.dot_goal_draft
+            .update(cx, |i, cx| i.set_value("", w, cx));
+        self.goal_editor_form_changed(cx);
+        self.status =
+            "Rechecking exact thread and prior value, then one approved goal change…".into();
+        cx.notify();
+        let cancel = pin.cancellation();
+        #[cfg(test)]
+        {
+            self.goal_editor_fixture_attempts += 1;
+            self.goal_editor_fixture_last = Some((before.clone(), desired.clone()));
+        }
+        let task = cx.background_executor().spawn(async move {
+            #[cfg(test)]
+            let result: conclave::Result<GoalObservation> = {
+                drop(secret);
+                drop(change);
+                // All native test builds stop before constructing an Adapter.
+                // Core loopback tests exercise actual goal RPCs separately.
+                cancel.store(true, Ordering::Release);
+                Err(Error::Cancelled)
+            };
+            #[cfg(not(test))]
+            let result = pin.adapter().and_then(|adapter| {
+                adapter.dot_change_goal(pin.account(), Some(secret.as_str()), &change, &cancel)
+            });
+            (pin, result)
+        });
+        cx.spawn_in(w,async move|weak,cx|{
+            let (pin,result)=task.await;
+            let _=weak.update_in(cx,|this,w,cx|{
+                if !this.retire_goal_operation(&pin,&scope,operation,w,cx){return;}
+                this.status=match result{
+                    Ok(observed) if observed.profile==before.profile&&observed.room==before.room
+                        && observed.thread==before.thread&&observed.goal==desired=>{
+                        match this.goal_install_observation(scope,observed){
+                            Ok(())=>"Goal change confirmed by exact read-back".into(),
+                            Err(e)=>format!("Goal read-back not adopted: {e}. Read again; no retry."),
+                        }
+                    }
+                    Ok(_)=>"Goal change not confirmed by exact read-back. Read again; no retry.".into(),
+                    Err(e)=>format!("Goal change not confirmed: {e}. Read goal before another change; no automatic retry."),
+                };
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(super) fn goal_editor_panel(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
+        let read_pin = self.goal_read_action_pin(id);
+        let set_pin = self.goal_preview_pin(id, false, cx);
+        let clear_pin = self.goal_preview_pin(id, true, cx);
+        let apply_pin = self.goal_review_pin(cx);
+        let cancel_pin = apply_pin.clone();
+        let busy = self.outbound_session_busy(id, false);
+        v_flex()
+            .gap_1()
+            .child(
+                Button::new("dot-goal-read")
+                    .label("Read active root goal")
+                    .disabled(read_pin.is_none())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if let Some(pin) = read_pin.as_ref() {
+                            this.read_dot_goal(pin, w, cx)
+                        }
+                    })),
+            )
+            .when(
+                self.data
+                    .account(id)
+                    .is_ok_and(|a| a.proxy.is_some() || a.dot_account_id.is_some()),
+                |panel| {
+                    panel.child(div().text_xs().child(
+                        "Goal WS workspace/proxy routing is not yet supported; no direct fallback.",
+                    ))
+                },
+            )
+            .when_some(self.goal_observation_current(id), |panel, observed| {
+                panel
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(format!("Thread: {}", observed.prior.thread)),
+                    )
+                    .child(
+                        div()
+                            .id("dot-goal-observation")
+                            .max_h(px(140.))
+                            .overflow_y_scroll()
+                            .child(
+                                div().text_sm().child(
+                                    observed
+                                        .prior
+                                        .goal
+                                        .as_deref()
+                                        .unwrap_or("No goal")
+                                        .to_string(),
+                                ),
+                            ),
+                    )
+                    .child(Textarea::new(&self.dot_goal_draft).max_h(px(100.)))
+                    .child(
+                        Button::new("preview-dot-goal-set")
+                            .label("Review new goal")
+                            .disabled(busy || set_pin.is_none())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if let Some(pin) = set_pin.as_ref() {
+                                    this.preview_dot_goal(pin, w, cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("preview-dot-goal-clear")
+                            .label("Review clearing goal")
+                            .disabled(busy || clear_pin.is_none())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if let Some(pin) = clear_pin.as_ref() {
+                                    this.preview_dot_goal(pin, w, cx)
+                                }
+                            })),
+                    )
+            })
+            .when_some(
+                self.goal_editor
+                    .review
+                    .as_ref()
+                    .filter(|pin| self.goal_review_current(pin, cx)),
+                |panel, pin| {
+                    panel
+                        .child(div().text_sm().child(format!(
+                            "Review exact thread: {}",
+                            pin.preview.observed.prior.thread
+                        )))
+                        .child(
+                            div()
+                                .id("goal-review-before")
+                                .max_h(px(90.))
+                                .overflow_y_scroll()
+                                .child(div().text_xs().child(format!(
+                                        "Before: {}",
+                                        pin.preview
+                                            .observed
+                                            .prior
+                                            .goal
+                                            .as_deref()
+                                            .unwrap_or("(no goal)")
+                                    ))),
+                        )
+                        .child(
+                            div()
+                                .id("goal-review-after")
+                                .max_h(px(90.))
+                                .overflow_y_scroll()
+                                .child(div().text_xs().child(format!(
+                                    "After: {}",
+                                    pin.desired.as_deref().unwrap_or("(clear goal)")
+                                ))),
+                        )
+                        .child(
+                            Button::new("confirm-dot-goal")
+                                .primary()
+                                .label("Apply reviewed goal change once")
+                                .disabled(busy || apply_pin.is_none())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if let Some(pin) = apply_pin.as_ref() {
+                                        this.apply_dot_goal(pin, w, cx)
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("cancel-dot-goal")
+                                .label("Discard goal preview")
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if let Some(pin) = cancel_pin.as_ref() {
+                                        this.discard_dot_goal_review(pin, w, cx)
+                                    }
+                                })),
+                        )
+                },
+            )
+    }
+}

@@ -35,6 +35,8 @@ mod sections_dialog;
 
 #[path = "conclave/composer_attachments.rs"]
 mod composer_attachments;
+#[path = "conclave/goal_editor.rs"]
+mod goal_editor;
 #[path = "conclave/group_brief.rs"]
 mod group_brief;
 #[path = "conclave/group_find.rs"]
@@ -1744,6 +1746,13 @@ struct View {
     dot_usage_models: Option<(Account, conclave::dot_goal::DotModelRoster)>,
     dot_goal_draft: Entity<TextareaState>,
     dot_goal_change: Option<(Account, conclave::dot_goal::GoalChange)>,
+    goal_editor: goal_editor::GoalEditor,
+    #[cfg(test)]
+    goal_editor_fixture_read: Option<conclave::dot_goal::GoalObservation>,
+    #[cfg(test)]
+    goal_editor_fixture_attempts: usize,
+    #[cfg(test)]
+    goal_editor_fixture_last: Option<(conclave::dot_goal::GoalObservation, Option<String>)>,
     dot_library_observed: Option<conclave::dot::LibraryRoster>,
     library_url_review_dialog: Option<library_url_save::LibraryUrlReviewDialog>,
     library_url_worker: Option<library_url_save::LibraryUrlWorker>,
@@ -2122,6 +2131,11 @@ impl View {
         let dot_goal_draft = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("New goal text; review before applying")
         });
+        cx.observe(&dot_goal_draft, |this, _, cx| {
+            this.goal_editor_form_changed(cx);
+            cx.notify();
+        })
+        .detach();
         let dot_workspace_id =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional ChatGPT workspace ID"));
         let dot_download_path =
@@ -2422,6 +2436,13 @@ impl View {
             dot_usage_models: None,
             dot_goal_draft,
             dot_goal_change: None,
+            goal_editor: goal_editor::GoalEditor::default(),
+            #[cfg(test)]
+            goal_editor_fixture_read: None,
+            #[cfg(test)]
+            goal_editor_fixture_attempts: 0,
+            #[cfg(test)]
+            goal_editor_fixture_last: None,
             dot_library_observed: None,
             library_url_review_dialog: None,
             library_url_worker: None,
@@ -2951,7 +2972,7 @@ impl View {
                 self.dot_goal_observed = None;
                 self.dot_usage_limits = None;
                 self.dot_usage_models = None;
-                self.dot_goal_change = None;
+                self.invalidate_goal_editor_registration();
                 self.dot_library_observed = None;
                 self.dot_page_draft = None;
                 self.dot_create_draft = None;
@@ -3006,7 +3027,7 @@ impl View {
         self.dot_usage_limits = None;
         self.dot_usage_models = None;
         self.dot_outbox_review = None;
-        self.dot_goal_change = None;
+        self.invalidate_goal_editor_registration();
         self.dot_library_observed = None;
         self.dot_page_draft = None;
         self.dot_create_draft = None;
@@ -3054,7 +3075,7 @@ impl View {
         self.dot_goal_observed = None;
         self.dot_usage_limits = None;
         self.dot_usage_models = None;
-        self.dot_goal_change = None;
+        self.invalidate_goal_editor_registration();
         self.dot_library_observed = None;
         self.dot_page_draft = None;
         self.dot_create_draft = None;
@@ -3363,6 +3384,7 @@ impl View {
     }
     fn invalidate_profile_switch_route(&mut self) {
         self.profile_switch_route_generation = Id::new_v4();
+        self.invalidate_goal_editor_registration();
     }
     fn profile_switch_blocked_ids(&self) -> BTreeSet<Id> {
         self.data
@@ -4649,93 +4671,6 @@ impl View {
         })
         .detach();
     }
-    fn preview_dot_goal(&mut self, id: Id, clear: bool, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(a) = self.data.account(id).cloned() else {
-            return;
-        };
-        let Some((target, prior)) = &self.dot_goal_observed else {
-            self.status = "Read the exact active goal first".into();
-            cx.notify();
-            return;
-        };
-        if target != &a || a.proxy.is_some() || a.dot_account_id.is_some() {
-            return;
-        }
-        let change = if clear {
-            conclave::dot_goal::GoalChange::clear(prior.clone())
-        } else {
-            conclave::dot_goal::GoalChange::set(
-                prior.clone(),
-                &self.dot_goal_draft.read(cx).value(),
-            )
-        };
-        self.status = match change {
-            Ok(change) => {
-                self.dot_goal_change = Some((a, change));
-                "Goal change prepared locally. Review old and new value; no write yet.".into()
-            }
-            Err(e) => e.to_string(),
-        };
-        cx.notify();
-    }
-    fn apply_dot_goal(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(a) = self.data.account(id).cloned() else {
-            return;
-        };
-        let Some((target, change)) = self.dot_goal_change.take() else {
-            return;
-        };
-        if target != a
-            || !self
-                .dot_goal_observed
-                .as_ref()
-                .is_some_and(|(target, observed)| target == &a && observed == change.before())
-        {
-            self.status = "Goal preview expired; re-read and review again.".into();
-            cx.notify();
-            return;
-        }
-        let Some(secret) = self.credentials.get(id) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        self.dot_goal_observed = None;
-        self.dot_goal_draft
-            .update(cx, |i, cx| i.set_value("", w, cx));
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
-        self.status =
-            "Rechecking exact thread and prior value, then one approved goal change…".into();
-        cx.notify();
-        let expected = a.clone();
-        let worker_flag = flag.clone();
-        let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_change_goal(
-                &a,
-                Some(secret.as_str()),
-                &change,
-                &worker_flag,
-            )
-        });
-        cx.spawn(async move|weak,cx|{
-            let result=task.await;
-            let _=weak.update(cx,|this,cx|{
-                this.busy.remove(&id);
-                if this.selection!=Selection::Account(id)||this.data.account(id).ok()!=Some(&expected){this.status="Goal operation ended; read the active goal before another change.".into();cx.notify();return;}
-                this.status=match result{
-                    Ok(observed)=>{this.dot_goal_observed=Some((expected,observed));"Goal change confirmed by exact read-back".into()}
-                    Err(e)=>format!("Goal change not confirmed: {e}. Read goal before another change; no automatic retry."),
-                };cx.notify();
-            });
-        }).detach();
-    }
     fn read_dot_usage(&mut self, id: Id, kind: DotUsageRead, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id)
             || self.dot_pane != DotPane::Usage
@@ -4807,57 +4742,6 @@ impl View {
                         "First model roster page observed; entitlement not confirmed.".into()
                     }
                     Err(e) => format!("Usage read failed: {e}"),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    fn read_dot_goal(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(a) = self.data.account(id).cloned() else {
-            return;
-        };
-        if a.proxy.is_some() || a.dot_account_id.is_some() {
-            self.status="Goal app-server route for explicit proxy/workspace is not yet verified; no fallback".into();
-            cx.notify();
-            return;
-        }
-        let Some(secret) = self.credentials.get(id) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
-        self.dot_goal_observed = None;
-        self.dot_goal_change = None;
-        self.status = "Reading goal of freshly verified root thread…".into();
-        cx.notify();
-        let expected = a.clone();
-        let worker_flag = flag.clone();
-        let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_goal(&a, Some(secret.as_str()), &worker_flag)
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                this.busy.remove(&id);
-                if flag.load(Ordering::Acquire)
-                    || this.selection != Selection::Account(id)
-                    || this.data.account(id).ok() != Some(&expected)
-                {
-                    cx.notify();
-                    return;
-                }
-                this.status = match result {
-                    Ok(goal) => {
-                        this.dot_goal_observed = Some((expected, goal));
-                        "Goal read from exact root thread".into()
-                    }
-                    Err(e) => e.to_string(),
                 };
                 cx.notify();
             });
@@ -9645,6 +9529,7 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        self.reconcile_goal_editor_scope();
         self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_export();
         self.invalidate_paused_schedule_run_review();
@@ -16154,27 +16039,50 @@ impl View {
                                 .child(self.local_dot_memory_draft_panel(id,cx))
 ;
 
-                            panel=panel
-                            .child(div().text_sm().child("Dot threads and active goal"))
-                            .child(Button::new("dot-threads-read").label("Read threads").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_threads(id,cx))))
-                            .when_some(self.dot_threads_observed.as_ref().filter(|(target,_)|target==a),|panel,(_,roster)|panel
-                                .child(div().text_xs().child(format!("Active root: {}",roster.active_root_thread.as_deref().unwrap_or("unknown"))))
-                                .child(div().id("dot-thread-roster").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().map(|thread|div().text_xs().child(format!("{} • {}",thread.title,thread.id)))))))
-                            .child(Button::new("dot-goal-read").label("Read active root goal").disabled(self.proxy_locked(id)||a.remote_profile.is_none()||a.proxy.is_some()||a.dot_account_id.is_some()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_goal(id,cx))))
-                            .when(a.proxy.is_some()||a.dot_account_id.is_some(),|panel|panel.child(div().text_xs().child("Goal WS workspace/proxy routing is not yet supported; no direct fallback.")))
-                            .when_some(self.dot_goal_observed.as_ref().filter(|(target,_)|target==a),|panel,(_,goal)|panel
-                                .child(div().text_xs().child(format!("Thread: {}",goal.thread)))
-                                .child(div().id("dot-goal-observation").max_h(px(140.)).overflow_y_scroll().child(div().text_sm().child(goal.goal.as_deref().unwrap_or("No goal").to_string()))))
-                            .when(self.dot_goal_observed.as_ref().is_some_and(|(target,_)|target==a),|panel|panel
-                                .child(Textarea::new(&self.dot_goal_draft).max_h(px(100.)))
-                                .child(Button::new("preview-dot-goal-set").label("Review new goal").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_goal(id,false,cx))))
-                                .child(Button::new("preview-dot-goal-clear").label("Review clearing goal").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_goal(id,true,cx)))))
-                            .when_some(self.dot_goal_change.as_ref().filter(|(target,_)|target==a),|panel,(_,change)|panel
-                                .child(div().text_sm().child(format!("Review exact thread: {}",change.before().thread)))
-                                .child(div().id("goal-review-before").max_h(px(90.)).overflow_y_scroll().child(div().text_xs().child(format!("Before: {}",change.before().goal.as_deref().unwrap_or("(no goal)")))))
-                                .child(div().id("goal-review-after").max_h(px(90.)).overflow_y_scroll().child(div().text_xs().child(format!("After: {}",change.desired().unwrap_or("(clear goal)")))))
-                                .child(Button::new("confirm-dot-goal").primary().label("Apply reviewed goal change once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,w,cx|this.apply_dot_goal(id,w,cx))))
-                                .child(Button::new("cancel-dot-goal").label("Discard goal preview").on_click(cx.listener(|this,_,_,cx|{this.dot_goal_change=None;cx.notify();}))));
+                            panel = panel
+                                .child(div().text_sm().child("Dot threads and active goal"))
+                                .child(
+                                    Button::new("dot-threads-read")
+                                        .label("Read threads")
+                                        .disabled(
+                                            self.proxy_locked(id) || a.remote_profile.is_none(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.read_dot_threads(id, cx)
+                                        })),
+                                )
+                                .when_some(
+                                    self.dot_threads_observed
+                                        .as_ref()
+                                        .filter(|(target, _)| target == a),
+                                    |panel, (_, roster)| {
+                                        panel
+                                            .child(
+                                                div().text_xs().child(format!(
+                                                    "Active root: {}",
+                                                    roster
+                                                        .active_root_thread
+                                                        .as_deref()
+                                                        .unwrap_or("unknown")
+                                                )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("dot-thread-roster")
+                                                    .max_h(px(160.))
+                                                    .overflow_y_scroll()
+                                                    .child(v_flex().gap_1().children(
+                                                        roster.items.iter().map(|thread| {
+                                                            div().text_xs().child(format!(
+                                                                "{} • {}",
+                                                                thread.title, thread.id
+                                                            ))
+                                                        }),
+                                                    )),
+                                            )
+                                    },
+                                )
+                                .child(self.goal_editor_panel(id, cx));
                         }
                     }
                     if !self.group_management && a.provider == Provider::Hermes {
@@ -16605,6 +16513,7 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_group_find(cx);
+        self.reconcile_goal_editor_scope();
         self.sync_quick_brief(window, cx);
         self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_path(cx);
@@ -17275,3 +17184,7 @@ mod desktop_memory_draft_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_memory_migration_smoke.rs"]
 mod desktop_memory_migration_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_goal_editor_smoke.rs"]
+mod desktop_goal_editor_smoke;

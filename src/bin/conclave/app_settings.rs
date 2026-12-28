@@ -401,6 +401,7 @@ impl View {
         self.stop_dot_watch();
         self.clear_artifact_source();
         if !self.app_settings_open {
+            self.invalidate_goal_editor_registration();
             self.discard_dot_credential_draft(w, cx);
             self.discard_vault_passphrase(w, cx);
             self.clear_quarantine_settings();
