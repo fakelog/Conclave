@@ -15316,9 +15316,15 @@ impl View {
                                 .when(self.group_management,|p|p.child(div().text_xs().child("Remote profile selection is pinned while grouped; leave the group before changing it.")))
                                 .child(v_flex().gap_2().children(
                                     self.dots.get(&id).into_iter().flatten().map(|d| {
+                                        // Primary is a remote roster property, not
+                                        // the selected local route. Both exact IDs
+                                        // must match before marking a selected row.
+                                        let selected = a.remote_profile.as_deref() == Some(d.id.as_str())
+                                            && a.remote_room.as_deref() == Some(d.room.as_str());
                                         let label = format!(
-                                            "{}{}{}{}",
+                                            "{}{}{}{}{}",
                                             d.name,
+                                            if selected { " • selected" } else { "" },
                                             d.color.as_ref().map_or(String::new(), |c|format!(" • color: {c}")),
                                             if d.primary { " • primary" } else { "" },
                                             if d.paused == Some(true) {
@@ -15331,11 +15337,18 @@ impl View {
                                         let select=self.profile_switch_ui_pin(id,d,cx);
                                         let runtime=self.other_profile_runtime_row_pin(id,d);
                                         let nonselected=a.remote_profile.as_deref()!=Some(d.id.as_str())&&a.remote_room.as_deref()!=Some(d.room.as_str());
-                                        v_flex().gap_1()
+                                        let may_review_delete = self.dots.get(&id).is_some_and(|rows|rows.len()>1)
+                                            && !d.primary && a.remote_profile.as_deref()!=Some(d.id.as_str());
+                                        v_flex().id(SharedString::from(format!("dot-profile-row-{elem}"))).gap_1()
                                             .child(Button::new(SharedString::from(format!("dot-{elem}")))
                                                 .label(label)
+                                                .aria_selected(selected)
                                                 .disabled(select.is_none())
-                                                .when(select.is_none(),|button|button.tooltip("Finish drafts, attachment reviews and active observers before changing profiles"))
+                                                .when(select.is_none(),|button|button.tooltip(if selected {
+                                                    "Currently selected local profile and room"
+                                                } else {
+                                                    "Finish drafts, attachment reviews and active observers before changing profiles"
+                                                }))
                                                 .on_click(cx.listener(move |this, _, w, cx| {
                                                     if let Some(pin)=select.as_ref(){this.set_dot(pin,w,cx)}
                                                 })))
@@ -15346,7 +15359,10 @@ impl View {
                                                     .disabled(runtime.is_none())
                                                     .when(d.paused.is_some()&&self.data.check_unpinned_profile_runtime(a,d).is_err(),|button|button.tooltip("Profile or room is locally pinned; use its selected runtime controls."))
                                                     .on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=runtime.as_ref(){this.preview_other_profile_runtime(pin,w,cx)}))))
-
+                                            .when(may_review_delete, |row| row.child(
+                                                self.dot_delete_row_button(id,dot_delete_ui::DeleteUiRow::Profile(d.clone()),cx)
+                                            ))
+                                            .test_support()
                                     }),
                                 ))
                                 .child(v_flex().gap_1().children(self.observed_roomless_profiles(a).iter().map(|row|{
@@ -15361,9 +15377,6 @@ impl View {
                                                 .child(format!("Reported status: {status}").test_text(format!("Reported status: {status}")))))
                                 })))
                                 .when_some(self.other_profile_runtime_draft.as_ref().filter(|draft|draft.account_id()==id&&self.other_profile_runtime_review_current()),|panel,draft|panel.child(self.other_profile_runtime_review_view(id,draft,cx)))
-                                .child(v_flex().gap_1().children(self.dots.get(&id).filter(|rows|rows.len()>1).into_iter().flatten().filter(|d|!d.primary&&a.remote_profile.as_deref()!=Some(d.id.as_str())).map(|d|{
-                                    self.dot_delete_row_button(id,dot_delete_ui::DeleteUiRow::Profile(d.clone()),cx)
-                                })))
                                 .when_some(self.dot_delete_review_panel(id,conclave::dot::DeleteKind::Profile,cx),|panel,review|panel.child(review))
                                 .when(!self.observed_roomless_profiles(a).is_empty(), |panel|panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Discover again to observe a room before reviewing profile creation.")))
                                 .child(self.profile_create_panel(id,cx));

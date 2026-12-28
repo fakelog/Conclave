@@ -2833,6 +2833,10 @@ fn exercise_other_profile_runtime(width: f32, height: f32) {
                     pinned.clone(),
                 ],
             );
+            // The other local account has an existing selected route; its
+            // synthetic roster is display-only and no credentials are set.
+            v.dots
+                .insert(alias_id, vec![pinned.clone(), running.clone()]);
             cx.notify();
         });
         w.render_frame(cx);
@@ -2864,6 +2868,21 @@ fn exercise_other_profile_runtime(width: f32, height: f32) {
         );
         assert_eq!(w.find(action("fixture-unknown")).disabled(), Some(true));
         assert_eq!(w.find(action("fixture-pinned")).disabled(), Some(true));
+        // A profile's actions are descendants of that same stable row,
+        // rather than a detached parallel list of destructive actions.
+        let row_id =
+            gpui_kit::ElementId::from(SharedString::from("dot-profile-row-fixture-running"));
+        assert_eq!(w.find("dot-fixture-running").selected(), Some(false));
+        for action_id in [
+            "dot-fixture-running",
+            "review-runtime-profile-fixture-running",
+            "review-delete-profile-fixture-running",
+        ] {
+            assert!(
+                w.find(action_id).path().contains(&row_id),
+                "wrong row for {action_id}"
+            );
+        }
         let stale_row = view
             .read(cx)
             .other_profile_runtime_row_pin(id, &running)
@@ -2964,6 +2983,20 @@ fn exercise_other_profile_runtime(width: f32, height: f32) {
         w.click(SharedString::from(format!("account-{alias_id}")), cx);
         assert!(view.read(cx).other_profile_runtime_draft.is_none());
         assert!(w.try_find("other-profile-runtime-review").is_none());
+        crate::open_inspector_section(w, "dot-pane-Dots", cx);
+        assert_eq!(w.find("dot-fixture-pinned").selected(), Some(true));
+        assert!(
+            w.find("dot-fixture-pinned")
+                .label()
+                .unwrap()
+                .contains("selected")
+        );
+        assert_eq!(w.find("dot-fixture-running").selected(), Some(false));
+        assert!(w.try_find("review-delete-profile-fixture-pinned").is_none());
+        assert!(
+            w.try_find("review-runtime-profile-fixture-pinned")
+                .is_none()
+        );
         assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
         assert!(
             view.read(cx)
