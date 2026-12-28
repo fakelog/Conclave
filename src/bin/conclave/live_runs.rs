@@ -360,6 +360,7 @@ mod tests {
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 mod native_tests {
     use super::*;
+    use gpui::test::TestWindowExt;
     use std::{cell::RefCell, rc::Rc};
 
     #[::core::prelude::v1::test]
