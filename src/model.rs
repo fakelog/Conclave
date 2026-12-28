@@ -685,6 +685,9 @@ pub struct Snapshot {
     /// Local group display preference; independent of account and room routes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned_rooms: Vec<Id>,
+    /// Local-only pinned group notes; never part of route or prompt context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) room_notes: Vec<crate::room_notes::RoomNoteRecord>,
     #[serde(default)]
     pub mcp_servers: Vec<crate::mcp::Server>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -734,6 +737,7 @@ impl Default for Snapshot {
             local_sessions: vec![],
             rooms: vec![],
             pinned_rooms: vec![],
+            room_notes: vec![],
             mcp_servers: vec![],
             schedules: vec![],
             slack: Default::default(),
@@ -958,6 +962,7 @@ impl Snapshot {
                 return Err(Error::Conflict);
             }
         }
+        crate::room_notes::validate_records(&self.room_notes, &room_ids)?;
         self.slack.validate(&room_ids)?;
         self.prompts.validate()?;
         self.native_journal.validate()?;

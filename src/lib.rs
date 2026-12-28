@@ -73,6 +73,7 @@ pub mod room_dispatch_fence;
 pub mod room_dot_dispatch;
 pub mod room_forward;
 pub mod room_member_move;
+pub mod room_notes;
 pub mod room_ownership;
 pub mod room_pending_observation;
 mod room_pin;
