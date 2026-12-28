@@ -60,10 +60,10 @@ pub(crate) fn validate_records(records: &[RoomNoteRecord], rooms: &BTreeSet<Id>)
         {
             return Err(Error::Conflict);
         }
-        if let Some(text) = record.text.as_deref() {
-            if normalized_note(text)? != text {
-                return Err(Error::Conflict);
-            }
+        if let Some(text) = record.text.as_deref()
+            && normalized_note(text)? != text
+        {
+            return Err(Error::Conflict);
         }
     }
     Ok(())
