@@ -472,7 +472,11 @@ impl NativeViewState {
         let effort =
             cx.new(|cx| InputState::new(w, cx).placeholder("Explicit effort (e.g. medium)"));
         let prompt = cx.new(|cx| {
-            TextareaState::new(w, cx).placeholder("Native prompt; never sent to Calpico")
+            // Same measured wrapping as the direct/group composer. Eight
+            // 22px rows plus stock input padding stay below 200px.
+            TextareaState::new(w, cx)
+                .auto_grow(1, 8)
+                .placeholder("Native prompt; never sent to Calpico")
         });
         Self {
             thread,
@@ -2530,10 +2534,10 @@ impl View {
                     .when(!reviewing,|v|v.child(self.native_journal_panel(id,supported,blocked,target,cx)))))
                 .test_support())
             .child(v_flex().id("native-layout-composer").w_full().min_w_0().flex_shrink_0().items_center().px_6().pb(px(20.)).pt_2()
-                .child(h_flex().w_full().max_w(px(796.)).min_w_0().gap_1().p(px(7.)).rounded(px(22.)).border_1().border_color(cx.theme().border).items_end()
+                .child(h_flex().id("native-composer-frame").w_full().max_w(px(796.)).min_w_0().gap_1().p(px(7.)).rounded(px(22.)).border_1().border_color(cx.theme().border).items_end()
                     .child(Button::new("native-clear-draft").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.native.prompt.update(cx,|i,cx|i.set_value("",w,cx));this.native.review=None;cx.notify();})))
-                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.native.prompt).appearance(false).bordered(false).h(px(32.))))
-                    .child(Button::new("native-review-turn").primary().small().label("Review turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExistingThread),cx)))))
+                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.native.prompt).appearance(false).bordered(false).text_size(px(14.)).line_height(px(22.))))
+                    .child(Button::new("native-review-turn").primary().small().label("Review turn").disabled(blocked||target.is_none()).on_click(cx.listener(move|this,_,_,cx|this.native_review(id,Intent::Turn(NativeMode::ExistingThread),cx)))).test_support())
                 .test_support())
     }
 }
@@ -3677,6 +3681,144 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), baseline);
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[::core::prelude::v1::test]
+    fn native_turn_composer_fits_real_wrap_and_shrinks_without_claim() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_native_composer_grow(width, height))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_native_composer_grow(width: f32, height: f32) {
+        use gpui_kit::test::TestWindowExt;
+        use std::{cell::RefCell, rc::Rc};
+        let (data, id, _) = fixture();
+        let account = data.account(id).unwrap().clone();
+        let target = NativeThreadTarget::new(&account, "fixture-native-compose").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Account(id), w, cx);
+                assert!(v.open_inspector_pane(id, DotPane::Native, w, cx));
+                // Local synthetic selection only. Never read/resume/create
+                // a remote thread or install credentials in this fixture.
+                v.native
+                    .thread
+                    .update(cx, |input, cx| input.set_value(target.thread(), w, cx));
+                v.native.selected = Some((account.clone(), target.clone()));
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let drafts = [
+            String::new(),
+            "A\n".into(),
+            "W".repeat(96),
+            "line\n".repeat(30),
+            String::new(),
+        ];
+        let mut measurements = Vec::new();
+        for draft in &drafts {
+            cx.update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    v.native
+                        .prompt
+                        .update(cx, |input, cx| input.set_value(draft.as_str(), w, cx))
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            measurements.push(
+                cx.update_window(window, |_, w, cx| {
+                    w.render_frame(cx);
+                    let v = view.read(cx);
+                    let input = v.native.prompt.read(cx);
+                    let rows = input.display_map().wrap_row_count();
+                    let content = input.text_bounds().unwrap().size.height;
+                    let line = input.line_height().unwrap();
+                    let frame = w.find("native-composer-frame").bounds().size.height;
+                    assert_eq!(input.value().as_ref(), draft);
+                    assert!(w.find("native-review-turn").visible());
+                    assert!(content >= line * rows.min(8) as f32 - px(1.));
+                    assert!(content <= line * 8. + px(18.));
+                    assert!(frame <= px(220.), "capped Native composer: {frame:?}");
+                    assert!(w.find("native-journal").bounds().size.height > px(100.));
+                    assert_eq!(
+                        v.native.selected.as_ref(),
+                        Some(&(account.clone(), target.clone()))
+                    );
+                    assert!(
+                        v.native.review.is_none()
+                            && v.native.jobs.is_empty()
+                            && v.credentials.is_empty()
+                    );
+                    assert!(
+                        v.data.native_journal.records().is_empty()
+                            && v.data.messages(id).is_empty()
+                    );
+                    (rows, frame)
+                })
+                .unwrap(),
+            );
+        }
+        let [
+            (empty_rows, empty),
+            (newline_rows, newline),
+            (wrap_rows, wrap),
+            (long_rows, capped),
+            (clear_rows, cleared),
+        ] = measurements.as_slice()
+        else {
+            panic!("all draft measurements required");
+        };
+        assert_eq!((*empty_rows, *clear_rows), (1, 1));
+        assert_eq!(*newline_rows, 2);
+        assert!(*wrap_rows > 1 && *long_rows > 8);
+        assert!(*newline > *empty && *wrap > *empty && *capped > *newline);
+        assert!((*cleared - *empty).abs() <= px(1.));
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     fn fixture_many_tools(
         state: &mut Snapshot,
         a: &Account,
@@ -4658,7 +4800,9 @@ mod tests {
             let journal=w.find("native-journal").bounds();
             let composer=w.find("native-layout-composer").bounds();
             assert_eq!(header.size.height,px(52.));
-            assert!(composer.size.height<=px(100.));
+            // The existing short sample may wrap into two real lines at
+            // compact width now that Native uses the stock auto-grow field.
+            assert!(composer.size.height<=px(120.));
             assert!(journal.size.height>px(120.),"journal should retain useful height: {:?}",journal);
             assert!(header.origin.y+header.size.height<=journal.origin.y+px(2.));
             assert!(journal.origin.y+journal.size.height<=composer.origin.y+px(2.));
