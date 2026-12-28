@@ -276,6 +276,10 @@ mod tests {
                 })
                 .unwrap();
                 cx.run_until_parked();
+                cx.update_window(window, |_, _, app| {
+                    assert!(view.read(app).command_palette.is_none());
+                })
+                .unwrap();
                 search(&mut cx, "Unique palette member");
                 let original_epoch = cx
                     .update_window(window, |_, w, app| {
@@ -290,13 +294,19 @@ mod tests {
                             old
                         });
                         w.press("enter", app);
-                        assert!(view.read(app).selection == Selection::Workspace);
-                        assert!(view.read(app).command_palette.is_none());
                         epoch
                     })
                     .unwrap();
+                // GPUI CommandState::confirm defers on_confirm to the window;
+                // observe the actual stale-entry rejection after it executes.
                 cx.run_until_parked();
                 cx.update_window(window, |_, _, app| {
+                    let v = view.read(app);
+                    assert!(v.selection == Selection::Workspace);
+                    assert!(v.command_palette.is_none());
+                    assert_eq!(v.status, "Navigation changed; reopen the command palette.");
+                    assert!(v.credentials.is_empty());
+                    assert_eq!(std::fs::read(&path).unwrap(), baseline);
                     view.update(app, |v, cx| {
                         v.data.rooms[0].member_epochs.insert(member, original_epoch);
                         cx.notify();
@@ -309,13 +319,17 @@ mod tests {
                     let match_index = cmd.read(app).selected_index().unwrap();
                     assert_eq!(cmd.read(app).matched_count(), 1);
                     w.click(match_index, app);
-                    assert!(view.read(app).selection == Selection::Room(group));
-                    assert!(view.read(app).command_palette.is_none());
-                    assert!(view.read(app).credentials.is_empty());
-                    assert_eq!(std::fs::read(&path).unwrap(), baseline);
                 })
                 .unwrap();
                 cx.run_until_parked();
+                cx.update_window(window, |_, _, app| {
+                    let v = view.read(app);
+                    assert!(v.selection == Selection::Room(group));
+                    assert!(v.command_palette.is_none());
+                    assert!(v.credentials.is_empty());
+                    assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                })
+                .unwrap();
             })
             .unwrap()
             .join()
