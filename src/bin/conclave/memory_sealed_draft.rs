@@ -490,9 +490,10 @@ impl View {
             })
             .when_some(self.sealed_memory.unlocked.as_ref(),|p,r|{
                 let expected=r.review.review_id();let text=r.review.preview();let end=text.floor_char_boundary(text.len().min(8192));
+                let preview=SharedString::from(text[..end].to_owned());
                 p.child(div().text_xs().child(format!("Original source: {} · {} edited bytes",r.review.source().source.display(),text.len())))
                     .child(div().text_xs().text_color(muted).child(if end<text.len(){"Preview first 8 KiB; restore exact full text."}else{"Complete local text preview"}))
-                    .child(div().id("sealed-memory-preview").max_h(px(156.)).overflow_y_scroll().child(div().text_xs().child(text[..end].to_owned())).test_support())
+                    .child(div().id("sealed-memory-preview").max_h(px(156.)).overflow_y_scroll().child(div().text_xs().child(preview.clone()).test_text(preview)).test_support())
                     .child(Button::new("sealed-memory-restore").primary().label("Restore reviewed local editor draft").disabled(!available||!r.stamp.current(self,cx)||!self.sealed_memory_empty_editor(cx))
                         .on_click(cx.listener(move|this,_,w,cx|this.restore_unlocked_memory(expected,w,cx))))
             })

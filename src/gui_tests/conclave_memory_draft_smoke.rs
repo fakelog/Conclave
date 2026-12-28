@@ -500,10 +500,19 @@ fn exercise_sealed(width: f32, height: f32) {
             "{}",
             view.read(cx).status
         );
+        let preview = w.find("sealed-memory-preview").bounds();
+        assert!(preview.size.width > px(0.) && preview.size.height > px(0.));
+        let preview_id: gpui_kit::ElementId = "sealed-memory-preview".into();
+        // Kit only registers text explicitly observed by test_text/Label;
+        // require the exact full literal payload actually painted inside
+        // the real preview, not just an existing container or hidden model.
         assert!(
             gpui_kit::base::test_support::texts(w)
                 .iter()
-                .any(|t| t.text().contains("Exact local sealed notes"))
+                .any(|t| t.visible()
+                    && !t.is_alternative()
+                    && t.path().contains(&preview_id)
+                    && t.text() == edited)
         );
         let v = view.read(cx);
         assert!(v.dot_memory_draft_origin.is_none());
