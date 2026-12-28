@@ -105,6 +105,8 @@ mod direct_reader;
 mod history_part_save;
 #[path = "conclave/library_url_save.rs"]
 mod library_url_save;
+#[path = "conclave/manual_history.rs"]
+mod manual_history;
 #[path = "conclave/member_actions.rs"]
 mod member_actions;
 #[path = "conclave/older_history.rs"]
@@ -12714,7 +12716,7 @@ impl View {
                             .on_click(cx.listener(|this,_,w,cx|this.toggle_conversation_details(w,cx)))
                     )
                     .child(h_flex().flex_1().min_w(action_min_width).justify_end().gap_1()
-                    .when(is_dot,|bar|bar.child(Button::new("refresh-room").icon(IconName::RefreshCw).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Refresh room history").accessibility_label("Refresh room history").disabled(busy||dot_unready).on_click(cx.listener(move|this,_,_,cx|this.refresh_history(id,cx)))))
+                    .when(is_dot,|bar|bar.child(self.manual_history_button(id,manual_history::ManualHistoryAction::Header,Button::new("refresh-room").icon(IconName::RefreshCw).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Refresh room history").accessibility_label("Refresh room history"),cx)))
                     .child(self.transcript_export_button(id,room,cx))
                     .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(if search.is_some(){"Close find"}else{"Find"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
                     .when(room, |bar| {
@@ -15583,9 +15585,7 @@ impl View {
                         }
                         if self.dot_pane == DotPane::Chat {
                             panel = panel
-                                .child(Button::new("dot-verified-history").small().label("Verify room & read recent history")
-                                    .disabled(!self.verified_dot_read_allowed(id))
-                                    .on_click(cx.listener(move|this,_,_,cx|this.read_verified_dot_history(id,cx))))
+                                .child(self.manual_history_button(id,manual_history::ManualHistoryAction::Verified,Button::new("dot-verified-history").small().label("Verify room & read recent history"),cx))
                                 .child(Button::new("dot-older-history").small().label(self.older_history_label(id))
                                     .tooltip("Read one page from the oldest live message with a verified native creation date, then only an observed previous cursor. Refresh history to verify dates and start a new session.")
                                     .disabled(!self.older_history_allowed(id))
@@ -15624,17 +15624,8 @@ impl View {
                                     conclave::dot_history_cursor::latest_direct_after_anchor(&self.data,id),
                                     |panel, cursor| {
                                         panel.child(
-                                            Button::new("dot-after")
-                                                .label("Check after last live accepted message")
-                                                .disabled(self.proxy_locked(id))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.refresh_dot_page(
-                                                        id,
-                                                        Some(cursor.clone()),
-                                                        false,
-                                                        cx,
-                                                    )
-                                                })),
+                                            self.manual_history_button(id,manual_history::ManualHistoryAction::After(cursor),Button::new("dot-after")
+                                                .label("Check after last live accepted message"),cx),
                                         )
                                     },
                                 );
