@@ -4,7 +4,7 @@ use super::*;
 use conclave::group_text_reference::{
     self as core, PreparedReferences, ReferenceScope, SkipReason, TextReference,
 };
-use gpui_kit::component::{Selectable as _, WindowExt as _, dialog::DialogId};
+use gpui_kit::component::{WindowExt as _, dialog::DialogId};
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
@@ -147,6 +147,8 @@ impl View {
             && self.room_caps_dialog.is_none()
             && self.room_rename_dialog.is_none()
             && self.room_move_dialog.is_none()
+            && self.room_notes_dialog.is_none()
+            && self.room_remove_empty_dialog.is_none()
             && self.memory_migration_dialog.is_none()
             && !self.vault_busy
             && !self.ownership_busy_ids().contains(&group)
@@ -210,7 +212,7 @@ impl View {
             .h(px(32.))
             .tooltip("Prepare local text file references")
             .accessibility_label("Prepare local text file references")
-            .disabled(pin.is_none() || self.group_text_dialog.is_some())
+            .disabled(pin.is_none() || self.group_text_reference_active())
             .on_click(cx.listener(move |this, _, w, cx| {
                 if let Some(pin) = &pin {
                     this.open_group_text_reference(pin, w, cx)
@@ -218,7 +220,7 @@ impl View {
             }))
     }
     fn open_group_text_reference(&mut self, pin: &Pin, w: &mut Window, cx: &mut Context<Self>) {
-        if self.group_text_dialog.is_some()
+        if self.group_text_reference_active()
             || self.group_text_pin(pin.group, cx).as_ref() != Some(pin)
             || !self.group_forward_action_visible(pin.group, w, cx)
         {
@@ -308,11 +310,29 @@ impl View {
         });
         cx.notify();
     }
+    /// A cancelled read retains its worker lease until actual completion.
+    /// Other local topology/modal actions must not race that lease.
+    pub(super) fn group_text_reference_active(&self) -> bool {
+        self.group_text_dialog.is_some() || self.group_text_worker.is_some()
+    }
+    /// Successful navigation discards this ephemeral review synchronously,
+    /// before any route can change A→B→A without an intervening frame.
+    pub(super) fn close_current_group_text_reference(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.group_text_dialog.as_ref().map(|state| state.id) {
+            self.close_group_text_reference(id, w, cx);
+        }
+    }
     fn close_group_text_reference(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if self.group_text_dialog.as_ref().is_some_and(|d| d.id == id)
             && let Some(state) = self.group_text_dialog.take()
         {
-            w.close_dialog_by_id(state.handle, cx);
+            let handle = state.handle;
+            drop(state); // Signal cancellation before closing the surface.
+            w.close_dialog_by_id(handle, cx);
             cx.notify();
         }
     }

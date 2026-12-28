@@ -6909,6 +6909,11 @@ impl View {
         )
     }
     fn create_room(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.group_text_reference_active() {
+            self.status = "Close local text reference preparation and wait for its read before creating a group.".into();
+            cx.notify();
+            return;
+        }
         if self.vault_busy {
             return;
         }
@@ -6949,6 +6954,11 @@ impl View {
         cx.notify();
     }
     fn change_group_member(&mut self, room: Id, member: Id, add: bool, cx: &mut Context<Self>) {
+        if self.group_text_reference_active() {
+            self.status = "Close local text reference preparation and wait for its read before changing membership.".into();
+            cx.notify();
+            return;
+        }
         if self.selection != Selection::Room(room)
             || self.vault_busy
             || self.busy.contains_key(&room)
@@ -9586,6 +9596,7 @@ impl View {
         self.close_room_move(w, cx);
         self.close_room_notes(w, cx);
         self.close_empty_room_removal(w, cx);
+        self.close_current_group_text_reference(w, cx);
         let changed = self.selection != selection || self.group_management != management;
         self.leave_app_settings(w, cx);
         self.selection = selection;
@@ -10681,7 +10692,7 @@ impl View {
                         .child(Button::new("new-room").ghost().small().icon(IconName::Plus)
                             .accessibility_label("New group").accessibility_id("conclave.sidebar.new-group").tooltip("New group")
                             .on_click(cx.listener(|this,_,w,cx|{
-                                if this.reply_intent_pending() || !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx) || this.attachment_draft_pending(cx) {
+                                if this.group_text_reference_active() || this.reply_intent_pending() || !this.composer.read(cx).value().trim().is_empty() || this.native.has_draft(cx) || this.attachment_draft_pending(cx) {
                                     this.status="Finish or copy the current draft, cancel any reply, or explicitly discard selected attachments before creating a group.".into();cx.notify();return;
                                 }
                                 this.close_add_dialog(w,cx);
@@ -13755,6 +13766,7 @@ impl View {
             || self.room_move_dialog.is_some()
             || self.room_notes_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
+            || self.group_text_reference_active()
             || self.memory_migration_dialog.is_some()
         {
             return;
@@ -13865,8 +13877,7 @@ impl View {
     // navigation fences as the sidebar. Choosing a grouped account never
     // opens a parallel direct chat; management shows settings only.
     fn app_settings_has_draft(&self, cx: &App) -> bool {
-        self.group_text_dialog.is_some()
-            || self.group_text_worker.is_some()
+        self.group_text_reference_active()
             || self.reply_intent_pending()
             || !self.composer.read(cx).value().trim().is_empty()
             || self.native.has_draft(cx)

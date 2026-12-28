@@ -1,6 +1,6 @@
 //! Native group local file-reference preparation. Synthetic chooser results
 //! only, actual pinned temporary files; no composer injection or provider.
-use super::{Selection, View};
+use super::{Selection, View, WorkbenchPage};
 use conclave::{Account, Id, Provider, RoomMode, Snapshot, Store};
 use gpui_kit::{
     AppContext as _, Bounds, Entity, SharedString, WindowBounds, WindowOptions,
@@ -182,4 +182,40 @@ fn exercise() {
         assert_eq!(std::fs::read(&store_path).unwrap(), baseline);
     })
     .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("group-text-reference-open", cx);
+        view.update(cx, |v, cx| {
+            v.group_text_fixture_choice(vec![one.clone()], cx);
+            assert!(v.group_text_dialog.is_some());
+            // These are callbacks painted before the modal. They must not
+            // stack another surface or change ownership while it is active.
+            v.open_workbench_tool(WorkbenchPage::Prompts, w, cx);
+            assert!(v.workbench_tool.is_none() && v.group_text_dialog.is_some());
+            v.open_app_settings(w, cx);
+            assert!(!v.app_settings_open && v.group_text_dialog.is_some());
+            v.change_group_member(group, b, false, cx);
+            assert!(v.data.require_group_owner(group, b).is_ok());
+            assert!(v.group_text_dialog.is_some());
+            // No frame between A→B→A: discard the exact chooser state
+            // synchronously, rather than letting its old pin become valid.
+            v.navigate(Selection::Workspace, w, cx);
+            assert!(v.selection == Selection::Workspace);
+            assert!(v.group_text_dialog.is_none());
+            v.navigate(Selection::Room(group), w, cx);
+            assert!(v.selection == Selection::Room(group));
+            assert!(v.group_text_dialog.is_none());
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("group-text-dialog").is_none());
+        assert_eq!(std::fs::read(&store_path).unwrap(), baseline);
+    })
+    .unwrap();
+    cx.run_until_parked();
 }
