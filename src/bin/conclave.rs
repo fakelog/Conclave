@@ -22,6 +22,8 @@ mod dot_starters;
 mod live_notices;
 #[path = "conclave/live_runs.rs"]
 mod live_runs;
+#[path = "conclave/observed_unread_ui.rs"]
+mod observed_unread_ui;
 #[path = "conclave/quick_brief.rs"]
 mod quick_brief;
 #[path = "conclave/workspace_accounts.rs"]
@@ -10049,16 +10051,17 @@ impl View {
             .size(px(44.))
             .p_0()
             .rounded(px(11.))
-            .accessibility_label(if self.data.is_account_pinned(id) {
-                format!("{} · pinned", a.name)
-            } else {
-                a.name.clone()
-            })
+            .accessibility_label(self.unread_account_label(a, self.data.is_account_pinned(id)))
             .accessibility_id(format!("conclave.sidebar.account.{id}"))
             .aria_selected(self.selection == Selection::Account(id))
             .tooltip(a.name.clone())
             .when(self.selection == Selection::Account(id), |b| b.primary())
-            .child(Avatar::new().name(a.name.clone()).with_size(px(34.)))
+            .child(self.unread_avatar(
+                id,
+                Avatar::new().name(a.name.clone()).with_size(px(34.)),
+                9,
+                cx,
+            ))
             .on_click(
                 cx.listener(move |this, _, w, cx| this.navigate(Selection::Account(id), w, cx)),
             )
@@ -10414,7 +10417,7 @@ impl View {
                 .h(px(54.))
                 .px_2()
                 .rounded(px(11.))
-                .accessibility_label(a.name.clone())
+                .accessibility_label(self.unread_account_label(&a, false))
                 .accessibility_id(format!("conclave.sidebar.account.{id}"))
                 .aria_selected(selected)
                 .tooltip(a.name.clone())
@@ -10467,7 +10470,10 @@ impl View {
                                         .truncate()
                                         .child(secondary.clone().test_text(secondary)),
                                 ),
-                        ),
+                        )
+                        .when_some(self.unread_summary(id), |row, summary| {
+                            row.child(self.unread_inline_badge(id, summary))
+                        }),
                 )
                 .on_click(
                     cx.listener(move |this, _, w, cx| this.navigate(Selection::Account(id), w, cx)),
@@ -10644,12 +10650,12 @@ impl View {
                                         PinnedTile::Account(a)=>{
                                         let id=a.id;
                                         Button::new(SharedString::from(format!("account-{id}"))).flex_1().min_w_0().h(px(98.)).rounded(px(16.))
-                                            .accessibility_label(format!("{} · pinned",a.name))
+                                            .accessibility_label(self.unread_account_label(a,true))
                                             .accessibility_id(format!("conclave.sidebar.account.{id}"))
                                             .aria_selected(self.selection==Selection::Account(id)).tooltip(a.name.clone())
                                             .when(self.selection==Selection::Account(id),|b|b.primary())
                                             .child(v_flex().w_full().min_w_0().items_center().gap_1()
-                                                .child(Avatar::new().name(a.name.clone()).with_size(px(48.)))
+                                                .child(self.unread_avatar(id, Avatar::new().name(a.name.clone()).with_size(px(48.)),99,cx))
                                                 .child(div().w_full().min_w_0().text_center().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(a.name.clone())))
                                             .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Account(id),w,cx)))
                                         }
@@ -11395,7 +11401,16 @@ impl View {
     }
     fn dashboard_overview(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         use conclave::workspace_status::{Target, summarize, upcoming_schedules};
-        let summary = summarize(&self.data, self.busy.keys().copied());
+        let mut summary = summarize(&self.data, self.busy.keys().copied());
+        let unread: BTreeMap<_, _> = self
+            .data
+            .accounts
+            .iter()
+            .filter_map(|a| self.unread_summary(a.id).map(|s| (a.id, s)))
+            .collect();
+        for id in unread.keys() {
+            summary.routes.entry(Target::Account(*id)).or_default();
+        }
         let upcoming = upcoming_schedules(&self.data, conclave::now_ms());
         let mut finals: Vec<_> = self
             .data
@@ -11457,6 +11472,11 @@ impl View {
                 ),
             };
             let attention = status.attention();
+            let unread_row = match target {
+                Target::Account(id) => unread.get(id).copied().map(|s| (*id, s)),
+                _ => None,
+            };
+            let needs_attention = attention > 0 || unread_row.is_some();
             let mut local = Vec::new();
             if status.local_workers > 0 {
                 local.push(format!("Busy markers {}", status.local_workers));
@@ -11503,6 +11523,10 @@ impl View {
                                 }),
                         )
                         .when_some(selection, |row, selection| {
+                            if let Some((id, _)) = unread_row {
+                                return row
+                                    .child(self.workspace_unread_open_button(id, *target, cx));
+                            }
                             row.child(
                                 Button::new(SharedString::from(format!(
                                     "workspace-route-{target:?}"
@@ -11515,6 +11539,9 @@ impl View {
                             )
                         }),
                 )
+                .when_some(unread_row, |row, (id, summary)| {
+                    row.child(self.workspace_unread_label(id, summary))
+                })
                 .when(
                     status.unresolved_delivery + status.failed_delivery > 0,
                     |row| {
@@ -11557,7 +11584,7 @@ impl View {
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
                                 "{}{}",
-                                if attention > 0 {
+                                if needs_attention {
                                     "Also locally active: "
                                 } else {
                                     ""
@@ -11566,7 +11593,7 @@ impl View {
                             )),
                     )
                 });
-            if attention > 0 {
+            if needs_attention {
                 attention_rows.push(row);
             } else if status.active() {
                 activity_rows.push(row);
@@ -11575,10 +11602,11 @@ impl View {
         let attention_count = attention_rows.len();
         let activity_count = activity_rows.len();
         let finals_count = finals.len();
-        let has_overlap = summary
-            .routes
-            .values()
-            .any(|s| s.attention() > 0 && s.active());
+        let has_overlap = summary.routes.iter().any(|(target, s)| {
+            s.active()
+                && (s.attention() > 0
+                    || matches!(target,Target::Account(id) if unread.contains_key(id)))
+        });
         let header_pin = self.workspace_header_pin();
         let muted = cx.theme().muted_foreground;
         let attention_section = v_flex()
@@ -11595,7 +11623,7 @@ impl View {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Needs review"),
+                            .child("Needs you"),
                     )
                     .when(attention_count > 0, |header| {
                         header.child(
@@ -11614,7 +11642,7 @@ impl View {
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("No unresolved local records."),
+                        .child("No unresolved local records or new observations."),
                 )
             })
             .children(attention_rows);
@@ -11652,7 +11680,7 @@ impl View {
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Active routes needing review are listed in Needs review."),
+                        .child("Active routes needing attention are listed in Needs you."),
                 )
             })
             .when(activity_count == 0 && !has_overlap, |p| {
@@ -12586,6 +12614,7 @@ impl View {
                     )
                     .test_support(),
             )
+            .when_some((!room && is_dot).then(||self.direct_unread_strip(id,cx)).flatten(),|panel,strip|panel.child(strip))
             .when_some(empty_history_account,|panel,account|panel.child(
                 h_flex().id("dot-empty-history").flex_shrink_0().flex_wrap().gap_2().items_center().justify_center().px_4().py_2()
                     .child(div().text_sm().text_color(cx.theme().muted_foreground)
