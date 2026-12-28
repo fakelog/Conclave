@@ -676,6 +676,9 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_sessions: Vec<crate::sessions::LocalSession>,
     pub rooms: Vec<crate::room::Room>,
+    /// Local group display preference; independent of account and room routes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned_rooms: Vec<Id>,
     #[serde(default)]
     pub mcp_servers: Vec<crate::mcp::Server>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -723,6 +726,7 @@ impl Default for Snapshot {
             saved_sessions: BTreeMap::new(),
             local_sessions: vec![],
             rooms: vec![],
+            pinned_rooms: vec![],
             mcp_servers: vec![],
             schedules: vec![],
             slack: Default::default(),
@@ -934,6 +938,15 @@ impl Snapshot {
                 }
             }
             if !room_ids.insert(room.id) {
+                return Err(Error::Conflict);
+            }
+        }
+        if self.pinned_rooms.len() > 512 {
+            return Err(Error::Limit);
+        }
+        let mut room_pins = BTreeSet::new();
+        for &id in &self.pinned_rooms {
+            if id.is_nil() || !room_ids.contains(&id) || !room_pins.insert(id) {
                 return Err(Error::Conflict);
             }
         }
@@ -1458,6 +1471,51 @@ impl crate::Store {
         self.save(&next)?;
         *state = next;
         result
+    }
+}
+
+impl Snapshot {
+    /// A group pin is only a local display preference, including archived
+    /// empty groups. It never changes membership or transfers an account pin.
+    pub fn is_room_pinned(&self, id: Id) -> bool {
+        !id.is_nil()
+            && self.pinned_rooms.contains(&id)
+            && self.rooms.iter().filter(|room| room.id == id).count() == 1
+    }
+
+    /// Compare the exact painted prior value before changing a local pin.
+    /// An old action cannot silently toggle the newer preference.
+    pub fn set_room_pinned(&mut self, id: Id, expected: bool, desired: bool) -> Result<()> {
+        if id.is_nil() {
+            return Err(Error::Invalid("group pin ID"));
+        }
+        let mut rooms = self.rooms.iter().filter(|room| room.id == id);
+        if rooms.next().is_none() {
+            return Err(Error::NotFound);
+        }
+        if rooms.next().is_some() {
+            return Err(Error::Conflict);
+        }
+        let count = self
+            .pinned_rooms
+            .iter()
+            .filter(|pinned| **pinned == id)
+            .count();
+        if count > 1 || (count == 1) != expected {
+            return Err(Error::Conflict);
+        }
+        if desired == expected {
+            return Ok(());
+        }
+        if desired {
+            if self.pinned_rooms.len() >= 512 {
+                return Err(Error::Limit);
+            }
+            self.pinned_rooms.push(id);
+        } else {
+            self.pinned_rooms.retain(|pinned| *pinned != id);
+        }
+        Ok(())
     }
 }
 
