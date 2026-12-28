@@ -134,6 +134,7 @@ fn candidate(state: &Snapshot, id: Id) -> Result<Snapshot> {
         .ok_or(Error::NotFound)?;
     next.forget_account_note_revision(id)?;
     next.forget_account_fact_revision(id)?;
+    next.forget_native_model_preference(id);
     next.accounts.remove(index);
     next.forget_account_pin(id);
     next.forget_account_section(id);

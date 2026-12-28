@@ -67,6 +67,7 @@ pub mod mcp_remove;
 pub mod model;
 pub mod models;
 pub mod muse;
+pub mod native_model_preference;
 pub mod observed_unread;
 pub mod orca;
 #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]

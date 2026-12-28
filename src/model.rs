@@ -926,6 +926,10 @@ pub struct Snapshot {
     /// Private local short facts; never prompt, route, group or export metadata.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) account_facts: Vec<crate::account_facts::AccountFactRecord>,
+    /// Explicit local Native model/effort preferences, never route or prompt metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) native_model_preferences:
+        Vec<crate::native_model_preference::NativeModelPreferenceRecord>,
     #[serde(default)]
     pub mcp_servers: Vec<crate::mcp::Server>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -978,6 +982,7 @@ impl Default for Snapshot {
             room_notes: vec![],
             account_notes: vec![],
             account_facts: vec![],
+            native_model_preferences: vec![],
             mcp_servers: vec![],
             schedules: vec![],
             slack: Default::default(),
@@ -1211,6 +1216,10 @@ impl Snapshot {
         crate::room_notes::validate_records(&self.room_notes, &room_ids)?;
         crate::account_notes::validate_records(&self.account_notes, &self.accounts)?;
         crate::account_facts::validate_records(&self.account_facts, &self.accounts)?;
+        crate::native_model_preference::validate_records(
+            &self.native_model_preferences,
+            &self.accounts,
+        )?;
         self.slack.validate(&room_ids)?;
         self.prompts.validate()?;
         self.native_journal.validate()?;
