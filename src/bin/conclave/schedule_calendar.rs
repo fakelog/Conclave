@@ -13,7 +13,9 @@ use gpui_kit::component::{
     time_field::{HourCycle, TimeField, TimeFieldState, TimePrecision},
 };
 
-const FREQUENCIES: [&str; 4] = ["Daily", "Weekdays (Mon–Fri)", "Weekly", "Once"];
+const FREQUENCIES: [&str; 5] = ["Daily", "Weekdays (Mon–Fri)", "Weekly", "Once", "Interval"];
+const RECURRING_FREQUENCIES: [&str; 4] = ["Daily", "Weekdays (Mon–Fri)", "Weekly", "Interval"];
+const INTERVAL_UNITS: [&str; 2] = ["Minutes", "Hours"];
 const DAYS: [&str; 7] = [
     "Monday",
     "Tuesday",
@@ -73,18 +75,27 @@ struct OnceRulePin {
     preview: conclave::schedule_once::CivilOncePreview,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct IntervalRulePin {
+    amount: String,
+    unit: conclave::schedule::IntervalUnit,
+    minutes: u32,
+}
 pub(super) struct CalendarHelper {
     id: Id,
     target: Option<(Account, Option<Id>)>,
     timing_schedule: Option<Id>,
     allow_once: bool,
     original_repeat: String,
+    original_delay: String,
     frequency: Entity<SelectState<Vec<&'static str>>>,
     weekday: Entity<SelectState<Vec<&'static str>>>,
     clock: Entity<TimeFieldState>,
     once_date: Entity<DatePickerState>,
     once_clock: Entity<InputState>,
     zone: Entity<InputState>,
+    interval_amount: Entity<InputState>,
+    interval_unit: Entity<SelectState<Vec<&'static str>>>,
 }
 impl CalendarHelper {
     fn new(view: &View, w: &mut Window, cx: &mut Context<View>) -> conclave::Result<Self> {
@@ -94,13 +105,14 @@ impl CalendarHelper {
         let timing_schedule = view.schedule_timing_edit;
         let allow_once = view.schedule_helper_once_allowed();
         let repeat = view.schedule_repeat.read(cx).value();
-        if repeat.len() > 1024 {
+        let delay = view.schedule_delay.read(cx).value();
+        if repeat.len() > 1024 || delay.len() > 1024 {
             return Err(Error::Limit);
         }
         let frequencies = if allow_once {
             &FREQUENCIES[..]
         } else {
-            &FREQUENCIES[..3]
+            &RECURRING_FREQUENCIES[..]
         };
         let frequency = cx.new(|cx| SelectState::new(frequencies.to_vec(), None, w, cx));
         let weekday = cx.new(|cx| SelectState::new(DAYS.to_vec(), None, w, cx));
@@ -125,6 +137,11 @@ impl CalendarHelper {
         let once_date = cx.new(|cx| DatePickerState::new(w, cx).time_zone(picker_utc));
         let once_clock = cx.new(|cx| InputState::new(w, cx).placeholder("HH:MM"));
         let zone = cx.new(|cx| InputState::new(w, cx).placeholder("UTC or Area/Place"));
+        let interval_amount = cx.new(|cx| InputState::new(w, cx).placeholder("Whole number"));
+        let interval_unit = cx.new(|cx| SelectState::new(INTERVAL_UNITS.to_vec(), None, w, cx));
+        cx.observe(&interval_amount, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&interval_unit, |_, _, cx| cx.notify()).detach();
         cx.observe(&frequency, |_, _, cx| cx.notify()).detach();
         cx.observe(&weekday, |_, _, cx| cx.notify()).detach();
         cx.observe(&clock, |_, _, cx| cx.notify()).detach();
@@ -137,12 +154,15 @@ impl CalendarHelper {
             timing_schedule,
             allow_once,
             original_repeat: repeat.to_string(),
+            original_delay: delay.to_string(),
             frequency,
             weekday,
             clock,
             once_date,
             once_clock,
             zone,
+            interval_amount,
+            interval_unit,
         })
     }
     pub(super) fn route_matches(&self, view: &View) -> bool {
@@ -163,6 +183,7 @@ impl CalendarHelper {
     fn original_matches(&self, view: &View, cx: &App) -> bool {
         self.route_matches(view)
             && self.original_repeat == view.schedule_repeat.read(cx).value().as_ref()
+            && self.original_delay == view.schedule_delay.read(cx).value().as_ref()
     }
     fn frequency(&self, cx: &App) -> Option<&'static str> {
         self.frequency.read(cx).selected_value().copied()
@@ -188,9 +209,30 @@ impl CalendarHelper {
             preview,
         })
     }
+    fn interval_pin(&self, cx: &App) -> conclave::Result<IntervalRulePin> {
+        use conclave::schedule::IntervalUnit;
+        if self.frequency(cx) != Some("Interval") {
+            return Err(Error::Conflict);
+        }
+        let unit = match self.interval_unit.read(cx).selected_value().copied() {
+            Some("Minutes") => IntervalUnit::Minutes,
+            Some("Hours") => IntervalUnit::Hours,
+            _ => return Err(Error::Invalid("choose minutes or hours")),
+        };
+        let amount = self.interval_amount.read(cx).value().to_string();
+        let minutes = conclave::schedule::interval_minutes(&amount, unit)?;
+        Ok(IntervalRulePin {
+            amount,
+            unit,
+            minutes,
+        })
+    }
     fn rule(&self, cx: &App) -> conclave::Result<String> {
         if self.frequency(cx) == Some("Once") {
             return Ok(self.once_pin(cx)?.preview.rule_text().to_owned());
+        }
+        if self.frequency(cx) == Some("Interval") {
+            return Ok(self.interval_pin(cx)?.minutes.to_string());
         }
         let time = self.clock.read(cx).time();
         calendar_rule(
@@ -282,6 +324,7 @@ impl View {
         session: Id,
         expected: &str,
         expected_once: Option<&OnceRulePin>,
+        expected_interval: Option<&IntervalRulePin>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -300,8 +343,16 @@ impl View {
             } else {
                 None
             };
+            let fresh_interval = if helper.frequency(cx) == Some("Interval") {
+                Some(helper.interval_pin(cx)?)
+            } else {
+                None
+            };
             let fresh = helper.rule(cx)?;
-            if fresh != expected || fresh_once.as_ref() != expected_once {
+            if fresh != expected
+                || fresh_once.as_ref() != expected_once
+                || fresh_interval.as_ref() != expected_interval
+            {
                 return Err(Error::Conflict);
             }
             Ok(fresh)
@@ -346,14 +397,20 @@ impl View {
         let session = helper.id;
         let matches = helper.original_matches(self, cx);
         let once = helper.frequency(cx) == Some("Once");
+        let interval = helper.frequency(cx) == Some("Interval");
+        let interval_expected = if interval {
+            helper.interval_pin(cx).ok()
+        } else {
+            None
+        };
         let once_expected = if once { helper.once_pin(cx).ok() } else { None };
         let rule = helper.rule(cx);
         let expected = rule.as_ref().cloned().unwrap_or_default();
         let error = rule.as_ref().err().map(ToString::to_string);
         let muted = cx.theme().muted_foreground;
-        GroupBox::new().outline().flex_shrink_0().title(if once{"One-time calendar rule"}else{"Calendar recurrence"}).child(
+        GroupBox::new().outline().flex_shrink_0().title(if once{"One-time calendar rule"}else if interval{"Relative interval"}else{"Calendar recurrence"}).child(
             v_flex().id("schedule-calendar-helper").gap_2()
-                .child(div().text_xs().text_color(muted).child("Choose an explicit clock and zone. The helper changes only the recurrence field; it does not enable a schedule."))
+                .child(div().text_xs().text_color(muted).child("Choose timing. The helper changes only the recurrence field; it does not enable a schedule."))
                 .child(Form::new().columns(if helper.frequency(cx)==Some("Weekly"){3}else{2})
                     .child(Field::new().label("Frequency").required(true)
                         .child(Select::new(&helper.frequency).id("schedule-calendar-frequency").placeholder("Choose frequency")
@@ -361,19 +418,26 @@ impl View {
                     .when(helper.frequency(cx)==Some("Weekly"),|form|form.child(Field::new().label("Day of week").required(true)
                         .child(Select::new(&helper.weekday).id("schedule-calendar-weekday").placeholder("Choose day")
                             .accessibility_label("Day of week").accessibility_id("conclave.schedule.calendar.weekday").w_full())))
-                    .when(!once,|form|form.child(Field::new().label("Time (24-hour)").required(true).child(
+                    .when(!once&&!interval,|form|form.child(Field::new().label("Time (24-hour)").required(true).child(
                         div().id("schedule-calendar-clock").child(TimeField::new(&helper.clock)).test_support())))
                     .when(once,|form|form.child(Field::new().label("Run date").required(true).child(
                         div().id("schedule-calendar-once-date").child(DatePicker::new(&helper.once_date)
                             .placeholder("Choose date").accessibility_label("Run date").accessibility_id("conclave.schedule.once.date").w_full()).test_support()))))
-                .child(Form::new().columns(if once{2}else{1})
+                .when(interval,|p|p.child(Form::new().columns(2)
+                    .child(Field::new().label("Every").required(true).child(
+                        div().id("schedule-interval-amount").child(Input::new(&helper.interval_amount)
+                            .aria_label("Whole interval amount").accessibility_id("conclave.schedule.interval.amount")).test_support()))
+                    .child(Field::new().label("Interval unit").required(true).child(
+                        Select::new(&helper.interval_unit).id("schedule-interval-unit").placeholder("Choose unit")
+                            .accessibility_label("Interval unit").accessibility_id("conclave.schedule.interval.unit").w_full()))))
+                .when(!interval,|p|p.child(Form::new().columns(if once{2}else{1})
                     .when(once,|form|form.child(Field::new().label("Time (HH:MM)").required(true).child(
                         div().id("schedule-calendar-once-clock").child(Input::new(&helper.once_clock)
                             .aria_label("Explicit once time HH:MM").accessibility_id("conclave.schedule.once.clock")).test_support())))
                     .child(Field::new().label("Timezone").required(true).child(
                     div().id("schedule-calendar-zone").child(Input::new(&helper.zone)
-                        .aria_label("Explicit UTC or IANA zone").accessibility_id("conclave.schedule.calendar.zone")).test_support())))
-                .child(div().text_xs().text_color(muted).child(if once{"Choose date, enter HH:MM and an explicit UTC/IANA zone. The exact UTC instant is fixed after review; no system timezone is inferred."}else{"UTC uses Z; an IANA zone uses the bundled timezone database. No system timezone is inferred."}))
+                        .aria_label("Explicit UTC or IANA zone").accessibility_id("conclave.schedule.calendar.zone")).test_support()))))
+                .child(div().text_xs().text_color(muted).child(if once{"Choose date, enter HH:MM and an explicit UTC/IANA zone. The exact UTC instant is fixed after review; no system timezone is inferred."}else if interval{"Relative repeat period: first delay remains unchanged. No timezone or epoch alignment. Review the exact first UTC slot before enabling."}else{"UTC uses Z; an IANA zone uses the bundled timezone database. No system timezone is inferred."}))
                 .when_some(once_expected.as_ref(),|p,pin|{
                     use conclave::schedule_once::CivilOnceResolution;
                     let resolution=match pin.preview.resolution(){
@@ -387,11 +451,11 @@ impl View {
                     .child(div().text_xs().text_color(muted).child(if once{"Exact one-time UTC rule to copy"}else{"Exact recurrence to copy"}))
                     .child(div().text_sm().child(rule.clone().test_text(rule))).test_support()))
                 .when_some(error,|p,error|p.child(div().text_xs().child(format!("Calendar rule not ready: {error}"))))
-                .when(!matches,|p|p.child(div().text_xs().child("The original recurrence or target changed. Cancel and reopen; nothing will be overwritten.")))
+                .when(!matches,|p|p.child(div().text_xs().child("The original delay, recurrence or target changed. Cancel and reopen; nothing will be overwritten.")))
                 .child(h_flex().gap_2().child(Button::new("schedule-calendar-apply")
-                    .label(if helper.original_repeat.is_empty(){"Use calendar rule"}else{"Replace recurrence field"})
+                    .label(if interval{"Use repeat minutes"}else if helper.original_repeat.is_empty(){"Use calendar rule"}else{"Replace recurrence field"})
                     .disabled(expected.is_empty()||!matches)
-                    .on_click(cx.listener(move|this,_,w,cx|this.apply_schedule_calendar(session,&expected,once_expected.as_ref(),w,cx))))
+                    .on_click(cx.listener(move|this,_,w,cx|this.apply_schedule_calendar(session,&expected,once_expected.as_ref(),interval_expected.as_ref(),w,cx))))
                     .child(Button::new("schedule-calendar-cancel").label("Cancel").on_click(cx.listener(move|this,_,_,cx|this.cancel_schedule_calendar(session,cx)))))
                 .test_support()
         ).into_any_element()
@@ -703,7 +767,7 @@ mod tests {
                     i.set_value("once@2027-01-04T09:30:00+05:00", w, cx)
                 });
                 // Stale callback must not overwrite the later manual grammar.
-                v.apply_schedule_calendar(id, &expected, None, w, cx);
+                v.apply_schedule_calendar(id, &expected, None, None, w, cx);
                 v.preview_schedule_create(cx);
                 assert!(v.schedule_create_review.is_none());
                 assert_eq!(
@@ -914,7 +978,7 @@ mod tests {
             assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
             view.update(cx, |v, cx| {
                 v.navigate(Selection::Schedules, w, cx);
-                v.apply_schedule_calendar(stale_session, &exact, None, w, cx);
+                v.apply_schedule_calendar(stale_session, &exact, None, None, w, cx);
                 assert!(v.schedule_repeat.read(cx).value().is_empty());
             });
             w.render_frame(cx);
@@ -1189,7 +1253,7 @@ mod tests {
             // the same authoring witness; a stale Apply must do nothing.
             enter(w, "schedule-calendar-zone", "europe/berlin", cx);
             view.update(cx, |v, cx| {
-                v.apply_schedule_calendar(session, expected.rule_text(), Some(&pin), w, cx)
+                v.apply_schedule_calendar(session, expected.rule_text(), Some(&pin), None, w, cx)
             });
             assert_eq!(
                 view.read(cx).schedule_repeat.read(cx).value().as_ref(),
@@ -1233,7 +1297,7 @@ mod tests {
             assert!(
                 w.try_find(SharedString::from(format!(
                     "list-item-{}",
-                    IndexPath::new(3)
+                    IndexPath::new(4)
                 )))
                 .is_none()
             );
