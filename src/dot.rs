@@ -3921,9 +3921,9 @@ mod tests {
         assert_eq!(std::fs::read(generic_path).unwrap(), bytes);
         // Library candidates bind the exact observed node/file and same
         // account/workspace/gen, but never require an unrelated room row.
-        let library = parse_library(&account,25,&json!({"nodes":[{"node_id":"lib-audio","file_id":"audio-file","title":"Fixture WAV","node_type":"file"}],"has_more":false})).unwrap();
+        let library = parse_library(&account,25,&json!({"nodes":[{"node_id":"lib-audio","file_id":"file-audio","title":"Fixture WAV","node_type":"file"}],"has_more":false})).unwrap();
         let library_target = library
-            .download_target(&account, "lib-audio", "audio-file")
+            .download_target(&account, "lib-audio", "file-audio")
             .unwrap();
         let library_scope = || {
             library_target
@@ -3932,7 +3932,7 @@ mod tests {
         };
         let library_path = dir.path().join("library.wav");
         let library_output = crate::export::PinnedOutput::prepare(&library_path).unwrap();
-        let mut library_item = make("audio-file", "fixture-audio-token", "audio/wav");
+        let mut library_item = make("file-audio", "fixture-audio-token", "audio/wav");
         library_item.receipt.message_id = None;
         library_item.receipt.library_node_id = Some("other-node".into());
         assert!(
