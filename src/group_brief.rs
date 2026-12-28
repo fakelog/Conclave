@@ -30,7 +30,7 @@ pub fn prepare_group_brief(data: &Snapshot, group: Id) -> Result<String> {
         }
         writeln!(&mut text, "- alias={mention}").map_err(|_| Error::Local)?;
     }
-    text.push_str("\nWork together on the task below. If another participant's input is needed, include their exact listed alias in your reply and explain what you need. The user reviews handoffs; do not assume peers have seen your answer.\n\nTask:\n");
+    text.push_str("\nWork together on the task below. If another participant's input is needed, write the at-sign plus their exact listed alias as a standalone word in your reply, without the alias= prefix, and explain what you need. The user reviews handoffs; do not assume peers have seen your answer.\n\nTask:\n");
     if text.len() > MAX_TEXT {
         return Err(Error::Limit);
     }
@@ -79,6 +79,7 @@ mod tests {
                 && text.contains("alias=@Beta\n")
                 && text.ends_with("Task:\n")
         );
+        assert!(text.contains("as a standalone word in your reply, without the alias= prefix"));
         assert!(
             group_address::group_mentioned_targets(&data, group, &text)
                 .unwrap()
