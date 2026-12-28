@@ -192,6 +192,13 @@ impl Downloaded {
         }
     }
 }
+/// The painted Save action may pause only this exact passive timer, never a
+/// replacement watcher or a read whose cancellation/worker lease is live.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupSaveWatch {
+    Stopped,
+    Armed(Id),
+}
 #[derive(Clone, PartialEq, Eq)]
 struct GroupPartScope {
     pin: conclave::artifact_gallery::GroupReplyPin,
@@ -338,15 +345,16 @@ impl View {
                 == Some(scope);
         }
         if let Some(group) = scope.group() {
-            return self
-                .group_history_part_scope(
-                    group.pin.group(),
-                    group.pin.message(),
-                    scope.kind,
-                    &scope.attachment,
-                )
-                .as_ref()
-                == Some(scope);
+            return self.group_save_watch_pin(group.pin.group()) == Some(GroupSaveWatch::Stopped)
+                && self
+                    .group_history_part_scope(
+                        group.pin.group(),
+                        group.pin.message(),
+                        scope.kind,
+                        &scope.attachment,
+                    )
+                    .as_ref()
+                    == Some(scope);
         }
         self.history_part_scope(
             scope.account.id,
@@ -471,7 +479,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         if let Some(scope) = self.direct_history_row_scope(pin, attachment, cx) {
-            self.choose_history_attachment_destination(&scope, w, cx);
+            self.choose_history_attachment_destination(&scope, None, w, cx);
         }
     }
     fn group_history_part_scope(
@@ -490,7 +498,6 @@ impl View {
             || self.adding
             || self.room_creating
             || self.vault_busy
-            || self.group_watch.is_some()
             || self.workbench_tool.is_some()
             || self.command_palette.is_some()
             || self.saved_document.is_some()
@@ -606,6 +613,25 @@ impl View {
                     })
         })
     }
+    fn group_save_watch_pin(&self, group: Id) -> Option<GroupSaveWatch> {
+        // The existing stop boundary signals every superseded group lease.
+        // Here we never signal one, nor retire a busy worker prematurely.
+        // Wait even for a cancelling observation from an older selection.
+        if self.selection != Selection::Room(group)
+            || !self.group_observation_leases.is_empty()
+            || !self.dot_watch_leases.is_empty()
+            || self.dot_live.is_some()
+        {
+            return None;
+        }
+        match self.group_watch {
+            None => Some(GroupSaveWatch::Stopped),
+            Some((room, _, _, generation)) if room == group => {
+                Some(GroupSaveWatch::Armed(generation))
+            }
+            _ => None,
+        }
+    }
     pub(super) fn group_attachment_save_button(
         &self,
         group: Id,
@@ -638,27 +664,50 @@ impl View {
         let painted = paint_index.and_then(|index| {
             self.group_history_part_scope_indexed(group, message.id, kind, attachment, Some(index))
         });
+        let watch = self.group_save_watch_pin(group);
+        let armed = self
+            .group_watch
+            .is_some_and(|(room, _, _, _)| room == group);
         let enabled = self.history_part_review.is_none()
+            && watch.is_some()
             && painted
                 .as_ref()
                 .is_some_and(|scope| self.history_part_scope_idle(scope));
         Some(Button::new(SharedString::from(format!("group-attachment-save-{}-{identity}",message.id))).small().outline()
-            .label("Save attachment…").accessibility_label(format!("Save public group attachment {}",attachment.name.as_deref().unwrap_or("attachment")))
-            .tooltip("Stop group observation first. Choose a new local file, review exact public attachment, then explicitly download. No private DM access or fallback.")
-            .disabled(!enabled).on_click(cx.listener(move|v,_,w,cx|if let Some(scope)=painted.as_ref(){v.choose_history_attachment_destination(scope,w,cx)})))
+            .label(if armed {"Save attachment… (pauses observation)"}else{"Save attachment…"})
+            .accessibility_label(format!("Save public group attachment {}{}",attachment.name.as_deref().unwrap_or("attachment"),if armed{" and pause observation"}else{""}))
+            .tooltip("Wait for current reads to finish. Save pauses this group's read-only observation if active; restart it explicitly. Choose a new local file and review the exact attachment before download. No private DM access or fallback.")
+            .disabled(!enabled).on_click(cx.listener(move|v,_,w,cx|if let (Some(scope),Some(watch))=(painted.as_ref(),watch){v.choose_history_attachment_destination(scope,Some(watch),w,cx)})))
     }
     fn choose_history_attachment_destination(
         &mut self,
         scope: &PartScope,
+        expected_watch: Option<GroupSaveWatch>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let current = match (scope.group(), expected_watch) {
+            (Some(group), Some(watch)) => {
+                self.group_save_watch_pin(group.pin.group()) == Some(watch)
+                    && self
+                        .group_history_part_scope(
+                            group.pin.group(),
+                            group.pin.message(),
+                            scope.kind,
+                            &scope.attachment,
+                        )
+                        .as_ref()
+                        == Some(scope)
+            }
+            (None, None) => self.history_part_scope_current(scope, cx),
+            _ => false,
+        };
         if scope.manual_path().is_some()
             || self.history_part_review.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
             || !self.history_part_scope_idle(scope)
-            || !self.history_part_scope_current(scope, cx)
+            || !current
         {
             return;
         }
@@ -678,13 +727,30 @@ impl View {
             cx.notify();
             return;
         };
+        // The exact source, durable claim fence, current idle watcher and
+        // chooser prerequisites all passed synchronously. Only now stop the
+        // selected group's passive timer; no leases exist to cancel.
+        let paused_group = matches!(expected_watch, Some(GroupSaveWatch::Armed(_)));
+        if paused_group {
+            self.set_group_watch(None);
+        }
+        // Keep strict stopped-state validation for picker, review and save.
+        if !self.history_part_scope_current(scope, cx) {
+            cx.notify();
+            return;
+        }
         // Do not pass a remote filename to the system chooser. The exact
         // observed original name is displayed in the later local review.
         let token = Id::new_v4();
         self.history_save_picker = Some(token);
         let response = cx.prompt_for_new_path(dirs.home_dir(), Some("attachment"));
         let scope = scope.clone();
-        self.status = "Choose a new local output. Nothing downloaded yet.".into();
+        self.status = if paused_group {
+            "Group observation paused. Choose a new local output; nothing downloaded yet."
+        } else {
+            "Choose a new local output. Nothing downloaded yet."
+        }
+        .into();
         cx.notify();
         cx.spawn_in(w,async move|weak,cx|{
             let result=response.await;
@@ -697,7 +763,7 @@ impl View {
                         Ok(destination)=>v.show_history_part_review(&scope,plan,destination,w,cx),
                         Err(_)=>{v.status="Choose a new, unused local file. Nothing downloaded.".into();cx.notify();},
                     },
-                    Ok(Ok(None))=>{v.status="Save chooser cancelled. Nothing downloaded.".into();cx.notify();},
+                    Ok(Ok(None))=>{v.status=if paused_group{"Save chooser cancelled. Group observation remains stopped; nothing downloaded."}else{"Save chooser cancelled. Nothing downloaded."}.into();cx.notify();},
                     _=>{v.status="System Save chooser unavailable or invalid output. Nothing downloaded.".into();cx.notify();},
                 }
             });
@@ -1204,6 +1270,82 @@ mod tests {
         let button = SharedString::from(format!(
             "group-attachment-save-{public}-CalpicoFile_fixture"
         ));
+        // Arm a synthetic timer far in the future, never a real observation.
+        // An old painted generation and live/cancelling leases must not be
+        // stopped or replaced by the Save action.
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let generation = Id::new_v4();
+                v.set_group_watch(Some((room, u64::MAX, 0, generation)));
+                let attachment = v.data.rooms[0].messages[0].dot_attachments[0].clone();
+                let scope = v
+                    .group_history_part_scope(room, public, SourceKind::File, &attachment)
+                    .unwrap();
+                let old = v.group_save_watch_pin(room).unwrap();
+                let new_generation = Id::new_v4();
+                v.set_group_watch(Some((room, u64::MAX, 0, new_generation)));
+                v.choose_history_attachment_destination(&scope, Some(old), w, cx);
+                assert!(v.history_save_picker.is_none());
+                assert_eq!(v.group_watch.map(|(_, _, _, g)| g), Some(new_generation));
+                let current = v.group_save_watch_pin(room).unwrap();
+                let flag = Arc::new(AtomicBool::new(false));
+                v.busy.insert(id, flag.clone());
+                v.group_observation_leases.insert(
+                    id,
+                    GroupObservationLease {
+                        room,
+                        generation: new_generation,
+                        flag: flag.clone(),
+                    },
+                );
+                v.choose_history_attachment_destination(&scope, Some(current), w, cx);
+                assert!(v.history_save_picker.is_none() && !flag.load(Ordering::Acquire));
+                assert!(Arc::ptr_eq(v.busy.get(&id).unwrap(), &flag));
+                flag.store(true, Ordering::Release);
+                v.choose_history_attachment_destination(&scope, Some(current), w, cx);
+                assert!(v.history_save_picker.is_none() && flag.load(Ordering::Acquire));
+                assert_eq!(v.group_watch.map(|(_, _, _, g)| g), Some(new_generation));
+                // Fixture-only retirement of the known synthetic read lease.
+                v.group_observation_leases.remove(&id);
+                v.busy.remove(&id);
+                cx.notify();
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            for _ in 0..8 {
+                if w.try_find(button.clone()).is_some_and(|r| r.visible()) {
+                    break;
+                }
+                w.scroll(
+                    "messages",
+                    gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-180.))),
+                    app,
+                );
+            }
+            assert!(w.find(button.clone()).visible());
+            assert_ne!(w.find(button.clone()).disabled(), Some(true));
+            w.click(button.clone(), app);
+            let v = view.read(app);
+            assert!(
+                v.group_watch.is_none()
+                    && v.busy.is_empty()
+                    && v.history_part_review.is_none()
+                    && v.history_part_fixture_pending.is_none()
+            );
+        })
+        .unwrap();
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(v.group_watch.is_none() && v.history_save_picker.is_none());
+            assert!(v.status.contains("remains stopped"));
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
         let choose = |cx: &mut gpui_kit::TestAppContext, path: &std::path::Path| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
