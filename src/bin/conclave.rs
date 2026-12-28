@@ -94,6 +94,8 @@ mod member_actions;
 mod older_history;
 #[path = "conclave/palette_focus.rs"]
 mod palette_focus;
+#[path = "conclave/palette_roster.rs"]
+mod palette_roster;
 #[path = "conclave/prompt_actions.rs"]
 mod prompt_actions;
 #[path = "conclave/prompt_slash.rs"]
@@ -9576,33 +9578,8 @@ impl View {
         }
         cx.notify();
     }
-    fn palette_entries(&self) -> Vec<(String, Selection)> {
-        let mut items = vec![
-            ("Workspace dashboard".into(), Selection::Workspace),
-            ("Search local transcripts".into(), Selection::Search),
-            ("MCP workspace".into(), Selection::Mcp),
-            ("Prompt schedules".into(), Selection::Schedules),
-            ("Slack Socket Mode".into(), Selection::Slack),
-        ];
-        items.extend(
-            self.data
-                .accounts
-                .iter()
-                .filter(|a| self.data.require_direct_owner(a.id).is_ok())
-                .map(|a| {
-                    (
-                        format!("Account: {} • {}", a.name, a.provider.label()),
-                        Selection::Account(a.id),
-                    )
-                }),
-        );
-        items.extend(
-            self.data
-                .rooms
-                .iter()
-                .map(|r| (format!("Room: {}", r.name), Selection::Room(r.id))),
-        );
-        items
+    fn palette_entries(&self) -> Vec<palette_roster::PaletteEntry> {
+        palette_roster::entries(&self.data, &self.credentials)
     }
 
     fn close_command_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -9619,7 +9596,9 @@ impl View {
             command::{Command, CommandItem, CommandState},
         };
         // Do not bury a modal decision or discard any pending chat draft.
-        if self.command_palette.is_some()
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self.command_palette.is_some()
             || self.dot_batch_dialog.is_some()
             || self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
@@ -9647,6 +9626,8 @@ impl View {
             self.selection,
             self.group_management,
             self.app_settings_open,
+            self.profile_switch_route_generation,
+            self.app_settings_scope_generation,
         );
         // The Command component returns its original input index even after
         // filtering. Capture that exact list for the whole modal lifetime.
@@ -9698,20 +9679,19 @@ impl View {
                             .accessibility_id("conclave.command-palette.query")
                             .bordered(false)
                             .max_h(window.viewport_size().height * 0.60)
-                            .items(
-                                entries
-                                    .iter()
-                                    .map(|(label, _)| CommandItem::new().label(label.clone())),
-                            )
+                            .items(entries.iter().map(|entry| {
+                                CommandItem::new()
+                                    .label(entry.label.clone())
+                                    .keywords(entry.keywords.iter().cloned())
+                            }))
                             .on_confirm(move |index, w, app| {
-                                let Some((label, target)) = (index.section == 0
-                                    && index.column == 0)
+                                let Some(entry) = (index.section == 0 && index.column == 0)
                                     .then(|| choices.get(index.row))
                                     .flatten()
                                 else {
                                     return;
                                 };
-                                let target = *target;
+                                let target = entry.target;
                                 let _ = owner.update(app, |view, cx| {
                                     if !view
                                         .command_palette
@@ -9728,11 +9708,11 @@ impl View {
                                             view.selection,
                                             view.group_management,
                                             view.app_settings_open,
+                                            view.profile_switch_route_generation,
+                                            view.app_settings_scope_generation,
                                         )
                                         || view.app_settings_has_draft(cx)
-                                        || !current.iter().any(|(current_label, current_target)| {
-                                            current_label == label && *current_target == target
-                                        })
+                                        || !current.iter().any(|candidate| candidate == entry)
                                     {
                                         view.close_command_palette(w, cx);
                                         view.status =
