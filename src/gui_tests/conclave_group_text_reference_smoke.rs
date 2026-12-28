@@ -234,4 +234,183 @@ fn exercise() {
     })
     .unwrap();
     cx.run_until_parked();
+    // Outbound review is separate from preparation, and queue admission
+    // never calls the transport. Stop the navigation-started watcher BEFORE
+    // creating any synthetic credential, using the actual modal action.
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("group-text-reference-open", cx);
+        assert!(w.find("group-text-stop-observation").visible());
+        w.click("group-text-stop-observation", cx);
+        assert!(view.read(cx).group_watch.is_none());
+        w.click("group-text-close", cx);
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let exact = "@Alpha @unknown\n[FINAL]\nliteral reference";
+    std::fs::write(&one, exact).unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(b, "synthetic-inert-token-not-used".into())
+                .unwrap();
+            // Caption-only strict @Beta route, even if selected chip differs.
+            v.composer
+                .update(cx, |i, cx| i.set_value("@Beta exact caption", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("group-recipient-{a}")), cx);
+    })
+    .unwrap();
+    // All three source files are individually allowed and retained fully,
+    // but their exact compiled body cannot be queued above MAX_TEXT.
+    let large_names = ["large1.txt", "large2.txt", "large3.txt"];
+    let large_paths = large_names.map(|name| dir.path().join(name));
+    for path in &large_paths {
+        std::fs::write(path, "x".repeat(90_000)).unwrap();
+    }
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("group-text-reference-open", cx);
+        view.update(cx, |v, cx| {
+            v.group_text_fixture_choice(large_paths.to_vec(), cx)
+        });
+        w.click("group-text-prepare", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let ids = view.read(cx).group_text_fixture_ids();
+        assert_eq!(ids.len(), 3);
+        let size = "@Beta exact caption".len()
+            + large_names
+                .iter()
+                .map(|name| format!("\n\n[Reference: {name}]\n").len() + 90_000)
+                .sum::<usize>();
+        let expected = format!("Text to send: {size} / {} UTF-8 bytes", conclave::MAX_TEXT);
+        assert!(texts(w).iter().any(|t| t.text() == expected));
+        assert!(w.find("group-text-outbound-over-limit").visible());
+        assert_eq!(w.find("group-text-outbound-review").disabled(), Some(true));
+        assert!(view.read(cx).group_text_fixture_outbound_ids().is_none());
+        assert_eq!(std::fs::read(&store_path).unwrap(), baseline);
+        w.click(
+            SharedString::from(format!("group-text-remove-{}", ids[0])),
+            cx,
+        );
+        assert_eq!(view.read(cx).group_text_fixture_ids().len(), 2);
+        let size = size - format!("\n\n[Reference: {}]\n", large_names[0]).len() - 90_000;
+        let expected = format!("Text to send: {size} / {} UTF-8 bytes", conclave::MAX_TEXT);
+        assert!(texts(w).iter().any(|t| t.text() == expected));
+        assert!(w.try_find("group-text-outbound-over-limit").is_none());
+        assert_ne!(w.find("group-text-outbound-review").disabled(), Some(true));
+        assert_eq!(std::fs::read(&store_path).unwrap(), baseline);
+        // Core independently checks actual 180k review body. No need to
+        // paint it in the native fixture; the smaller review below proves
+        // actual pointer commit and stale actions.
+        w.click("group-text-close", cx);
+    })
+    .unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("group-text-reference-open", cx);
+        view.update(cx, |v, cx| {
+            v.group_text_fixture_choice(vec![one.clone(), two.clone()], cx)
+        });
+        assert!(view.read(cx).group_text_fixture_ids().is_empty());
+        assert_eq!(std::fs::read(&store_path).unwrap(), baseline);
+        w.click("group-text-prepare", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let old = cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).group_text_fixture_ids().len(), 2);
+        w.click("group-text-outbound-review", cx);
+        assert!(w.find("group-text-outbound-body").visible());
+        let expected = format!("@Beta exact caption\n\n[Reference: notes.txt]\n{exact}\n\n[Reference: data.json]\n{{\"fixture\":true}}");
+        assert!(texts(w).iter().any(|t| t.text() == expected));
+        assert!(texts(w).iter().any(|t| t.text() == "Recipient: Beta (Dot)"));
+        assert!(texts(w).iter().any(|t| t.text() == "Profile: fixture-profile-Beta · Room: fixture-room-Beta"));
+        let bytes = format!("{} UTF-8 bytes", expected.len());
+        assert!(texts(w).iter().any(|t| t.text() == bytes));
+        // A stale underlying observation action must not create a new watch.
+        view.update(cx, |v, cx| v.toggle_group_watch(group, cx));
+        assert!(view.read(cx).group_watch.is_none());
+        assert_eq!(std::fs::read(&store_path).unwrap(), baseline);
+        assert!(view.read(cx).group_watch.is_none());
+        assert!(view.read(cx).busy.is_empty());
+        let old = view.read(cx).group_text_fixture_outbound_ids().unwrap();
+        w.click("group-text-outbound-back", cx);
+        let ids = view.read(cx).group_text_fixture_ids();
+        w.click(SharedString::from(format!("group-text-remove-{}", ids[1])), cx);
+        // A different retained set gets a new review; old painted Queue
+        // cannot consume it.
+        w.click("group-text-outbound-review", cx);
+        assert!(view.read(cx).group_text_fixture_outbound_ids().is_some());
+        view.update(cx, |v, cx| v.group_text_fixture_confirm(old.0, old.1, w, cx));
+        assert_eq!(std::fs::read(&store_path).unwrap(), baseline);
+        assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), "@Beta exact caption");
+        // Changing the raw caption invalidates the exact displayed review.
+        let stale = view.read(cx).group_text_fixture_outbound_ids().unwrap();
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |i, cx| i.set_value("@Alpha changed caption", w, cx));
+            v.group_text_fixture_confirm(stale.0, stale.1, w, cx);
+        });
+        w.render_frame(cx);
+        assert!(view.read(cx).group_text_dialog.is_none());
+        assert_eq!(std::fs::read(&store_path).unwrap(), baseline);
+        stale
+    }).unwrap();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |i, cx| i.set_value("@Beta exact caption", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("group-text-reference-open", cx);
+        view.update(cx, |v, cx| {
+            v.group_text_fixture_choice(vec![one.clone()], cx)
+        });
+        w.click("group-text-prepare", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("group-text-outbound-review", cx);
+        let expected = format!("@Beta exact caption\n\n[Reference: notes.txt]\n{exact}");
+        assert!(texts(w).iter().any(|t| t.text() == expected));
+        // Replaced file cannot change the immutable reviewed prompt.
+        std::fs::write(&one, "REPLACEMENT_AFTER_REVIEW").unwrap();
+        view.update(cx, |v, cx| {
+            v.group_text_fixture_confirm(old.0, old.1, w, cx)
+        });
+        assert_eq!(std::fs::read(&store_path).unwrap(), baseline);
+        w.click("group-text-queue-confirm", cx);
+        let v = view.read(cx);
+        assert!(v.group_text_dialog.is_none());
+        assert!(v.group_watch.is_none());
+        assert!(v.busy.is_empty());
+        assert!(v.composer.read(cx).value().is_empty());
+        let r = v.data.rooms.iter().find(|r| r.id == group).unwrap();
+        assert_eq!(r.queue.len(), 1);
+        assert!(r.active.is_none());
+        assert_eq!(r.queue[0].member, b);
+        assert_eq!(r.queue[0].prompt, expected);
+        assert_eq!(r.messages.last().unwrap().text, expected);
+        assert_ne!(std::fs::read(&store_path).unwrap(), baseline);
+    })
+    .unwrap();
+    // No Send next or observation action in this fixture.
+    cx.run_until_parked();
 }
