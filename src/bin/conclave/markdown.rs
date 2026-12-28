@@ -392,6 +392,54 @@ pub(super) fn render_passive_if_parsed(
     ))
 }
 
+/// Passive group Markdown upgrades only genuine supported structure. A plain
+/// paragraph or unsupported-only markup keeps the exact literal presentation.
+fn has_group_structure(tree: &Node) -> bool {
+    let mut nodes = vec![tree];
+    while let Some(node) = nodes.pop() {
+        if matches!(
+            node,
+            Node::Heading(_)
+                | Node::List(_)
+                | Node::Blockquote(_)
+                | Node::ThematicBreak(_)
+                | Node::Table(_)
+                | Node::Strong(_)
+                | Node::Emphasis(_)
+                | Node::Delete(_)
+                | Node::InlineCode(_)
+                | Node::Break(_)
+        ) {
+            return true;
+        }
+        // The passive inline renderer keeps unsupported nodes as source,
+        // including their nested children. Do not search inside those nodes.
+        if matches!(node, Node::Root(_) | Node::Paragraph(_))
+            && let Some(children) = node.children()
+        {
+            nodes.extend(children);
+        }
+    }
+    false
+}
+
+pub(super) fn render_group_passive_if_structured(
+    source: &str,
+    colors: ColorTokens,
+    foreground: Hsla,
+) -> Option<Div> {
+    let tree = parse(source)?;
+    if !has_group_structure(&tree) {
+        return None;
+    }
+    Some(block(
+        &tree,
+        source,
+        MarkdownColors::new(colors, foreground),
+        None,
+    ))
+}
+
 /// The direct transcript supplies an exact current-row action. All other
 /// readers and bounded/partial article previews remain passive.
 pub(super) fn render_direct(
@@ -457,6 +505,33 @@ mod tests {
         assert!(matches!(children[3], Node::Blockquote(_)));
         assert!(matches!(children[4], Node::Table(_)));
         assert!(matches!(children[5], Node::Code(_)));
+    }
+
+    #[test]
+    fn group_passive_structure_is_supported_and_bounded() {
+        for source in [
+            "# Heading",
+            "**Bold**",
+            "*emphasis*",
+            "~~strike~~",
+            "`inline code`",
+            "- first\n- second",
+            "> quote",
+            "| A | B |\n| --- | --- |\n| 1 | 2 |",
+            "---",
+        ] {
+            assert!(has_group_structure(&parse(source).unwrap()), "{source}");
+        }
+        for source in [
+            "Plain text\n\nAnother paragraph",
+            "[**label**](https://example.invalid)",
+            "![image](https://example.invalid/img.png)",
+            "<script>test()</script>",
+            "```rust\nfn main() {}\n```",
+        ] {
+            assert!(!has_group_structure(&parse(source).unwrap()), "{source}");
+        }
+        assert!(parse(&format!("# {}", "x".repeat(MAX_BYTES))).is_none());
     }
 
     #[test]

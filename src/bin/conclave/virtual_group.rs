@@ -49,6 +49,7 @@ enum ItemShape {
         previous: Option<(Role, Option<Id>)>,
         deleted: bool,
         rich: bool,
+        passive_markdown_source: bool,
         highlighted: bool,
         attachment_source: bool,
     },
@@ -170,6 +171,17 @@ impl GroupFrame {
                     .map(|m| (m.role, m.member)),
                 deleted,
                 rich: index >= rich_start,
+                // A canonical source edit can invalidate passive rendering
+                // without changing the public row bytes or stamp. Re-measure
+                // that row even if it remains in the same rich-budget tail.
+                passive_markdown_source: !deleted
+                    && index >= rich_start
+                    && row.role == Role::Assistant
+                    && row.delivery == Delivery::Accepted
+                    && !row.text.contains("```")
+                    && scope
+                        .pin(row)
+                        .is_some_and(|pin| pin.current_dot_author(&view.data).is_some()),
                 highlighted: current == Some(row.id),
                 attachment_source: !deleted
                     && !row.dot_attachments.is_empty()

@@ -293,13 +293,46 @@ impl View {
                                 .and_then(|pin| {
                                     self.render_group_code_body(pin, body, colors, actions)
                                 });
-                                code_body.unwrap_or_else(|| {
-                                    let body = body.to_owned();
-                                    div()
-                                        .text_size(px(14.))
-                                        .line_height(px(22.))
-                                        .child(body.clone().test_text(body))
-                                })
+                                code_body
+                                    .or_else(|| {
+                                        // Keep the existing fenced-code path unchanged. Only an
+                                        // exact current stamped public Dot contribution may gain
+                                        // passive rich structure in this bounded recent tail.
+                                        if deleted
+                                            || m.role != Role::Assistant
+                                            || m.delivery != Delivery::Accepted
+                                            || index < paint.rich_start
+                                            || body.contains("```")
+                                        {
+                                            return None;
+                                        }
+                                        let rich =
+                                            conclave_markdown::render_group_passive_if_structured(
+                                                body,
+                                                colors,
+                                                colors.surface_foreground,
+                                            )?;
+                                        let pin = paint.reply_scope?.pin(m)?;
+                                        if pin.current_dot_author(&self.data).is_none() {
+                                            return None;
+                                        }
+                                        Some(
+                                            div().w_full().child(
+                                                rich.id(SharedString::from(format!(
+                                                    "group-markdown-body-{}",
+                                                    m.id
+                                                )))
+                                                .test_support(),
+                                            ),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        let body = body.to_owned();
+                                        div()
+                                            .text_size(px(14.))
+                                            .line_height(px(22.))
+                                            .child(body.clone().test_text(body))
+                                    })
                             })
                             .children(m.dot_attachments.iter().map(|att| {
                                 h_flex()
@@ -442,5 +475,260 @@ impl View {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod markdown_tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn native_public_group_markdown_short_and_virtual_exact_source() {
+        for long in [false, true] {
+            std::thread::Builder::new()
+                .name(format!("group-passive-markdown-{long}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(long))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(long: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let path = store.path().to_owned();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Markdown author",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        let member = account.id;
+        data.add_account(account.clone()).unwrap();
+        let make = |remote: &str, text: &str| {
+            conclave::dot::verified_message_for_desktop_fixture(&account,&serde_json::json!({
+            "id":remote,"room_id":"fixture-room","account_user_id":"fixture-dot-member","created_at":"2026-01-02T00:00:10Z",
+            "content":{"text":text}
+        })).unwrap()
+        };
+        let private = data
+            .append(
+                member,
+                make("private-before-group", "# Private literal history"),
+            )
+            .unwrap();
+        let group = data
+            .create_owned_room("Markdown group", vec![member], conclave::RoomMode::Manual)
+            .unwrap();
+        data.rooms[0]
+            .member_epochs
+            .get_mut(&member)
+            .unwrap()
+            .joined_at_ms = 1;
+        let projection =
+            conclave::room_async_projection::RoomProjection::capture(&data, member, group, 1)
+                .unwrap();
+        let text = "# Public report\n\n**Exact** summary\n\n- One\n- Two\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n[Inert](https://example.invalid) ![image](https://example.invalid/p.png) <img src=\"file:///example\">";
+        projection
+            .merge_celsius(
+                &mut data,
+                conclave::dot_celsius::CelsiusObservation {
+                    account: member,
+                    profile: "fixture-profile".into(),
+                    room: "fixture-room".into(),
+                    event: conclave::dot_celsius::CelsiusEvent::Message {
+                        message: Box::new(make("public-markdown", text)),
+                        update: false,
+                    },
+                },
+            )
+            .unwrap();
+        let public = data.rooms[0].messages[0].id;
+        let source = data.rooms[0].projection_provenance[&public].source_id;
+        // Legacy/unknown contributions remain plain; do not infer provenance.
+        let legacy = Message::new(
+            Role::Assistant,
+            "# Legacy literal".into(),
+            Some(member),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        let legacy_id = legacy.id;
+        let unknown = Message::new(
+            Role::Assistant,
+            "# Unknown literal".into(),
+            Some(member),
+            Delivery::Unknown,
+        )
+        .unwrap();
+        let unknown_id = unknown.id;
+        data.rooms[0].messages.extend([legacy, unknown]);
+        if long {
+            for index in 0..conclave::group_timeline::VIRTUAL_GROUP_THRESHOLD {
+                data.rooms[0].messages.push(
+                    Message::new(
+                        Role::System,
+                        format!("Cached public filler {index}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let rich = |id: Id| SharedString::from(format!("group-markdown-body-{id}"));
+        let row = |id: Id| SharedString::from(format!("chat-message-{id}"));
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Room(group), w, cx);
+                v.set_group_watch(None);
+                v.room_history_limits.insert(member, 20);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).virtual_group.is_some(), long);
+            assert!(
+                w.find(SharedString::from(format!("group-retained-row-{private}")))
+                    .visible()
+            );
+            assert!(w.try_find(rich(private)).is_none());
+        })
+        .unwrap();
+        app.run_until_parked();
+        let reveal = |app: &mut gpui_kit::HeadlessAppContext, id: Id| {
+            app.update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    v.request_group_reveal(group, id, virtual_group::GroupReveal::Goal);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+        };
+        reveal(&mut app, public);
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find(row(public)).visible());
+            assert!(w.find(rich(public)).visible());
+            assert!(w.try_find(rich(legacy_id)).is_none());
+            assert!(w.try_find(rich(unknown_id)).is_none());
+            view.update(cx, |v, cx| {
+                // Canonical mismatch alone must invalidate rendering and
+                // measurement while the durable public message stays local.
+                let canonical = v
+                    .data
+                    .conversations
+                    .get_mut(&member)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == source)
+                    .unwrap();
+                canonical.text.push_str(" changed source only");
+                cx.notify();
+            });
+        })
+        .unwrap();
+        app.run_until_parked();
+        reveal(&mut app, public);
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find(row(public)).visible());
+            assert!(w.try_find(rich(public)).is_none());
+            assert!(
+                gpui_kit::base::test_support::texts(w)
+                    .iter()
+                    .any(|t| t.visible() && t.text() == text)
+            );
+            view.update(cx, |v, cx| {
+                let canonical = v
+                    .data
+                    .conversations
+                    .get_mut(&member)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == source)
+                    .unwrap();
+                canonical.text = text.into();
+                cx.notify();
+            });
+        })
+        .unwrap();
+        app.run_until_parked();
+        reveal(&mut app, public);
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find(rich(public)).visible());
+            view.update(cx, |v, cx| {
+                // Same verified historical route's tombstone redacts the
+                // public source and removes the rich body entirely.
+                let page =
+                    conclave::dot::tombstone_page_for_desktop_fixture(&account, "public-markdown")
+                        .unwrap();
+                projection.merge_page(&mut v.data, page).unwrap();
+                cx.notify();
+            });
+        })
+        .unwrap();
+        app.run_until_parked();
+        reveal(&mut app, public);
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find(row(public)).visible());
+            assert!(w.try_find(rich(public)).is_none());
+            assert!(
+                gpui_kit::base::test_support::texts(w)
+                    .iter()
+                    .any(|t| t.visible() && t.text() == conclave::export::REMOTE_DELETED_NOTICE)
+            );
+            let v = view.read(cx);
+            assert!(v.credentials.is_empty() && v.busy.is_empty() && v.group_watch.is_none());
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
     }
 }
