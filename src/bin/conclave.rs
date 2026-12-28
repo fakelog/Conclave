@@ -848,22 +848,23 @@ mod dot_file_gui_tests {
         }
     }
 }
-#[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
-fn save_with_pdf_candidate(
+#[cfg(target_os = "linux")]
+fn save_with_media_candidate(
     download: &conclave::dot::Downloaded,
     destination: &conclave::export::PinnedOutput,
-    pdf_scope: Option<conclave::download_preview::SavedPdfScope>,
+    scope: Option<conclave::download_preview::SavedMediaScope>,
 ) -> conclave::Result<Option<conclave::download_preview::SavedPreview>> {
-    if download.receipt().mime_type.as_deref() == Some("application/pdf")
-        && let Some(scope) = pdf_scope
-    {
-        return download
+    use conclave::download_preview::SavedPreview;
+    match (download.receipt().mime_type.as_deref(), scope) {
+        (Some("audio/wav" | "audio/x-wav"), Some(scope)) => download
+            .save_pinned_with_scoped_audio_candidate(destination, scope)
+            .map(|candidate| candidate.map(|audio| SavedPreview::Audio(Box::new(audio)))),
+        #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+        (Some("application/pdf"), Some(scope)) => download
             .save_pinned_with_pdf_candidate(destination, scope)
-            .map(|candidate| {
-                candidate.map(|pdf| conclave::download_preview::SavedPreview::Pdf(Box::new(pdf)))
-            });
+            .map(|candidate| candidate.map(|pdf| SavedPreview::Pdf(Box::new(pdf)))),
+        _ => download.save_pinned_with_preview(destination),
     }
-    download.save_pinned_with_preview(destination)
 }
 
 struct DotSavedPreview {
@@ -1566,6 +1567,8 @@ struct View {
     dot_picker_request: Option<Id>,
     dot_saved_preview: Option<DotSavedPreview>,
     saved_document: Option<saved_document::SavedDocumentDialog>,
+    #[cfg(target_os = "linux")]
+    audio_worker_lease: saved_document::AudioWorkerLease,
     #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
     pdf_worker_lease: saved_document::PdfWorkerLease,
     dot_watch: Option<DirectWatch>,
@@ -2158,6 +2161,8 @@ impl View {
             dot_picker_request: None,
             dot_saved_preview: None,
             saved_document: None,
+            #[cfg(target_os = "linux")]
+            audio_worker_lease: saved_document::AudioWorkerLease::default(),
             #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
             pdf_worker_lease: saved_document::PdfWorkerLease::default(),
             dot_watch: None,
@@ -5827,8 +5832,10 @@ impl View {
                 return;
             }
         };
-        #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
-        let pdf_scope = target.capture_pdf_scope(&self.data, &self.credentials).ok();
+        #[cfg(target_os = "linux")]
+        let media_scope = target
+            .capture_media_scope(&self.data, &self.credentials)
+            .ok();
         let raw = self.dot_download_path.read(cx).value().to_string();
         if raw.trim().is_empty() {
             self.status = "Enter the exact new output file path".into();
@@ -5864,13 +5871,9 @@ impl View {
                 return Err(Error::Cancelled);
             }
             let preview = if preview_allowed {
-                #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
-                let saved = save_with_pdf_candidate(&downloaded, &destination, pdf_scope)?;
-                #[cfg(not(all(
-                    feature = "pdf-preview",
-                    target_os = "linux",
-                    target_arch = "x86_64"
-                )))]
+                #[cfg(target_os = "linux")]
+                let saved = save_with_media_candidate(&downloaded, &destination, media_scope)?;
+                #[cfg(not(target_os = "linux"))]
                 let saved = downloaded.save_pinned_with_preview(&destination)?;
                 saved
             } else {
@@ -5896,12 +5899,19 @@ impl View {
                             && this.dot_pane == DotPane::Library
                             && !this.vault_busy
                         {
-                            #[cfg(all(
-                                feature = "pdf-preview",
-                                target_os = "linux",
-                                target_arch = "x86_64"
-                            ))]
+                            #[cfg(target_os = "linux")]
                             let preview = preview.filter(|snapshot| match snapshot {
+                                conclave::download_preview::SavedPreview::Audio(audio) => audio
+                                    .matches_current(
+                                        &this.data,
+                                        &this.credentials,
+                                        conclave::download_preview::SavedMediaPane::Library,
+                                    ),
+                                #[cfg(all(
+                                    feature = "pdf-preview",
+                                    target_os = "linux",
+                                    target_arch = "x86_64"
+                                ))]
                                 conclave::download_preview::SavedPreview::Pdf(pdf) => pdf
                                     .matches_current(
                                         &this.data,
@@ -5951,8 +5961,10 @@ impl View {
                 return;
             }
         };
-        #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
-        let pdf_scope = target.capture_pdf_scope(&self.data, &self.credentials).ok();
+        #[cfg(target_os = "linux")]
+        let media_scope = target
+            .capture_media_scope(&self.data, &self.credentials)
+            .ok();
         let raw = self.dot_download_path.read(cx).value().to_string();
         if raw.trim().is_empty() {
             self.status = "Enter the exact new output file path".into();
@@ -5999,17 +6011,9 @@ impl View {
                     {
                         return Err(Error::Conflict);
                     }
-                    #[cfg(all(
-                        feature = "pdf-preview",
-                        target_os = "linux",
-                        target_arch = "x86_64"
-                    ))]
-                    let preview = save_with_pdf_candidate(&download, &destination, pdf_scope)?;
-                    #[cfg(not(all(
-                        feature = "pdf-preview",
-                        target_os = "linux",
-                        target_arch = "x86_64"
-                    )))]
+                    #[cfg(target_os = "linux")]
+                    let preview = save_with_media_candidate(&download, &destination, media_scope)?;
+                    #[cfg(not(target_os = "linux"))]
                     let preview = download.save_pinned_with_preview(&destination)?;
                     Ok((
                         download.receipt().bytes,
@@ -6026,12 +6030,19 @@ impl View {
                             && this.dot_pane == DotPane::Media
                             && !this.vault_busy
                         {
-                            #[cfg(all(
-                                feature = "pdf-preview",
-                                target_os = "linux",
-                                target_arch = "x86_64"
-                            ))]
+                            #[cfg(target_os = "linux")]
                             let preview = preview.filter(|snapshot| match snapshot {
+                                conclave::download_preview::SavedPreview::Audio(audio) => audio
+                                    .matches_current(
+                                        &this.data,
+                                        &this.credentials,
+                                        conclave::download_preview::SavedMediaPane::Media,
+                                    ),
+                                #[cfg(all(
+                                    feature = "pdf-preview",
+                                    target_os = "linux",
+                                    target_arch = "x86_64"
+                                ))]
                                 conclave::download_preview::SavedPreview::Pdf(pdf) => pdf
                                     .matches_current(
                                         &this.data,
@@ -14632,6 +14643,11 @@ impl View {
                             panel = panel.when_some(
                                 self.dot_saved_preview.as_ref().filter(|saved| {
                                     if saved.target != *a { return false; }
+                                    #[cfg(target_os = "linux")]
+                                    if let conclave::download_preview::SavedPreview::Audio(audio) = &saved.snapshot {
+                                        let pane=if self.dot_pane==DotPane::Media {conclave::download_preview::SavedMediaPane::Media} else {conclave::download_preview::SavedMediaPane::Library};
+                                        return audio.matches_current(&self.data,&self.credentials,pane);
+                                    }
                                     #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
                                     if let conclave::download_preview::SavedPreview::Pdf(pdf) = &saved.snapshot {
                                         let pane = if self.dot_pane == DotPane::Media {conclave::download_preview::SavedPdfPane::Media} else {conclave::download_preview::SavedPdfPane::Library};
@@ -14643,11 +14659,12 @@ impl View {
                                     use conclave::download_preview::SavedPreview;
                                     let is_image=matches!(&saved.snapshot,SavedPreview::Image(_));
                                     let is_pdf=saved.snapshot.is_pdf();
+                                    let is_audio=saved.snapshot.is_audio();
                                     let is_markdown=matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()=="text/markdown");
                                     let is_literal=matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()!="text/markdown");
                                     let snapshot_id=saved.snapshot_id;
                                     panel
-                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if is_image {"Last saved PNG/JPEG image"} else if is_pdf {"Last saved PDF file"} else {"Last saved plaintext file"}))
+                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if is_image {"Last saved PNG/JPEG image"} else if is_pdf {"Last saved PDF file"} else if is_audio {"Last saved WAV file"} else {"Last saved plaintext file"}))
                                         .child(div().text_xs().child(saved.snapshot.path().display().to_string()))
                                         .child(div().text_xs().child(format!("Source SHA-256: {}",saved.snapshot.sha256())))
                                         .when_some(match &saved.snapshot {SavedPreview::Image(p)=>Some(p),_=>None}, |panel,image| {
@@ -14655,7 +14672,7 @@ impl View {
                                             panel.child(div().text_xs().child(format!("{}×{} • {} • {} saved bytes",width,height,image.mime_type(),image.source_bytes())))
                                                 .child(div().text_xs().child(format!("Normalized preview PNG SHA-256: {}",image.preview_sha256())))
                                         })
-                                        .when(!is_pdf, |panel| panel.child(Button::new("dot-saved-preview-toggle")
+                                        .when(!is_pdf&&!is_audio, |panel| panel.child(Button::new("dot-saved-preview-toggle")
                                             .label(if saved.visible {"Hide local preview"} else if is_image {"Show saved image preview"} else {"Preview exact saved text"})
                                             .on_click(cx.listener(move |this,_,_,cx| {
                                                 if this.selection == Selection::Account(id)
@@ -14668,6 +14685,9 @@ impl View {
                                                     cx.notify();
                                                 }
                                             }))))
+                                        .when(is_audio,|panel|panel.child(Button::new("dot-saved-audio-open")
+                                            .label("Open saved WAV")
+                                            .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
                                         .when(is_pdf,|panel|panel.child(Button::new("dot-saved-pdf-open")
                                             .label("Open saved PDF")
                                             .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
@@ -14693,6 +14713,8 @@ impl View {
                                                 .when_some(saved.image.as_ref(),|panel,image|panel.child(img(image.clone()).w_full().h(px(170.)).object_fit(ObjectFit::Contain))),
                                             #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
                                             SavedPreview::Pdf(_) => panel,
+                                            #[cfg(target_os = "linux")]
+                                            SavedPreview::Audio(_) => panel,
                                         })
                                 },
                             );
@@ -15961,6 +15983,9 @@ mod desktop_saved_document_smoke;
 #[path = "../gui_tests/conclave_prompt_transfer_smoke.rs"]
 mod desktop_prompt_transfer_smoke;
 
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_saved_audio_smoke.rs"]
+mod desktop_saved_audio_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_saved_image_smoke.rs"]
 mod desktop_saved_image_smoke;

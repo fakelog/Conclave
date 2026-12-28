@@ -2,6 +2,14 @@
 //! transport authority, only an exact pin into the already-saved preview.
 use super::*;
 use conclave::download_preview::SavedPreview;
+#[cfg(target_os = "linux")]
+#[path = "saved_audio.rs"]
+mod saved_audio;
+#[cfg(target_os = "linux")]
+pub(super) use saved_audio::AudioWorkerLease;
+#[cfg(target_os = "linux")]
+use saved_audio::SavedAudioView;
+
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, WindowExt as _,
     dialog::DialogId,
@@ -137,6 +145,8 @@ enum SavedView {
     Markdown(Mode),
     LiteralText,
     Image(SavedImageView),
+    #[cfg(target_os = "linux")]
+    Audio(Box<SavedAudioView>),
     #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
     Pdf(SavedPdfView),
 }
@@ -188,6 +198,22 @@ impl View {
         match &saved.snapshot {
             SavedPreview::Text(_) => Some(&saved.snapshot),
             SavedPreview::Image(_) => Some(&saved.snapshot),
+            #[cfg(target_os = "linux")]
+            SavedPreview::Audio(audio)
+                if audio.matches_current(
+                    &self.data,
+                    &self.credentials,
+                    match pin.pane {
+                        DotPane::Media => conclave::download_preview::SavedMediaPane::Media,
+                        DotPane::Library => conclave::download_preview::SavedMediaPane::Library,
+                        _ => return None,
+                    },
+                ) =>
+            {
+                Some(&saved.snapshot)
+            }
+            #[cfg(target_os = "linux")]
+            SavedPreview::Audio(_) => None,
             #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
             SavedPreview::Pdf(pdf)
                 if pdf.matches_current(
@@ -242,6 +268,11 @@ impl View {
                 "Saved Markdown document",
             ),
             Some(SavedPreview::Text(_)) => (SavedView::LiteralText, "Saved text document"),
+            #[cfg(target_os = "linux")]
+            Some(SavedPreview::Audio(_)) => (
+                SavedView::Audio(Box::new(SavedAudioView::new())),
+                "Saved WAV",
+            ),
             Some(SavedPreview::Image(image)) => (
                 SavedView::Image(SavedImageView {
                     image: Arc::new(Image::from_bytes(ImageFormat::Png, image.png().to_vec())),
@@ -318,6 +349,21 @@ impl View {
                                 .into_any_element(),
                             _ => div()
                                 .child("The saved PDF is no longer available.")
+                                .into_any_element(),
+                        },
+                        #[cfg(target_os = "linux")]
+                        Some((open, SavedPreview::Audio(audio))) => match &open.view {
+                            SavedView::Audio(audio_view) => view
+                                .saved_audio_body(
+                                    open.handle,
+                                    audio_view,
+                                    audio,
+                                    window.viewport_size().height,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            _ => div()
+                                .child("The saved WAV is no longer available.")
                                 .into_any_element(),
                         },
                         None => div()
@@ -857,6 +903,13 @@ impl SavedDocumentDialog {
                 view.raster.is_some(),
                 view.page_count,
             )),
+            _ => None,
+        }
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn install_inert_audio_fixture_probe(&mut self) -> Option<Id> {
+        match &mut self.view {
+            SavedView::Audio(view) => Some(view.install_inert_fixture_probe()),
             _ => None,
         }
     }

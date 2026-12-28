@@ -13,6 +13,8 @@ const MAX_LINE_BYTES: usize = 4096;
 pub enum SavedPreview {
     Text(SavedTextPreview),
     Image(SavedImagePreview),
+    #[cfg(target_os = "linux")]
+    Audio(Box<SavedAudioSource>),
     #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
     Pdf(Box<SavedPdfSource>),
 }
@@ -22,6 +24,16 @@ impl SavedPreview {
             Some(Self::Text(text))
         } else {
             SavedImagePreview::after_save(path, receipt, bytes).map(Self::Image)
+        }
+    }
+    pub fn is_audio(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self, Self::Audio(_))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
     pub fn is_pdf(&self) -> bool {
@@ -38,6 +50,8 @@ impl SavedPreview {
         match self {
             Self::Text(p) => p.path(),
             Self::Image(p) => p.path(),
+            #[cfg(target_os = "linux")]
+            Self::Audio(p) => p.candidate().path(),
             #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
             Self::Pdf(p) => p.path(),
         }
@@ -46,6 +60,8 @@ impl SavedPreview {
         match self {
             Self::Text(p) => p.sha256(),
             Self::Image(p) => p.sha256(),
+            #[cfg(target_os = "linux")]
+            Self::Audio(p) => p.candidate().sha256(),
             #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
             Self::Pdf(p) => p.sha256(),
         }

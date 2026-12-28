@@ -1247,6 +1247,29 @@ pub fn downloaded_pdf_for_desktop_fixture(
     ));
     Ok(item)
 }
+#[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+#[doc(hidden)]
+pub fn downloaded_audio_for_desktop_fixture(
+    target: &DownloadTarget,
+    credentials: &crate::Credentials,
+    bytes: Vec<u8>,
+) -> Result<Downloaded> {
+    if bytes.len() > crate::audio_pcm::MAX_WAV_BYTES {
+        return Err(Error::Invalid("desktop WAV fixture"));
+    }
+    let secret = credentials
+        .get(target.account.id)
+        .ok_or(Error::MissingCredential)?;
+    let mut item = desktop_fixture_downloaded("audio/wav", bytes)?;
+    item.receipt.message_id = target.message_id.clone();
+    item.receipt.library_node_id = target.library_node_id.clone();
+    item.receipt.file_id = target.file_id.clone();
+    item.source = Some((
+        target.account.clone(),
+        ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
+    ));
+    Ok(item)
+}
 #[cfg(feature = "desktop-smoke")]
 fn desktop_fixture_downloaded(mime: &str, bytes: Vec<u8>) -> Result<Downloaded> {
     let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
@@ -5697,6 +5720,8 @@ mod tests {
                 }
                 #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
                 Some(SavedPreview::Pdf(_)) => panic!("ordinary save has no PDF scope"),
+                #[cfg(target_os = "linux")]
+                Some(SavedPreview::Audio(_)) => panic!("ordinary save has no audio scope"),
                 None => None,
             };
             assert_eq!(actual, preview, "preview case {n}");

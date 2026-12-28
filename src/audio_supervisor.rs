@@ -337,6 +337,8 @@ impl AudioOutput {
 pub struct AudioProbe {
     environment: EnvironmentPin,
     outputs: Vec<AudioOutput>,
+    #[cfg(feature = "desktop-smoke")]
+    inert_fixture: bool,
 }
 impl AudioProbe {
     pub fn outputs(&self) -> &[AudioOutput] {
@@ -360,7 +362,59 @@ impl AudioProbe {
             environment: self.environment.clone(),
             target,
             candidate,
+            #[cfg(feature = "desktop-smoke")]
+            inert_fixture: self.inert_fixture,
         })
+    }
+}
+/// Test-only inert roster with no environment discovery or real target.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn inert_audio_probe_for_desktop_fixture() -> AudioProbe {
+    let identity = Identity {
+        dev: 0,
+        ino: 0,
+        uid: u32::MAX,
+        mode: 0,
+        size: 0,
+        mtime: 0,
+        mtime_ns: 0,
+        ctime: 0,
+        ctime_ns: 0,
+    };
+    let environment = EnvironmentPin {
+        helper_path: PathBuf::new(),
+        helper: identity.clone(),
+        config_dir: PathBuf::new(),
+        config_directory: identity.clone(),
+        config: identity.clone(),
+        runtime: PathBuf::new(),
+        runtime_dir: identity.clone(),
+        socket: identity,
+    };
+    let outputs = (1..=2)
+        .map(|serial| AudioOutput {
+            pin: SinkPin {
+                peer: PeerPin {
+                    uid: u32::MAX,
+                    pid: 0,
+                    socket_dev: 0,
+                    socket_ino: 0,
+                },
+                cookie: 0,
+                node: serial as u32,
+                serial,
+                name: format!("alsa_output.inert-fixture-{serial}"),
+                label: format!("Synthetic output {serial}"),
+                device: Some(serial as u32),
+                device_serial: Some(serial),
+            },
+        })
+        .collect();
+    AudioProbe {
+        environment,
+        outputs,
+        inert_fixture: true,
     }
 }
 fn bounded_text(s: &str) -> bool {
@@ -423,6 +477,8 @@ pub fn probe(cancel: &AtomicBool) -> Result<AudioProbe> {
     Ok(AudioProbe {
         environment: env.pin,
         outputs,
+        #[cfg(feature = "desktop-smoke")]
+        inert_fixture: false,
     })
 }
 
@@ -431,6 +487,8 @@ pub struct AudioPlayReview {
     environment: EnvironmentPin,
     target: SinkPin,
     candidate: Arc<SavedAudioCandidate>,
+    #[cfg(feature = "desktop-smoke")]
+    inert_fixture: bool,
 }
 impl AudioPlayReview {
     pub fn candidate(&self) -> &SavedAudioCandidate {
@@ -517,6 +575,12 @@ fn parse_play(bytes: &[u8], frames: usize) -> Result<AudioDrained> {
 /// Only an explicit caller-confirmed exact review can start the helper.
 /// The helper independently rechecks the same peer, route and PCM digest.
 pub fn play(review: AudioPlayReview, cancel: &AtomicBool) -> Result<AudioDrained> {
+    // Synthetic UI witness proves explicit admission and review consumption,
+    // not playback. Refuse BEFORE any lease/environment/socket/helper call.
+    #[cfg(feature = "desktop-smoke")]
+    if review.inert_fixture {
+        return Err(AudioFailure::Unavailable);
+    }
     cancelled(cancel)?;
     let _lease = Lease::acquire()?;
     let deadline =
@@ -775,6 +839,8 @@ mod tests {
         let path = d.path().join("saved.wav");
         let c = candidate(&path);
         let probe = AudioProbe {
+            #[cfg(feature = "desktop-smoke")]
+            inert_fixture: true,
             environment: env_pin(),
             outputs: vec![AudioOutput { pin: sink() }],
         };
