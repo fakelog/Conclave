@@ -16395,6 +16395,7 @@ impl Render for View {
         self.sync_group_find(cx);
         self.reconcile_verified_memory_path(cx);
         self.invalidate_native_completion_watch(cx);
+        self.invalidate_native_tool_roster(cx);
         self.invalidate_paused_schedule_run_review();
         if !self.workspace_artifacts || !self.artifact_route_ok() {
             if self.artifact_open.is_some() || self.artifact_final_target.is_some() {

@@ -25,6 +25,7 @@ struct Review {
 }
 const JOURNAL_PAGE_SIZE: usize = 12;
 const JOURNAL_THREAD_LIMIT: usize = 40;
+const TOOL_ROSTER_PREVIEW: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum JournalFilter {
@@ -304,6 +305,41 @@ fn journal_page<'a>(
             .collect(),
     }
 }
+/// Session-only expansion of one exact painted local journal row. Digest
+/// private content without copying or retaining the prompt/assistant text.
+#[derive(Clone, PartialEq, Eq)]
+struct ToolRosterPin {
+    account: Account,
+    target: NativeThreadTarget,
+    record: Id,
+    revision: [u8; 32],
+    view_generation: Id,
+    navigation_generation: Id,
+    settings_generation: Id,
+    credential_generation: Option<Id>,
+    filter: JournalFilter,
+    page: usize,
+}
+struct ToolRosterAction {
+    pin: ToolRosterPin,
+    nonce: Id,
+    expected_expanded: bool,
+}
+fn native_tool_roster_revision(row: &NativeRecord) -> Option<[u8; 32]> {
+    struct DigestWriter(ring::digest::Context);
+    impl std::io::Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = DigestWriter(ring::digest::Context::new(&ring::digest::SHA256));
+    serde_json::to_writer(&mut writer, row).ok()?;
+    writer.0.finish().as_ref().try_into().ok()
+}
 #[derive(Clone)]
 struct RemovalReview {
     account: Account,
@@ -376,6 +412,8 @@ pub(super) struct NativeViewState {
     turn_leases: BTreeMap<Id, NativeTurnLease>,
     completion_watch: Option<NativeWatchPin>,
     watch_nonce: Id,
+    expanded_tool_roster: Option<ToolRosterPin>,
+    tool_roster_nonce: Id,
 }
 impl NativeViewState {
     pub(super) fn new(w: &mut Window, cx: &mut Context<View>) -> Self {
@@ -388,6 +426,7 @@ impl NativeViewState {
                 target.thread() != this.native.thread.read(cx).value().as_ref()
             }) {
                 this.native.clear_completion_watch();
+                this.native.clear_tool_roster();
             }
             cx.notify();
         })
@@ -425,6 +464,8 @@ impl NativeViewState {
             turn_leases: BTreeMap::new(),
             completion_watch: None,
             watch_nonce: Id::new_v4(),
+            expanded_tool_roster: None,
+            tool_roster_nonce: Id::new_v4(),
         }
     }
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -454,8 +495,13 @@ impl NativeViewState {
         self.completion_watch = None;
         self.watch_nonce = Id::new_v4();
     }
+    fn clear_tool_roster(&mut self) {
+        self.expanded_tool_roster = None;
+        self.tool_roster_nonce = Id::new_v4();
+    }
     pub(super) fn invalidate_all(&mut self) {
         self.clear_completion_watch();
+        self.clear_tool_roster();
         self.selected = None;
         self.observed = None;
         self.review = None;
@@ -624,6 +670,7 @@ impl View {
         if self.dot_pane != pane {
             self.invalidate_profile_switch_route();
             self.native.clear_completion_watch();
+            self.native.clear_tool_roster();
             if self.dot_pane == DotPane::Library {
                 self.cancel_library_url_scope(w, cx);
             }
@@ -676,6 +723,7 @@ impl View {
                 .thread
                 .update(cx, |i, cx| i.set_value(raw, w, cx));
             self.native.clear_completion_watch();
+            self.native.clear_tool_roster();
             self.native.selected = Some((a, target));
             self.native.review = None;
             self.native.removal_review = None;
@@ -1314,12 +1362,14 @@ impl View {
         cx.notify();
     }
     fn native_set_journal_filter(&mut self, filter: JournalFilter, cx: &mut Context<Self>) {
+        self.native.clear_tool_roster();
         self.native.journal_filter = filter;
         self.native.journal_page = 0;
         self.native.removal_review = None;
         cx.notify();
     }
     fn native_set_journal_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.native.clear_tool_roster();
         self.native.journal_page = page;
         self.native.removal_review = None;
         cx.notify();
@@ -1367,6 +1417,7 @@ impl View {
                 .thread
                 .update(cx, |i, cx| i.set_value(thread, w, cx));
             self.native.clear_completion_watch();
+            self.native.clear_tool_roster();
             self.native.selected = Some((a, target));
             // A local journal view change must fence any older read/start/
             // resume result; durable native turns keep their own exact lease.
@@ -1385,6 +1436,108 @@ impl View {
             Err(e) => e.to_string(),
         };
         cx.notify();
+    }
+    fn native_tool_roster_pin(
+        &self,
+        id: Id,
+        row: &NativeRecord,
+        page: usize,
+        cx: &App,
+    ) -> Option<ToolRosterPin> {
+        if self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Native
+            || self.workbench_page != WorkbenchPage::Chat
+            || self.group_management
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.vault_busy
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.direct_reader.is_some()
+            || self.native.review.is_some()
+            || self.native.removal_review.is_some()
+            || self.native.export_review.is_some()
+            || row.account() != id
+            || row.tools().len() <= TOOL_ROSTER_PREVIEW
+        {
+            return None;
+        }
+        let route = self
+            .data
+            .active_account(id, conclave::active_route::RouteUse::Direct)
+            .ok()?;
+        let account = route.account();
+        let (expected, target) = self.native.selected.as_ref()?;
+        if account != expected
+            || NativeThreadTarget::new(account, row.thread()).ok().as_ref() != Some(target)
+            || self.native.thread.read(cx).value().as_ref() != target.thread()
+        {
+            return None;
+        }
+        Some(ToolRosterPin {
+            account: account.clone(),
+            target: target.clone(),
+            record: row.id(),
+            revision: native_tool_roster_revision(row)?,
+            view_generation: self.native.view_generation,
+            navigation_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            credential_generation: self.credentials.generation(id),
+            filter: self.native.journal_filter,
+            page,
+        })
+    }
+    fn native_tool_roster_current(&self, pin: &ToolRosterPin, cx: &App) -> bool {
+        let page = journal_page(
+            &self.data,
+            pin.account.id,
+            pin.target.thread(),
+            self.native.journal_filter,
+            self.native.journal_page,
+        );
+        page.rows
+            .into_iter()
+            .find(|row| row.id() == pin.record)
+            .is_some_and(|row| {
+                self.native_tool_roster_pin(pin.account.id, row, page.page, cx)
+                    .as_ref()
+                    == Some(pin)
+            })
+    }
+    fn native_toggle_tool_roster(
+        &mut self,
+        action: &ToolRosterAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || action.nonce != self.native.tool_roster_nonce
+            || !self.native_tool_roster_current(&action.pin, cx)
+            || (self.native.expanded_tool_roster.as_ref() == Some(&action.pin))
+                != action.expected_expanded
+        {
+            return false;
+        }
+        self.native.clear_tool_roster();
+        if !action.expected_expanded {
+            self.native.expanded_tool_roster = Some(action.pin.clone());
+        }
+        cx.notify();
+        true
+    }
+    pub(super) fn invalidate_native_tool_roster(&mut self, cx: &App) {
+        if self
+            .native
+            .expanded_tool_roster
+            .as_ref()
+            .is_some_and(|pin| !self.native_tool_roster_current(pin, cx))
+        {
+            self.native.clear_tool_roster();
+        }
     }
     fn native_journal_panel(
         &self,
@@ -1541,11 +1694,18 @@ impl View {
                 )
             },
         );
+        let painted_page = page.page;
         body.children(page.rows.into_iter().rev().map(|r| {
             let rid = r.id();
             let final_items = r.state() == NativeState::Completed;
             let messages = r.messages();
             let tools = r.tools();
+            let tools_action=self.native_tool_roster_pin(id,r,painted_page,cx).map(|pin|ToolRosterAction{
+                expected_expanded:self.native.expanded_tool_roster.as_ref()==Some(&pin),
+                pin,nonce:self.native.tool_roster_nonce,
+            });
+            let tools_expanded=tools_action.as_ref().is_some_and(|action|action.expected_expanded);
+            let visible_tools=if tools_expanded {tools.len()} else {TOOL_ROSTER_PREVIEW};
             let lease = self
                 .native
                 .turn_leases
@@ -1727,7 +1887,13 @@ impl View {
                             .child("Observed tool items · never executed locally"),
                     )
                 })
-                .children(tools.iter().take(16).enumerate().map(|(i, t)| {
+                .when_some(tools_action, |p,action| {
+                    let label=if tools_expanded {format!("Show first {TOOL_ROSTER_PREVIEW} tool items")} else {format!("Show all {} observed tool items",tools.len())};
+                    p.child(Button::new(SharedString::from(format!("native-journal-tools-toggle-{rid}")))
+                        .small().ghost().label(label.clone()).accessibility_label(label).aria_expanded(tools_expanded)
+                        .on_click(cx.listener(move|this,_,w,cx|{this.native_toggle_tool_roster(&action,w,cx);})))
+                })
+                .children(tools.iter().take(visible_tools).enumerate().map(|(i, t)| {
                     v_flex()
                         .id(SharedString::from(format!("native-journal-tool-{rid}-{i}")))
                         .gap_1()
@@ -1757,14 +1923,14 @@ impl View {
                         )
                         .test_support()
                 }))
-                .when(tools.len() > 16, |p| {
+                .when(!tools_expanded && tools.len() > TOOL_ROSTER_PREVIEW, |p| {
                     p.child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
                                 "{} more tool observations retained.",
-                                tools.len() - 16
+                                tools.len() - TOOL_ROSTER_PREVIEW
                             )),
                     )
                 })
@@ -2716,6 +2882,268 @@ mod tests {
                 .interrupt(),
             P::Acknowledged
         );
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn fixture_many_tools(
+        state: &mut Snapshot,
+        a: &Account,
+        thread: &str,
+        now: u64,
+        terminal: bool,
+    ) -> Id {
+        let claim = state
+            .native_journal
+            .claim(
+                a,
+                thread,
+                NativeMode::ExistingThread,
+                "fixture-model",
+                "medium",
+                "fixture tool roster prompt",
+                now,
+            )
+            .unwrap();
+        let record = claim.id();
+        let target = claim.draft().target();
+        let turn = record.to_string();
+        state
+            .native_journal
+            .event(
+                record,
+                target,
+                NativeTurnEvent::Accepted {
+                    turn_id: turn.clone(),
+                },
+                now,
+            )
+            .unwrap();
+        let tools = (0..20)
+            .map(|i| NativeToolObservation {
+                item_id: format!("fixture-item-{i}"),
+                name: format!("Fixture tool {i}"),
+                completed: i % 2 == 0,
+            })
+            .collect::<Vec<_>>();
+        for tool in &tools {
+            state
+                .native_journal
+                .event(record, target, NativeTurnEvent::Tool(tool.clone()), now)
+                .unwrap();
+        }
+        if terminal {
+            state
+                .native_journal
+                .finish(
+                    record,
+                    target,
+                    Ok(NativeTurnObservation {
+                        target: target.clone(),
+                        turn_id: turn,
+                        messages: vec![],
+                        tools,
+                    }),
+                    now,
+                )
+                .unwrap();
+        }
+        record
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[::core::prelude::v1::test]
+    fn native_complete_tool_roster_offscreen_fixture() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_complete_tool_roster)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_complete_tool_roster() {
+        use gpui_kit::{ScrollDelta, point, test::TestWindowExt};
+        use std::{cell::RefCell, rc::Rc};
+        let (mut data, one, _) = fixture();
+        let a = data.account(one).unwrap().clone();
+        let older = fixture_many_tools(&mut data, &a, "fixture-older-tools", 10, true);
+        let current = fixture_many_tools(&mut data, &a, "fixture-current-tools", 20, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let toggle = |id: Id| SharedString::from(format!("native-journal-tools-toggle-{id}"));
+        let item = |id: Id, i: usize| SharedString::from(format!("native-journal-tool-{id}-{i}"));
+        let action = |v: &View, id: Id, app: &gpui_kit::App| super::ToolRosterAction {
+            pin: v
+                .native_tool_roster_pin(one, v.data.native_journal.get(id).unwrap(), 0, app)
+                .unwrap(),
+            nonce: v.native.tool_roster_nonce,
+            expected_expanded: v
+                .native
+                .expanded_tool_roster
+                .as_ref()
+                .is_some_and(|pin| pin.record == id),
+        };
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{one}")), cx);
+            view.update(cx, |v, cx| {
+                assert!(v.open_inspector_pane(one, DotPane::Native, w, cx));
+            });
+            w.render_frame(cx);
+            w.click("native-index-select-0", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).native.selected.as_ref().unwrap().1.thread(),
+                "fixture-current-tools"
+            );
+            assert_eq!(
+                w.find(toggle(current)).label(),
+                Some("Show all 20 observed tool items")
+            );
+            assert!(w.try_find(item(current, 0)).is_some());
+            assert!(w.try_find(item(current, 16)).is_none());
+            assert!(w.try_find(toggle(older)).is_none());
+            let before = action(view.read(cx), current, cx);
+            w.click(toggle(current), cx);
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(toggle(current)).label(),
+                Some("Show first 16 tool items")
+            );
+            assert_eq!(
+                view.read(cx)
+                    .native
+                    .expanded_tool_roster
+                    .as_ref()
+                    .unwrap()
+                    .record,
+                current
+            );
+            view.update(cx, |v, cx| {
+                assert!(!v.native_toggle_tool_roster(&before, w, cx))
+            });
+            assert!(view.read(cx).native.expanded_tool_roster.is_some());
+            // Real journal scroll reaches the final retained observation. No
+            // fetch/paging/model or command execution is involved.
+            w.scroll(
+                "native-journal",
+                ScrollDelta::Pixels(point(px(0.), px(-6000.))),
+                cx,
+            );
+            w.render_frame(cx);
+            assert!(w.try_find(item(current, 19)).is_some());
+            assert!(w.try_find(item(current, 20)).is_none());
+            let row = view.read(cx).data.native_journal.get(current).unwrap();
+            assert_eq!(
+                row.tools()
+                    .iter()
+                    .map(|t| t.item_id.as_str())
+                    .collect::<Vec<_>>(),
+                (0..20)
+                    .map(|i| format!("fixture-item-{i}"))
+                    .collect::<Vec<_>>()
+            );
+            assert!(row.tools()[18].completed && !row.tools()[19].completed);
+            w.scroll(
+                "native-journal",
+                ScrollDelta::Pixels(point(px(0.), px(6000.))),
+                cx,
+            );
+            w.render_frame(cx);
+            w.click(toggle(current), cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).native.expanded_tool_roster.is_none());
+            assert!(w.try_find(item(current, 16)).is_none());
+            let stale_revision = action(view.read(cx), current, cx);
+            // Same row ID and timestamp, changed observed completion. Exact
+            // content digest rejects the earlier painted action.
+            view.update(cx, |v, cx| {
+                let target = NativeThreadTarget::new(&a, "fixture-current-tools").unwrap();
+                v.data
+                    .native_journal
+                    .event(
+                        current,
+                        &target,
+                        NativeTurnEvent::Tool(NativeToolObservation {
+                            item_id: "fixture-item-19".into(),
+                            name: "Fixture tool 19".into(),
+                            completed: true,
+                        }),
+                        20,
+                    )
+                    .unwrap();
+                assert!(!v.native_toggle_tool_roster(&stale_revision, w, cx));
+                assert!(v.native.expanded_tool_roster.is_none());
+                let now = action(v, current, cx);
+                assert!(v.native_toggle_tool_roster(&now, w, cx));
+                // Filtering away and back rotates the local action nonce;
+                // earlier exact rows cannot reopen a replacement scope.
+                v.native_set_journal_filter(JournalFilter::Terminal, cx);
+                v.native_set_journal_filter(JournalFilter::All, cx);
+                assert!(!v.native_toggle_tool_roster(&now, w, cx));
+                assert!(v.native.expanded_tool_roster.is_none());
+                v.native_select_journal_thread(one, "fixture-older-tools".into(), w, cx);
+                assert!(!v.native_toggle_tool_roster(&now, w, cx));
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(toggle(current)).is_none());
+            let old = action(view.read(cx), older, cx);
+            w.click(toggle(older), cx);
+            assert_eq!(
+                view.read(cx)
+                    .native
+                    .expanded_tool_roster
+                    .as_ref()
+                    .unwrap()
+                    .record,
+                older
+            );
+            view.update(cx, |v, cx| {
+                v.native_select_journal_thread(one, "fixture-current-tools".into(), w, cx);
+                assert!(v.native.expanded_tool_roster.is_none());
+                v.native_select_journal_thread(one, "fixture-older-tools".into(), w, cx);
+                assert!(!v.native_toggle_tool_roster(&old, w, cx));
+                assert!(v.native.expanded_tool_roster.is_none());
+                assert!(v.native.jobs.is_empty() && v.credentials.get(one).is_none());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // The synthetic same-ID event was in-memory only. Every expansion,
+        // collapse, filter and thread action leaves the durable store intact.
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     #[test]
