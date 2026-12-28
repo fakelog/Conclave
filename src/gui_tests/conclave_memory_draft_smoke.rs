@@ -308,3 +308,229 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         frame.dimensions()
     );
 }
+
+#[test]
+fn memory_sealed_draft_explicit_roundtrip_standard_and_compact() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("sealed-memory-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_sealed(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+fn exercise_sealed(width: f32, height: f32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("observed.md");
+    let rejected = dir.path().join("old-review.cdraft");
+    let destination = dir.path().join("private.cdraft");
+    let mut data = Snapshot::default();
+    let mut account = Account::new(
+        "Local synthetic Dot",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some("fixture-profile".into());
+    account.remote_room = Some("fixture-room".into());
+    let id = account.id;
+    data.add_account(account).unwrap();
+    let original = local_fixture(id);
+    std::fs::write(&source, &original).unwrap();
+    let edited = "Exact local sealed notes {{literal}}\nПриватный черновик";
+    let password = "synthetic local passphrase only";
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+
+    // Exercise actual pointer input and commands, not the private core
+    // seal/unlock methods. Only the local source fixture and synthetic
+    // in-memory credential are supplied programmatically.
+    let click = |w: &mut gpui_kit::Window, element: &'static str, cx: &mut gpui_kit::App| {
+        w.render_frame(cx);
+        reveal(w, element, cx);
+        assert_ne!(w.find(element).disabled(), Some(true), "{element}");
+        w.click(element, cx);
+        w.render_frame(cx);
+    };
+    let fill =
+        |w: &mut gpui_kit::Window, element: &'static str, value: &str, cx: &mut gpui_kit::App| {
+            click(w, element, cx);
+            w.press("ctrl-a", cx);
+            w.input(value, cx);
+            w.render_frame(cx);
+        };
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{id}")), cx);
+        navigate_goals(w, cx);
+        assert!(view.read(cx).dot_pane == DotPane::Goals);
+        view.update(cx, |v, cx| {
+            // No real account, token, transport, watcher or network action.
+            v.credentials
+                .set(id, "synthetic-local-draft-fixture".into())
+                .unwrap();
+            cx.notify();
+        });
+        set_source(&view, &source, w, cx);
+        click(w, "dot-memory-review-source", cx);
+        click(w, "dot-memory-open-draft", cx);
+        fill(w, "dot-memory-edit-text", edited, cx);
+        assert_eq!(
+            view.read(cx).dot_memory_edit_text.read(cx).value().as_ref(),
+            edited
+        );
+
+        fill(w, "sealed-memory-path", rejected.to_str().unwrap(), cx);
+        click(w, "sealed-memory-review", cx);
+        assert!(w.find("sealed-memory-confirm").disabled() == Some(true));
+        assert!(!rejected.exists());
+        fill(w, "sealed-memory-path", destination.to_str().unwrap(), cx);
+        // A painted authorization cannot silently migrate to a new path.
+        assert!(
+            w.try_find("sealed-memory-confirm")
+                .is_none_or(|e| e.disabled() == Some(true))
+        );
+        assert!(!destination.exists() && !rejected.exists());
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, w, cx| {
+        click(w, "sealed-memory-review", cx);
+        assert!(!destination.exists());
+        fill(w, "sealed-memory-passphrase", password, cx);
+        click(w, "sealed-memory-confirm", cx);
+    })
+    .unwrap();
+    // The headless executor runs the actual Argon2 + AEAD task and its exact
+    // GPUI foreground callback. No external provider adapter is constructed.
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            destination.exists() && !rejected.exists(),
+            "{}",
+            view.read(cx).status
+        );
+        let ciphertext = std::fs::read(&destination).unwrap();
+        assert_eq!(&ciphertext[..8], b"DPMEMV01");
+        for secret in [
+            edited,
+            password,
+            "synthetic-local-draft-fixture",
+            "fixture-profile",
+        ] {
+            assert!(
+                !ciphertext
+                    .windows(secret.len())
+                    .any(|b| b == secret.as_bytes())
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            view.read(cx).dot_memory_edit_text.read(cx).value().as_ref(),
+            edited
+        );
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+
+        click(w, "dot-memory-discard-draft", cx);
+        let v = view.read(cx);
+        assert!(v.dot_memory_draft_origin.is_none());
+        assert!(v.dot_memory_edit_text.read(cx).value().is_empty());
+        assert!(v.dot_memory_source_path.read(cx).value().is_empty());
+        assert!(destination.exists());
+        fill(w, "sealed-memory-path", destination.to_str().unwrap(), cx);
+        fill(w, "sealed-memory-passphrase", password, cx);
+        click(w, "sealed-memory-unlock", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        // Unlock is a preview only, never implicit insertion or migration.
+        reveal(w, "sealed-memory-preview", cx);
+        assert!(
+            w.find("sealed-memory-preview").visible(),
+            "{}",
+            view.read(cx).status
+        );
+        assert!(
+            gpui_kit::base::test_support::texts(w)
+                .iter()
+                .any(|t| t.text().contains("Exact local sealed notes"))
+        );
+        let v = view.read(cx);
+        assert!(v.dot_memory_draft_origin.is_none());
+        assert!(v.dot_memory_edit_text.read(cx).value().is_empty());
+        assert!(v.dot_memory_source_path.read(cx).value().is_empty());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        click(w, "sealed-memory-restore", cx);
+        let v = view.read(cx);
+        assert_eq!(v.dot_memory_edit_text.read(cx).value().as_ref(), edited);
+        assert_eq!(
+            v.dot_memory_source_path.read(cx).value().as_ref(),
+            source.to_str().unwrap()
+        );
+        assert_eq!(
+            v.dot_memory_draft_origin.as_ref().unwrap().summary().source,
+            source
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original.as_bytes());
+        assert!(destination.exists());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        assert!(v.data.messages(id).is_empty() && v.busy.is_empty() && v.dot_live.is_none());
+        assert!(v.composer.read(cx).value().is_empty() && v.memory_migration_dialog.is_none());
+        view.update(cx, |v, cx| {
+            v.credentials.remove(id);
+            v.reconcile_local_drafts();
+            cx.notify();
+        });
+    })
+    .unwrap();
+}
