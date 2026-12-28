@@ -3807,6 +3807,47 @@ fn exercise_recipient_action() {
         assert!(v.data.rooms[0].messages.is_empty() && v.data.rooms[0].queue.is_empty());
         assert!(v.credentials.is_empty() && v.busy.is_empty());
         assert_eq!(v.composer.read(cx).value().as_ref(), "Local draft remains");
+        // Simulate a previously approved multi-recipient queue. The next
+        // control names its actual head, including first-occurrence order.
+        view.update(cx, |v, cx| {
+            v.data.rooms[0]
+                .submit("Synthetic ordered queue".into(), &[b, a, b])
+                .unwrap();
+            v.store.save(&v.data).unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("next-group-target").label(), Some("Send next: Beta"));
+        let prior = super::GroupNextTurnPin::capture(
+            &view.read(cx).data,
+            &view.read(cx).credentials,
+            group,
+        )
+        .unwrap();
+        view.update(cx, |v, cx| {
+            // The old callback cannot dispatch a different queue head even
+            // if it is still the same owning group, and no credentials are used.
+            v.data.rooms[0].queue.pop_front();
+            v.store.save(&v.data).unwrap();
+            let bytes = std::fs::read(v.store.path()).unwrap();
+            v.dispatch_painted_group_target(&prior, w, cx);
+            assert!(v.status.contains("Nothing sent"));
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), bytes);
+            assert!(v.busy.is_empty() && v.data.messages(a).is_empty());
+            assert_eq!(v.data.rooms[0].queue.front().unwrap().member, a);
+        });
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("next-group-target").label(),
+            Some("Send next: Alpha")
+        );
+        // In this synthetic fixture the credential is deliberately missing;
+        // a real pointer click must not create a journal or network task.
+        let bytes = std::fs::read(view.read(cx).store.path()).unwrap();
+        w.click("next-group-target", cx);
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), bytes);
+        assert!(view.read(cx).busy.is_empty() && view.read(cx).data.rooms[0].active.is_none());
+        assert_eq!(view.read(cx).data.rooms[0].queue.front().unwrap().member, a);
     })
     .unwrap();
     cx.run_until_parked();
