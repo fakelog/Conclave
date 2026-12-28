@@ -34,6 +34,8 @@ mod workspace_accounts;
 mod workspace_context;
 #[path = "conclave/workspace_metadata_dialog.rs"]
 mod workspace_metadata_dialog;
+#[path = "conclave/workspace_quota.rs"]
+mod workspace_quota;
 #[path = "conclave/workspace_rooms.rs"]
 mod workspace_rooms;
 
@@ -1936,6 +1938,7 @@ struct View {
     dot_outbox_review: Option<(Account, Id)>,
     dot_outbox_archived: bool,
     dot_usage_limits: Option<(Account, conclave::dot_goal::DotRateLimits)>,
+    workspace_quota: workspace_quota::WorkspaceQuota,
     dot_usage_models: Option<(Account, conclave::dot_goal::DotModelRoster)>,
     dot_goal_draft: Entity<TextareaState>,
     dot_goal_change: Option<(Account, conclave::dot_goal::GoalChange)>,
@@ -2768,6 +2771,7 @@ impl View {
             dot_outbox_review: None,
             dot_outbox_archived: false,
             dot_usage_limits: None,
+            workspace_quota: workspace_quota::WorkspaceQuota::default(),
             dot_usage_models: None,
             dot_goal_draft,
             dot_goal_change: None,
@@ -4597,8 +4601,11 @@ impl View {
         let route_generation = self.profile_switch_route_generation;
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(id, flag.clone());
+        let quota_pin =
+            workspace_quota::QuotaAccountPin::capture(&self.data, &self.credentials, id);
         self.status = match kind {
             DotUsageRead::Limits => {
+                self.workspace_quota.forget(id);
                 self.dot_usage_limits = None;
                 "Reading account rate limits…".into()
             }
@@ -4645,6 +4652,15 @@ impl View {
                 }
                 this.status = match result {
                     Ok(DotUsageResult::Limits(limits)) => {
+                        if let Some(pin) = quota_pin {
+                            this.workspace_quota.record(
+                                &this.data,
+                                &this.credentials,
+                                pin,
+                                limits.clone(),
+                                conclave::now_ms(),
+                            );
+                        }
                         this.dot_usage_limits = Some((expected, limits));
                         "Account rate limits observed; values may change.".into()
                     }
@@ -9398,6 +9414,8 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        self.workspace_quota
+            .reconcile(&self.data, &self.credentials);
         self.observed_unread
             .reconcile(&self.data, &self.credentials);
         self.group_observed_unread
@@ -12103,6 +12121,11 @@ impl View {
             .gap_3()
             .child(activity_section)
             .child(schedule_section)
+            .when(
+                self.workspace_quota
+                    .has_current(&self.data, &self.credentials),
+                |column| column.child(self.workspace_quota_card(cx)),
+            )
             .child(self.workspace_accounts_setup_card(cx));
         let lower = if narrow {
             v_flex()
@@ -15966,7 +15989,7 @@ impl View {
                                 .child(div().text_xs().child("Read-only account observations. Refresh manually; listings do not confirm model access."))
                                 .when(a.proxy.is_some() || a.dot_account_id.is_some(), |panel| panel.child(div().text_xs().child("Explicit workspace/proxy app-server routing is unsupported; no direct fallback.")))
                                 .child(Button::new("dot-usage-limits-read").label("Read rate limits").disabled(disabled).on_click(cx.listener(move |this, _, _, cx| this.read_dot_usage(id, DotUsageRead::Limits, cx))))
-                                .when_some(self.dot_usage_limits.as_ref().filter(|(target, _)| target == a), |panel, (_, limits)| panel
+                                .when_some(self.dot_usage_limits.as_ref().filter(|(target, _)| target == a).map(|(_, limits)| limits).or_else(|| self.workspace_quota.limits(&self.data, &self.credentials, id)), |panel, limits| panel
                                     .child(div().text_xs().child(format!("Reported plan: {}", limits.plan_type.as_deref().unwrap_or("unknown"))))
                                     .children([("Primary", limits.primary.as_ref()), ("Secondary", limits.secondary.as_ref())].into_iter().map(|(label, window)| {
                                         let used = window.and_then(|w| w.used_percent).map_or("unknown".into(), |n| format!("{n}%"));
