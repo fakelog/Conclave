@@ -300,6 +300,21 @@ fn fresh_group_rows(
         })
         .map(|stamp| stamp.remote_id.as_str())
         .collect();
+    // Migrated legacy group rows have no exact source route/epoch stamp.
+    // A same-member remote ID already visible there is not demonstrably
+    // new, even when the current poll creates a fresh stamped projection.
+    let legacy_known: BTreeSet<_> = before
+        .rooms
+        .iter()
+        .flat_map(|r| {
+            r.messages
+                .iter()
+                .filter(|m| {
+                    m.member == Some(member) && !r.projection_provenance.contains_key(&m.id)
+                })
+                .filter_map(|m| m.remote_id.as_deref())
+        })
+        .collect();
     group
         .messages
         .iter()
@@ -311,6 +326,7 @@ fn fresh_group_rows(
                 || known_sources.contains(&stamp.source_id)
                 || known_remote.contains(stamp.remote_id.as_str())
                 || historical.contains(stamp.remote_id.as_str())
+                || legacy_known.contains(stamp.remote_id.as_str())
                 || saved.is_some_and(|c| {
                     c.messages.iter().any(|m| {
                         m.id == stamp.source_id
@@ -876,6 +892,54 @@ mod tests {
             ),
         );
         assert!(m.summary(&s, &c, g).is_none());
+    }
+    #[test]
+    fn legacy_frozen_group_remote_id_is_not_new_unread() {
+        let (mut s, c, a, g, watch) = setup();
+        // A valid migrated historical group row, with no canonical source
+        // record or exact projection stamp remaining in the current route.
+        let mut legacy = Message::new(
+            Role::Assistant,
+            "legacy public observation".into(),
+            Some(a.id),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        legacy.remote_id = Some("legacy-known".into());
+        legacy.created_at_ms = 99_999;
+        let legacy_id = legacy.id;
+        s.rooms[0].messages.push(legacy);
+        s.validate().unwrap();
+        let mut m = GroupObservedUnread::default();
+        m.set_watch(Some((g, watch)));
+        let run = |started, completed, rows| Run {
+            room: g,
+            watch,
+            started,
+            completed,
+            rows,
+            normal: true,
+            inactive: true,
+            force_gap: false,
+            credentials: &c,
+            account: &a,
+        };
+        poll(&mut s, &mut m, run(100_010, 100_020, vec![]));
+        poll(
+            &mut s,
+            &mut m,
+            run(
+                100_030,
+                100_040,
+                vec![wire("legacy-known", 100_035), wire("fresh", 100_035)],
+            ),
+        );
+        let group = &s.rooms[0];
+        assert!(group.messages.iter().any(|row| row.id == legacy_id));
+        assert_eq!(group.projection_provenance.len(), 2);
+        let pin = m.read_pin(&s, &c, g).unwrap();
+        assert_eq!(pin.summary().count, 1);
+        assert_eq!(pin.rows.values().next().unwrap().remote_id, "fresh");
     }
     #[test]
     fn pending_known_private_tombstone_and_rejoin_never_count() {
