@@ -109,6 +109,8 @@ mod direct_copy;
 mod direct_reader;
 #[path = "conclave/group_queue_removal.rs"]
 mod group_queue_removal;
+#[path = "conclave/group_queue_resume.rs"]
+mod group_queue_resume;
 #[path = "conclave/group_transcript_rows.rs"]
 mod group_transcript_rows;
 #[path = "conclave/history_part_save.rs"]
@@ -1725,6 +1727,7 @@ struct View {
     room_note_prompt_dialog: Option<room_note_prompt::RoomNotePromptDialog>,
     room_remove_empty_dialog: Option<room_remove_empty::RemoveEmptyRoomDialog>,
     group_queue_removal_dialog: Option<group_queue_removal::GroupQueueRemovalDialog>,
+    group_queue_resume_dialog: Option<group_queue_resume::GroupQueueResumeDialog>,
     artifact_final_path: Entity<InputState>,
     artifact_final_target: Option<conclave::artifact_gallery::Key>,
     artifact_final_review: Option<conclave::artifact_gallery::FinalExportReview>,
@@ -2568,6 +2571,7 @@ impl View {
             room_note_prompt_dialog: None,
             room_remove_empty_dialog: None,
             group_queue_removal_dialog: None,
+            group_queue_resume_dialog: None,
             artifact_final_path,
             artifact_final_target: None,
             artifact_final_review: None,
@@ -2973,6 +2977,7 @@ impl View {
             || self.sections_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
             || self.group_queue_removal_dialog.is_some()
+            || self.group_queue_resume_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
             || self.account_file_review.is_some()
@@ -3831,6 +3836,7 @@ impl View {
             && self.room_note_prompt_dialog.is_none()
             && self.room_remove_empty_dialog.is_none()
             && self.group_queue_removal_dialog.is_none()
+            && self.group_queue_resume_dialog.is_none()
             && self.schedule_delete_dialog.is_none()
             && self.mcp_import_dialog.is_none()
             && self.mcp_remove_dialog.is_none()
@@ -7303,6 +7309,11 @@ impl View {
         cx.notify();
     }
     fn send_room(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.group_queue_resume_dialog.is_some() {
+            self.status = "Finish or cancel the remaining queue resume review first.".into();
+            cx.notify();
+            return;
+        }
         if self.room_note_prompt_dialog.is_some() {
             self.status = "Finish or cancel the pinned note prompt review first.".into();
             cx.notify();
@@ -7438,6 +7449,7 @@ impl View {
         if self.group_text_reference_active()
             || self.room_note_prompt_dialog.is_some()
             || self.group_preview_dialog.is_some()
+            || self.group_queue_resume_dialog.is_some()
         {
             return;
         }
@@ -9842,6 +9854,7 @@ impl View {
         self.close_account_facts(w, cx);
         self.close_empty_room_removal(w, cx);
         self.close_group_queue_removal(w, cx);
+        self.close_group_queue_resume(w, cx);
         self.close_current_group_text_reference(w, cx);
         self.direct_reader = None;
         self.direct_article_expanded.clear();
@@ -9909,6 +9922,7 @@ impl View {
             || self.sections_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
             || self.group_queue_removal_dialog.is_some()
+            || self.group_queue_resume_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
             || self.account_file_review.is_some()
@@ -12535,6 +12549,7 @@ impl View {
             self.close_room_note_prompt(w, cx);
             self.close_empty_room_removal(w, cx);
             self.close_group_queue_removal(w, cx);
+            self.close_group_queue_resume(w, cx);
             self.discard_dot_credential_draft(w, cx);
         }
         self.invalidate_profile_switch_route();
@@ -14432,6 +14447,7 @@ impl View {
             || self.account_facts_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
             || self.group_queue_removal_dialog.is_some()
+            || self.group_queue_resume_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
             || self.account_file_review.is_some()
@@ -14778,6 +14794,7 @@ impl View {
                             this.close_room_note_prompt(w, cx);
                             this.close_empty_room_removal(w, cx);
                             this.close_group_queue_removal(w, cx);
+                            this.close_group_queue_resume(w, cx);
                             this.discard_dot_credential_draft(w, cx);
                             this.invalidate_profile_switch_route();
                             this.inspector = false;
@@ -14963,6 +14980,7 @@ impl View {
                     this.close_room_note_prompt(w, cx);
                     this.close_empty_room_removal(w, cx);
                     this.close_group_queue_removal(w, cx);
+                    this.close_group_queue_resume(w, cx);
                     this.workspace_context_generation = Id::new_v4();
                     this.workbench_page = WorkbenchPage::Context;
                     this.workbench_section_closed = None;
@@ -15161,6 +15179,7 @@ impl View {
                                         return;
                                     }
                                     this.close_group_queue_removal(w, cx);
+                                    this.close_group_queue_resume(w, cx);
                                     this.room_dispatch_closed =
                                         if dispatch_open { Some(id) } else { None };
                                     cx.notify();
@@ -15270,6 +15289,9 @@ impl View {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_group_watch(id, cx))),
             )
+            .when(has_dot && r.paused == Some(conclave::PauseReason::DeliveryUnknown) && !r.queue.is_empty(), |p| {
+                p.child(self.group_queue_resume_button(id, cx))
+            })
             .when_some(
                 GroupNextTurnPin::capture(&self.data, &self.credentials, id).ok(),
                 |p, pin| {

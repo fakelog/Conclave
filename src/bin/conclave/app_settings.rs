@@ -460,6 +460,7 @@ impl View {
         }
         self.close_empty_room_removal(w, cx);
         self.close_group_queue_removal(w, cx);
+        self.close_group_queue_resume(w, cx);
         self.close_mcp_import_dialog(w, cx);
         self.close_mcp_remove_dialog(w, cx);
         self.stop_dot_watch();

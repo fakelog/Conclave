@@ -30,6 +30,7 @@ impl View {
             && self.room_rename_dialog.is_none()
             && self.group_final_dialog.is_none()
             && self.room_remove_empty_dialog.is_none()
+            && self.group_queue_resume_dialog.is_none()
             && !self.group_text_reference_active()
     }
 

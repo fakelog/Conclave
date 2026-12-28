@@ -57,6 +57,7 @@ pub mod group_dispatch_checklist;
 pub mod group_goal_strip;
 pub mod group_observed_unread;
 pub mod group_queue_removal;
+pub mod group_queue_resume;
 pub mod group_text_reference;
 pub mod group_timeline;
 pub mod hark;
