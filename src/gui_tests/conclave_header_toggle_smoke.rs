@@ -287,3 +287,175 @@ fn exercise(width: f32, height: f32) {
         "Unique native header toggle {width}x{height}, no idle footer, inline feedback and dismiss, group/native independent, no credentials/network."
     );
 }
+
+#[::core::prelude::v1::test]
+fn native_chat_connect_preserves_exact_route_and_drafts() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_chat_connect)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_chat_connect() {
+    use gpui_kit::component::WindowExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for name in ["Connect A fixture", "Connect B fixture"] {
+        // Unpinned, synthetic accounts; no transport or sign-in occurs.
+        let account = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        ids.push(account.id);
+        data.add_account(account).unwrap();
+    }
+    let (a, b) = (ids[0], ids[1]);
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let window = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("account-{a}")), cx);
+        let painted_a = view.update(cx, |v, cx| {
+            assert!(v.open_inspector_pane(a, DotPane::Chat, w, cx));
+            if v.inspector {
+                v.toggle_conversation_details(w, cx);
+            }
+            v.dot_chat_connect_pin(a).unwrap()
+        });
+        w.render_frame(cx);
+        assert!(w.find("dot-chat-connect").visible());
+        assert_eq!(w.find("dot-chat-connect").label(), Some("Connect"));
+        w.click(SharedString::from(format!("account-{b}")), cx);
+        view.update(cx, |v, cx| {
+            assert!(v.selection == Selection::Account(b));
+            // Session fixture credential and separate unsubmitted masked
+            // draft belong to B; stale Connect(A) must touch neither.
+            v.credentials
+                .set(b, "synthetic-b-installed".into())
+                .unwrap();
+            let generation = v.credentials.generation(b);
+            v.secret
+                .update(cx, |i, cx| i.set_value("synthetic-b-draft", w, cx));
+            let pane = v.dot_pane;
+            let inspector = v.inspector;
+            assert!(!v.open_chat_connect(&painted_a, w, cx));
+            assert!(v.selection == Selection::Account(b) && v.dot_pane == pane);
+            assert_eq!(v.inspector, inspector);
+            assert_eq!(v.credentials.generation(b), generation);
+            assert_eq!(
+                v.credentials.get(b).unwrap().as_str(),
+                "synthetic-b-installed"
+            );
+            assert_eq!(v.secret.read(cx).value().as_ref(), "synthetic-b-draft");
+            // Explicitly leave B's synthetic input before the normal
+            // navigation, which intentionally discards masked route drafts.
+            v.secret.update(cx, |i, cx| i.set_value("", w, cx));
+        });
+        w.click(SharedString::from(format!("account-{a}")), cx);
+        let current = view.update(cx, |v, cx| {
+            assert!(v.open_inspector_pane(a, DotPane::Chat, w, cx));
+            if v.inspector {
+                v.toggle_conversation_details(w, cx);
+            }
+            let now = v.dot_chat_connect_pin(a).unwrap();
+            assert!(now != painted_a);
+            assert!(!v.open_chat_connect(&painted_a, w, cx));
+            assert!(v.dot_pane == DotPane::Chat && !v.inspector);
+            now
+        });
+        // A retained handler cannot operate through an unrelated modal.
+        let dialog = w.open_dialog(cx, |dialog, _, _| dialog.title("Synthetic overlay"));
+        assert!(w.has_active_dialog(cx));
+        view.update(cx, |v, cx| {
+            assert!(!v.open_chat_connect(&current, w, cx));
+            assert!(v.dot_pane == DotPane::Chat && !v.inspector);
+        });
+        w.close_dialog_by_id(dialog, cx);
+        view.update(cx, |v, cx| {
+            assert!(v.open_inspector_pane(a, DotPane::Native, w, cx));
+        });
+        w.render_frame(cx);
+        // Type into the actual native composer, rather than accessing the
+        // private state directly. Center x, y=24 is within its 32px input.
+        let composer = w.find("native-layout-composer").bounds();
+        w.click_at(
+            "native-layout-composer",
+            gpui_kit::point(composer.size.width / 2., px(24.)),
+            cx,
+        );
+        w.input("Preserve this unsent Native draft", cx);
+        view.update(cx, |v, cx| {
+            assert!(v.native.has_draft(cx));
+            let inspector = v.inspector;
+            assert!(!v.open_chat_connect(&current, w, cx));
+            assert!(v.dot_pane == DotPane::Native && v.native.has_draft(cx));
+            assert_eq!(v.inspector, inspector);
+            assert!(!v.open_inspector_pane(a, DotPane::Settings, w, cx));
+            assert!(v.dot_pane == DotPane::Native && v.native.has_draft(cx));
+        });
+        w.click("native-clear-draft", cx);
+        view.update(cx, |v, cx| {
+            assert!(!v.native.has_draft(cx));
+            assert!(v.open_inspector_pane(a, DotPane::Chat, w, cx));
+            if v.inspector {
+                v.toggle_conversation_details(w, cx);
+            }
+        });
+        w.render_frame(cx);
+        w.click("dot-chat-connect", cx);
+        assert!(view.read(cx).dot_pane == DotPane::Settings && view.read(cx).inspector);
+        // Clicking the still-visible Connect button for the exact same
+        // account while Settings is open preserves that account's draft.
+        view.update(cx, |v, cx| {
+            v.secret
+                .update(cx, |i, cx| i.set_value("synthetic-a-draft", w, cx));
+        });
+        w.render_frame(cx);
+        w.click("dot-chat-connect", cx);
+        let v = view.read(cx);
+        assert!(
+            v.selection == Selection::Account(a) && v.dot_pane == DotPane::Settings && v.inspector
+        );
+        assert_eq!(v.secret.read(cx).value().as_ref(), "synthetic-a-draft");
+        assert_eq!(
+            v.credentials.get(b).unwrap().as_str(),
+            "synthetic-b-installed"
+        );
+        assert!(v.credentials.get(a).is_none() && v.busy.is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(path).unwrap(), baseline);
+}

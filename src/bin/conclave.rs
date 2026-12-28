@@ -491,6 +491,15 @@ struct ProfileSwitchUiPin {
     roster: Vec<RemoteDot>,
     target: RemoteDot,
 }
+/// Exact locally painted Connect route, never a remote connection request.
+#[derive(Clone, PartialEq, Eq)]
+struct DotChatConnectPin {
+    account: Account,
+    pane: DotPane,
+    credential_generation: Option<Id>,
+    route_generation: Id,
+    settings_generation: Id,
+}
 struct DotImageDraft {
     target: Account,
     image: Arc<conclave::attachment::PreparedImage>,
@@ -12368,6 +12377,71 @@ impl View {
         self.inspector = !self.inspector;
         cx.notify();
     }
+    fn dot_chat_connect_pin(&self, id: Id) -> Option<DotChatConnectPin> {
+        if self.selection != Selection::Account(id)
+            || self.group_management
+            || self.dot_pane == DotPane::Native
+            || self.workbench_page != WorkbenchPage::Chat
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.vault_busy
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.direct_reader.is_some()
+            || self.busy.contains_key(&id)
+        {
+            return None;
+        }
+        let route = self
+            .data
+            .active_account(id, conclave::active_route::RouteUse::Direct)
+            .ok()?;
+        let account = route.account();
+        if account.provider != Provider::Dot
+            || (self.credentials.contains(id)
+                && account.remote_room.is_some()
+                && account.remote_profile.is_some())
+        {
+            return None;
+        }
+        Some(DotChatConnectPin {
+            account: account.clone(),
+            pane: self.dot_pane,
+            credential_generation: self.credentials.generation(id),
+            // Existing shared Dot inspector/navigation epoch: also changes
+            // on pane/inspector changes and A→B→A navigation.
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+        })
+    }
+    fn open_chat_connect(
+        &mut self,
+        expected: &DotChatConnectPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        let id = expected.account.id;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self.dot_chat_connect_pin(id).as_ref() != Some(expected)
+        {
+            return false;
+        }
+        // Use the checked existing transition; never clear a masked input or
+        // reveal an inspector after a rejected Native/draft route transition.
+        if !self.open_inspector_pane(id, DotPane::Settings, w, cx) {
+            return false;
+        }
+        if !self.inspector {
+            self.invalidate_profile_switch_route();
+            self.inspector = true;
+        }
+        cx.notify();
+        true
+    }
     fn inspector_toggle_button(&self, cx: &mut Context<Self>) -> Button {
         use gpui_kit::assets::IconName;
         let title = if self.details_visible() {
@@ -12424,6 +12498,7 @@ impl View {
                     .data
                     .account(id)
                     .is_ok_and(|a| a.remote_room.is_none() || a.remote_profile.is_none()));
+        let connect_pin = dot_unready.then(|| self.dot_chat_connect_pin(id)).flatten();
         let group_unready = room
             && self.data.rooms.iter().find(|r| r.id == id).is_none_or(|r| {
                 r.members.is_empty()
@@ -12540,13 +12615,9 @@ impl View {
                     } else {
                         Button::new("dot-chat-connect")
                             .icon(IconName::Settings).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Connect").accessibility_label("Connect")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                if this.dot_pane != DotPane::Settings { this.discard_dot_credential_draft(w,cx); }
-                                if this.dot_pane != DotPane::Settings || !this.inspector { this.invalidate_profile_switch_route(); }
-                                this.dot_pane = DotPane::Settings;
-                                this.workbench_page = WorkbenchPage::Chat;
-                                this.inspector = true;
-                                cx.notify();
+                            .disabled(connect_pin.is_none())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if let Some(pin)=connect_pin.as_ref() {this.open_chat_connect(pin,w,cx);}
                             }))
                     }))
                     .when(!room && !self.group_management,|bar|bar.child(Button::new("pin-account").ghost().small().compact().w(rems(2.75)).h(rems(2.))
