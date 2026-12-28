@@ -1,4 +1,4 @@
-//! Bounded, ephemeral plaintext or PNG/JPEG snapshot of a successfully saved Dot file.
+//! Bounded, ephemeral plaintext/image/PDF snapshot of a saved or explicitly previewed Dot file.
 //! Never reopens the path (and therefore cannot follow a later symlink or
 //! replacement), renders HTML, accesses a URL or executes the content. Images
 //! are MIME-checked, decoded and re-encoded as bounded local PNG previews.
@@ -26,6 +26,27 @@ impl SavedPreview {
             SavedImagePreview::after_save(path, receipt, bytes).map(Self::Image)
         }
     }
+    /// Only the exact authenticated full-body preview path calls this. No
+    /// destination path is created or invented; sanitization is shared.
+    pub(crate) fn transient(
+        scope: SavedMediaScope,
+        receipt: &DownloadReceipt,
+        bytes: &[u8],
+    ) -> Option<Self> {
+        if let Some(text) = SavedTextPreview::from_bytes(None, receipt, bytes) {
+            return Some(Self::Text(text));
+        }
+        if let Some(image) = SavedImagePreview::from_bytes(None, receipt, bytes) {
+            return Some(Self::Image(image));
+        }
+        #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+        if let Some(pdf) = SavedPdfSource::from_bytes(scope, None, receipt, bytes) {
+            return Some(Self::Pdf(Box::new(pdf)));
+        }
+        #[cfg(not(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64")))]
+        let _ = scope;
+        None
+    }
     pub fn is_audio(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -46,12 +67,12 @@ impl SavedPreview {
             false
         }
     }
-    pub fn path(&self) -> &Path {
+    pub fn path(&self) -> Option<&Path> {
         match self {
             Self::Text(p) => p.path(),
             Self::Image(p) => p.path(),
             #[cfg(target_os = "linux")]
-            Self::Audio(p) => p.candidate().path(),
+            Self::Audio(p) => Some(p.candidate().path()),
             #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
             Self::Pdf(p) => p.path(),
         }
@@ -68,12 +89,15 @@ impl SavedPreview {
     }
 }
 fn exact_saved_source(path: &Path, receipt: &DownloadReceipt, bytes: &[u8], limit: usize) -> bool {
-    if !path.is_absolute()
-        || path.file_name().is_none()
-        || path.components().any(|c| matches!(c, Component::ParentDir))
-        || bytes.len() > limit
-        || bytes.len() != receipt.bytes
-    {
+    valid_saved_path(path) && exact_source_bytes(receipt, bytes, limit)
+}
+fn valid_saved_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.file_name().is_some()
+        && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+fn exact_source_bytes(receipt: &DownloadReceipt, bytes: &[u8], limit: usize) -> bool {
+    if bytes.len() > limit || bytes.len() != receipt.bytes {
         return false;
     }
     let sha256: String = ring::digest::digest(&ring::digest::SHA256, bytes)
@@ -225,11 +249,27 @@ impl SavedMediaScope {
         credential_sha: &ring::digest::Digest,
         receipt: &DownloadReceipt,
     ) -> bool {
+        self.matches_request(
+            account,
+            credential_sha,
+            receipt.message_id.as_deref(),
+            receipt.library_node_id.as_deref(),
+            &receipt.file_id,
+        )
+    }
+    pub(crate) fn matches_request(
+        &self,
+        account: &crate::Account,
+        credential_sha: &ring::digest::Digest,
+        message: Option<&str>,
+        node: Option<&str>,
+        file: &str,
+    ) -> bool {
         &self.account == account
             && self.credential_sha.as_ref() == credential_sha.as_ref()
-            && self.message == receipt.message_id
-            && self.library_node == receipt.library_node_id
-            && self.file == receipt.file_id
+            && self.message.as_deref() == message
+            && self.library_node.as_deref() == node
+            && self.file == file
     }
     fn check_current(
         &self,
@@ -292,12 +332,12 @@ impl SavedAudioSource {
     }
 }
 
-/// Only produced after an exclusive, successful save of the exact source.
+/// Produced from an exact successful save or an explicit authenticated Preview.
 /// Its immutable bounded bytes remain zeroizing and can only be copied into a
 /// worker input after rechecking the current scope. No PDF has been parsed.
 pub struct SavedPdfSource {
     scope: SavedPdfScope,
-    path: PathBuf,
+    path: Option<PathBuf>,
     sha256: String,
     bytes: std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>,
 }
@@ -308,21 +348,32 @@ impl SavedPdfSource {
         receipt: &DownloadReceipt,
         bytes: &[u8],
     ) -> Option<Self> {
+        if !valid_saved_path(path) {
+            return None;
+        }
+        Self::from_bytes(scope, Some(path), receipt, bytes)
+    }
+    fn from_bytes(
+        scope: SavedPdfScope,
+        path: Option<&Path>,
+        receipt: &DownloadReceipt,
+        bytes: &[u8],
+    ) -> Option<Self> {
         if receipt.mime_type.as_deref() != Some("application/pdf")
-            || !exact_saved_source(path, receipt, bytes, MAX_PDF_SOURCE_BYTES)
+            || !exact_source_bytes(receipt, bytes, MAX_PDF_SOURCE_BYTES)
             || !bytes.starts_with(b"%PDF-")
         {
             return None;
         }
         Some(Self {
             scope,
-            path: path.to_path_buf(),
+            path: path.map(Path::to_path_buf),
             sha256: receipt.sha256.clone(),
             bytes: std::sync::Arc::new(zeroize::Zeroizing::new(bytes.to_vec())),
         })
     }
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
     pub fn sha256(&self) -> &str {
         &self.sha256
@@ -351,7 +402,7 @@ impl SavedPdfSource {
     }
 }
 
-/// Saved-only closed BMP profile: BITMAPFILEHEADER + 40-byte
+/// Closed BMP preview profile: BITMAPFILEHEADER + 40-byte
 /// BITMAPINFOHEADER, uncompressed 24-bit BGR, no palette or extra streams.
 /// Parse the fixed layout ourselves rather than enable broad image codecs
 /// or change the existing PNG/JPEG upload sanitizer.
@@ -450,7 +501,7 @@ fn normalized_bmp24(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// separately normalized PNG with source metadata removed, and never expose
 /// the original path as a decoder input or a reusable upload object.
 pub struct SavedImagePreview {
-    path: PathBuf,
+    path: Option<PathBuf>,
     sha256: String,
     source_bytes: usize,
     mime_type: String,
@@ -461,10 +512,16 @@ pub struct SavedImagePreview {
 }
 impl SavedImagePreview {
     pub(crate) fn after_save(path: &Path, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
+        if !valid_saved_path(path) {
+            return None;
+        }
+        Self::from_bytes(Some(path), receipt, bytes)
+    }
+    fn from_bytes(path: Option<&Path>, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
         let mime = receipt.mime_type.as_deref()?;
         if mime == "image/bmp" {
             if receipt.transport_mime_type.as_deref() != Some(mime)
-                || !exact_saved_source(path, receipt, bytes, crate::attachment::MAX_INPUT as usize)
+                || !exact_source_bytes(receipt, bytes, crate::attachment::MAX_INPUT as usize)
             {
                 return None;
             }
@@ -475,7 +532,7 @@ impl SavedImagePreview {
                 .map(|b| format!("{b:02x}"))
                 .collect();
             return Some(Self {
-                path: path.to_path_buf(),
+                path: path.map(Path::to_path_buf),
                 sha256: receipt.sha256.clone(),
                 source_bytes: receipt.bytes,
                 mime_type: mime.into(),
@@ -490,7 +547,7 @@ impl SavedImagePreview {
             "image/jpeg" => image::ImageFormat::Jpeg,
             _ => return None,
         };
-        if !exact_saved_source(path, receipt, bytes, crate::attachment::MAX_INPUT as usize)
+        if !exact_source_bytes(receipt, bytes, crate::attachment::MAX_INPUT as usize)
             || image::guess_format(bytes).ok() != Some(expected)
         {
             return None;
@@ -498,7 +555,7 @@ impl SavedImagePreview {
         let normalized = PreparedImage::decode(bytes).ok()?;
         let meta = normalized.receipt();
         Some(Self {
-            path: path.to_path_buf(),
+            path: path.map(Path::to_path_buf),
             sha256: receipt.sha256.clone(),
             source_bytes: receipt.bytes,
             mime_type: mime.into(),
@@ -508,8 +565,8 @@ impl SavedImagePreview {
             png: zeroize::Zeroizing::new(normalized.png().to_vec()),
         })
     }
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
     pub fn sha256(&self) -> &str {
         &self.sha256
@@ -533,7 +590,7 @@ impl SavedImagePreview {
 }
 
 pub struct SavedTextPreview {
-    path: PathBuf,
+    path: Option<PathBuf>,
     text: zeroize::Zeroizing<String>,
     sha256: String,
     mime_type: String,
@@ -542,11 +599,17 @@ impl SavedTextPreview {
     // Only the successful Downloaded save path calls this. It takes the same
     // immutable bytes and provider receipt that save_new actually wrote.
     pub(crate) fn after_save(path: &Path, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
+        if !valid_saved_path(path) {
+            return None;
+        }
+        Self::from_bytes(Some(path), receipt, bytes)
+    }
+    fn from_bytes(path: Option<&Path>, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
         let mime = receipt.mime_type.as_deref()?;
         if !matches!(
             mime,
             "text/plain" | "text/markdown" | "text/csv" | "application/json"
-        ) || !exact_saved_source(path, receipt, bytes, MAX_PREVIEW_BYTES)
+        ) || !exact_source_bytes(receipt, bytes, MAX_PREVIEW_BYTES)
         {
             return None;
         }
@@ -560,14 +623,14 @@ impl SavedTextPreview {
             return None;
         }
         Some(Self {
-            path: path.to_path_buf(),
+            path: path.map(Path::to_path_buf),
             text: zeroize::Zeroizing::new(text.to_owned()),
             sha256: receipt.sha256.clone(),
             mime_type: mime.to_owned(),
         })
     }
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
     pub fn text(&self) -> &str {
         &self.text
@@ -750,7 +813,7 @@ mod tests {
             else {
                 panic!("safe image snapshot missing");
             };
-            assert_eq!(preview.path(), path);
+            assert_eq!(preview.path(), Some(path.as_path()));
             assert_eq!(preview.sha256(), receipt.sha256);
             assert_eq!(preview.source_bytes(), bytes.len());
             assert_eq!(preview.mime_type(), mime);
@@ -806,7 +869,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let receipt = receipt("text/plain", bytes);
         let preview = SavedTextPreview::after_save(&path, &receipt, bytes).unwrap();
-        assert_eq!(preview.path(), path);
+        assert_eq!(preview.path(), Some(path.as_path()));
         assert_eq!(preview.sha256(), receipt.sha256);
         std::fs::write(&path, "different local file").unwrap();
         assert_eq!(preview.text().as_bytes(), bytes);

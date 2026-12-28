@@ -82,6 +82,8 @@ mod prompt_slash;
 mod prompt_variables;
 #[path = "conclave/quarantine.rs"]
 mod quarantine;
+#[path = "conclave/remote_preview.rs"]
+mod remote_preview;
 #[path = "conclave/reply_send.rs"]
 mod reply_send;
 #[path = "conclave/room_caps.rs"]
@@ -946,6 +948,7 @@ struct DotSavedPreview {
     snapshot_id: Id,
     target: Account,
     snapshot: conclave::download_preview::SavedPreview,
+    transient: Option<remote_preview::PreviewPin>,
     visible: bool,
     image: Option<Arc<Image>>,
 }
@@ -955,6 +958,7 @@ impl DotSavedPreview {
             snapshot_id: Id::new_v4(),
             target,
             snapshot,
+            transient: None,
             visible: false,
             image: None,
         }
@@ -1761,6 +1765,12 @@ struct View {
     library_url_worker: Option<library_url_save::LibraryUrlWorker>,
     account_file_review: Option<account_file_save::AccountFileReview>,
     account_file_worker: Option<account_file_save::AccountFileWorker>,
+    remote_preview_review: Option<remote_preview::RemotePreviewReview>,
+    remote_preview_worker: Option<remote_preview::RemotePreviewWorker>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    remote_preview_test_transport: Option<(String, Vec<u8>)>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    remote_preview_test_pending: Option<remote_preview::RemotePreviewTestCompletion>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     account_file_test_transport: Option<Vec<u8>>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -2451,6 +2461,12 @@ impl View {
             library_url_worker: None,
             account_file_review: None,
             account_file_worker: None,
+            remote_preview_review: None,
+            remote_preview_worker: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            remote_preview_test_transport: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            remote_preview_test_pending: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             account_file_test_transport: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -4525,6 +4541,7 @@ impl View {
     fn read_dot_library(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.library_url_review_dialog.is_some()
             || self.account_file_review.is_some()
+            || self.remote_preview_review.is_some()
             || self.selection != Selection::Account(id)
             || self.proxy_locked(id)
             || self.vault_busy
@@ -6030,6 +6047,7 @@ impl View {
     ) {
         if self.library_url_review_dialog.is_some()
             || self.account_file_review.is_some()
+            || self.remote_preview_review.is_some()
             || self.selection != Selection::Account(id)
             || self.proxy_locked(id)
             || self.vault_busy
@@ -6158,6 +6176,7 @@ impl View {
     }
     fn download_dot_file(&mut self, id: Id, message: String, file: String, cx: &mut Context<Self>) {
         if self.account_file_review.is_some()
+            || self.remote_preview_review.is_some()
             || self.selection != Selection::Account(id)
             || self.proxy_locked(id)
             || self.vault_busy
@@ -9833,6 +9852,7 @@ impl View {
     ) {
         self.cancel_library_url_scope(w, cx);
         self.cancel_account_file_scope(w, cx);
+        self.cancel_remote_preview_scope(w, cx);
         self.close_room_note_prompt(w, cx);
         if self.selection != selection || self.group_management != management {
             if self.reply_intent_pending()
@@ -12504,6 +12524,7 @@ impl View {
         if self.inspector {
             self.cancel_library_url_scope(w, cx);
             self.cancel_account_file_scope(w, cx);
+            self.cancel_remote_preview_scope(w, cx);
             self.close_room_note_prompt(w, cx);
             self.close_empty_room_removal(w, cx);
             self.discard_dot_credential_draft(w, cx);
@@ -14769,6 +14790,7 @@ impl View {
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.cancel_library_url_scope(w, cx);
                             this.cancel_account_file_scope(w, cx);
+                            this.cancel_remote_preview_scope(w, cx);
                             this.close_room_note_prompt(w, cx);
                             this.close_empty_room_removal(w, cx);
                             this.discard_dot_credential_draft(w, cx);
@@ -15089,6 +15111,7 @@ impl View {
                         if pane == DotPane::Library {
                             this.cancel_library_url_scope(w, cx);
                             this.cancel_account_file_scope(w, cx);
+                            this.cancel_remote_preview_scope(w, cx);
                         }
                         this.invalidate_profile_switch_route();
                         this.workbench_section_closed = Some((this.selection, this.dot_pane, page));
@@ -15749,7 +15772,7 @@ impl View {
                         {
                             panel = panel.when_some(
                                 self.dot_saved_preview.as_ref().filter(|saved| {
-                                    if saved.target != *a { return false; }
+                                    if saved.target != *a || saved.transient.as_ref().is_some_and(|pin|!self.remote_preview_current(pin)) { return false; }
                                     #[cfg(target_os = "linux")]
                                     if let conclave::download_preview::SavedPreview::Audio(audio) = &saved.snapshot {
                                         let pane=if self.dot_pane==DotPane::Media {conclave::download_preview::SavedMediaPane::Media} else {conclave::download_preview::SavedMediaPane::Library};
@@ -15770,21 +15793,23 @@ impl View {
                                     let is_markdown=matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()=="text/markdown");
                                     let is_literal=matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()!="text/markdown");
                                     let snapshot_id=saved.snapshot_id;
+                                    let transient=saved.transient.is_some();
                                     panel
-                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if is_image {"Last saved image"} else if is_pdf {"Last saved PDF file"} else if is_audio {"Last saved WAV file"} else {"Last saved plaintext file"}))
-                                        .child(div().text_xs().child(saved.snapshot.path().display().to_string()))
+                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if transient {"In-memory preview (not saved)"} else if is_image {"Last saved image"} else if is_pdf {"Last saved PDF file"} else if is_audio {"Last saved WAV file"} else {"Last saved plaintext file"}))
+                                        .child(div().text_xs().child(saved.snapshot.path().map(|p|p.display().to_string()).unwrap_or_else(||saved.transient.as_ref().map_or("In-memory file".into(),|pin|pin.title().to_owned()))))
                                         .child(div().text_xs().child(format!("Source SHA-256: {}",saved.snapshot.sha256())))
                                         .when_some(match &saved.snapshot {SavedPreview::Image(p)=>Some(p),_=>None}, |panel,image| {
                                             let (width,height)=image.dimensions();
-                                            panel.child(div().text_xs().child(format!("{}×{} • {} • {} saved bytes",width,height,image.mime_type(),image.source_bytes())))
+                                            panel.child(div().text_xs().child(format!("{}×{} • {} • {} source bytes",width,height,image.mime_type(),image.source_bytes())))
                                                 .child(div().text_xs().child(format!("Normalized preview PNG SHA-256: {}",image.preview_sha256())))
                                         })
                                         .when(!is_pdf&&!is_audio, |panel| panel.child(Button::new("dot-saved-preview-toggle")
-                                            .label(if saved.visible {"Hide local preview"} else if is_image {"Show saved image preview"} else {"Preview exact saved text"})
+                                            .label(if saved.visible {"Hide local preview"} else if transient {"Show in-memory preview"} else if is_image {"Show saved image preview"} else {"Preview exact saved text"})
                                             .on_click(cx.listener(move |this,_,_,cx| {
                                                 if this.selection == Selection::Account(id)
                                                     && matches!(this.dot_pane,DotPane::Media|DotPane::Library)
                                                     && this.data.require_direct_owner(id).is_ok()
+                                                    && this.dot_saved_preview.as_ref().is_some_and(|saved|saved.snapshot_id==snapshot_id&&saved.transient.as_ref().is_none_or(|pin|this.remote_preview_current(pin)))
                                                     && let Some(saved) = &mut this.dot_saved_preview
                                                     && this.data.account(id).is_ok_and(|a| a == &saved.target)
                                                 {
@@ -15796,27 +15821,27 @@ impl View {
                                             .label("Open saved WAV")
                                             .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
                                         .when(is_pdf,|panel|panel.child(Button::new("dot-saved-pdf-open")
-                                            .label("Open saved PDF")
+                                            .label(if transient {"Open in-memory PDF"} else {"Open saved PDF"})
                                             .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
                                         .when(is_image,|panel|panel.child(Button::new("dot-saved-image-open")
-                                            .label("Open saved image viewer")
+                                            .label(if transient {"Open in-memory image viewer"} else {"Open saved image viewer"})
                                             .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
                                         .when(is_literal,|panel|panel.child(Button::new("dot-saved-text-open")
-                                            .label("Open saved text document")
+                                            .label(if transient {"Open in-memory text document"} else {"Open saved text document"})
                                             .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
                                         .when(is_markdown,|panel|panel.child(Button::new("dot-saved-document-open")
-                                            .label("Open saved Markdown document")
+                                            .label(if transient {"Open in-memory Markdown document"} else {"Open saved Markdown document"})
                                             .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
-                                        .child(Button::new("dot-saved-preview-discard").label("Discard local preview").on_click(cx.listener(|this,_,_,cx| {
-                                            this.dot_saved_preview = None;
+                                        .child(Button::new("dot-saved-preview-discard").label("Discard local preview").on_click(cx.listener(move|this,_,_,cx| {
+                                            if this.dot_saved_preview.as_ref().is_some_and(|saved|saved.snapshot_id==snapshot_id){this.dot_saved_preview = None;}
                                             cx.notify();
                                         })))
                                         .when(saved.visible, |panel| match &saved.snapshot {
                                             SavedPreview::Text(text) => panel
-                                                .child(div().text_xs().child("Exact snapshot saved earlier; not a reread of the current disk file. Content is inert plain text."))
+                                                .child(div().text_xs().child(if transient {"Exact fetched snapshot; no file saved. Content is inert plain text."}else{"Exact snapshot saved earlier; not a reread of the current disk file. Content is inert plain text."}))
                                                 .child(div().id("dot-saved-preview-body").h(px(124.)).flex_shrink_0().overflow_y_scroll().p_2().border_1().border_color(cx.theme().border).text_xs().child(text.text().to_owned())),
                                             SavedPreview::Image(_) => panel
-                                                .child(div().text_xs().child("Local normalized PNG of the exact saved bytes; no disk reread, remote image fetch, or upload."))
+                                                .child(div().text_xs().child("Local normalized PNG of the exact source bytes; no disk reread, remote image fetch, or upload."))
                                                 .when_some(saved.image.as_ref(),|panel,image|panel.child(img(image.clone()).w_full().h(px(170.)).object_fit(ObjectFit::Contain))),
                                             #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
                                             SavedPreview::Pdf(_) => panel,
@@ -15834,9 +15859,11 @@ impl View {
                             .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
                                 self.data.messages(id).iter().rev().filter_map(|m|m.remote_id.as_ref().filter(|remote|self.data.dot_message_deleted_at(id,remote).is_none()).map(|remote|(remote,m))).flat_map(|(remote,m)|m.dot_attachments.iter().filter_map(move|att|att.file_id.as_ref().filter(|file|conclave::dot::valid_id(file)).map(|file|(remote,file,att,m.id)))).take(32).enumerate().map(|(n,(remote,file,att,local_message))|{
                                     let alternative=conclave::dot::account_file_id(file).then(||self.account_file_save_button(id,local_message,remote,file,att,cx));
+                                    let preview=self.room_file_preview_button(id,local_message,remote,file,att,cx);
                                     let remote=remote.clone();let file=file.clone();
                                     v_flex().gap_1()
                                         .child(Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx))))
+                                        .child(preview)
                                         .when_some(alternative,|row,button|row.child(button))
                                 })
                             )))
@@ -15979,7 +16006,7 @@ impl View {
                                 .child(Input::new(&self.dot_download_path))
                                 .child(div().id("dot-library-file-buttons").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().filter_map(|node|node.file_id.as_ref().map(|file|(node,file))).enumerate().map(|(n,(node,file))|{
                                     let node_id=node.id.clone();let file_id=file.clone();
-                                    Button::new(SharedString::from(format!("lib-download-{n}"))).label(format!("Save {} ({})",node.title,file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_library_file(id,node_id.clone(),file_id.clone(),cx)))
+                                    v_flex().gap_1().child(Button::new(SharedString::from(format!("lib-download-{n}"))).label(format!("Save {} ({})",node.title,file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_library_file(id,node_id.clone(),file_id.clone(),cx)))).child(self.library_file_preview_button(id,node,cx))
                                 })).children(roster.items.iter().filter(|node|node.url_only_downloadable&&node.file_id.is_none()).map(|node|self.library_url_save_button(id,node,cx))))))
                             .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
                                 .child(v_flex().gap_1().children(roster.items.iter().filter(|n|n.file_id.is_none()&&n.kind.as_deref().is_none_or(|k|matches!(k,"page"|"document"|"spatial"))).map(|n|{
@@ -16605,6 +16632,7 @@ impl Render for View {
         }
 
         self.invalidate_memory_migration(window, cx);
+        self.invalidate_remote_preview_scope(window, cx);
         self.invalidate_saved_document(window, cx);
         self.invalidate_selected_export(window, cx);
         self.invalidate_library_url_scope(window, cx);

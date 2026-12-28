@@ -193,6 +193,10 @@ impl View {
         if saved.snapshot_id != pin.snapshot_id
             || saved.target != pin.target
             || saved.snapshot.sha256() != pin.source_sha256
+            || saved
+                .transient
+                .as_ref()
+                .is_some_and(|scope| !self.remote_preview_current(scope))
         {
             return None;
         }
@@ -257,6 +261,7 @@ impl View {
         else {
             return;
         };
+        let transient = saved.transient.is_some();
         let pin = Pin {
             target: saved.target.clone(),
             pane: self.dot_pane,
@@ -400,7 +405,7 @@ impl View {
                                     } else {
                                         "Copy exact source"
                                     })
-                                    .tooltip("Copy the exact saved text, not rendered formatting")
+                                    .tooltip("Copy the exact source text, not rendered formatting")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.copy_saved_source(handle, snapshot, &sha, cx)
                                     })),
@@ -421,7 +426,11 @@ impl View {
             let close_id = dialog_id.clone();
             let weak_close = weak.clone();
             dialog
-                .title(title)
+                .title(if transient {
+                    "In-memory file preview (not saved)"
+                } else {
+                    title
+                })
                 .width((window.viewport_size().width - px(48.)).clamp(px(300.), px(780.)))
                 .overlay_closable(false)
                 .child(body.unwrap_or_else(|| div().into_any_element()))
@@ -434,7 +443,9 @@ impl View {
                                 .as_ref()
                                 .is_some_and(|open| Some(open.handle) == close_id.get())
                             {
-                                view.saved_document = None;
+                                if let Some(open) = view.saved_document.take() {
+                                    view.drop_transient_preview(open.pin.snapshot_id);
+                                }
                                 cx.notify();
                             }
                         });
@@ -497,7 +508,9 @@ impl View {
             .as_ref()
             .is_some_and(|open| open.handle == handle)
         {
-            self.saved_document = None;
+            if let Some(open) = self.saved_document.take() {
+                self.drop_transient_preview(open.pin.snapshot_id);
+            }
             w.close_dialog_by_id(handle, cx);
             cx.notify();
         }
@@ -518,6 +531,12 @@ impl View {
             });
         }
     }
+    fn transient_preview_title(&self, fallback: &str) -> String {
+        self.dot_saved_preview
+            .as_ref()
+            .and_then(|saved| saved.transient.as_ref())
+            .map_or_else(|| fallback.to_owned(), |pin| pin.title().to_owned())
+    }
     fn saved_document_body(
         &self,
         handle: DialogId,
@@ -528,13 +547,13 @@ impl View {
     ) -> impl IntoElement {
         let filename = text
             .path()
-            .file_name()
+            .and_then(std::path::Path::file_name)
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Markdown document".into());
+            .unwrap_or_else(|| self.transient_preview_title("Markdown document"));
         v_flex().id("dot-saved-document").min_w_0().gap_3()
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(filename))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} · {} saved bytes · SHA-256 {}",text.mime_type(),text.text().len(),text.sha256())))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only exact saved snapshot. No disk reread, remote resources, or link execution. Complex Markdown falls back to literal text."))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} · {} source bytes · SHA-256 {}",text.mime_type(),text.text().len(),text.sha256())))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only exact source snapshot. No disk reread, remote resources, or link execution. Complex Markdown falls back to literal text."))
             .child(TabBar::new("dot-saved-document-tabs").segmented().small().w_full()
                 .selected_index(usize::from(mode==Mode::Source))
                 .children([("Rendered","dot-saved-document-rendered"),("Source","dot-saved-document-source")].into_iter().map(|(label,id)|
@@ -566,13 +585,13 @@ impl View {
     ) -> impl IntoElement {
         let filename = text
             .path()
-            .file_name()
+            .and_then(std::path::Path::file_name)
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Text document".into());
+            .unwrap_or_else(|| self.transient_preview_title("Text document"));
         v_flex().id("dot-saved-literal-document").min_w_0().gap_3()
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(filename))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} · {} saved bytes · SHA-256 {}",text.mime_type(),text.text().len(),text.sha256())))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only literal saved text. No parsing, links, disk reread or remote resources."))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} · {} source bytes · SHA-256 {}",text.mime_type(),text.text().len(),text.sha256())))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only literal source text. No parsing, links, disk reread or remote resources."))
             .child(div().id("dot-saved-literal-scroll").max_h(height*0.58).min_h_0().min_w_0().overflow_y_scroll()
                 .child(div().id("dot-saved-literal-body").w_full().min_w_0().text_sm().font_family("monospace")
                     .child(text.text().to_owned().test_text(text.text().to_owned())).test_support()).test_support())
@@ -626,9 +645,9 @@ impl View {
         let (width, image_height) = zoom.display_dimensions((natural_width, natural_height));
         let filename = snapshot
             .path()
-            .file_name()
+            .and_then(std::path::Path::file_name)
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Image".into());
+            .unwrap_or_else(|| self.transient_preview_title("Image"));
         let label = match zoom {
             ImageZoom::Fit => "Fit".to_owned(),
             ImageZoom::Percent(value) => format!("{value}%"),
@@ -672,7 +691,7 @@ impl View {
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} · {}×{} normalized pixels · {} original bytes",snapshot.mime_type(),natural_width,natural_height,snapshot.source_bytes())))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Source SHA-256: {}",snapshot.sha256())))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Preview PNG SHA-256: {}",snapshot.preview_sha256())))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only normalized saved image. No disk reread or resource fetch. Fit does not upscale; 100% maps a normalized pixel to one logical pixel."))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only normalized image. No disk reread or resource fetch. Fit does not upscale; 100% maps a normalized pixel to one logical pixel."))
             .child(h_flex().gap_2().items_center()
                 .child(Button::new("dot-saved-image-fit").small().label("Fit").selected(zoom==ImageZoom::Fit).aria_selected(zoom==ImageZoom::Fit).tooltip("Fit entire image")
                     .on_click(cx.listener(move|this,_,_,cx|this.change_saved_image_zoom(handle,ZoomAction::Fit,cx))))
@@ -913,9 +932,9 @@ impl View {
     ) -> impl IntoElement {
         let filename = source
             .path()
-            .file_name()
+            .and_then(std::path::Path::file_name)
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "PDF".into());
+            .unwrap_or_else(|| self.transient_preview_title("PDF"));
         let page_label = match view.page_count {
             Some(count) => format!("Page {} of {count}", view.page + 1),
             None => format!("Page {} · count unknown", view.page + 1),
@@ -930,8 +949,8 @@ impl View {
         let draining = self.pdf_worker_lease.active() && !pending;
         v_flex().id("dot-saved-pdf-document").min_w_0().gap_3()
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(filename))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} saved bytes · SHA-256 {}",source.source_bytes(),source.sha256())))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only saved bytes. No links, scripts, external resources or disk reread."))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} source bytes · SHA-256 {}",source.source_bytes(),source.sha256())))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only source bytes. No links, scripts, external resources or disk reread."))
             .child(h_flex().gap_2().items_center()
                 .child(Button::new("dot-saved-pdf-prev").small().label("Previous").disabled(view.page==0)
                     .on_click(cx.listener(move|this,_,_,cx|this.select_saved_pdf_page(handle,false,cx))))

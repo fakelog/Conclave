@@ -668,6 +668,7 @@ impl View {
             return false;
         }
         if self.dot_pane != pane {
+            self.cancel_remote_preview_scope(w, cx);
             self.invalidate_profile_switch_route();
             self.native.clear_completion_watch();
             self.native.clear_tool_roster();

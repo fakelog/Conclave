@@ -1721,6 +1721,43 @@ pub fn account_file_downloaded_for_desktop_fixture(
         source: None,
     })
 }
+/// Synthetic exact Preview receipt for native tests. No transport or disk write.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn transient_preview_for_desktop_fixture(
+    target: &DownloadTarget,
+    secret: &str,
+    scope: crate::download_preview::SavedMediaScope,
+    mime: &str,
+    bytes: Vec<u8>,
+) -> Result<Option<crate::download_preview::SavedPreview>> {
+    if secret != "synthetic-preview-native-only" || bytes.len() as u64 > MAX_DOWNLOAD {
+        return Err(Error::Conflict);
+    }
+    let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Downloaded {
+        receipt: DownloadReceipt {
+            message_id: target.message_id.clone(),
+            library_node_id: target.library_node_id.clone(),
+            file_id: target.file_id.clone(),
+            bytes: bytes.len(),
+            sha256,
+            mime_type: Some(mime.into()),
+            transport_mime_type: Some(mime.into()),
+            room_declared_mime_type: None,
+        },
+        bytes,
+        source: Some((
+            target.account.clone(),
+            ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
+        )),
+    }
+    .into_transient_preview(scope)
+}
 /// Test-only synthetic saved-text bridge. It cannot contact a provider; the
 /// desktop smoke must still use the real exclusive pinned save operation.
 #[cfg(feature = "desktop-smoke")]
@@ -1824,6 +1861,21 @@ fn desktop_fixture_downloaded(mime: &str, bytes: Vec<u8>) -> Result<Downloaded> 
 impl Downloaded {
     pub fn receipt(&self) -> &DownloadReceipt {
         &self.receipt
+    }
+    fn into_transient_preview(
+        mut self,
+        scope: crate::download_preview::SavedMediaScope,
+    ) -> Result<Option<crate::download_preview::SavedPreview>> {
+        use zeroize::Zeroize as _;
+        let (account, credential_sha) = self.source.as_ref().ok_or(Error::Conflict)?;
+        if !scope.matches_download(account, credential_sha, &self.receipt) {
+            self.bytes.zeroize();
+            return Err(Error::Conflict);
+        }
+        let preview =
+            crate::download_preview::SavedPreview::transient(scope, &self.receipt, &self.bytes);
+        self.bytes.zeroize();
+        Ok(preview)
     }
     /// Save exactly once and optionally retain a bounded plaintext snapshot of
     /// the bytes that were successfully written. No later path read.
@@ -2459,6 +2511,8 @@ pub struct LibraryRoster {
     #[serde(skip_serializing)]
     account: Account,
     #[serde(skip_serializing)]
+    observation_id: Id,
+    #[serde(skip_serializing)]
     credential_pin: Option<LibraryCredentialPin>,
     // Private exact observation witness; public display rows cannot mint an
     // unobserved capability by being edited or copied by a caller.
@@ -2475,6 +2529,16 @@ impl LibraryRoster {
     }
     pub fn matches(&self, a: &Account) -> bool {
         &self.account == a
+    }
+    pub fn observation_id(&self) -> Id {
+        self.observation_id
+    }
+    pub fn matches_credential(&self, a: &Account, secret: &str) -> bool {
+        self.matches(a)
+            && self.credential_pin.as_ref().is_some_and(|pin| {
+                pin.0.as_ref()
+                    == ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()).as_ref()
+            })
     }
 }
 impl LibraryRoster {
@@ -2727,6 +2791,7 @@ fn parse_library(a: &Account, limit: usize, v: &Value) -> Result<LibraryRoster> 
     };
     Ok(LibraryRoster {
         account: a.clone(),
+        observation_id: Id::new_v4(),
         credential_pin: None,
         url_only_observed,
         items,
@@ -4205,6 +4270,35 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<Downloaded> {
         DotHttp::new(self, a, secret)?.download(target, cancel)
+    }
+    /// Explicit verified Preview for existing room-file or canonical Library
+    /// file-ID targets only. No alternative route, path, write or fallback.
+    pub fn dot_preview(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        target: &DownloadTarget,
+        scope: crate::download_preview::SavedMediaScope,
+        cancel: &AtomicBool,
+    ) -> Result<Option<crate::download_preview::SavedPreview>> {
+        let key = Self::cred(a, secret)?;
+        let sha = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+        if &target.account != a
+            || !scope.matches_request(
+                a,
+                &sha,
+                target.message_id.as_deref(),
+                target.library_node_id.as_deref(),
+                &target.file_id,
+            )
+        {
+            return Err(Error::Conflict);
+        }
+        let download = self.dot_download(a, secret, target, cancel)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        download.into_transient_preview(scope)
     }
     /// Explicit account-file alternative, never automatically selected by
     /// the ordinary room-file downloader. Caller must recheck plan.current
@@ -6360,7 +6454,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("explicit-output");
         let preview = item.save_new_with_text_preview(&path).unwrap().unwrap();
-        assert_eq!(preview.path(), path);
+        assert_eq!(preview.path(), Some(path.as_path()));
         assert_eq!(preview.text(), "fixture");
         assert_eq!(preview.sha256(), item.receipt().sha256);
         assert!(item.save_new_with_text_preview(&path).is_err());
@@ -6771,6 +6865,130 @@ mod tests {
         assert!(resolve_download_metadata(&json!({"id":"wrong","mime_type":"image/png","download_url":"https://files.oaiusercontent.com/mime"}),"CalpicoFile_mime",Some("room-a")).is_err());
     }
     #[test]
+    fn transient_preview_exact_authenticated_body_has_no_path_or_disk_write() {
+        use crate::download_preview::SavedPreview;
+        let (mut state, id) = fixture();
+        let account = state.account(id).unwrap().clone();
+        let mut credentials = crate::Credentials::default();
+        credentials.set(id, "fixture-token".into()).unwrap();
+        let page=parse_page(&account,None,32,&json!({"items":[{"id":"preview-message","role":"assistant","content":{"attachments":[{"file_id":"preview-file"}]}}]})).unwrap();
+        state.merge_dot_page(id, page).unwrap();
+        let target = state
+            .dot_download_target(id, "preview-message", "preview-file")
+            .unwrap();
+        let scope = || target.capture_media_scope(&state, &credentials).unwrap();
+        let item = |mime: &str, data: Vec<u8>, file: &str, secret: &str, bad_digest: bool| {
+            let sha256 = if bad_digest {
+                "0".repeat(64)
+            } else {
+                ring::digest::digest(&ring::digest::SHA256, &data)
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            };
+            Downloaded {
+                receipt: DownloadReceipt {
+                    message_id: Some("preview-message".into()),
+                    library_node_id: None,
+                    file_id: file.into(),
+                    bytes: data.len(),
+                    sha256,
+                    mime_type: Some(mime.into()),
+                    transport_mime_type: Some(mime.into()),
+                    room_declared_mime_type: None,
+                },
+                bytes: data,
+                source: Some((
+                    account.clone(),
+                    ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
+                )),
+            }
+        };
+        let bytes = b"# Exact inert preview\n[link](https://invalid.invalid)".to_vec();
+        let output = item(
+            "text/markdown",
+            bytes.clone(),
+            "preview-file",
+            "fixture-token",
+            false,
+        )
+        .into_transient_preview(scope())
+        .unwrap()
+        .unwrap();
+        assert!(output.path().is_none());
+        let SavedPreview::Text(text) = output else {
+            panic!("expected Markdown")
+        };
+        assert_eq!(text.text().as_bytes(), bytes);
+        for (mime, data, bad_digest) in [
+            ("text/html", bytes.clone(), false),
+            ("text/plain", bytes.clone(), true),
+            ("image/png", b"invalid pixels".to_vec(), false),
+            (
+                "text/plain",
+                vec![b'x'; crate::download_preview::MAX_PREVIEW_BYTES + 1],
+                false,
+            ),
+        ] {
+            assert!(
+                item(mime, data, "preview-file", "fixture-token", bad_digest)
+                    .into_transient_preview(scope())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            item(
+                "text/plain",
+                bytes.clone(),
+                "wrong-file",
+                "fixture-token",
+                false
+            )
+            .into_transient_preview(scope())
+            .is_err()
+        );
+        assert!(
+            item("text/plain", bytes, "preview-file", "wrong-token", false)
+                .into_transient_preview(scope())
+                .is_err()
+        );
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(2, 3, image::Rgb([1, 2, 3]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let image = item(
+            "image/png",
+            png.into_inner(),
+            "preview-file",
+            "fixture-token",
+            false,
+        )
+        .into_transient_preview(scope())
+        .unwrap()
+        .unwrap();
+        assert!(image.path().is_none());
+        let SavedPreview::Image(image) = image else {
+            panic!("expected image")
+        };
+        assert_eq!(image.dimensions(), (2, 3));
+        #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+        {
+            let pdf = item(
+                "application/pdf",
+                b"%PDF-1.7\nfixture bytes, never parse".to_vec(),
+                "preview-file",
+                "fixture-token",
+                false,
+            )
+            .into_transient_preview(scope())
+            .unwrap()
+            .unwrap();
+            assert!(pdf.path().is_none() && pdf.is_pdf());
+        }
+    }
+    #[test]
     fn saved_pdf_candidate_binds_receipt_bytes_source_generation_and_pane() {
         use crate::download_preview::{MAX_PDF_SOURCE_BYTES, SavedPdfPane};
         let (mut state, id) = fixture();
@@ -6852,7 +7070,7 @@ This is a header-only fixture; do not parse.
             .save_pinned_with_pdf_candidate(&output, scope())
             .unwrap()
             .unwrap();
-        assert_eq!(pdf.path(), path);
+        assert_eq!(pdf.path(), Some(path.as_path()));
         assert_eq!(pdf.sha256(), good.receipt().sha256);
         assert_eq!(pdf.source_bytes(), bytes.len());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
