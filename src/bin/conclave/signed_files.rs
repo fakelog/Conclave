@@ -157,13 +157,12 @@ impl View {
         })
     }
     pub(super) fn invalidate_signed_fields(&mut self, cx: &App) {
-        if let Some(d) = self.signed_files_dialog.as_mut() {
-            if self.workspace_root.read(cx).value().as_ref() != d.pin.root
+        if let Some(d) = self.signed_files_dialog.as_mut()
+            && (self.workspace_root.read(cx).value().as_ref() != d.pin.root
                 || self.dot_files_input.read(cx).value().as_ref() != d.pin.rows
-                || self.composer.read(cx).value().as_ref() != d.pin.caption
-            {
-                d.invalidated = true;
-            }
+                || self.composer.read(cx).value().as_ref() != d.pin.caption)
+        {
+            d.invalidated = true;
         }
     }
     pub(super) fn signed_files_button(&self, id: Id, cx: &mut Context<Self>) -> Button {
