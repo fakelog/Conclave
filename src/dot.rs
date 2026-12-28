@@ -268,6 +268,50 @@ fn creation_roster(value: &Value) -> Result<Vec<Profile>> {
     roster.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(roster)
 }
+fn profile_creation_inputs<'a>(
+    name: &'a str,
+    color: Option<&'a str>,
+) -> Result<(&'a str, Option<&'a str>)> {
+    let name = name.trim();
+    let color = color.map(str::trim).filter(|c| !c.is_empty());
+    if color.is_some_and(|c| {
+        c.len() > 64
+            || !c
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'#' | b'_' | b'-'))
+    }) {
+        return Err(Error::Invalid("optional Dot color token"));
+    }
+    if name.is_empty() || !clean(name, 256) {
+        return Err(Error::Invalid("Dot display name"));
+    }
+    Ok((name, color))
+}
+
+/// Pure parser bridge for desktop smoke; no HTTP, no mutation receipt, and
+/// production preview still requires a fresh authenticated complete roster.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn profile_create_draft_for_desktop_fixture(
+    account: &Account,
+    secret: &str,
+    name: &str,
+    color: Option<&str>,
+    value: &Value,
+) -> Result<ProfileCreateDraft> {
+    base(account)?;
+    let (name, color) = profile_creation_inputs(name, color)?;
+    let credential = Adapter::cred(account, Some(secret))?;
+    let roster = creation_roster(value)?;
+    Ok(ProfileCreateDraft {
+        account: account.clone(),
+        name: name.into(),
+        color: color.map(str::to_owned),
+        roster,
+        credential_digest: ring::digest::digest(&ring::digest::SHA256, credential.as_bytes()),
+    })
+}
+
 fn create_profile_receipt(draft: &ProfileCreateDraft, v: &Value) -> Result<ProfileCreateReceipt> {
     let id = string(v, &["/id"])
         .filter(|id| valid_id(id))
@@ -3697,19 +3741,7 @@ impl<'a> DotHttp<'a> {
         color: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<ProfileCreateDraft> {
-        let name = name.trim();
-        let color = color.map(str::trim).filter(|c| !c.is_empty());
-        if color.is_some_and(|c| {
-            c.len() > 64
-                || !c
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'#' | b'_' | b'-'))
-        }) {
-            return Err(Error::Invalid("optional Dot color token"));
-        }
-        if name.is_empty() || !clean(name, 256) {
-            return Err(Error::Invalid("Dot display name"));
-        }
+        let (name, color) = profile_creation_inputs(name, color)?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }

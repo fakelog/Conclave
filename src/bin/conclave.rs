@@ -63,6 +63,8 @@ mod memory_verified_export;
 mod mixed_attachment;
 #[path = "conclave/page_create.rs"]
 mod page_create;
+#[path = "conclave/profile_create.rs"]
+mod profile_create;
 
 #[path = "conclave/account_file_save.rs"]
 mod account_file_save;
@@ -1793,7 +1795,18 @@ struct View {
     library_url_test_pending: Option<library_url_save::LibraryUrlTestCompletion>,
     dot_create_name: Entity<InputState>,
     dot_create_color: Entity<InputState>,
-    dot_create_draft: Option<conclave::dot::ProfileCreateDraft>,
+    dot_create_draft: Option<profile_create::ProfileCreateReview>,
+    profile_create_editor: profile_create::ProfileCreateEditor,
+    #[cfg(all(test, feature = "desktop-smoke"))]
+    profile_create_fixture_roster: Option<serde_json::Value>,
+    #[cfg(all(test, feature = "desktop-smoke"))]
+    profile_create_fixture_hold: bool,
+    #[cfg(all(test, feature = "desktop-smoke"))]
+    profile_create_fixture_held: Option<profile_create::ProfileCreatePreviewCompletion>,
+    #[cfg(test)]
+    profile_create_fixture_attempts: usize,
+    #[cfg(test)]
+    profile_create_fixture_last: Option<(String, Option<String>, usize)>,
     dot_delete_draft: Option<dot_delete_ui::DeleteUiReview>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     dot_delete_fixture: Option<dot_delete_ui::DeleteUiFixture>,
@@ -2162,10 +2175,16 @@ impl View {
         let dot_create_name = cx.new(|cx| InputState::new(window, cx).placeholder("New Dot name"));
         let dot_create_color =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional color token"));
-        cx.observe(&dot_create_name, |_, _, cx| cx.notify())
-            .detach();
-        cx.observe(&dot_create_color, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&dot_create_name, |this, _, cx| {
+            this.profile_create_form_changed(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&dot_create_color, |this, _, cx| {
+            this.profile_create_form_changed(cx);
+            cx.notify();
+        })
+        .detach();
         let dot_page_title = cx.new(|cx| InputState::new(window, cx).placeholder("New page title"));
         cx.observe(&dot_page_title, |this, _, cx| {
             this.page_title_changed(cx);
@@ -2516,6 +2535,17 @@ impl View {
             dot_create_name,
             dot_create_color,
             dot_create_draft: None,
+            profile_create_editor: profile_create::ProfileCreateEditor::default(),
+            #[cfg(all(test, feature = "desktop-smoke"))]
+            profile_create_fixture_roster: None,
+            #[cfg(all(test, feature = "desktop-smoke"))]
+            profile_create_fixture_hold: false,
+            #[cfg(all(test, feature = "desktop-smoke"))]
+            profile_create_fixture_held: None,
+            #[cfg(test)]
+            profile_create_fixture_attempts: 0,
+            #[cfg(test)]
+            profile_create_fixture_last: None,
             dot_delete_draft: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             dot_delete_fixture: None,
@@ -3037,7 +3067,7 @@ impl View {
                 self.invalidate_goal_editor_registration();
                 self.dot_library_observed = None;
                 self.invalidate_page_editor_scope();
-                self.dot_create_draft = None;
+                self.invalidate_profile_create_scope();
                 self.dot_delete_draft = None;
                 self.dot_runtime_status = None;
                 self.dot_runtime_change = None;
@@ -3092,7 +3122,7 @@ impl View {
         self.invalidate_goal_editor_registration();
         self.dot_library_observed = None;
         self.invalidate_page_editor_scope();
-        self.dot_create_draft = None;
+        self.invalidate_profile_create_scope();
         self.dot_delete_draft = None;
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
@@ -3140,7 +3170,7 @@ impl View {
         self.invalidate_goal_editor_registration();
         self.dot_library_observed = None;
         self.invalidate_page_editor_scope();
-        self.dot_create_draft = None;
+        self.invalidate_profile_create_scope();
         self.dot_delete_draft = None;
         self.dot_runtime_status = None;
         self.dot_runtime_change = None;
@@ -3448,6 +3478,7 @@ impl View {
         self.profile_switch_route_generation = Id::new_v4();
         self.invalidate_goal_editor_registration();
         self.invalidate_page_editor_scope();
+        self.invalidate_profile_create_scope();
     }
     fn profile_switch_blocked_ids(&self) -> BTreeSet<Id> {
         self.data
@@ -3640,117 +3671,6 @@ impl View {
                     Err(e)=>format!("Profile not changed: {e}. Rediscover profiles if the room changed; current drafts preserved."),
                 };
                 cx.notify();
-            });
-        }).detach();
-    }
-    fn preview_dot_creation(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(a) = self.data.account(id).cloned() else {
-            return;
-        };
-        let Some(secret) = self.credentials.get(id) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        if !self.observed_roomless_profiles(&a).is_empty() {
-            self.status =
-                "Discover again to observe a room before reviewing profile creation.".into();
-            cx.notify();
-            return;
-        }
-        let name = self.dot_create_name.read(cx).value().to_string();
-        let color = self.dot_create_color.read(cx).value().to_string();
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
-        self.dot_create_draft = None;
-        self.dot_delete_draft = None;
-        self.status = "Reading exact account roster…".into();
-        cx.notify();
-        let expected = a.clone();
-        let worker_flag = flag.clone();
-        let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_preview_create_profile_color(
-                &a,
-                Some(secret.as_str()),
-                &name,
-                Some(&color),
-                &worker_flag,
-            )
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                this.busy.remove(&id);
-                if flag.load(Ordering::Acquire)
-                    || this.selection != Selection::Account(id)
-                    || this.data.account(id).ok() != Some(&expected)
-                {
-                    cx.notify();
-                    return;
-                }
-                this.status = match result {
-                    Ok(draft)
-                        if draft.matches_inputs(
-                            &this.dot_create_name.read(cx).value(),
-                            Some(&this.dot_create_color.read(cx).value()),
-                        ) =>
-                    {
-                        this.dot_create_draft = Some(draft);
-                        "Review new Dot. No mutation sent.".into()
-                    }
-                    Ok(_) => "Name or color changed; preview again.".into(),
-                    Err(e) => format!("Could not preview creation: {e}"),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    fn apply_dot_creation(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(a) = self.data.account(id).cloned() else {
-            return;
-        };
-        let Some(draft) = self.dot_create_draft.take() else {
-            return;
-        };
-        if !draft.matches(&a)
-            || !draft.matches_inputs(
-                &self.dot_create_name.read(cx).value(),
-                Some(&self.dot_create_color.read(cx).value()),
-            )
-        {
-            self.status = "Dot creation target or name/color changed; review again".into();
-            cx.notify();
-            return;
-        }
-        let Some(secret) = self.credentials.get(id) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        self.dot_create_name
-            .update(cx, |i, cx| i.set_value("", w, cx));
-        self.dot_create_color
-            .update(cx, |i, cx| i.set_value("", w, cx));
-        let flag = Arc::new(AtomicBool::new(false));
-        self.busy.insert(id, flag.clone());
-        self.dots.remove(&id);
-        self.roomless_dots.remove(&id);
-        self.status = "Rechecking roster then one reviewed creation…".into();
-        cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            Adapter::for_account(&a)?.dot_create_profile(&a, Some(secret.as_str()), draft, &flag)
-        });
-        cx.spawn(async move|weak,cx|{
-            let result=task.await;let _=weak.update(cx,|this,cx|{
-                this.busy.remove(&id);
-                this.status=match result{Ok(r)=>format!("Dot creation acknowledged: {} • {} • requested color {:?}, observed {:?}. Discover profiles then select explicitly.",r.id,r.observed_name,r.requested_color,r.observed_color),Err(e)=>format!("Creation not confirmed: {e}. Discover profiles before retrying manually; no automatic retry.")};cx.notify();
             });
         }).detach();
     }
@@ -4299,7 +4219,7 @@ impl View {
         };
         self.other_profile_runtime_draft = None;
         self.dot_delete_draft = None;
-        self.dot_create_draft = None;
+        self.clear_profile_create_review();
         match conclave::dot::OtherProfileRuntimeDraft::new(
             &self.data,
             id,
@@ -9491,6 +9411,7 @@ impl View {
         self.schedule_row_action_generation = Id::new_v4();
         self.reconcile_goal_editor_scope();
         self.reconcile_page_editor_scope();
+        self.reconcile_profile_create_scope();
         self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_export();
         self.invalidate_paused_schedule_run_review();
@@ -15580,14 +15501,7 @@ impl View {
                                 })))
                                 .when_some(self.dot_delete_review_panel(id,conclave::dot::DeleteKind::Profile,cx),|panel,review|panel.child(review))
                                 .when(!self.observed_roomless_profiles(a).is_empty(), |panel|panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Discover again to observe a room before reviewing profile creation.")))
-                                .child(Input::new(&self.dot_create_name))
-                                .child(Input::new(&self.dot_create_color))
-                                .child(Button::new("dot-create-preview").label("Review new Dot").disabled(self.proxy_locked(id)||!self.observed_roomless_profiles(a).is_empty()).on_click(cx.listener(move|this,_,_,cx|this.preview_dot_creation(id,cx))))
-                                .when_some(self.dot_create_draft.as_ref().filter(|d|d.matches(a)),|panel,draft|panel
-                                     .child(div().text_xs().child(format!("Requested color: {:?}",draft.color())))
-                                    .child(div().text_xs().child(format!("Create Dot {:?} in this account, workspace {:?}; {} currently observed profiles. Remote profile/thread initialized; existing selection unchanged.",draft.name(),a.dot_account_id.as_deref().unwrap_or("credential default"),draft.existing_count())))
-                                    .child(Button::new("dot-create-confirm").primary().label("Create reviewed Dot once").disabled(self.proxy_locked(id)||!draft.matches_inputs(&self.dot_create_name.read(cx).value(),Some(&self.dot_create_color.read(cx).value()))).on_click(cx.listener(move|this,_,w,cx|this.apply_dot_creation(id,w,cx))))
-                                    .child(Button::new("dot-create-cancel").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.dot_create_draft=None;cx.notify();}))));
+                                .child(self.profile_create_panel(id,cx));
                         }
                         if self.dot_pane == DotPane::Chat {
                             panel = panel
@@ -16486,6 +16400,7 @@ impl Render for View {
         self.sync_group_find(cx);
         self.reconcile_goal_editor_scope();
         self.reconcile_page_editor_scope();
+        self.reconcile_profile_create_scope();
         self.sync_quick_brief(window, cx);
         self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_path(cx);
@@ -17168,3 +17083,7 @@ mod desktop_goal_editor_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_page_create_smoke.rs"]
 mod desktop_page_create_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_profile_create_smoke.rs"]
+mod desktop_profile_create_smoke;

@@ -403,6 +403,7 @@ impl View {
         if !self.app_settings_open {
             self.invalidate_goal_editor_registration();
             self.invalidate_page_editor_scope();
+            self.invalidate_profile_create_scope();
             self.discard_dot_credential_draft(w, cx);
             self.discard_vault_passphrase(w, cx);
             self.clear_quarantine_settings();
