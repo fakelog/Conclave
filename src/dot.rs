@@ -10129,6 +10129,164 @@ mod verified_history_tests {
         (state, credentials, a, p, r, raw, local)
     }
     #[test]
+    fn group_current_public_history_file_exact_download_and_save_only() {
+        let (prior, mut credentials, a, p, r, wire, _) = history_file_fixture(true);
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let mut private = prior.messages(a.id)[0].clone();
+        private.remote_id = Some("private-file-before-join".into());
+        let private_id = state.append(a.id, private).unwrap();
+        let room = state
+            .create_owned_room("Public group", vec![a.id], crate::RoomMode::Manual)
+            .unwrap();
+        state.rooms[0]
+            .member_epochs
+            .get_mut(&a.id)
+            .unwrap()
+            .joined_at_ms = 1;
+        let projection =
+            crate::room_async_projection::RoomProjection::capture(&state, a.id, room, 1).unwrap();
+        let proof = crate::dot_room_proof::DotRoomProof::from_observed(
+            &a,
+            ACCOUNT_FILE_TOKEN,
+            parse_profile(&p).unwrap(),
+            &r,
+        )
+        .unwrap();
+        let page = parse_page_with_proof(&a, None, MAX_PAGE, &wire, Some(&proof)).unwrap();
+        projection.merge_page(&mut state, page).unwrap();
+        let group_row = state.rooms[0].messages[0].id;
+        let source = state.rooms[0].projection_provenance[&group_row].source_id;
+        let file = "CalpicoFile_fixture";
+        assert!(
+            HistoryFileDownloadPlan::prepare(&state, &credentials, a.id, source, file).is_err()
+        );
+        assert!(
+            HistoryFileDownloadPlan::prepare_group(&state, &credentials, room, private_id, file)
+                .is_err()
+        );
+        assert!(
+            HistoryFileDownloadPlan::prepare_group(&state, &credentials, room, source, file)
+                .is_err()
+        );
+        assert!(
+            HistoryPartDownloadPlan::prepare_group(
+                &state,
+                &credentials,
+                room,
+                group_row,
+                "part-known"
+            )
+            .is_err()
+        );
+        let plan =
+            HistoryFileDownloadPlan::prepare_group(&state, &credentials, room, group_row, file)
+                .unwrap();
+        assert!(plan.current(&state, &credentials));
+        assert_eq!(plan.local_message_id(), source);
+        assert_eq!(plan.account(), &a);
+        let baseline = serde_json::to_vec(&state).unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (root, witness) = server_with_workspace(
+            vec![(PROFILE, p), (ROOM, r), (HISTORY, wire)],
+            Some(ACCOUNT_FILE_WS),
+        );
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        let resolved = http.resolve_history_file(&plan, &cancel).unwrap();
+        witness.join().unwrap();
+        let (url, storage) = account_file_storage("200 OK");
+        let downloaded = history_part::finish_history_file(
+            &http,
+            &plan,
+            DownloadUrl { url, ..resolved },
+            &cancel,
+        )
+        .unwrap();
+        storage.join().unwrap();
+        assert!(
+            !serde_json::to_string(downloaded.receipt())
+                .unwrap()
+                .contains("synthetic-known")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let out = crate::export::PinnedOutput::prepare(&dir.path().join("exact.txt")).unwrap();
+        // A different review/nonce, stale projection, stale source or ownership
+        // update may never spend this result, even before output exists.
+        let other =
+            HistoryFileDownloadPlan::prepare_group(&state, &credentials, room, group_row, file)
+                .unwrap();
+        assert!(
+            downloaded
+                .save_pinned(&other, &state, &credentials, &out)
+                .is_err()
+        );
+        for mode in [
+            "public-edit",
+            "source-edit",
+            "unstamped",
+            "epoch",
+            "leave",
+            "alias",
+            "tombstone",
+        ] {
+            let mut changed = state.clone();
+            match mode {
+                "public-edit" => changed.rooms[0].messages[0].text.push_str(" changed"),
+                "source-edit" => changed
+                    .conversations
+                    .get_mut(&a.id)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == source)
+                    .unwrap()
+                    .text
+                    .push_str(" changed"),
+                "unstamped" => {
+                    changed.rooms[0].projection_provenance.clear();
+                }
+                "epoch" => {
+                    changed.rooms[0].member_epochs.get_mut(&a.id).unwrap().id = Id::new_v4();
+                }
+                "leave" => {
+                    changed.remove_owned_member(room, a.id).unwrap();
+                }
+                "alias" => {
+                    let mut alias = a.clone();
+                    alias.id = Id::new_v4();
+                    alias.name = "alias".into();
+                    changed.accounts.push(alias);
+                }
+                "tombstone" => {
+                    let tomb=parse_page(&a,None,MAX_PAGE,&json!({"items":[{"id":"generic-msg","room_id":"fixture-room","deleted_at":"2026-01-02T00:00:00Z"}]})).unwrap();
+                    changed.merge_dot_page(a.id, tomb).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(!plan.current(&changed, &credentials), "{mode}");
+            assert!(
+                downloaded
+                    .save_pinned(&plan, &changed, &credentials, &out)
+                    .is_err(),
+                "{mode}"
+            );
+            assert!(!out.path().exists());
+        }
+        downloaded
+            .save_pinned(&plan, &state, &credentials, &out)
+            .unwrap();
+        assert_eq!(std::fs::read(out.path()).unwrap(), b"fixture exact bytes");
+        assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+        credentials.set(a.id, "synthetic-rekey".into()).unwrap();
+        assert!(!plan.current(&state, &credentials));
+    }
+    #[test]
     fn explicit_history_known_file_url_opaque_identity_and_exact_save() {
         for with_part in [true, false] {
             let (state, mut credentials, a, p, r, wire, local) = history_file_fixture(with_part);

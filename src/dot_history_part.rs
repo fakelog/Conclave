@@ -37,7 +37,78 @@ impl<'a> SourceId<'a> {
         }
     }
 }
+/// Only a current stamped PUBLIC group projection may authorize downloading
+/// its canonical member source. This never opens the member's private route.
+#[derive(Clone, PartialEq, Eq)]
+struct GroupSource {
+    room: Id,
+    public_row: Id,
+    pin: crate::artifact_gallery::GroupReplyPin,
+    stamp: crate::room_projected_provenance::ProjectionProvenance,
+    source_revision: [u8; 32],
+}
+impl GroupSource {
+    fn capture(state: &Snapshot, room: Id, public_row: Id) -> Result<Self> {
+        let mut groups = state.rooms.iter().filter(|r| r.id == room);
+        let group = groups.next().ok_or(Error::NotFound)?;
+        if groups.next().is_some() {
+            return Err(Error::Conflict);
+        }
+        let mut rows = group.messages.iter().filter(|m| m.id == public_row);
+        let row = rows.next().ok_or(Error::NotFound)?;
+        if rows.next().is_some() {
+            return Err(Error::Conflict);
+        }
+        let stamp = group
+            .projection_provenance
+            .get(&public_row)
+            .ok_or(Error::Conflict)?;
+        let account = state
+            .active_account(stamp.member, crate::active_route::RouteUse::Group(room))?
+            .account();
+        crate::room_dispatch_fence::require_group_attachment_idle(state, room, stamp.member)?;
+        if row.member != Some(stamp.member)
+            || row.remote_id.as_deref() != Some(stamp.remote_id.as_str())
+            || !stamp.matches(account, group.member_epoch(stamp.member)?)
+            || state
+                .dot_message_deleted_at(stamp.member, &stamp.remote_id)
+                .is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let pin = crate::artifact_gallery::GroupReplyScope::capture(state, room)
+            .and_then(|scope| scope.pin(row))
+            .filter(|p| p.resolve(state) == Some(row))
+            .ok_or(Error::Conflict)?;
+        let mut sources = state
+            .messages(stamp.member)
+            .iter()
+            .filter(|m| m.id == stamp.source_id);
+        let source = sources.next().ok_or(Error::Conflict)?;
+        if sources.next().is_some()
+            || !stamp.matches_source(source)
+            || source.text != row.text
+            || source.created_at_ms != row.created_at_ms
+            || source.dot_attachments != row.dot_attachments
+        {
+            return Err(Error::Conflict);
+        }
+        let revision = serde_json::to_vec(source).map_err(|_| Error::Local)?;
+        let source_revision = ring::digest::digest(&ring::digest::SHA256, &revision)
+            .as_ref()
+            .try_into()
+            .map_err(|_| Error::Local)?;
+        Ok(Self {
+            room,
+            public_row,
+            pin,
+            stamp: stamp.clone(),
+            source_revision,
+        })
+    }
+}
 struct HistoryUrlPlan {
+    group: Option<GroupSource>,
     kind: IdentityKind,
     nonce: Id,
     account: Account,
@@ -58,14 +129,48 @@ impl HistoryUrlPlan {
         source: SourceId<'_>,
         nonce: Id,
     ) -> Result<Self> {
+        Self::capture_for(state, credentials, id, local_message, source, nonce, None)
+    }
+    fn capture_group(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        room: Id,
+        public_row: Id,
+        source: SourceId<'_>,
+        nonce: Id,
+    ) -> Result<Self> {
+        let group = GroupSource::capture(state, room, public_row)?;
+        Self::capture_for(
+            state,
+            credentials,
+            group.stamp.member,
+            group.stamp.source_id,
+            source,
+            nonce,
+            Some(group),
+        )
+    }
+    fn capture_for(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        id: Id,
+        local_message: Id,
+        source: SourceId<'_>,
+        nonce: Id,
+        group: Option<GroupSource>,
+    ) -> Result<Self> {
         let source_id = source.id();
         if !valid_id(source_id) {
             return Err(Error::Invalid("observed Dot attachment identity"));
         }
-        crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
-        let account = state
-            .active_account(id, crate::active_route::RouteUse::Direct)?
-            .account();
+        let purpose = match group.as_ref() {
+            Some(group) => crate::active_route::RouteUse::Group(group.room),
+            None => {
+                crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
+                crate::active_route::RouteUse::Direct
+            }
+        };
+        let account = state.active_account(id, purpose)?.account();
         target(account)?;
         if state
             .accounts
@@ -118,6 +223,7 @@ impl HistoryUrlPlan {
         let secret = credentials.get(id).ok_or(Error::MissingCredential)?;
         crate::dot_room_proof::check_account_hint(account, secret.as_str())?;
         Ok(Self {
+            group,
             kind: source.kind(),
             nonce,
             account: account.clone(),
@@ -152,16 +258,27 @@ impl HistoryUrlPlan {
         &self.part
     }
     pub fn current(&self, state: &Snapshot, credentials: &crate::Credentials) -> bool {
-        Self::capture(
-            state,
-            credentials,
-            self.account.id,
-            self.local_message,
-            self.source(),
-            self.nonce,
-        )
-        .is_ok_and(|p| {
-            p.account == self.account
+        let current = match self.group.as_ref() {
+            Some(group) => Self::capture_group(
+                state,
+                credentials,
+                group.room,
+                group.public_row,
+                self.source(),
+                self.nonce,
+            ),
+            None => Self::capture(
+                state,
+                credentials,
+                self.account.id,
+                self.local_message,
+                self.source(),
+                self.nonce,
+            ),
+        };
+        current.is_ok_and(|p| {
+            p.group == self.group
+                && p.account == self.account
                 && p.message == self.message
                 && p.role == self.role
                 && p.part == self.part
@@ -201,6 +318,24 @@ impl HistoryPartDownloadPlan {
             Id::new_v4(),
         )?))
     }
+    /// Explicit reviewed group route only, keyed by its projected public row,
+    /// never a local/retained member DM ID.
+    pub fn prepare_group(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        room: Id,
+        public_row: Id,
+        identity: &str,
+    ) -> Result<Self> {
+        Ok(Self(HistoryUrlPlan::capture_group(
+            state,
+            credentials,
+            room,
+            public_row,
+            SourceId::Part(identity),
+            Id::new_v4(),
+        )?))
+    }
     pub fn account(&self) -> &Account {
         self.0.account()
     }
@@ -237,6 +372,24 @@ impl HistoryFileDownloadPlan {
             id,
             local_message,
             SourceId::File(file_id),
+            Id::new_v4(),
+        )?))
+    }
+    /// Explicit reviewed group route only, keyed by its projected public row,
+    /// never a local/retained member DM ID.
+    pub fn prepare_group(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        room: Id,
+        public_row: Id,
+        identity: &str,
+    ) -> Result<Self> {
+        Ok(Self(HistoryUrlPlan::capture_group(
+            state,
+            credentials,
+            room,
+            public_row,
+            SourceId::File(identity),
             Id::new_v4(),
         )?))
     }

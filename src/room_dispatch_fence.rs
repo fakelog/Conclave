@@ -106,6 +106,12 @@ fn room_idle(s: &Snapshot, room: Id, busy: &BTreeSet<Id>) -> Result<()> {
         Ok(())
     }
 }
+/// A group attachment read must not overlap durable group/member claims.
+/// The UI separately owns the in-memory member and group worker leases.
+pub(crate) fn require_group_attachment_idle(s: &Snapshot, room: Id, member: Id) -> Result<()> {
+    require_group_member(s, room, member)?;
+    room_idle(s, room, &BTreeSet::new())
+}
 fn pause_schedules(s: &mut Snapshot, members: &BTreeSet<Id>) -> usize {
     let mut paused = 0;
     for job in &mut s.schedules {
