@@ -398,13 +398,23 @@ fn run() -> conclave::Result<()> {
             let secret = data
                 .active_account_for(&a, RouteUse::Direct)?
                 .cli_credential();
-            let p = data.adapter_for_active(&a, RouteUse::Direct)?.dot_profile(
-                &a,
-                secret.as_ref().map(|s| s.as_str()),
-                profile,
+            let secret = secret
+                .as_deref()
+                .ok_or(conclave::Error::MissingCredential)?;
+            let blocked = std::collections::BTreeSet::new();
+            let plan = conclave::dot_profile_switch::ProfileSwitchPlan::new(
+                &data, id, profile, None, &blocked,
             )?;
-            data.choose_dot(id, &p)?;
-            store.save(&data)?;
+            let cancel = AtomicBool::new(false);
+            let verified = data
+                .adapter_for_active(&a, RouteUse::Direct)?
+                .dot_verify_profile_switch(plan, Some(secret.as_str()), &cancel)?;
+            let p = store.save_verified_dot_profile_switch(
+                &mut data,
+                verified,
+                secret.as_str(),
+                &blocked,
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&p).map_err(|_| conclave::Error::Local)?

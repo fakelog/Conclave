@@ -3353,21 +3353,33 @@ impl<'a> DotHttp<'a> {
         )
     }
     fn verify_room(&self, cancel: &AtomicBool) -> Result<crate::dot_room_proof::DotRoomProof> {
-        let (profile_id, room_id) = target(self.account)?;
+        let (profile_id, _) = target(self.account)?;
         let secret = Adapter::cred(self.account, self.secret)?;
         crate::dot_room_proof::check_account_hint(self.account, secret)?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
         let profile = self.profile(profile_id)?;
-        crate::dot_room_proof::check_profile(self.account, &profile)?;
+        self.prove_observed_profile(self.account, profile, secret, cancel)
+    }
+    /// Shared exact candidate DM proof, using the same account/workspace
+    /// credential and endpoint as the observed profile detail.
+    fn prove_observed_profile(
+        &self,
+        account: &Account,
+        profile: Profile,
+        secret: &str,
+        cancel: &AtomicBool,
+    ) -> Result<crate::dot_room_proof::DotRoomProof> {
+        let (_, room_id) = target(account)?;
+        crate::dot_room_proof::check_profile(account, &profile)?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
         let room_url = path(&self.root, &["messaging", "rooms", room_id])?;
         let room = Adapter::json(self.adapter.request(
-            self.account,
-            self.secret,
+            account,
+            Some(secret),
             room_url,
             reqwest::Method::GET,
             None,
@@ -3375,7 +3387,27 @@ impl<'a> DotHttp<'a> {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        crate::dot_room_proof::DotRoomProof::from_observed(self.account, secret, profile, &room)
+        crate::dot_room_proof::DotRoomProof::from_observed(account, secret, profile, &room)
+    }
+    fn verify_profile_switch(
+        &self,
+        plan: crate::dot_profile_switch::ProfileSwitchPlan,
+        cancel: &AtomicBool,
+    ) -> Result<crate::dot_profile_switch::VerifiedProfileSwitch> {
+        if self.account != plan.account() {
+            return Err(Error::Conflict);
+        }
+        let secret = Adapter::cred(self.account, self.secret)?;
+        crate::dot_room_proof::check_account_hint(self.account, secret)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let profile = self.profile(plan.profile())?;
+        let candidate = plan.candidate(&profile)?;
+        let proof = self.prove_observed_profile(&candidate, profile.clone(), secret, cancel)?;
+        crate::dot_profile_switch::VerifiedProfileSwitch::observed(
+            plan, profile, candidate, proof, secret,
+        )
     }
     fn verified_history_page(
         &self,
@@ -3728,6 +3760,37 @@ impl Adapter {
     }
     pub fn dot_threads(&self, a: &Account, secret: Option<&str>) -> Result<ThreadRoster> {
         DotHttp::new(self, a, secret)?.threads()
+    }
+    /// Explicit candidate profile+DM verification before activation. The
+    /// current selected account is unchanged until the typed result is saved.
+    pub fn dot_verify_profile_switch(
+        &self,
+        plan: crate::dot_profile_switch::ProfileSwitchPlan,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<crate::dot_profile_switch::VerifiedProfileSwitch> {
+        let account = plan.account().clone();
+        DotHttp::new(self, &account, secret)?.verify_profile_switch(plan, cancel)
+    }
+    #[cfg(test)]
+    pub(crate) fn dot_verify_profile_switch_fixture(
+        &self,
+        plan: crate::dot_profile_switch::ProfileSwitchPlan,
+        secret: Option<&str>,
+        cancel: &AtomicBool,
+        root: url::Url,
+    ) -> Result<crate::dot_profile_switch::VerifiedProfileSwitch> {
+        if root.scheme() != "http" || root.host_str() != Some("127.0.0.1") {
+            return Err(Error::Conflict);
+        }
+        let account = plan.account().clone();
+        DotHttp {
+            adapter: self,
+            account: &account,
+            secret,
+            root,
+        }
+        .verify_profile_switch(plan, cancel)
     }
     /// Explicit fresh room/profile proof, without history, write or selection.
     pub fn dot_verify_room(

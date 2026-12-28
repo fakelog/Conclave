@@ -34,6 +34,7 @@ pub mod dot_native_journal;
 pub mod dot_observation;
 pub mod dot_outbox;
 pub mod dot_primary;
+pub mod dot_profile_switch;
 pub mod dot_reply;
 pub mod dot_reply_send;
 pub mod dot_room_proof;

@@ -622,6 +622,7 @@ impl View {
             return false;
         }
         if self.dot_pane != pane {
+            self.invalidate_profile_switch_route();
             self.native.clear_completion_watch();
             if self.dot_pane == DotPane::Library {
                 self.cancel_library_url_scope(w, cx);
@@ -3679,3 +3680,7 @@ mod tests {
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../../gui_tests/conclave_model_roster_smoke.rs"]
 mod model_roster_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../../gui_tests/conclave_profile_switch_smoke.rs"]
+mod profile_switch_smoke;

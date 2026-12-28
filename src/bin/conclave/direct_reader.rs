@@ -94,6 +94,7 @@ impl View {
             .or_else(|| w.focused(cx));
         let id = Id::new_v4();
         let focus = cx.focus_handle();
+        self.invalidate_profile_switch_route();
         self.direct_reader_compact = compact;
         self.direct_reader = Some(DirectReader {
             id,

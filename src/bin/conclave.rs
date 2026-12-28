@@ -481,6 +481,16 @@ enum DotLiveEvent {
     Celsius(conclave::dot_celsius::CelsiusObservation),
 }
 
+/// Exact painted source account/credential/roster and requested profile.
+#[derive(Clone, PartialEq, Eq)]
+struct ProfileSwitchUiPin {
+    plan: conclave::dot_profile_switch::ProfileSwitchPlan,
+    generation: Id,
+    route_generation: Id,
+    settings_generation: Id,
+    roster: Vec<RemoteDot>,
+    target: RemoteDot,
+}
 struct DotImageDraft {
     target: Account,
     image: Arc<conclave::attachment::PreparedImage>,
@@ -1599,6 +1609,11 @@ struct View {
     busy: BTreeMap<Id, Arc<AtomicBool>>,
     streaming: BTreeMap<Id, String>,
     dots: BTreeMap<Id, Vec<RemoteDot>>,
+    profile_switch_route_generation: Id,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    profile_switch_fixture_no_transport: bool,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    profile_switch_fixture_attempts: usize,
     dot_primary_observed: Option<(Id, conclave::dot_primary::PrimaryObservation)>,
     dot_primary_pending: Option<(Account, Id, Arc<AtomicBool>)>,
     dot_image: Option<DotImageDraft>,
@@ -2229,6 +2244,11 @@ impl View {
             busy: BTreeMap::new(),
             streaming: BTreeMap::new(),
             dots: BTreeMap::new(),
+            profile_switch_route_generation: Id::new_v4(),
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            profile_switch_fixture_no_transport: false,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            profile_switch_fixture_attempts: 0,
             dot_primary_observed: None,
             dot_primary_pending: None,
             dot_image: None,
@@ -3141,6 +3161,9 @@ impl View {
         };
         self.dot_delete_draft = None;
         self.other_profile_runtime_draft = None;
+        if self.selection == Selection::Account(id) {
+            self.invalidate_profile_switch_route();
+        }
         self.busy.insert(id, pin.cancellation());
         self.status = "Loading available Dot profiles…".into();
         cx.notify();
@@ -3171,19 +3194,117 @@ impl View {
         })
         .detach();
     }
-    fn set_dot(&mut self, id: Id, d: RemoteDot, cx: &mut Context<Self>) {
-        if self.data.require_direct_owner(id).is_err() {
-            self.status =
-                "Leave the group before switching this bot’s remote profile or room.".into();
-            cx.notify();
-            return;
+    fn invalidate_profile_switch_route(&mut self) {
+        self.profile_switch_route_generation = Id::new_v4();
+    }
+    fn profile_switch_blocked_ids(&self) -> BTreeSet<Id> {
+        self.data
+            .accounts
+            .iter()
+            .filter(|a| {
+                self.outbound_session_busy(a.id, false)
+                    || self
+                        .dot_watch
+                        .as_ref()
+                        .is_some_and(|watch| watch.account() == a.id)
+            })
+            .map(|a| a.id)
+            .collect()
+    }
+    fn profile_switch_local_ready(&self, id: Id, cx: &App) -> bool {
+        self.selection == Selection::Account(id)
+            && !self.group_management
+            && self.dot_pane == DotPane::Profiles
+            && self.inspector
+            && self.workbench_page == WorkbenchPage::Chat
+            && self.workbench_section_closed.is_none()
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && self.workbench_tool.is_none()
+            && self.command_palette.is_none()
+            && self.saved_document.is_none()
+            && self.direct_reader.is_none()
+            && self.memory_migration_dialog.is_none()
+            && self.install_account_dialog.is_none()
+            && self.clear_account_dialog.is_none()
+            && self.remove_unused_dialog.is_none()
+            && self.rename_dialog.is_none()
+            && self.sections_dialog.is_none()
+            && self.metadata_dialog.is_none()
+            && self.dot_batch_dialog.is_none()
+            && self.group_final_dialog.is_none()
+            && self.room_caps_dialog.is_none()
+            && self.room_rename_dialog.is_none()
+            && self.room_move_dialog.is_none()
+            && self.room_notes_dialog.is_none()
+            && self.room_note_prompt_dialog.is_none()
+            && self.room_remove_empty_dialog.is_none()
+            && self.schedule_delete_dialog.is_none()
+            && self.mcp_import_dialog.is_none()
+            && self.mcp_remove_dialog.is_none()
+            && self.dot_delete_draft.is_none()
+            && self.dot_create_draft.is_none()
+            && self.other_profile_runtime_draft.is_none()
+            && self.dot_runtime_change.is_none()
+            && self.dot_goal_change.is_none()
+            && self.dot_page_draft.is_none()
+            && self.dot_memory_save_review.is_none()
+            && self.prompt_fill.is_none()
+            && !self.reply_intent_pending()
+            && !self.restored_draft_stale()
+            && !self.native.has_draft(cx)
+            && !self.attachment_draft_pending(cx)
+            && !self.generic_files_pending(cx)
+            && self.dot_picker_request.is_none()
+            && !self.group_text_reference_active()
+            && self.composer.read(cx).value().is_empty()
+            && !self.vault_busy
+    }
+    fn profile_switch_ui_pin(
+        &self,
+        id: Id,
+        target: &RemoteDot,
+        cx: &App,
+    ) -> Option<ProfileSwitchUiPin> {
+        if !self.profile_switch_local_ready(id, cx) {
+            return None;
         }
-        if self.reply_intent_pending()
-            || self.proxy_locked(id)
-            || self.selection != Selection::Account(id)
-            || !self.composer.read(cx).value().trim().is_empty()
+        let generation = self.credentials.generation(id)?;
+        let roster = self.dots.get(&id)?;
+        let mut matches = roster.iter().filter(|row| row.id == target.id);
+        if matches.next() != Some(target) || matches.next().is_some() {
+            return None;
+        }
+        let blocked = self.profile_switch_blocked_ids();
+        let plan = conclave::dot_profile_switch::ProfileSwitchPlan::new(
+            &self.data,
+            id,
+            &target.id,
+            Some(&target.room),
+            &blocked,
+        )
+        .ok()?;
+        Some(ProfileSwitchUiPin {
+            plan,
+            generation,
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            roster: roster.clone(),
+            target: target.clone(),
+        })
+    }
+    fn set_dot(&mut self, expected: &ProfileSwitchUiPin, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        let id = expected.plan.account().id;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self
+                .profile_switch_ui_pin(id, &expected.target, cx)
+                .as_ref()
+                != Some(expected)
         {
-            self.status = "Finish the current operation and clear or save your draft before switching Dot profiles.".into();
+            self.status="Profile switch blocked: finish or discard the current draft, attachments/reviews and active observers first; refresh profiles if changed.".into();
             cx.notify();
             return;
         }
@@ -3195,71 +3316,63 @@ impl View {
         ) else {
             return;
         };
-        let Ok(secret) = pin.credential(&self.data, &self.credentials) else {
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             return;
         };
-        self.dot_delete_draft = None;
-        self.busy.insert(id, pin.cancellation());
-        self.status = "Verifying exact Dot profile and room…".into();
+        let cancel = pin.cancellation();
+        self.busy.insert(id, cancel.clone());
+        self.status =
+            "Verifying candidate Dot profile and exact DM membership before switching…".into();
         cx.notify();
-        let requested = d.clone();
+        let plan = expected.plan.clone();
+        let expected = expected.clone();
+        #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+        let fixture_no_transport = {
+            self.profile_switch_fixture_attempts += 1;
+            self.profile_switch_fixture_no_transport
+        };
         let task = cx.background_executor().spawn(async move {
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            if fixture_no_transport {
+                return (pin, Err(Error::Cancelled));
+            }
             let result = pin.adapter().and_then(|adapter| {
-                adapter.dot_profile(
-                    pin.account(),
-                    secret.as_ref().map(|s| s.as_str()),
-                    &requested.id,
-                )
+                adapter.dot_verify_profile_switch(plan, Some(secret.as_str()), &cancel)
             });
             (pin, result)
         });
-        cx.spawn(async move |weak, cx| {
-            let (pin, result) = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                let Some(current) =
-                    pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
-                else {
-                    return;
-                };
-                if matches!(current, Err(Error::Cancelled)) {
-                    cx.notify();
-                    return;
-                }
-                let applied = (|| -> conclave::Result<String> {
+        cx.spawn_in(w,async move|weak,cx|{
+            let (pin,result)=task.await;
+            let _=weak.update_in(cx,|this,w,cx|{
+                let Some(current)=pin.retire_callback(&this.data,&this.credentials,&mut this.busy) else{return;};
+                let applied=(||->conclave::Result<String>{
                     current?;
-                    let p = result?;
-                    if p.id != d.id
-                        || p.room != d.room
-                        || this.selection != Selection::Account(id)
-                        || !this.composer.read(cx).value().trim().is_empty()
-                    {
-                        return Err(Error::Conflict);
-                    }
-                    let mut next = this.data.clone();
-                    next.choose_dot(id, &p)?;
-                    this.store.save(&next)?;
-                    this.data = next;
+                    if w.has_active_dialog(cx)||w.has_active_sheet(cx)
+                        || this.profile_switch_ui_pin(id,&expected.target,cx).as_ref()!=Some(&expected)
+                    {return Err(Error::Conflict);}
+                    let verified=result?;
+                    let secret=this.credentials.get(id).ok_or(Error::MissingCredential)?;
+                    let blocked=this.profile_switch_blocked_ids();
+                    let p=this.store.save_verified_dot_profile_switch(&mut this.data,verified,secret.as_str(),&blocked)?;
+                    this.invalidate_profile_switch_route();
                     this.reconcile_local_drafts();
                     this.native.invalidate_accounts(&BTreeSet::from([id]));
-                    this.dot_image = None;
+                    this.dot_image=None;
                     this.invalidate_picker_grant(Some(id));
-                    this.dot_files = None;
-                    this.dot_saved_preview = None;
+                    this.dot_files=None;
+                    this.dot_saved_preview=None;
                     this.stop_dot_watch();
-                    this.search_open = None;
-                    this.search_results = Default::default();
+                    this.search_open=None;
+                    this.search_results=Default::default();
                     Ok(p.name)
                 })();
-                this.status = match applied {
-                    Ok(name) => format!("Selected confirmed Dot: {name}"),
-                    Err(e) => format!(
-                        "Profile not changed: {e}. Rediscover profiles if the room changed."
-                    ),
+                this.status=match applied{
+                    Ok(name)=>format!("Selected verified Dot: {name}"),
+                    Err(e)=>format!("Profile not changed: {e}. Rediscover profiles if the room changed; current drafts preserved."),
                 };
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
     }
     fn preview_dot_creation(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
@@ -9695,6 +9808,7 @@ impl View {
                 cx.notify();
                 return;
             }
+            self.invalidate_profile_switch_route();
             self.close_install_review(w, cx);
             self.close_schedule_delete_review(w, cx);
             self.close_current_paused_schedule_run(w, cx);
@@ -12193,6 +12307,7 @@ impl View {
             self.close_empty_room_removal(w, cx);
             self.discard_dot_credential_draft(w, cx);
         }
+        self.invalidate_profile_switch_route();
         self.inspector = !self.inspector;
         cx.notify();
     }
@@ -12373,6 +12488,7 @@ impl View {
                             .icon(IconName::Settings).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Connect").accessibility_label("Connect")
                             .on_click(cx.listener(|this, _, w, cx| {
                                 if this.dot_pane != DotPane::Settings { this.discard_dot_credential_draft(w,cx); }
+                                if this.dot_pane != DotPane::Settings || !this.inspector { this.invalidate_profile_switch_route(); }
                                 this.dot_pane = DotPane::Settings;
                                 this.workbench_page = WorkbenchPage::Chat;
                                 this.inspector = true;
@@ -14201,6 +14317,9 @@ impl View {
             self.dot_delete_draft = None;
             self.dot_saved_preview = None;
         }
+        if self.workbench_section_closed.is_some() {
+            self.invalidate_profile_switch_route();
+        }
         self.dot_pane = pane;
         self.workbench_page = WorkbenchPage::Chat;
         self.workbench_section_closed = None;
@@ -14307,6 +14426,7 @@ impl View {
                             this.close_room_note_prompt(w, cx);
                             this.close_empty_room_removal(w, cx);
                             this.discard_dot_credential_draft(w, cx);
+                            this.invalidate_profile_switch_route();
                             this.inspector = false;
                             cx.notify();
                         })),
@@ -14623,6 +14743,7 @@ impl View {
                         if pane == DotPane::Library {
                             this.cancel_library_url_scope(w, cx);
                         }
+                        this.invalidate_profile_switch_route();
                         this.workbench_section_closed = Some((this.selection, this.dot_pane, page));
                         cx.notify();
                     } else {
@@ -15104,15 +15225,16 @@ impl View {
                                             }
                                         );
                                         let elem = d.id.clone();
-                                        let select=d.clone();
+                                        let select=self.profile_switch_ui_pin(id,d,cx);
                                         let runtime=d.clone();
                                         let nonselected=a.remote_profile.as_deref()!=Some(d.id.as_str())&&a.remote_room.as_deref()!=Some(d.room.as_str());
                                         v_flex().gap_1()
                                             .child(Button::new(SharedString::from(format!("dot-{elem}")))
                                                 .label(label)
-                                                .disabled(self.group_management||self.proxy_locked(id))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_dot(id, select.clone(), cx)
+                                                .disabled(select.is_none())
+                                                .when(select.is_none(),|button|button.tooltip("Finish drafts, attachment reviews and active observers before changing profiles"))
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    if let Some(pin)=select.as_ref(){this.set_dot(pin,w,cx)}
                                                 })))
                                             .when(nonselected && !self.group_management,|row|row.child(
                                                 Button::new(SharedString::from(format!("review-runtime-profile-{elem}"))).small().ghost().w_full()
