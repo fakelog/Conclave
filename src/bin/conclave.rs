@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 
 #[path = "conclave/account_create.rs"]
 mod account_create;
+#[path = "conclave/credential_paste.rs"]
 mod credential_paste;
 
 #[path = "conclave/account_install.rs"]
@@ -23,6 +24,8 @@ mod live_runs;
 mod quick_brief;
 #[path = "conclave/workspace_accounts.rs"]
 mod workspace_accounts;
+#[path = "conclave/workspace_context.rs"]
+mod workspace_context;
 #[path = "conclave/workspace_metadata_dialog.rs"]
 mod workspace_metadata_dialog;
 #[path = "conclave/workspace_rooms.rs"]
@@ -1693,6 +1696,7 @@ struct View {
     restored_draft: Option<(conclave::local_drafts::RoutePin, bool)>,
     workspace_root: Entity<InputState>,
     workspace_file: Entity<InputState>,
+    workspace_context_generation: Id,
     dot_files_input: Entity<TextareaState>,
     dot_workspace_id: Entity<InputState>,
     dot_download_path: Entity<InputState>,
@@ -2243,6 +2247,7 @@ impl View {
         .detach();
         let workspace_file =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
+        cx.observe(&workspace_file, |_, _, cx| cx.notify()).detach();
         let dot_files_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("/absolute/file | report.pdf | application/pdf")
@@ -2489,6 +2494,7 @@ impl View {
             restored_draft: None,
             workspace_root,
             workspace_file,
+            workspace_context_generation: Id::new_v4(),
             dot_files_input,
             dot_workspace_id,
             dot_download_path,
@@ -8176,42 +8182,6 @@ impl View {
                 } else {
                     cx.write_to_clipboard(ClipboardItem::new_string(markdown));
                     self.status = "Transcript copied as Markdown".into();
-                }
-            }
-            Err(e) => self.status = e.to_string(),
-        }
-        cx.notify();
-    }
-    fn read_context(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.selection, Selection::Account(_) | Selection::Room(_)) {
-            self.status = "Select an account or room first".into();
-            cx.notify();
-            return;
-        }
-        let root = std::path::PathBuf::from(self.workspace_root.read(cx).value().to_string());
-        let file = std::path::PathBuf::from(self.workspace_file.read(cx).value().to_string());
-        if !root.is_absolute() || !file.is_absolute() {
-            self.status = "Both paths must be absolute".into();
-            cx.notify();
-            return;
-        }
-        let current = self.composer.read(cx).value().to_string();
-        // This button is the user's explicit read authorization. Nothing is
-        // sent to any remote account until the separate Send action.
-        match conclave::workspace::Scope::new(&[root]).and_then(|s| s.read_approved(&file, true)) {
-            Ok(text) => {
-                let name = file
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("attachment");
-                let content =
-                    format!("{current}\n\n[Local file: {name}]\n{text}\n[End local file]");
-                if content.len() > conclave::MAX_TEXT {
-                    self.status = "File exceeds composer bound".into();
-                } else {
-                    self.composer
-                        .update(cx, |i, cx| i.set_value(content, w, cx));
-                    self.status = "File text loaded into composer. Review before sending.".into();
                 }
             }
             Err(e) => self.status = e.to_string(),
@@ -14018,11 +13988,7 @@ impl View {
                 )
                 .child(Input::new(&self.workspace_root))
                 .child(Input::new(&self.workspace_file))
-                .child(
-                    Button::new("read-context")
-                        .label("Read into composer (no send)")
-                        .on_click(cx.listener(|this, _, w, cx| this.read_context(w, cx))),
-                );
+                .child(self.context_read_button(cx));
         }
         if page == WorkbenchPage::Export {
             if self
@@ -14203,6 +14169,10 @@ impl View {
                         .overflow_y_scroll();
                     if view.workbench_tool_route_ok(page, selection)
                         && (page != WorkbenchPage::Prompts || view.prompt_tool_scope_ok(cx))
+                        && (page != WorkbenchPage::Context
+                            || close_id.get().is_some_and(|handle| {
+                                view.workbench_tool == Some((handle, selection, page))
+                            }))
                     {
                         view.workbench_aux_panel(page, panel, cx)
                             .test_support()
@@ -14680,6 +14650,7 @@ impl View {
                     }
                     this.close_room_note_prompt(w, cx);
                     this.close_empty_room_removal(w, cx);
+                    this.workspace_context_generation = Id::new_v4();
                     this.workbench_page = WorkbenchPage::Context;
                     this.workbench_section_closed = None;
                     cx.notify();
@@ -14708,6 +14679,7 @@ impl View {
                     };
                     this.open_inspector_pane(id, pane, w, cx);
                 } else if cat == InspectorCategory::Overview {
+                    this.workspace_context_generation = Id::new_v4();
                     this.workbench_page = WorkbenchPage::Chat;
                     this.workbench_section_closed = None;
                     cx.notify();
@@ -14748,6 +14720,7 @@ impl View {
                 {
                     return;
                 }
+                this.workspace_context_generation = Id::new_v4();
                 this.workbench_section_closed = if expanded {
                     Some((this.selection, this.dot_pane, page))
                 } else {
