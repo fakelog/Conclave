@@ -16610,6 +16610,7 @@ impl Render for View {
 }
 fn bind_navigation_keys(cx: &mut App) {
     direct_reader::bind_keys(cx);
+    saved_document::bind_keys(cx);
     let mac = cx.platform_info().is_mac();
     cx.bind_keys([
         KeyBinding::new(

@@ -221,7 +221,10 @@ fn exercise(width: u32, height: u32) {
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(gpui_kit::init);
-    cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+    cx.update(|cx| {
+        Theme::change(ThemeMode::Light, None, cx);
+        crate::bind_navigation_keys(cx);
+    });
     let opening = cx.update(move |cx| {
         gpui_kit::open_window(
             WindowOptions {
@@ -277,6 +280,39 @@ fn exercise(width: u32, height: u32) {
     .unwrap();
     screenshot(&mut cx, handle, "fit", width, height, true);
     cx.update_window(handle, |_, w, cx| {
+        // Actual keyboard events only while the image modal owns focus.
+        w.click("dot-saved-image-fit", cx);
+        w.press("=", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("dot-saved-image-pixels").bounds().size,
+            size(px(1500.), px(1000.))
+        );
+        w.press("-", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("dot-saved-image-pixels").bounds().size,
+            size(px(1200.), px(800.))
+        );
+        w.press("shift-=", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("dot-saved-image-pixels").bounds().size,
+            size(px(1500.), px(1000.))
+        );
+        w.press("ctrl-=", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("dot-saved-image-pixels").bounds().size,
+            size(px(1500.), px(1000.))
+        );
+        w.press("0", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("dot-saved-image-actual").selected(), Some(true));
+        assert_eq!(
+            w.find("dot-saved-image-pixels").bounds().size,
+            size(px(1200.), px(800.))
+        );
         w.click("dot-saved-image-actual", cx);
         let actual = w.find("dot-saved-image-pixels").bounds();
         assert_eq!(actual.size, size(px(1200.), px(800.)));

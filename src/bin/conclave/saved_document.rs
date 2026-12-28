@@ -16,6 +16,23 @@ use gpui_kit::component::{
     tab::{Tab, TabBar},
 };
 
+gpui_kit::actions!(
+    saved_image_zoom,
+    [SavedImageZoomIn, SavedImageZoomOut, SavedImageZoomActual]
+);
+
+pub(super) fn bind_keys(cx: &mut App) {
+    const SCOPE: Option<&str> = Some("ConclaveSavedImage");
+    cx.bind_keys([
+        KeyBinding::new("=", SavedImageZoomIn, SCOPE),
+        KeyBinding::new("+", SavedImageZoomIn, SCOPE),
+        KeyBinding::new("shift-=", SavedImageZoomIn, SCOPE),
+        KeyBinding::new("shift-+", SavedImageZoomIn, SCOPE),
+        KeyBinding::new("-", SavedImageZoomOut, SCOPE),
+        KeyBinding::new("0", SavedImageZoomActual, SCOPE),
+    ]);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Rendered,
@@ -394,9 +411,25 @@ impl View {
                             )),
                             _ => None,
                         });
+                    let image_handle = view
+                        .saved_document
+                        .as_ref()
+                        .filter(|open| {
+                            Some(open.handle) == id && matches!(&open.view, SavedView::Image(_))
+                        })
+                        .filter(|open| {
+                            matches!(
+                                view.pinned_saved_preview(&open.pin),
+                                Some(SavedPreview::Image(_))
+                            )
+                        })
+                        .map(|open| open.handle);
                     h_flex()
                         .gap_2()
                         .items_center()
+                        .when_some(image_handle, |frame, handle| {
+                            view.saved_image_key_scope(frame, handle, cx)
+                        })
                         .when_some(copy_target, |footer, (handle, snapshot, sha, requested)| {
                             footer.child(
                                 Button::new("dot-saved-document-copy")
@@ -597,6 +630,21 @@ impl View {
                     .child(text.text().to_owned().test_text(text.text().to_owned())).test_support()).test_support())
             .test_support()
     }
+    // The scope exists only inside the currently pinned image dialog's
+    // body/footer. No global shortcuts or PDF/text/compose handlers.
+    fn saved_image_key_scope(&self, frame: Div, handle: DialogId, cx: &Context<Self>) -> Div {
+        frame
+            .key_context("ConclaveSavedImage")
+            .on_action(cx.listener(move |this, _: &SavedImageZoomIn, _, cx| {
+                this.change_saved_image_zoom(handle, ZoomAction::Increase, cx)
+            }))
+            .on_action(cx.listener(move |this, _: &SavedImageZoomOut, _, cx| {
+                this.change_saved_image_zoom(handle, ZoomAction::Decrease, cx)
+            }))
+            .on_action(cx.listener(move |this, _: &SavedImageZoomActual, _, cx| {
+                this.change_saved_image_zoom(handle, ZoomAction::Actual, cx)
+            }))
+    }
     fn change_saved_image_zoom(
         &mut self,
         handle: DialogId,
@@ -686,7 +734,7 @@ impl View {
                 .test_support()
                 .into_any_element()
         };
-        v_flex().id("dot-saved-image-document").min_w_0().gap_3()
+        let body = v_flex().id("dot-saved-image-document").min_w_0().gap_3()
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(filename))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} · {}×{} normalized pixels · {} original bytes",snapshot.mime_type(),natural_width,natural_height,snapshot.source_bytes())))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Source SHA-256: {}",snapshot.sha256())))
@@ -695,18 +743,19 @@ impl View {
             .child(h_flex().gap_2().items_center()
                 .child(Button::new("dot-saved-image-fit").small().label("Fit").selected(zoom==ImageZoom::Fit).aria_selected(zoom==ImageZoom::Fit).tooltip("Fit entire image")
                     .on_click(cx.listener(move|this,_,_,cx|this.change_saved_image_zoom(handle,ZoomAction::Fit,cx))))
-                .child(Button::new("dot-saved-image-actual").small().label("100%").selected(zoom==ImageZoom::Percent(100)).aria_selected(zoom==ImageZoom::Percent(100)).tooltip("Actual size")
+                .child(Button::new("dot-saved-image-actual").small().label("100%").selected(zoom==ImageZoom::Percent(100)).aria_selected(zoom==ImageZoom::Percent(100)).tooltip("Actual size (0)")
                     .on_click(cx.listener(move|this,_,_,cx|this.change_saved_image_zoom(handle,ZoomAction::Actual,cx))))
                 .child(div().flex_1())
-                .child(Button::new("dot-saved-image-out").small().ghost().icon(IconName::Minus).tooltip("Zoom out").accessibility_label("Zoom out")
+                .child(Button::new("dot-saved-image-out").small().ghost().icon(IconName::Minus).tooltip("Zoom out (-)").accessibility_label("Zoom out")
                     .disabled(matches!(zoom,ImageZoom::Fit|ImageZoom::Percent(ImageZoom::MIN)))
                     .on_click(cx.listener(move|this,_,_,cx|this.change_saved_image_zoom(handle,ZoomAction::Decrease,cx))))
                 .child(div().id("dot-saved-image-zoom").text_sm().child(label.clone().test_text(label)).test_support())
-                .child(Button::new("dot-saved-image-in").small().ghost().icon(IconName::Plus).tooltip("Zoom in").accessibility_label("Zoom in")
+                .child(Button::new("dot-saved-image-in").small().ghost().icon(IconName::Plus).tooltip("Zoom in (+ or =)").accessibility_label("Zoom in")
                     .disabled(zoom==ImageZoom::Percent(ImageZoom::MAX))
                     .on_click(cx.listener(move|this,_,_,cx|this.change_saved_image_zoom(handle,ZoomAction::Increase,cx)))))
             .child(div().id("dot-saved-image-scroll").w_full().h(height*0.48).min_w_0().min_h_0().overflow_scroll().track_scroll(&view.scroll).child(pixels).test_support())
-            .test_support()
+            .test_support();
+        self.saved_image_key_scope(body, handle, cx)
     }
 }
 
