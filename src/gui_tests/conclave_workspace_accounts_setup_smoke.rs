@@ -68,7 +68,7 @@ fn exercise(width: f32, height: f32) {
         "Non-Dot fixture",
         Provider::Hermes,
         Provider::Hermes.default_url(),
-        "",
+        Provider::Hermes.default_model(),
     )
     .unwrap();
     let non_dot_id = non_dot.id;
