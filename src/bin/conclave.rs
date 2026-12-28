@@ -31,6 +31,8 @@ mod group_find;
 mod group_reply;
 #[path = "conclave/mcp_import_dialog.rs"]
 mod mcp_import_dialog;
+#[path = "conclave/mcp_remove_dialog.rs"]
+mod mcp_remove_dialog;
 #[path = "conclave/memory_migration.rs"]
 mod memory_migration;
 
@@ -1543,6 +1545,7 @@ struct View {
     mcp_tool: Option<String>,
     mcp_preview: Option<conclave::mcp::CallReview>,
     mcp_import_dialog: Option<mcp_import_dialog::McpImportDialog>,
+    mcp_remove_dialog: Option<mcp_remove_dialog::McpRemovalDialog>,
     mcp_result: String,
     room_members: BTreeSet<Id>,
     room_mode: RoomMode,
@@ -2132,6 +2135,7 @@ impl View {
             mcp_tool: None,
             mcp_preview: None,
             mcp_import_dialog: None,
+            mcp_remove_dialog: None,
             mcp_result: String::new(),
             room_members: BTreeSet::new(),
             room_mode: RoomMode::Manual,
@@ -7748,10 +7752,12 @@ impl View {
         .child(h_flex().gap_2().children(self.data.mcp_servers.iter().map(|s|{let id=s.id;Button::new(SharedString::from(format!("mcp-{id}"))).label(s.name.clone()).when(selected==Some(id),|b|b.primary()).on_click(cx.listener(move|this,_,_,cx|{this.mcp_selected=Some(id);this.mcp_tool=None;this.mcp_preview=None;cx.notify()}))})));
         if let Some(id) = selected {
             panel = panel.child(
-                Button::new("mcp-connect")
-                    .label("Connect / list tools")
-                    .disabled(self.busy.contains_key(&id))
-                    .on_click(cx.listener(move |this, _, w, cx| this.mcp_connect(id, w, cx))),
+                h_flex().gap_2().flex_wrap()
+                    .child(Button::new("mcp-connect")
+                        .label("Connect / list tools")
+                        .disabled(self.busy.contains_key(&id))
+                        .on_click(cx.listener(move |this, _, w, cx| this.mcp_connect(id, w, cx))))
+                    .when_some(self.mcp_remove_button(id,cx),|row,button|row.child(button)),
             );
             if let Some(tools) = self
                 .mcp_tools
@@ -9510,6 +9516,7 @@ impl View {
         self.close_group_final_dialog(w, cx);
         self.close_metadata_dialog(w, cx);
         self.close_mcp_import_dialog(w, cx);
+        self.close_mcp_remove_dialog(w, cx);
         self.close_room_caps(w, cx);
         self.close_room_rename(w, cx);
         let changed = self.selection != selection || self.group_management != management;

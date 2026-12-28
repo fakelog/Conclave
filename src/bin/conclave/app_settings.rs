@@ -351,6 +351,7 @@ impl View {
     }
     pub(super) fn open_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.close_mcp_import_dialog(w, cx);
+        self.close_mcp_remove_dialog(w, cx);
         self.stop_dot_watch();
         self.artifact_open = None;
         if !self.app_settings_open {

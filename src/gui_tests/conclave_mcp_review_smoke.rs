@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
 };
 
-fn fixture() -> (
+pub(super) fn fixture() -> (
     Server,
     Session,
     Vec<conclave::mcp::Tool>,
