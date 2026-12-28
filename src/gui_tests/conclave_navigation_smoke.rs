@@ -3571,6 +3571,215 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
 }
 
 #[test]
+fn native_schedule_delete_review_exact_local_only() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("schedule-delete-review-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_schedule_delete_review(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_schedule_delete_review(width: f32, height: f32) {
+    use conclave::{
+        Delivery, Message, Role,
+        schedule::{Outcome, Schedule},
+    };
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let path = store.path().to_path_buf();
+    let mut data = Snapshot::default();
+    let mut account = Account::new(
+        "Fixture Dot",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some("schedule-fixture-profile".into());
+    account.remote_room = Some("schedule-fixture-room".into());
+    let aid = account.id;
+    data.add_account(account.clone()).unwrap();
+    let now = conclave::now_ms();
+    let first = data
+        .add_schedule(
+            Schedule::new(
+                account.clone(),
+                "First fixture",
+                "Old prompt",
+                now - 600_000,
+                1,
+                Some(5),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let second = data
+        .add_schedule(
+            Schedule::new(
+                account.clone(),
+                "Second fixture",
+                "Future prompt",
+                now,
+                1440,
+                Some(5),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    store.save(&data).unwrap();
+    assert!(
+        store
+            .claim_due(&mut data, first, now - 180_000, false, true)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(data.schedules[0].history[0].outcome, Outcome::Missed);
+    data.pause_schedule(first).unwrap();
+    data.append(
+        aid,
+        Message::new(
+            Role::Assistant,
+            "Preserved fixture chat".into(),
+            Some(aid),
+            Delivery::Accepted,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    store.save(&data).unwrap();
+    let original = data.schedules.clone();
+    let retained_chat = data.messages(aid).to_vec();
+    let baseline = std::fs::read(&path).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let view = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let button = SharedString::from(format!("delete-local-schedule-{first}"));
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| v.navigate(Selection::Schedules, w, cx));
+        w.render_frame(cx);
+        assert_ne!(w.find(button.clone()).disabled(), Some(true));
+        assert_eq!(
+            w.find(SharedString::from(format!(
+                "delete-local-schedule-{second}"
+            )))
+            .disabled(),
+            Some(true)
+        );
+        w.click(button.clone(), cx);
+        w.render_frame(cx);
+        assert!(w.find("schedule-delete-confirm").visible());
+        assert!(view.read(cx).schedule_delete_dialog.is_some());
+        assert_eq!(view.read(cx).data.schedules, original);
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        w.click("schedule-delete-cancel", cx);
+    })
+    .unwrap();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).schedule_delete_dialog.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        w.click(button.clone(), cx);
+        w.render_frame(cx);
+        w.press("escape", cx);
+    })
+    .unwrap();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).schedule_delete_dialog.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        w.click(button.clone(), cx);
+        w.render_frame(cx);
+        // A stale review must not delete a newly modified history.
+        view.update(cx, |v, cx| {
+            v.data.schedules[0].history[0].outcome = Outcome::Busy;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("schedule-delete-confirm").disabled(), Some(true));
+        w.click("schedule-delete-confirm", cx);
+        assert_eq!(view.read(cx).data.schedules.len(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        w.click("schedule-delete-cancel", cx);
+        view.update(cx, |v, cx| {
+            v.data.schedules[0] = original[0].clone();
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(button.clone(), cx);
+        w.render_frame(cx);
+        view.update(cx, |v, cx| v.navigate(Selection::Workspace, w, cx));
+        assert!(view.read(cx).schedule_delete_dialog.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        view.update(cx, |v, cx| v.navigate(Selection::Schedules, w, cx));
+    })
+    .unwrap();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(button, cx);
+        w.render_frame(cx);
+        assert_ne!(w.find("schedule-delete-confirm").disabled(), Some(true));
+        w.click("schedule-delete-confirm", cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.schedule_delete_dialog.is_none());
+        assert_eq!(v.data.schedules, vec![original[1].clone()]);
+        assert_eq!(v.data.messages(aid), retained_chat);
+        assert_eq!(v.data.account(aid).unwrap(), &account);
+        let loaded = v.store.load().unwrap();
+        assert_eq!(loaded.schedules, v.data.schedules);
+        assert_eq!(loaded.messages(aid), retained_chat);
+        assert!(v.credentials.is_empty());
+        assert!(v.busy.is_empty());
+    })
+    .unwrap();
+}
+
+#[test]
 fn native_group_recipient_roster_action_and_accessibility() {
     std::thread::Builder::new()
         .name("group-recipient-action-fixture".into())
