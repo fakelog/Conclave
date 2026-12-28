@@ -3228,6 +3228,258 @@ fn native_schedule_creation_review_stale_form_guard() {
     }
 }
 #[test]
+fn native_schedule_review_scope_generation_and_navigation() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        std::thread::Builder::new()
+            .name(format!("schedule-auth-{width}"))
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || exercise_schedule_review_scope(width, height))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+fn exercise_schedule_review_scope(width: f32, height: f32) {
+    use conclave::schedule::Schedule;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let path = store.path().to_path_buf();
+    let mut state = Snapshot::default();
+    let mut account = Account::new(
+        "Fixture Dot",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some("fixture-profile".into());
+    account.remote_room = Some("fixture-room".into());
+    let aid = account.id;
+    state.add_account(account.clone()).unwrap();
+    let mut job = Schedule::new(
+        account,
+        "Existing paused job",
+        "Existing paused prompt",
+        conclave::now_ms(),
+        1440,
+        Some(60),
+    )
+    .unwrap();
+    job.pause();
+    let sid = job.id;
+    state.add_schedule(job.clone()).unwrap();
+    store.save(&state).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| {
+                    let mut v = View::new(store, state, w, cx);
+                    v.advanced_navigation = true;
+                    v
+                });
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let timing_button = SharedString::from(format!("timing-local-schedule-{sid}"));
+    let click = |w: &mut gpui_kit::Window, id: SharedString, cx: &mut gpui_kit::App| {
+        w.render_frame(cx);
+        let e = w.find(id.clone());
+        let center = e.bounds().center();
+        assert!(
+            e.visible()
+                && e.disabled() != Some(true)
+                && center.x >= px(2.)
+                && center.x <= px(width - 2.)
+                && center.y >= px(2.)
+                && center.y <= px(height - 2.),
+            "{id} unreachable at {width}x{height}: {:?}",
+            e.bounds()
+        );
+        w.click(id, cx);
+        w.render_frame(cx);
+    };
+    let timing_form = |w: &mut gpui_kit::Window, repeat: &str, cx: &mut gpui_kit::App| {
+        view.update(cx, |v, cx| {
+            v.schedule_delay
+                .update(cx, |i, cx| i.set_value("1440", w, cx));
+            v.schedule_repeat
+                .update(cx, |i, cx| i.set_value(repeat, w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+    };
+    cx.update_window(handle, |_, w, cx| {
+        click(w, "prompt-schedules".into(), cx);
+        assert!(view.read(cx).selection == Selection::Schedules);
+        view.update(cx, |v, cx| {
+            v.schedule_name
+                .update(cx, |i, cx| i.set_value("Unreviewed new draft", w, cx));
+            v.schedule_prompt
+                .update(cx, |i, cx| i.set_value("Exact new draft prompt", w, cx));
+            v.schedule_delay
+                .update(cx, |i, cx| i.set_value("1440", w, cx));
+            v.schedule_repeat
+                .update(cx, |i, cx| i.set_value("60", w, cx));
+            cx.notify();
+        });
+        click(w, format!("schedule-target-{aid}").into(), cx);
+        click(w, "review-schedule-create".into(), cx);
+        let creation_a = view
+            .read(cx)
+            .schedule_create_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .id;
+        assert!(w.find("enable-schedule").visible());
+        click(w, "workspace".into(), cx);
+        assert!(view.read(cx).selection == Selection::Workspace);
+        assert!(view.read(cx).schedule_create_review.is_none());
+        view.update(cx, |v, cx| v.create_schedule(creation_a, false, w, cx));
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        click(w, "prompt-schedules".into(), cx);
+        assert!(view.read(cx).schedule_create_review.is_none());
+        assert_eq!(
+            view.read(cx).schedule_name.read(cx).value().as_ref(),
+            "Unreviewed new draft"
+        );
+        assert_eq!(
+            view.read(cx).schedule_prompt.read(cx).value().as_ref(),
+            "Exact new draft prompt"
+        );
+        assert_eq!(
+            view.read(cx).schedule_delay.read(cx).value().as_ref(),
+            "1440"
+        );
+        assert_eq!(
+            view.read(cx).schedule_repeat.read(cx).value().as_ref(),
+            "60"
+        );
+        click(w, "review-schedule-create".into(), cx);
+        let creation_b = view
+            .read(cx)
+            .schedule_create_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .id;
+        assert_ne!(creation_a, creation_b);
+        view.update(cx, |v, cx| {
+            v.create_schedule(creation_a, false, w, cx);
+            v.cancel_schedule_create_review(creation_a, cx);
+            assert_eq!(
+                v.schedule_create_review.as_ref().unwrap().candidate().id,
+                creation_b
+            );
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        // An actual settings navigation (same underlying selection)
+        // invalidates consent without discarding the creation draft.
+        click(w, "app-settings-open".into(), cx);
+        assert!(view.read(cx).app_settings_open);
+        assert!(view.read(cx).schedule_create_review.is_none());
+        view.update(cx, |v, cx| v.create_schedule(creation_b, false, w, cx));
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        click(w, "app-settings-back".into(), cx);
+        assert!(!view.read(cx).app_settings_open);
+        assert!(view.read(cx).selection == Selection::Schedules);
+        assert!(view.read(cx).schedule_create_review.is_none());
+        assert_eq!(
+            view.read(cx).schedule_prompt.read(cx).value().as_ref(),
+            "Exact new draft prompt"
+        );
+        click_schedule_list_control(w, timing_button.clone(), cx);
+        w.render_frame(cx);
+        timing_form(w, "90", cx);
+        click(w, "review-schedule-timing".into(), cx);
+        let a = view.read(cx).schedule_timing_action_token().unwrap();
+        assert_eq!(
+            view.read(cx)
+                .schedule_timing_review
+                .as_ref()
+                .unwrap()
+                .candidate()
+                .id,
+            sid
+        );
+        timing_form(w, "91", cx);
+        click(w, "review-schedule-timing".into(), cx);
+        let b = view.read(cx).schedule_timing_action_token().unwrap();
+        assert_eq!(a.0, b.0);
+        assert_ne!(a.1, b.1);
+        view.update(cx, |v, cx| {
+            // These are the exact old painted callbacks, not a new
+            // pointer event for the replacement review.
+            v.confirm_schedule_timing_edit(a, w, cx);
+            v.cancel_schedule_timing_action(a, w, cx);
+            v.preview_schedule_timing_edit(a, w, cx);
+            assert_eq!(v.schedule_timing_action_token(), Some(b));
+            assert_eq!(v.data.schedules[0], job);
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        click(w, "workspace".into(), cx);
+        assert!(view.read(cx).schedule_timing_action_token().is_none());
+        click(w, "prompt-schedules".into(), cx);
+        click_schedule_list_control(w, timing_button, cx);
+        w.render_frame(cx);
+        timing_form(w, "100", cx);
+        click(w, "review-schedule-timing".into(), cx);
+        let c = view.read(cx).schedule_timing_action_token().unwrap();
+        assert_ne!(b.0, c.0);
+        let expected = view
+            .read(cx)
+            .schedule_timing_review
+            .as_ref()
+            .unwrap()
+            .candidate()
+            .clone();
+        assert_eq!(expected.id, sid);
+        assert_eq!(expected.repeat_minutes, Some(100));
+        view.update(cx, |v, cx| {
+            v.confirm_schedule_timing_edit(b, w, cx);
+            v.cancel_schedule_timing_action(b, w, cx);
+            assert_eq!(v.schedule_timing_action_token(), Some(c));
+            assert_eq!(v.data.schedules[0], job);
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        click(w, "confirm-schedule-timing".into(), cx);
+        let v = view.read(cx);
+        assert!(v.schedule_timing_action_token().is_none());
+        assert_eq!(v.data.schedules[0], expected);
+        assert_eq!(v.store.load().unwrap().schedules[0], expected);
+        assert!(!v.data.schedules[0].due(conclave::now_ms()));
+        assert!(v.data.messages(aid).is_empty() && v.credentials.is_empty() && v.busy.is_empty());
+    })
+    .unwrap();
+}
+#[test]
 fn native_paused_schedule_creation_exact_review() {
     for (width, height) in [(1440., 900.), (1024., 768.)] {
         std::thread::Builder::new()

@@ -768,7 +768,7 @@ mod tests {
                 });
                 // Stale callback must not overwrite the later manual grammar.
                 v.apply_schedule_calendar(id, &expected, None, None, w, cx);
-                v.preview_schedule_create(cx);
+                v.preview_schedule_create(w, cx);
                 assert!(v.schedule_create_review.is_none());
                 assert_eq!(
                     v.schedule_repeat.read(cx).value().as_ref(),

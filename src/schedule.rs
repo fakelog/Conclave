@@ -1058,6 +1058,7 @@ pub struct ScheduleTimingForm<'a> {
 /// Pending or consumed one-time runs cannot be converted or replayed.
 /// Preview is session-only; explicit confirmation enables the exact slot.
 pub struct ScheduleTimingEditReview {
+    review_id: Id,
     original: Schedule,
     candidate: Schedule,
     mode: ScheduleMode,
@@ -1114,12 +1115,18 @@ impl ScheduleTimingEditReview {
         }
         candidate.validate()?;
         Ok(Self {
+            review_id: Uuid::new_v4(),
             original: original.clone(),
             candidate,
             mode,
             credential_generation: credentials.generation(original.target.id),
             reviewed_at_ms: now,
         })
+    }
+    /// A unique nonpersistent authorization even when the schedule ID,
+    /// proposed timing and first slot are identical to an earlier review.
+    pub fn review_id(&self) -> Id {
+        self.review_id
     }
     pub fn original(&self) -> &Schedule {
         &self.original

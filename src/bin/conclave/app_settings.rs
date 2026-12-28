@@ -409,6 +409,7 @@ impl View {
                 state.set_selected_index(SelectIndex::default(), cx);
             });
         }
+        self.invalidate_schedule_authorization(w, cx);
         self.app_settings_open = true;
         self.app_settings_state
             .read(cx)

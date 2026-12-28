@@ -1585,6 +1585,7 @@ struct View {
     schedule_calendar: Option<schedule_calendar::CalendarHelper>,
     schedule_edit: Option<Id>,
     schedule_timing_edit: Option<Id>,
+    schedule_timing_session: Option<Id>,
     schedule_timing_review: Option<conclave::schedule::ScheduleTimingEditReview>,
     schedule_delete_dialog: Option<schedule_delete::ScheduleDeleteDialog>,
     paused_schedule_run_dialog: Option<schedule_paused_run::PausedScheduleRunDialog>,
@@ -2247,6 +2248,7 @@ impl View {
             schedule_calendar: None,
             schedule_edit: None,
             schedule_timing_edit: None,
+            schedule_timing_session: None,
             schedule_timing_review: None,
             schedule_delete_dialog: None,
             paused_schedule_run_dialog: None,
@@ -9118,18 +9120,43 @@ impl View {
         })
         .detach();
     }
-    fn preview_schedule_create(&mut self, cx: &mut Context<Self>) {
-        self.preview_schedule_create_mode(false, cx);
+    fn schedule_review_scope_active(&self) -> bool {
+        self.selection == Selection::Schedules
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && !self.group_management
+            && !self.vault_busy
+            && self.workbench_tool.is_none()
+            && self.command_palette.is_none()
+            && self.install_account_dialog.is_none()
+            && self.clear_account_dialog.is_none()
+            && self.rename_dialog.is_none()
+            && self.metadata_dialog.is_none()
+            && self.schedule_delete_dialog.is_none()
+            && self.paused_schedule_run_dialog.is_none()
     }
-    fn preview_schedule_create_mode(&mut self, paused: bool, cx: &mut Context<Self>) {
-        self.schedule_create_review = None;
-        if self.schedule_edit.is_some()
+    fn schedule_review_action_allowed(&self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        self.schedule_review_scope_active() && !w.has_active_dialog(cx) && !w.has_active_sheet(cx)
+    }
+    fn preview_schedule_create(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.preview_schedule_create_mode(false, w, cx);
+    }
+    fn preview_schedule_create_mode(
+        &mut self,
+        paused: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.schedule_review_action_allowed(w, cx)
+            || self.schedule_edit.is_some()
             || self.schedule_timing_edit.is_some()
-            || self.vault_busy
             || self.schedule_calendar.is_some()
         {
             return;
         }
+        self.schedule_create_review = None;
         let result = (|| -> conclave::Result<_> {
             let target = self
                 .schedule_target
@@ -9180,9 +9207,9 @@ impl View {
         else {
             return false;
         };
-        if self.schedule_edit.is_some()
+        if !self.schedule_review_scope_active()
+            || self.schedule_edit.is_some()
             || self.schedule_timing_edit.is_some()
-            || self.vault_busy
             || self.schedule_calendar.is_some()
         {
             return false;
@@ -9213,6 +9240,9 @@ impl View {
     ) {
         // Bind the visual action to exactly the candidate and disposition
         // rendered, never consume a replacement review from a stale callback.
+        if !self.schedule_review_action_allowed(w, cx) {
+            return;
+        }
         if self
             .schedule_create_review
             .as_ref()
@@ -9281,10 +9311,11 @@ impl View {
         cx.notify();
     }
     fn cancel_schedule_create_review(&mut self, expected: Id, cx: &mut Context<Self>) {
-        if self
-            .schedule_create_review
-            .as_ref()
-            .is_some_and(|review| review.candidate().id == expected)
+        if self.schedule_review_scope_active()
+            && self
+                .schedule_create_review
+                .as_ref()
+                .is_some_and(|review| review.candidate().id == expected)
         {
             self.schedule_create_review = None;
             cx.notify();
@@ -9401,10 +9432,9 @@ impl View {
         cx.notify();
     }
     fn begin_schedule_timing_edit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.selection != Selection::Schedules
+        if !self.schedule_review_action_allowed(w, cx)
             || self.schedule_edit.is_some()
             || self.schedule_timing_edit.is_some()
-            || self.vault_busy
             || self.schedule_calendar.is_some()
         {
             return;
@@ -9422,6 +9452,7 @@ impl View {
         self.schedule_create_review = None;
         self.schedule_timing_review = None;
         self.schedule_timing_edit = Some(id);
+        self.schedule_timing_session = Some(Id::new_v4());
         // Explicit new timing only; a paused relative schedule has no saved
         // delay anchor to prefill. Never guess a new future run.
         self.schedule_delay
@@ -9431,17 +9462,31 @@ impl View {
         self.status = "Choose new timing for the paused schedule. Name, prompt and target stay pinned; prior runs keep their cadence.".into();
         cx.notify();
     }
-    fn preview_schedule_timing_edit(&mut self, cx: &mut Context<Self>) {
-        self.schedule_timing_review = None;
-        if self.selection != Selection::Schedules
-            || self.vault_busy
+    // The painted action binds both the edit session and the review
+    // generation (None before preview), not just the persistent schedule ID.
+    fn schedule_timing_action_token(&self) -> Option<(Id, Option<Id>)> {
+        self.schedule_timing_edit?;
+        Some((
+            self.schedule_timing_session?,
+            self.schedule_timing_review.as_ref().map(|r| r.review_id()),
+        ))
+    }
+    fn preview_schedule_timing_edit(
+        &mut self,
+        expected: (Id, Option<Id>),
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.schedule_review_action_allowed(w, cx)
             || self.schedule_calendar.is_some()
+            || self.schedule_timing_action_token() != Some(expected)
         {
             return;
         }
         let Some(id) = self.schedule_timing_edit else {
             return;
         };
+        self.schedule_timing_review = None;
         let delay = self.schedule_delay.read(cx).value();
         let repeat = self.schedule_repeat.read(cx).value();
         let result = conclave::schedule::ScheduleTimingEditReview::prepare(
@@ -9470,8 +9515,8 @@ impl View {
         ) else {
             return false;
         };
-        if self.selection != Selection::Schedules
-            || self.vault_busy
+        if !self.schedule_review_scope_active()
+            || self.schedule_timing_session.is_none()
             || self.schedule_calendar.is_some()
         {
             return false;
@@ -9489,8 +9534,21 @@ impl View {
             conclave::now_ms(),
         )
     }
+    fn cancel_schedule_timing_action(
+        &mut self,
+        expected: (Id, Option<Id>),
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.schedule_review_action_allowed(w, cx)
+            && self.schedule_timing_action_token() == Some(expected)
+        {
+            self.cancel_schedule_timing_edit(w, cx);
+        }
+    }
     fn cancel_schedule_timing_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.schedule_timing_edit = None;
+        self.schedule_timing_session = None;
         self.schedule_timing_review = None;
         self.schedule_calendar = None;
         self.schedule_delay
@@ -9499,10 +9557,24 @@ impl View {
             .update(cx, |i, cx| i.set_value("", w, cx));
         cx.notify();
     }
-    fn confirm_schedule_timing_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.selection != Selection::Schedules
-            || self.vault_busy
+    fn invalidate_schedule_authorization(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.schedule_create_review = None;
+        self.schedule_calendar = None;
+        if self.schedule_timing_edit.is_some() {
+            self.cancel_schedule_timing_edit(w, cx);
+        }
+        // Do not discard the unreviewed creation form when leaving its view.
+    }
+    fn confirm_schedule_timing_edit(
+        &mut self,
+        expected: (Id, Option<Id>),
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.schedule_review_action_allowed(w, cx)
             || self.schedule_calendar.is_some()
+            || expected.1.is_none()
+            || self.schedule_timing_action_token() != Some(expected)
         {
             return;
         }
@@ -9558,13 +9630,13 @@ impl View {
             .child(self.schedule_calendar_panel(cx))
             .when(self.schedule_timing_edit.is_none(),|v|v.child(Textarea::new(&self.schedule_prompt).max_h(px(100.))))
             .when(self.schedule_timing_edit.is_none(),|v|{
-                let blocked=self.schedule_target.is_none()||self.schedule_edit.is_some()||self.vault_busy||self.schedule_calendar.is_some();
+                let blocked=!self.schedule_review_scope_active()||self.schedule_target.is_none()||self.schedule_edit.is_some()||self.schedule_calendar.is_some();
                 let relative_once=self.schedule_repeat.read(cx).value().trim().is_empty();
                 v.child(h_flex().gap_2()
-                    .child(Button::new("review-schedule-create").label("Review schedule and next UTC run").primary().disabled(blocked).on_click(cx.listener(|this,_,_,cx|this.preview_schedule_create(cx))))
+                    .child(Button::new("review-schedule-create").label("Review schedule and next UTC run").primary().disabled(blocked).on_click(cx.listener(|this,_,w,cx|this.preview_schedule_create(w,cx))))
                     .child(Button::new("review-schedule-create-paused").label("Review paused schedule").disabled(blocked||relative_once)
                         .tooltip(if relative_once{"Relative once has no retained instant when paused. Choose an absolute once or recurrence."}else{"Save without arming a run"})
-                        .on_click(cx.listener(|this,_,_,cx|this.preview_schedule_create_mode(true,cx)))))
+                        .on_click(cx.listener(|this,_,w,cx|this.preview_schedule_create_mode(true,w,cx)))))
                     .when(relative_once,|p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("To save paused, choose a recurrence or absolute once; relative once has no retained instant.")))
             })
             .when_some(self.schedule_create_review.as_ref(),|v,review|{
@@ -9589,15 +9661,18 @@ impl View {
                         .child(Button::new(if paused{"save-schedule-paused"}else{"enable-schedule"}).label(if paused{"Confirm save paused"}else{"Confirm & enable automatic prompt"}).primary().disabled(!current).on_click(cx.listener(move|this,_,w,cx|this.create_schedule(candidate_id,paused,w,cx))))
                         .child(Button::new("cancel-schedule-create").label("Cancel review").on_click(cx.listener(move|this,_,_,cx|this.cancel_schedule_create_review(candidate_id,cx))))))
             })
-            .when_some(self.schedule_timing_edit,|v,id|v
-                .child(div().text_xs().child(self.data.schedules.iter().find(|s|s.id==id).map_or("Original schedule unavailable".into(),|s|format!("Change timing: {} → {} • Current rule: {}. Name, prompt and target remain pinned.",s.name,s.target.name,s.recurrence_label()))))
+            .when_some(self.schedule_timing_action_token(),|v,token|{
+                let id=self.schedule_timing_edit.expect("timing action belongs to an edit");
+                v.child(div().text_xs().child(self.data.schedules.iter().find(|s|s.id==id).map_or("Original schedule unavailable".into(),|s|format!("Change timing: {} → {} • Current rule: {}. Name, prompt and target remain pinned.",s.name,s.target.name,s.recurrence_label()))))
                 .when(self.data.schedules.iter().any(|s|s.id==id&&!s.history.is_empty()),|v|v.child(div().text_xs().child("With prior runs, only another recurring rule may be enabled. Previous cadence and run outcomes are retained; no old slot is replayed.")))
                 .child(h_flex().gap_2()
-                    .child(Button::new("review-schedule-timing").label("Review replacement timing").primary().disabled(self.vault_busy||self.schedule_calendar.is_some()).on_click(cx.listener(|this,_,_,cx|this.preview_schedule_timing_edit(cx))))
-                    .child(Button::new("cancel-schedule-timing").label("Cancel timing edit").on_click(cx.listener(|this,_,w,cx|this.cancel_schedule_timing_edit(w,cx))))))
+                    .child(Button::new("review-schedule-timing").label("Review replacement timing").primary().disabled(!self.schedule_review_scope_active()||self.schedule_calendar.is_some()).on_click(cx.listener(move|this,_,w,cx|this.preview_schedule_timing_edit(token,w,cx))))
+                    .child(Button::new("cancel-schedule-timing").label("Cancel timing edit").on_click(cx.listener(move|this,_,w,cx|this.cancel_schedule_timing_action(token,w,cx)))))
+            })
             .when_some(self.schedule_timing_review.as_ref(),|v,review|{
                 let s=review.candidate();
                 let current=self.schedule_timing_review_current(cx);
+                let token=self.schedule_timing_action_token();
                 let route=&s.target;
                 v.child(v_flex().id("schedule-timing-review").test_support().gap_1().p_3().border_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Review timing: {} → {}",s.name,route.name)))
@@ -9613,7 +9688,7 @@ impl View {
                     .child(div().id("schedule-timing-reviewed-prompt").max_h(px(100.)).overflow_y_scroll().child(div().text_sm().child(s.prompt.clone())))
                     .child(div().text_xs().child(if review.credential_available(){"Current session credential pinned for confirmation."}else{"No session credential loaded; missing-credential slots skip."}))
                     .when(!current,|p|p.child(div().text_xs().child("Review expired: form, target, credential, original schedule or first slot changed.")))
-                    .child(Button::new("confirm-schedule-timing").label("Confirm timing & enable").primary().disabled(!current).on_click(cx.listener(|this,_,w,cx|this.confirm_schedule_timing_edit(w,cx)))))
+                    .child(Button::new("confirm-schedule-timing").label("Confirm timing & enable").primary().disabled(!current||token.is_none()).on_click(cx.listener(move|this,_,w,cx|if let Some(token)=token{this.confirm_schedule_timing_edit(token,w,cx)}))))
             })
             .when_some(self.schedule_edit, |v, id| v.child(div().text_xs().child(format!("Editing local schedule {id}; target and recurrence remain pinned"))).child(h_flex().gap_2().child(Button::new("save-schedule-edit").label("Save edit and pause").primary().on_click(cx.listener(|this,_,w,cx|this.save_schedule_edit(w,cx)))).child(Button::new("cancel-schedule-edit").label("Cancel edit").on_click(cx.listener(|this,_,w,cx|this.cancel_schedule_edit(w,cx))))))
             .child(div().id("schedule-list").test_support().flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2().children(self.data.schedules.iter().map(|s|{
@@ -9982,10 +10057,7 @@ impl View {
             self.close_schedule_delete_review(w, cx);
             self.close_current_paused_schedule_run(w, cx);
             self.schedule_history_expanded.clear();
-            self.schedule_calendar = None;
-            if self.schedule_timing_edit.is_some() {
-                self.cancel_schedule_timing_edit(w, cx);
-            }
+            self.invalidate_schedule_authorization(w, cx);
             self.older_history_progress = None;
             // No target-specific draft or masked credential may be reused
             // for another account, room, or non-chat view.

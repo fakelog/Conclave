@@ -185,3 +185,22 @@ fn timing_edit_never_rearms_history_or_active_and_preserves_original_text() {
     assert_eq!(state.schedules[0].name, "Legacy name ");
     assert_eq!(state.schedules[0].prompt, " Legacy prompt ");
 }
+
+#[test]
+fn identical_timing_reviews_keep_same_schedule_but_distinct_authorization() {
+    let (_dir, store, state, credentials, id) = fixture();
+    let now = ms("2026-06-15T12:01:10Z");
+    let form = ScheduleTimingForm {
+        id,
+        delay: "15",
+        repeat: "30",
+    };
+    let baseline = std::fs::read(store.path()).unwrap();
+    let a = ScheduleTimingEditReview::prepare(&state, &credentials, &form, now).unwrap();
+    let b = ScheduleTimingEditReview::prepare(&state, &credentials, &form, now).unwrap();
+    assert_ne!(a.review_id(), b.review_id());
+    assert_eq!(a.candidate(), b.candidate());
+    assert_eq!(a.candidate().id, id);
+    assert_eq!(a.original(), b.original());
+    assert_eq!(std::fs::read(store.path()).unwrap(), baseline);
+}
