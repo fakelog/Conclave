@@ -434,6 +434,7 @@ impl View {
 mod tests {
     use super::*;
     use gpui_kit::{component::IndexPath, test::TestWindowExt};
+    use std::{cell::RefCell, rc::Rc};
 
     #[::core::prelude::v1::test]
     fn native_schedule_retarget_exact_review_remains_paused() {
