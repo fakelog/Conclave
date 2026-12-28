@@ -844,6 +844,9 @@ pub struct Snapshot {
     /// Private local per-bot notes, never route metadata or outbound context.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) account_notes: Vec<crate::account_notes::AccountNoteRecord>,
+    /// Private local short facts; never prompt, route, group or export metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) account_facts: Vec<crate::account_facts::AccountFactRecord>,
     #[serde(default)]
     pub mcp_servers: Vec<crate::mcp::Server>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -895,6 +898,7 @@ impl Default for Snapshot {
             pinned_rooms: vec![],
             room_notes: vec![],
             account_notes: vec![],
+            account_facts: vec![],
             mcp_servers: vec![],
             schedules: vec![],
             slack: Default::default(),
@@ -1127,6 +1131,7 @@ impl Snapshot {
         }
         crate::room_notes::validate_records(&self.room_notes, &room_ids)?;
         crate::account_notes::validate_records(&self.account_notes, &self.accounts)?;
+        crate::account_facts::validate_records(&self.account_facts, &self.accounts)?;
         self.slack.validate(&room_ids)?;
         self.prompts.validate()?;
         self.native_journal.validate()?;
