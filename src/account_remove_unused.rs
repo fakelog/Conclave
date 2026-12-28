@@ -47,6 +47,7 @@ pub fn unused_dot_account<'a>(
     }
     account.validate()?;
     state.require_direct_owner(id)?;
+    state.require_no_private_account_note(id)?;
     Ok(account)
 }
 
@@ -130,6 +131,7 @@ fn candidate(state: &Snapshot, id: Id) -> Result<Snapshot> {
         .iter()
         .position(|a| a.id == id)
         .ok_or(Error::NotFound)?;
+    next.forget_account_note_revision(id)?;
     next.accounts.remove(index);
     next.forget_account_pin(id);
     next.forget_account_section(id);
