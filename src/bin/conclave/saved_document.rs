@@ -135,6 +135,7 @@ impl SavedPdfView {
 }
 enum SavedView {
     Markdown(Mode),
+    LiteralText,
     Image(SavedImageView),
     #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
     Pdf(SavedPdfView),
@@ -185,9 +186,7 @@ impl View {
             return None;
         }
         match &saved.snapshot {
-            SavedPreview::Text(text) if text.mime_type() == "text/markdown" => {
-                Some(&saved.snapshot)
-            }
+            SavedPreview::Text(_) => Some(&saved.snapshot),
             SavedPreview::Image(_) => Some(&saved.snapshot),
             #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
             SavedPreview::Pdf(pdf)
@@ -203,7 +202,8 @@ impl View {
             {
                 Some(&saved.snapshot)
             }
-            _ => None,
+            #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+            SavedPreview::Pdf(_) => None,
         }
     }
     /// Called only after explicit click on the exact saved-preview row.
@@ -237,10 +237,11 @@ impl View {
             source_sha256: saved.snapshot.sha256().to_owned(),
         };
         let (view, title) = match self.pinned_saved_preview(&pin) {
-            Some(SavedPreview::Text(_)) => (
+            Some(SavedPreview::Text(text)) if text.mime_type() == "text/markdown" => (
                 SavedView::Markdown(Mode::Rendered),
                 "Saved Markdown document",
             ),
+            Some(SavedPreview::Text(_)) => (SavedView::LiteralText, "Saved text document"),
             Some(SavedPreview::Image(image)) => (
                 SavedView::Image(SavedImageView {
                     image: Arc::new(Image::from_bytes(ImageFormat::Png, image.png().to_vec())),
@@ -269,14 +270,18 @@ impl View {
                             .map(|preview| (open, preview))
                     }) {
                         Some((open, SavedPreview::Text(text))) => match &open.view {
-                            SavedView::Markdown(mode) => view
-                                .saved_document_body(
+                            SavedView::Markdown(mode) if text.mime_type() == "text/markdown" => {
+                                view.saved_document_body(
                                     open.handle,
                                     *mode,
                                     text,
                                     window.viewport_size().height,
                                     cx,
                                 )
+                                .into_any_element()
+                            }
+                            SavedView::LiteralText if text.mime_type() != "text/markdown" => view
+                                .saved_literal_text_body(text, window.viewport_size().height, cx)
                                 .into_any_element(),
                             _ => div()
                                 .child("The saved document is no longer available.")
@@ -411,7 +416,7 @@ impl View {
                     Tab::new().flex_1().aria_label(label).child(div().id(id).child(label).test_support())
                 ))
                 .on_click(cx.listener(move|this,index:&usize,_,cx|{
-                    let valid=this.saved_document.as_ref().is_some_and(|open|open.handle==handle&&matches!(this.pinned_saved_preview(&open.pin),Some(SavedPreview::Text(_))));
+                    let valid=this.saved_document.as_ref().is_some_and(|open|open.handle==handle&&matches!(this.pinned_saved_preview(&open.pin),Some(SavedPreview::Text(t)) if t.mime_type()=="text/markdown"));
                     if valid&&let Some(open)=this.saved_document.as_mut(){
                         let next=match index{0=>Mode::Rendered,1=>Mode::Source,_=>return};
                         if let SavedView::Markdown(mode)=&mut open.view && *mode!=next {*mode=next;cx.notify();}
@@ -424,6 +429,28 @@ impl View {
                     div().id("dot-saved-document-source-body").w_full().min_w_0().text_sm().font_family("monospace")
                         .child(text.text().to_owned().test_text(text.text().to_owned())).test_support().into_any_element()
                 }).test_support())
+            .test_support()
+    }
+    /// Plain text, CSV and JSON are always displayed literally. No parser,
+    /// link activation, external resource lookup, or path reading.
+    fn saved_literal_text_body(
+        &self,
+        text: &conclave::download_preview::SavedTextPreview,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let filename = text
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Text document".into());
+        v_flex().id("dot-saved-literal-document").min_w_0().gap_3()
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(filename))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} · {} saved bytes · SHA-256 {}",text.mime_type(),text.text().len(),text.sha256())))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only literal saved text. No parsing, links, disk reread or remote resources."))
+            .child(div().id("dot-saved-literal-scroll").max_h(height*0.58).min_h_0().min_w_0().overflow_y_scroll()
+                .child(div().id("dot-saved-literal-body").w_full().min_w_0().text_sm().font_family("monospace")
+                    .child(text.text().to_owned().test_text(text.text().to_owned())).test_support()).test_support())
             .test_support()
     }
     fn change_saved_image_zoom(

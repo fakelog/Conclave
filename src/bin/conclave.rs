@@ -14585,6 +14585,7 @@ impl View {
                                     let is_image=matches!(&saved.snapshot,SavedPreview::Image(_));
                                     let is_pdf=saved.snapshot.is_pdf();
                                     let is_markdown=matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()=="text/markdown");
+                                    let is_literal=matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()!="text/markdown");
                                     let snapshot_id=saved.snapshot_id;
                                     panel
                                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if is_image {"Last saved PNG/JPEG image"} else if is_pdf {"Last saved PDF file"} else {"Last saved plaintext file"}))
@@ -14613,6 +14614,9 @@ impl View {
                                             .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
                                         .when(is_image,|panel|panel.child(Button::new("dot-saved-image-open")
                                             .label("Open saved image viewer")
+                                            .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
+                                        .when(is_literal,|panel|panel.child(Button::new("dot-saved-text-open")
+                                            .label("Open saved text document")
                                             .on_click(cx.listener(move|this,_,w,cx|this.open_saved_document(id,snapshot_id,w,cx)))))
                                         .when(is_markdown,|panel|panel.child(Button::new("dot-saved-document-open")
                                             .label("Open saved Markdown document")

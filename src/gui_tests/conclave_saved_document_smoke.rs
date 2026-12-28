@@ -83,6 +83,27 @@ fn reveal(w: &mut gpui_kit::Window, id: &'static str, cx: &mut gpui_kit::App) {
     }
     assert!(w.find(id).visible());
 }
+fn assert_literal(w: &gpui_kit::Window, source: &str) {
+    assert!(w.find("dot-saved-literal-body").visible());
+    assert!(w.try_find("dot-saved-document-tabs").is_none());
+    assert!(w.try_find("dot-saved-document-rendered-body").is_none());
+    let body: gpui_kit::ElementId = "dot-saved-literal-body".into();
+    assert!(
+        texts(w)
+            .iter()
+            .any(|t| t.path().contains(&body) && t.text() == source)
+    );
+    assert!(
+        !texts(w)
+            .iter()
+            .any(|t| t.text().contains("DISK_LITERAL_REPLACEMENT_NEVER_DISPLAY"))
+    );
+    assert!(
+        !snapshots(w).iter().any(
+            |e| e.path().contains(&body) && matches!(e.role(), Some(Role::Link | Role::Button))
+        )
+    );
+}
 fn exercise(width: u32, height: u32) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspace.json");
@@ -106,6 +127,15 @@ fn exercise(width: u32, height: u32) {
     let replacement_path = dir.path().join("new.md");
     let initial = saved(&markdown_path, "text/markdown", SOURCE);
     let plain = saved(&plain_path, "text/plain", SOURCE);
+    let csv_source = "name,formula\nfixture,=NOT_EXECUTED()\n";
+    let json_source = r#"{"source":"<script>never execute</script>","literal":true}"#;
+    let csv_path = dir.path().join("literal-csv.md");
+    let json_path = dir.path().join("literal-json.md");
+    let csv = saved(&csv_path, "text/csv", csv_source);
+    let json = saved(&json_path, "application/json", json_source);
+    for path in [&plain_path, &csv_path, &json_path] {
+        std::fs::write(path, "DISK_LITERAL_REPLACEMENT_NEVER_DISPLAY").unwrap();
+    }
     let replacement = saved(&replacement_path, "text/markdown", "# Replacement snapshot");
     // Replace disk path after the exact pinned saved bytes were captured;
     // rendering must always use the immutable earlier bytes.
@@ -159,6 +189,51 @@ fn exercise(width: u32, height: u32) {
         w.render_frame(cx);
         // Markdown-looking name and contents do not override receipt MIME.
         assert!(w.try_find("dot-saved-document-open").is_none());
+        reveal(w, "dot-saved-text-open", cx);
+        w.click("dot-saved-text-open", cx);
+        assert_literal(w, SOURCE);
+        w.click("dot-saved-document-close", cx);
+        assert!(view.read(cx).saved_document.is_none());
+    })
+    .unwrap();
+    finish_motion(&mut cx, handle);
+    for (candidate, source) in [(csv, csv_source), (json, json_source)] {
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.dot_saved_preview = Some(DotSavedPreview::new(target.clone(), candidate));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            reveal(w, "dot-saved-text-open", cx);
+            w.click("dot-saved-text-open", cx);
+            assert_literal(w, source);
+            w.click("dot-saved-document-close", cx);
+            assert!(view.read(cx).saved_document.is_none());
+        })
+        .unwrap();
+        finish_motion(&mut cx, handle);
+    }
+    // Reopen last exact literal candidate, then change account ownership
+    // route using the same navigation path as ordinary chat selection.
+    cx.update_window(handle, |_, w, cx| {
+        reveal(w, "dot-saved-text-open", cx);
+        w.click("dot-saved-text-open", cx);
+        assert_literal(w, json_source);
+        view.update(cx, |v, cx| v.navigate(Selection::Account(bid), w, cx));
+        w.render_frame(cx);
+        assert!(view.read(cx).saved_document.is_none());
+        assert!(view.read(cx).dot_saved_preview.is_none());
+        assert!(w.try_find("dot-saved-literal-body").is_none());
+    })
+    .unwrap();
+    finish_motion(&mut cx, handle);
+    cx.update_window(handle, |_, w, cx| {
+        w.click(button("account", aid), cx);
+        if w.try_find("dot-pane-Media").is_none() {
+            w.click("workbench-category-Pages", cx);
+        }
+        crate::reveal_inspector_section(w, "dot-pane-Media", cx);
+        crate::open_inspector_section(w, "dot-pane-Media", cx);
         view.update(cx, |v, cx| {
             v.dot_saved_preview = Some(DotSavedPreview::new(target.clone(), initial));
             cx.notify();

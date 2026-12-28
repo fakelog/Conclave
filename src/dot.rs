@@ -1190,8 +1190,10 @@ pub struct Downloaded {
 #[cfg(feature = "desktop-smoke")]
 #[doc(hidden)]
 pub fn downloaded_text_for_desktop_fixture(mime: &str, bytes: Vec<u8>) -> Result<Downloaded> {
-    if !matches!(mime, "text/plain" | "text/markdown")
-        || bytes.len() > crate::download_preview::MAX_PREVIEW_BYTES
+    if !matches!(
+        mime,
+        "text/plain" | "text/markdown" | "text/csv" | "application/json"
+    ) || bytes.len() > crate::download_preview::MAX_PREVIEW_BYTES
     {
         return Err(Error::Invalid("desktop text fixture"));
     }
