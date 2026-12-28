@@ -722,8 +722,15 @@ impl PickedDotFiles {
                 "ods" => "application/vnd.oasis.opendocument.spreadsheet",
                 "mp3" => "audio/mpeg",
                 "wav" => "audio/wav",
-                "mp4" => "video/mp4",
+                "m4a" => "audio/mp4",
+                "aac" => "audio/aac",
+                "ogg" | "oga" => "audio/ogg",
+                "flac" => "audio/flac",
+                "mp4" | "m4v" => "video/mp4",
                 "webm" => "video/webm",
+                "mov" => "video/quicktime",
+                "mkv" => "video/x-matroska",
+                "avi" => "video/x-msvideo",
                 _ => "application/octet-stream",
             };
             conclave::dot_upload::validate_selection_metadata(name, mime)?;
@@ -911,6 +918,47 @@ mod dot_file_gui_tests {
             };
             assert!(super::PickedDotFiles::prepare(a.clone(), vec![path]).is_err());
         }
+    }
+    #[test]
+    fn native_picker_uses_source_backed_audio_video_mime_hints() {
+        let a = target();
+        let dir = tempfile::tempdir().unwrap();
+        // BotArk mediaMime.ts filename hints. Choosing paths never reads
+        // or claims decoded media; the user still reviews exact MIME/bytes.
+        for (name, mime) in [
+            ("recording.M4A", "audio/mp4"),
+            ("audio.aac", "audio/aac"),
+            ("note.ogg", "audio/ogg"),
+            ("note.oga", "audio/ogg"),
+            ("lossless.flac", "audio/flac"),
+            ("clip.m4v", "video/mp4"),
+            ("clip.mov", "video/quicktime"),
+            ("clip.mkv", "video/x-matroska"),
+            ("clip.avi", "video/x-msvideo"),
+            ("unknown.xyz", "application/octet-stream"),
+        ] {
+            let path = dir.path().join(name);
+            let (picked, rows) =
+                super::PickedDotFiles::prepare(a.clone(), vec![path.clone()]).unwrap();
+            assert!(!path.exists());
+            let selected = DotFilesDraft::parse_rows(&rows).unwrap();
+            assert_eq!(selected[0].path, path);
+            assert_eq!(selected[0].name, name);
+            assert_eq!(selected[0].mime_type, mime);
+            // Synthetic opaque bytes prove the displayed hint survives
+            // review without rewriting the file or silently inferring MIME.
+            std::fs::write(&path, b"synthetic reviewed media payload").unwrap();
+            let draft =
+                DotFilesDraft::open_mode(&a, "".into(), rows, "".into(), Some(picked)).unwrap();
+            assert_eq!(draft.journal.files[0].name, name);
+            assert_eq!(draft.journal.files[0].mime_type, mime);
+        }
+        // Images still go through the existing independent classifier.
+        assert!(matches!(
+            super::PickedDotFiles::classify(a.clone(), vec![dir.path().join("photo.JPG")]).unwrap(),
+            super::PickedDotSelection::Image(_)
+        ));
+        assert!(super::PickedDotFiles::classify(a, vec![dir.path().join("photo.avif")]).is_err());
     }
     #[test]
     fn reviewed_batch_pins_prompt_target_names_and_metadata_only() {
