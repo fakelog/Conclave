@@ -9186,7 +9186,8 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
-        self.observed_unread.reconcile(&self.data, &self.credentials);
+        self.observed_unread
+            .reconcile(&self.data, &self.credentials);
         self.account_fact_scope_generation = Id::new_v4();
         self.reconcile_sealed_memory_scope();
         self.schedule_row_action_generation = Id::new_v4();
