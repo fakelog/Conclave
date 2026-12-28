@@ -1,4 +1,4 @@
-//! Part-only attachment retrieval from exact verified latest room history.
+//! Exact typed attachment retrieval from fresh verified latest room history.
 //! BotArk dotNormalizers.ts and dotClient.ts retain attachmentId separately
 //! from fileId. Never mint a file ID or persist/link a signed URL.
 use super::*;
@@ -14,7 +14,31 @@ pub enum HistoryPartDownloadError {
 }
 pub type HistoryPartDownloadResult<T> = std::result::Result<T, HistoryPartDownloadError>;
 
-pub struct HistoryPartDownloadPlan {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdentityKind {
+    Part,
+    File,
+}
+#[derive(Clone, Copy)]
+enum SourceId<'a> {
+    Part(&'a str),
+    File(&'a str),
+}
+impl<'a> SourceId<'a> {
+    fn kind(self) -> IdentityKind {
+        match self {
+            Self::Part(_) => IdentityKind::Part,
+            Self::File(_) => IdentityKind::File,
+        }
+    }
+    fn id(self) -> &'a str {
+        match self {
+            Self::Part(id) | Self::File(id) => id,
+        }
+    }
+}
+struct HistoryUrlPlan {
+    kind: IdentityKind,
     nonce: Id,
     account: Account,
     local_message: Id,
@@ -25,26 +49,18 @@ pub struct HistoryPartDownloadPlan {
     credential_sha: ring::digest::Digest,
 }
 
-impl HistoryPartDownloadPlan {
-    pub fn prepare(
-        state: &Snapshot,
-        credentials: &crate::Credentials,
-        id: Id,
-        local_message: Id,
-        part_id: &str,
-    ) -> Result<Self> {
-        Self::capture(state, credentials, id, local_message, part_id, Id::new_v4())
-    }
+impl HistoryUrlPlan {
     fn capture(
         state: &Snapshot,
         credentials: &crate::Credentials,
         id: Id,
         local_message: Id,
-        part_id: &str,
+        source: SourceId<'_>,
         nonce: Id,
     ) -> Result<Self> {
-        if !valid_id(part_id) {
-            return Err(Error::Invalid("observed Dot attachment part ID"));
+        let source_id = source.id();
+        if !valid_id(source_id) {
+            return Err(Error::Invalid("observed Dot attachment identity"));
         }
         crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
         let account = state
@@ -81,13 +97,20 @@ impl HistoryPartDownloadPlan {
         {
             return Err(Error::Conflict);
         }
-        let mut parts = row.dot_attachments.iter().filter(|a| {
-            a.attachment_id.as_deref() == Some(part_id) || a.file_id.as_deref() == Some(part_id)
+        let mut parts = row.dot_attachments.iter().filter(|a| match source.kind() {
+            IdentityKind::Part => {
+                a.attachment_id.as_deref() == Some(source_id) && a.file_id.is_none()
+            }
+            IdentityKind::File => a.file_id.as_deref() == Some(source_id),
         });
         let part = parts.next().ok_or(Error::NotFound)?;
         if parts.next().is_some()
-            || part.attachment_id.as_deref() != Some(part_id)
-            || part.file_id.is_some()
+            || row
+                .dot_attachments
+                .iter()
+                .filter(|a| overlaps(part, a))
+                .count()
+                != 1
         {
             return Err(Error::Conflict);
         }
@@ -95,6 +118,7 @@ impl HistoryPartDownloadPlan {
         let secret = credentials.get(id).ok_or(Error::MissingCredential)?;
         crate::dot_room_proof::check_account_hint(account, secret.as_str())?;
         Ok(Self {
+            kind: source.kind(),
             nonce,
             account: account.clone(),
             local_message,
@@ -114,8 +138,15 @@ impl HistoryPartDownloadPlan {
     pub fn message_id(&self) -> &str {
         &self.message
     }
-    pub fn attachment_id(&self) -> &str {
-        self.part.attachment_id.as_deref().expect("part-only plan")
+    fn source(&self) -> SourceId<'_> {
+        match self.kind {
+            IdentityKind::Part => {
+                SourceId::Part(self.part.attachment_id.as_deref().expect("part-only plan"))
+            }
+            IdentityKind::File => {
+                SourceId::File(self.part.file_id.as_deref().expect("known-file plan"))
+            }
+        }
     }
     pub fn attachment(&self) -> &RemoteAttachment {
         &self.part
@@ -126,7 +157,7 @@ impl HistoryPartDownloadPlan {
             credentials,
             self.account.id,
             self.local_message,
-            self.attachment_id(),
+            self.source(),
             self.nonce,
         )
         .is_ok_and(|p| {
@@ -145,6 +176,89 @@ impl HistoryPartDownloadPlan {
     }
 }
 
+fn overlaps(a: &RemoteAttachment, b: &RemoteAttachment) -> bool {
+    [a.file_id.as_deref(), a.attachment_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|id| b.file_id.as_deref() == Some(id) || b.attachment_id.as_deref() == Some(id))
+}
+/// Original part-only path: callers cannot widen it to file IDs.
+pub struct HistoryPartDownloadPlan(HistoryUrlPlan);
+impl HistoryPartDownloadPlan {
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        id: Id,
+        local_message: Id,
+        part_id: &str,
+    ) -> Result<Self> {
+        Ok(Self(HistoryUrlPlan::capture(
+            state,
+            credentials,
+            id,
+            local_message,
+            SourceId::Part(part_id),
+            Id::new_v4(),
+        )?))
+    }
+    pub fn account(&self) -> &Account {
+        self.0.account()
+    }
+    pub fn local_message_id(&self) -> Id {
+        self.0.local_message_id()
+    }
+    pub fn message_id(&self) -> &str {
+        self.0.message_id()
+    }
+    pub fn attachment_id(&self) -> &str {
+        self.0.source().id()
+    }
+    pub fn attachment(&self) -> &RemoteAttachment {
+        self.0.attachment()
+    }
+    pub fn current(&self, state: &Snapshot, credentials: &crate::Credentials) -> bool {
+        self.0.current(state, credentials)
+    }
+}
+/// Separate explicit fresh-history URL path for an existing exact file ID.
+/// Never an automatic fallback from room-file/account-file metadata.
+pub struct HistoryFileDownloadPlan(HistoryUrlPlan);
+impl HistoryFileDownloadPlan {
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        id: Id,
+        local_message: Id,
+        file_id: &str,
+    ) -> Result<Self> {
+        Ok(Self(HistoryUrlPlan::capture(
+            state,
+            credentials,
+            id,
+            local_message,
+            SourceId::File(file_id),
+            Id::new_v4(),
+        )?))
+    }
+    pub fn account(&self) -> &Account {
+        self.0.account()
+    }
+    pub fn local_message_id(&self) -> Id {
+        self.0.local_message_id()
+    }
+    pub fn message_id(&self) -> &str {
+        self.0.message_id()
+    }
+    pub fn file_id(&self) -> &str {
+        self.0.source().id()
+    }
+    pub fn attachment(&self) -> &RemoteAttachment {
+        self.0.attachment()
+    }
+    pub fn current(&self, state: &Snapshot, credentials: &crate::Credentials) -> bool {
+        self.0.current(state, credentials)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HistoryPartReceipt {
     pub message_id: String,
@@ -175,7 +289,7 @@ impl HistoryPartDownloaded {
         credentials: &crate::Credentials,
         output: &crate::export::PinnedOutput,
     ) -> Result<()> {
-        if self.nonce != plan.nonce
+        if self.nonce != plan.0.nonce
             || self.receipt.message_id != plan.message_id()
             || self.receipt.attachment_id != plan.attachment_id()
             || !plan.current(state, credentials)
@@ -186,6 +300,47 @@ impl HistoryPartDownloaded {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HistoryFileReceipt {
+    pub message_id: String,
+    pub file_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+    pub bytes: usize,
+    pub sha256: String,
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_declared_mime_type: Option<String>,
+}
+pub struct HistoryFileDownloaded {
+    nonce: Id,
+    receipt: HistoryFileReceipt,
+    bytes: Vec<u8>,
+}
+impl HistoryFileDownloaded {
+    pub fn receipt(&self) -> &HistoryFileReceipt {
+        &self.receipt
+    }
+    pub fn save_pinned(
+        &self,
+        plan: &HistoryFileDownloadPlan,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        output: &crate::export::PinnedOutput,
+    ) -> Result<()> {
+        if self.nonce != plan.0.nonce
+            || self.receipt.message_id != plan.message_id()
+            || self.receipt.file_id != plan.file_id()
+            || self.receipt.attachment_id != plan.attachment().attachment_id
+            || !plan.current(state, credentials)
+        {
+            return Err(Error::Conflict);
+        }
+        output.write(&self.bytes, MAX_DOWNLOAD as usize)
+    }
+}
 fn history_rows(wire: &Value) -> Result<&[Value]> {
     match (wire.get("items"), wire.get("data")) {
         (Some(rows), None) | (None, Some(rows)) => {
@@ -218,7 +373,7 @@ fn observed_parts(row: &Value) -> Result<Vec<&Value>> {
     }
     Ok(all)
 }
-fn scope_echoes(plan: &HistoryPartDownloadPlan, doc: &Value) -> Result<()> {
+fn scope_echoes(plan: &HistoryUrlPlan, doc: &Value) -> Result<()> {
     // Known route echoes only; no inference from a missing local identity.
     account_file_scope(plan.account(), &[doc])?;
     for (field, expected) in [
@@ -226,9 +381,12 @@ fn scope_echoes(plan: &HistoryPartDownloadPlan, doc: &Value) -> Result<()> {
         ("profile_id", plan.account().remote_profile.as_deref()),
         ("aeon_id", plan.account().remote_profile.as_deref()),
         ("message_id", Some(plan.message_id())),
-        ("attachment_id", Some(plan.attachment_id())),
+        ("attachment_id", plan.part.attachment_id.as_deref()),
     ] {
-        if doc.get(field).is_some_and(|v| v.as_str() != expected) {
+        if doc.get(field).is_some_and(|v| match expected {
+            Some(expected) => v.as_str() != Some(expected),
+            None => !v.is_null(),
+        }) {
             return Err(Error::Conflict);
         }
     }
@@ -268,7 +426,7 @@ fn exact_attachment_url(part: &Value) -> HistoryPartDownloadResult<DownloadUrl> 
     }
     Ok(resolved)
 }
-fn metadata_aliases(plan: &HistoryPartDownloadPlan, part: &Value) -> Result<()> {
+fn metadata_aliases(plan: &HistoryUrlPlan, part: &Value) -> Result<()> {
     // Reject conflicting alternate metadata even when the ordinary
     // display normalizer would retain only the first valid alias.
     for (path, expected) in [
@@ -299,8 +457,8 @@ fn metadata_aliases(plan: &HistoryPartDownloadPlan, part: &Value) -> Result<()> 
     }
     Ok(())
 }
-fn verify_part_url(
-    plan: &HistoryPartDownloadPlan,
+fn verify_url(
+    plan: &HistoryUrlPlan,
     proof: &crate::dot_room_proof::DotRoomProof,
     page: &HistoryPage,
     wire: &Value,
@@ -345,10 +503,10 @@ fn verify_part_url(
             if normalized.next().is_some() || message.role != plan.role {
                 return Err(Error::Conflict.into());
             }
-            let mut parts = message.dot_attachments.iter().filter(|a| {
-                a.attachment_id.as_deref() == Some(plan.attachment_id())
-                    || a.file_id.as_deref() == Some(plan.attachment_id())
-            });
+            let mut parts = message
+                .dot_attachments
+                .iter()
+                .filter(|a| overlaps(&plan.part, a));
             if parts.next() != Some(&plan.part) || parts.next().is_some() {
                 return Err(Error::Conflict.into());
             }
@@ -364,21 +522,45 @@ fn verify_part_url(
     // non-file rows or aliases on other messages in this latest page.
     for candidate in rows {
         for part in observed_parts(candidate)? {
-            let explicit =
-                part.get("attachment_id").and_then(Value::as_str) == Some(plan.attachment_id());
-            let any_file = [part.get("file_id"), part.pointer("/file/id")]
-                .into_iter()
+            let explicit = part.get("attachment_id").filter(|v| !v.is_null());
+            let file_aliases =
+                [part.get("file_id"), part.pointer("/file/id")].map(|v| v.filter(|v| !v.is_null()));
+            let pinned = [
+                plan.part.file_id.as_deref(),
+                plan.part.attachment_id.as_deref(),
+            ];
+            let overlaps_pinned = std::iter::once(explicit)
+                .chain(file_aliases)
                 .flatten()
-                .any(|v| v.as_str() == Some(plan.attachment_id()));
-            if !explicit && !any_file {
+                .any(|v| v.as_str().is_some_and(|id| pinned.contains(&Some(id))));
+            if !overlaps_pinned {
                 continue;
             }
+            let exact_type = match plan.source() {
+                SourceId::Part(id) => {
+                    explicit.and_then(Value::as_str) == Some(id)
+                        && file_aliases.iter().all(Option::is_none)
+                }
+                SourceId::File(id) => {
+                    file_aliases
+                        .iter()
+                        .flatten()
+                        .any(|v| v.as_str() == Some(id))
+                        && file_aliases
+                            .iter()
+                            .flatten()
+                            .all(|v| v.as_str() == Some(id))
+                        && explicit.is_none_or(|v| {
+                            plan.part
+                                .attachment_id
+                                .as_deref()
+                                .is_some_and(|part_id| v.as_str() == Some(part_id))
+                        })
+                }
+            };
             if !std::ptr::eq(candidate, row)
-                || !explicit
-                || any_file
+                || !exact_type
                 || selected.replace(part).is_some()
-                || part.get("file_id").is_some_and(|v| !v.is_null())
-                || part.pointer("/file/id").is_some_and(|v| !v.is_null())
                 || part
                     .get("type")
                     .is_some_and(|v| !v.is_null() && v.as_str() != Some("file"))
@@ -402,9 +584,9 @@ fn verify_part_url(
     Ok(resolved)
 }
 impl DotHttp<'_> {
-    pub(super) fn resolve_history_part(
+    fn resolve_history_url(
         &self,
-        plan: &HistoryPartDownloadPlan,
+        plan: &HistoryUrlPlan,
         cancel: &AtomicBool,
     ) -> HistoryPartDownloadResult<DownloadUrl> {
         if !plan.matches_transport(self.account, Adapter::cred(self.account, self.secret)?) {
@@ -414,7 +596,29 @@ impl DotHttp<'_> {
             return Err(Error::Cancelled.into());
         }
         let (verified, wire) = self.verified_history_page_with_wire(None, MAX_PAGE, cancel)?;
-        verify_part_url(plan, verified.proof(), verified.page(), &wire)
+        verify_url(plan, verified.proof(), verified.page(), &wire)
+    }
+    pub(super) fn resolve_history_part(
+        &self,
+        plan: &HistoryPartDownloadPlan,
+        cancel: &AtomicBool,
+    ) -> HistoryPartDownloadResult<DownloadUrl> {
+        self.resolve_history_url(&plan.0, cancel)
+    }
+    pub(super) fn resolve_history_file(
+        &self,
+        plan: &HistoryFileDownloadPlan,
+        cancel: &AtomicBool,
+    ) -> HistoryPartDownloadResult<DownloadUrl> {
+        self.resolve_history_url(&plan.0, cancel)
+    }
+    fn download_history_file(
+        &self,
+        plan: &HistoryFileDownloadPlan,
+        cancel: &AtomicBool,
+    ) -> HistoryPartDownloadResult<HistoryFileDownloaded> {
+        let url = self.resolve_history_file(plan, cancel)?;
+        Ok(finish_history_file(self, plan, url, cancel)?)
     }
     fn download_history_part(
         &self,
@@ -432,15 +636,17 @@ pub(super) fn finish_history_part(
     cancel: &AtomicBool,
 ) -> Result<HistoryPartDownloaded> {
     if url.send_bearer
-        || !plan.matches_transport(http.account, Adapter::cred(http.account, http.secret)?)
+        || !plan
+            .0
+            .matches_transport(http.account, Adapter::cred(http.account, http.secret)?)
     {
         return Err(Error::Conflict);
     }
     let body = fetch_file_body(http, url, cancel)?;
     Ok(HistoryPartDownloaded {
-        nonce: plan.nonce,
+        nonce: plan.0.nonce,
         receipt: HistoryPartReceipt {
-            message_id: plan.message.clone(),
+            message_id: plan.message_id().to_owned(),
             attachment_id: plan.attachment_id().to_owned(),
             bytes: body.bytes.len(),
             sha256: body.sha256,
@@ -451,7 +657,47 @@ pub(super) fn finish_history_part(
         bytes: body.bytes,
     })
 }
+pub(super) fn finish_history_file(
+    http: &DotHttp<'_>,
+    plan: &HistoryFileDownloadPlan,
+    url: DownloadUrl,
+    cancel: &AtomicBool,
+) -> Result<HistoryFileDownloaded> {
+    if url.send_bearer
+        || !plan
+            .0
+            .matches_transport(http.account, Adapter::cred(http.account, http.secret)?)
+    {
+        return Err(Error::Conflict);
+    }
+    let body = fetch_file_body(http, url, cancel)?;
+    Ok(HistoryFileDownloaded {
+        nonce: plan.0.nonce,
+        receipt: HistoryFileReceipt {
+            message_id: plan.message_id().to_owned(),
+            file_id: plan.file_id().to_owned(),
+            attachment_id: plan.attachment().attachment_id.clone(),
+            bytes: body.bytes.len(),
+            sha256: body.sha256,
+            mime_type: body.mime_type,
+            transport_mime_type: body.transport_mime_type,
+            room_declared_mime_type: body.room_declared_mime_type,
+        },
+        bytes: body.bytes,
+    })
+}
 impl Adapter {
+    /// Explicit alternative for an existing exact file ID when a current
+    /// verified history row carries an allowed storage URL.
+    pub fn dot_download_history_file(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        plan: &HistoryFileDownloadPlan,
+        cancel: &AtomicBool,
+    ) -> HistoryPartDownloadResult<HistoryFileDownloaded> {
+        DotHttp::new(self, a, secret)?.download_history_file(plan, cancel)
+    }
     /// Explicit read of one exact part-only attachment URL from fresh verified
     /// latest DM history. No automatic fallback, metadata path or raw URL.
     pub fn dot_download_history_part(
@@ -481,9 +727,9 @@ pub fn history_part_downloaded_for_desktop_fixture(
         .map(|b| format!("{b:02x}"))
         .collect();
     Ok(HistoryPartDownloaded {
-        nonce: plan.nonce,
+        nonce: plan.0.nonce,
         receipt: HistoryPartReceipt {
-            message_id: plan.message.clone(),
+            message_id: plan.message_id().to_owned(),
             attachment_id: plan.attachment_id().to_owned(),
             bytes: bytes.len(),
             sha256,

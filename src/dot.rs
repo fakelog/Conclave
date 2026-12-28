@@ -10079,6 +10079,289 @@ mod verified_history_tests {
         credentials.set(a.id, ACCOUNT_FILE_TOKEN.into()).unwrap();
         (state, credentials, a, p, r, raw)
     }
+    fn history_file_fixture(
+        part: bool,
+    ) -> (
+        Snapshot,
+        crate::Credentials,
+        Account,
+        Value,
+        Value,
+        Value,
+        Id,
+    ) {
+        let (_, credentials, a, p, r, mut raw) = account_file_fixture();
+        let mut attachment = json!({"type":"file","file_id":"CalpicoFile_fixture","file":{
+            "name":"report.txt","mime_type":"text/plain","download_url":"https://files.oaiusercontent.com/fixture?sig=synthetic-known"}});
+        if part {
+            attachment["attachment_id"] = json!("part-known");
+            attachment["file"]["id"] = json!("CalpicoFile_fixture");
+        }
+        raw["items"][0]["content"]["attachments"] = json!([attachment]);
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        state
+            .merge_dot_page(a.id, parse_page(&a, None, MAX_PAGE, &raw).unwrap())
+            .unwrap();
+        let local = state.messages(a.id)[0].id;
+        (state, credentials, a, p, r, raw, local)
+    }
+    #[test]
+    fn explicit_history_known_file_url_opaque_identity_and_exact_save() {
+        for with_part in [true, false] {
+            let (state, mut credentials, a, p, r, wire, local) = history_file_fixture(with_part);
+            let baseline = serde_json::to_vec(&state).unwrap();
+            assert!(!String::from_utf8_lossy(&baseline).contains("synthetic-known"));
+            assert!(
+                state
+                    .dot_download_target(a.id, "generic-msg", "CalpicoFile_fixture")
+                    .is_ok()
+            );
+            assert!(
+                AccountFileDownloadPlan::prepare(
+                    &state,
+                    &credentials,
+                    a.id,
+                    "generic-msg",
+                    "CalpicoFile_fixture"
+                )
+                .is_err()
+            );
+            assert!(
+                HistoryPartDownloadPlan::prepare(
+                    &state,
+                    &credentials,
+                    a.id,
+                    local,
+                    "CalpicoFile_fixture"
+                )
+                .is_err()
+            );
+            if with_part {
+                assert!(
+                    HistoryPartDownloadPlan::prepare(
+                        &state,
+                        &credentials,
+                        a.id,
+                        local,
+                        "part-known"
+                    )
+                    .is_err()
+                );
+            }
+            let plan = HistoryFileDownloadPlan::prepare(
+                &state,
+                &credentials,
+                a.id,
+                local,
+                "CalpicoFile_fixture",
+            )
+            .unwrap();
+            assert_eq!(
+                plan.attachment().attachment_id.as_deref(),
+                with_part.then_some("part-known")
+            );
+            let adapter = Adapter::for_account(&a).unwrap();
+            let cancel = AtomicBool::new(false);
+            let (root, witness) = server_with_workspace(
+                vec![(PROFILE, p), (ROOM, r), (HISTORY, wire)],
+                Some(ACCOUNT_FILE_WS),
+            );
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(ACCOUNT_FILE_TOKEN),
+                root,
+            };
+            let resolved = http.resolve_history_file(&plan, &cancel).unwrap();
+            witness.join().unwrap();
+            assert!(!resolved.send_bearer);
+            assert_eq!(
+                resolved.url.as_str(),
+                "https://files.oaiusercontent.com/fixture?sig=synthetic-known"
+            );
+            let (url, storage) = account_file_storage("200 OK");
+            let download = history_part::finish_history_file(
+                &http,
+                &plan,
+                DownloadUrl { url, ..resolved },
+                &cancel,
+            )
+            .unwrap();
+            storage.join().unwrap();
+            assert_eq!(download.receipt().file_id, "CalpicoFile_fixture");
+            assert_eq!(
+                download.receipt().attachment_id.as_deref(),
+                with_part.then_some("part-known")
+            );
+            assert_eq!(download.receipt().message_id, "generic-msg");
+            assert_eq!(
+                download.receipt().sha256,
+                ring::digest::digest(&ring::digest::SHA256, b"fixture exact bytes")
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            );
+            assert!(
+                !serde_json::to_string(download.receipt())
+                    .unwrap()
+                    .contains("synthetic-known")
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let output =
+                crate::export::PinnedOutput::prepare(&dir.path().join("exact.txt")).unwrap();
+            let other = HistoryFileDownloadPlan::prepare(
+                &state,
+                &credentials,
+                a.id,
+                local,
+                "CalpicoFile_fixture",
+            )
+            .unwrap();
+            assert!(
+                download
+                    .save_pinned(&other, &state, &credentials, &output)
+                    .is_err()
+            );
+            download
+                .save_pinned(&plan, &state, &credentials, &output)
+                .unwrap();
+            assert_eq!(
+                std::fs::read(output.path()).unwrap(),
+                b"fixture exact bytes"
+            );
+            assert!(
+                download
+                    .save_pinned(&plan, &state, &credentials, &output)
+                    .is_err()
+            );
+            credentials
+                .set(a.id, "replacement-synthetic".into())
+                .unwrap();
+            let stale =
+                crate::export::PinnedOutput::prepare(&dir.path().join("stale.txt")).unwrap();
+            assert!(
+                download
+                    .save_pinned(&plan, &state, &credentials, &stale)
+                    .is_err()
+            );
+            assert!(!stale.path().exists());
+            assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+        }
+    }
+    #[test]
+    fn explicit_history_known_file_rejects_hidden_alias_collisions_before_storage() {
+        let (state, credentials, a, p, r, wire, local) = history_file_fixture(true);
+        let plan = HistoryFileDownloadPlan::prepare(
+            &state,
+            &credentials,
+            a.id,
+            local,
+            "CalpicoFile_fixture",
+        )
+        .unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut cases = Vec::new();
+        for (field, value) in [
+            ("file_id", json!("other-file")),
+            ("attachment_id", json!("other-part")),
+            ("type", json!("thread")),
+            ("url", json!("https://files.oaiusercontent.com/other")),
+        ] {
+            let mut bad = wire.clone();
+            bad["items"][0]["content"]["attachments"][0][field] = value;
+            cases.push(bad);
+        }
+        let mut bad = wire.clone();
+        bad["items"][0]["content"]["attachments"][0]["file"]["id"] = json!("other-file");
+        cases.push(bad);
+        let mut bad = wire.clone();
+        bad["items"][0]["content"]["attachments"][0]["file"]["download_url"] =
+            json!("https://chatgpt.com/backend-api/files/private");
+        cases.push(bad);
+        let mut bad = wire.clone();
+        bad["items"][0]["content"]["attachments"][0]["file"]["account_id"] =
+            json!("foreign-workspace");
+        cases.push(bad);
+        let mut bad = wire.clone();
+        bad["items"][0]["content"]["attachments"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"file","attachment_id":"part-known","file_id":"different-file"}));
+        cases.push(bad);
+        let mut bad = wire.clone();
+        bad["items"][0]["content"]["attachments"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"widget","attachment_id":"CalpicoFile_fixture"}));
+        cases.push(bad);
+        let mut bad = wire.clone();
+        bad["items"][0]["content"]["files"] = bad["items"][0]["content"]["attachments"].clone();
+        cases.push(bad);
+        let mut bad = wire.clone();
+        let mut other = bad["items"][0].clone();
+        other["id"] = json!("different-msg");
+        bad["items"].as_array_mut().unwrap().push(other);
+        cases.push(bad);
+        let mut bad = wire.clone();
+        bad["items"][0]["message_id"] = json!("other-id");
+        cases.push(bad);
+        cases.push(json!({"items":[{"id":"generic-msg","room_id":"fixture-room","deleted_at":"2026-01-02T00:00:00Z"}]}));
+        for value in cases {
+            let (root, witness) = server_with_workspace(
+                vec![(PROFILE, p.clone()), (ROOM, r.clone()), (HISTORY, value)],
+                Some(ACCOUNT_FILE_WS),
+            );
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(ACCOUNT_FILE_TOKEN),
+                root,
+            };
+            assert!(matches!(
+                http.resolve_history_file(&plan, &cancel),
+                Err(HistoryPartDownloadError::Other(_))
+            ));
+            witness.join().unwrap();
+        }
+        let mut absent = wire.clone();
+        absent["items"][0]["content"]["attachments"][0]["file"]
+            .as_object_mut()
+            .unwrap()
+            .remove("download_url");
+        let (root, witness) = server_with_workspace(
+            vec![(PROFILE, p.clone()), (ROOM, r.clone()), (HISTORY, absent)],
+            Some(ACCOUNT_FILE_WS),
+        );
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        assert!(matches!(
+            http.resolve_history_file(&plan, &cancel),
+            Err(HistoryPartDownloadError::MissingUrl)
+        ));
+        witness.join().unwrap();
+        let (root, witness) = server_with_workspace(
+            vec![(PROFILE, p), (ROOM, r), (HISTORY, json!({"items":[]}))],
+            Some(ACCOUNT_FILE_WS),
+        );
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        assert!(matches!(
+            http.resolve_history_file(&plan, &cancel),
+            Err(HistoryPartDownloadError::LatestPageMiss)
+        ));
+        witness.join().unwrap();
+    }
     fn history_part_fixture() -> (
         Snapshot,
         crate::Credentials,
@@ -13704,8 +13987,8 @@ mod library_url_only_tests {
 #[path = "dot_history_part.rs"]
 mod history_part;
 pub use history_part::{
-    HistoryPartDownloadError, HistoryPartDownloadPlan, HistoryPartDownloadResult,
-    HistoryPartDownloaded, HistoryPartReceipt,
+    HistoryFileDownloadPlan, HistoryFileDownloaded, HistoryFileReceipt, HistoryPartDownloadError,
+    HistoryPartDownloadPlan, HistoryPartDownloadResult, HistoryPartDownloaded, HistoryPartReceipt,
 };
 
 #[cfg(feature = "desktop-smoke")]
