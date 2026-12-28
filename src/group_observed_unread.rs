@@ -542,10 +542,15 @@ mod tests {
         (s, credentials, a, group, Id::new_v4())
     }
     fn wire(id: &str, ms: u64) -> serde_json::Value {
-        let stamp = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
-            .unwrap()
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap();
+        // Fixed synthetic timestamps, all within the first hour of 1970.
+        // The project's time crate enables parsing, not formatting.
+        assert!(ms < 3_600_000);
+        let stamp = format!(
+            "1970-01-01T00:{:02}:{:02}.{:03}Z",
+            ms / 60_000,
+            (ms / 1_000) % 60,
+            ms % 1_000
+        );
         json!({"id":id,"room_id":"fixture-room","account_user_id":"fixture-dot-member","created_at":stamp,"content":{"text":"local fixture"}})
     }
     struct Run<'a> {
