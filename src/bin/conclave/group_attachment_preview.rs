@@ -90,7 +90,7 @@ impl View {
         message: &Message,
         attachment: &RemoteAttachment,
         index: Option<&conclave::artifact_gallery::GroupAttachmentPaintIndex<'_>>,
-        cx: &mut Context<Self>,
+        actions: &super::group_transcript_rows::GroupRowActions,
     ) -> Option<Button> {
         // Reuse exact indexed public projection identity; never offer a
         // preview for a retained personal/canonical source row.
@@ -119,7 +119,7 @@ impl View {
             .accessibility_label(format!("Preview public group attachment {}{}",attachment.name.as_deref().unwrap_or("attachment"),if armed{" and pause observation"}else{""}))
             .tooltip("Review and fetch this exact public attachment for a text or image preview in memory. No file saved. Current reads must finish first.")
             .disabled(!enabled)
-            .on_click(cx.listener(move |v,_,w,cx|if let Some(watch)=watch{v.open_group_preview(&painted,watch,w,cx)})))
+            .on_click(actions.listener(move |v,_,w,cx|if let Some(watch)=watch{v.open_group_preview(&painted,watch,w,cx)})))
     }
 
     fn group_preview_current(&self, dialog: &GroupPreviewDialog, cx: &App) -> bool {

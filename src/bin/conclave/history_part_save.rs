@@ -643,7 +643,7 @@ impl View {
         message: &Message,
         attachment: &RemoteAttachment,
         paint_index: Option<&conclave::artifact_gallery::GroupAttachmentPaintIndex<'_>>,
-        cx: &mut Context<Self>,
+        actions: &super::group_transcript_rows::GroupRowActions,
     ) -> Option<Button> {
         let room = self.data.rooms.iter().find(|r| r.id == group)?;
         let stamp = room.projection_provenance.get(&message.id)?;
@@ -683,7 +683,7 @@ impl View {
             .label(if armed {"Save attachment… (pauses observation)"}else{"Save attachment…"})
             .accessibility_label(format!("Save public group attachment {}{}",attachment.name.as_deref().unwrap_or("attachment"),if armed{" and pause observation"}else{""}))
             .tooltip("Wait for current reads to finish. Save pauses this group's read-only observation if active; restart it explicitly. Choose a new local file and review the exact attachment before download. No private DM access or fallback.")
-            .disabled(!enabled).on_click(cx.listener(move|v,_,w,cx|if let (Some(scope),Some(watch))=(painted.as_ref(),watch){v.choose_history_attachment_destination(scope,Some(watch),w,cx)})))
+            .disabled(!enabled).on_click(actions.listener(move|v,_,w,cx|if let (Some(scope),Some(watch))=(painted.as_ref(),watch){v.choose_history_attachment_destination(scope,Some(watch),w,cx)})))
     }
     fn choose_history_attachment_destination(
         &mut self,

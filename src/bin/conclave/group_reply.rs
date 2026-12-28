@@ -341,7 +341,7 @@ impl View {
         row: GroupReplyPin,
         source: &str,
         colors: gpui_kit::base::ColorTokens,
-        cx: &Context<Self>,
+        actions: &super::group_transcript_rows::GroupRowActions,
     ) -> Option<Div> {
         if !self.group_reply_route_ok(row.group()) || self.group_final_dialog.is_some() {
             return None;
@@ -351,7 +351,7 @@ impl View {
             route_generation: self.profile_switch_route_generation,
             settings_generation: self.app_settings_scope_generation,
         };
-        let owner = cx.weak_entity();
+        let owner = actions.owner();
         conclave_markdown::render_group_code(source, colors, colors.surface_foreground, &|range| {
             let expected = pin.clone();
             let weak = owner.clone();
@@ -508,7 +508,7 @@ impl View {
         row: &Message,
         account: &Account,
         busy: bool,
-        cx: &mut Context<Self>,
+        actions: &super::group_transcript_rows::GroupRowActions,
     ) -> Button {
         let opening = pin.and_then(|pin| self.manual_forward_pin(pin, row, account.id));
         Button::new(SharedString::from(format!(
@@ -519,7 +519,7 @@ impl View {
         .ghost()
         .label(format!("Forward to {}", account.name))
         .disabled(busy || opening.is_none())
-        .on_click(cx.listener(move |v, _, w, cx| {
+        .on_click(actions.listener(move |v, _, w, cx| {
             if let Some(pin) = opening.as_ref() {
                 v.prepare_painted_group_forward(pin, w, cx)
             }
@@ -557,7 +557,7 @@ impl View {
         &self,
         pin: GroupReplyPin,
         row: &Message,
-        cx: &mut Context<Self>,
+        actions: &super::group_transcript_rows::GroupRowActions,
     ) -> impl IntoElement {
         let final_deliverable = row.final_deliverable;
         let handoffs = presented_handoffs(&self.data, &self.credentials, &pin, row);
@@ -595,7 +595,7 @@ impl View {
                     } else {
                         "Copy contribution"
                     })
-                    .on_click(cx.listener(move |v, _, _, cx| v.copy_group_reply(&copy_pin, cx))),
+                    .on_click(actions.listener(move |v, _, _, cx| v.copy_group_reply(&copy_pin, cx))),
             )
             .when(!final_deliverable, |p| {
                 p.child(
@@ -610,7 +610,7 @@ impl View {
                             "A current, undeleted Dot membership is required"
                         })
                         .disabled(!followup_available)
-                        .on_click(cx.listener(move |v, _, w, cx| {
+                        .on_click(actions.listener(move |v, _, w, cx| {
                             v.follow_up_group_reply(&follow_pin, w, cx)
                         })),
                 )
@@ -623,7 +623,7 @@ impl View {
                     .label(format!("Review handoff to {name}"))
                     .tooltip("Explicit @recipient in this contribution. Review before forwarding; nothing sent.")
                     .disabled(!handoff_available || opening.is_none())
-                    .on_click(cx.listener(move |v,_,w,cx|if let Some(pin)=opening.as_ref(){v.prepare_painted_group_forward(pin,w,cx)}))
+                    .on_click(actions.listener(move |v,_,w,cx|if let Some(pin)=opening.as_ref(){v.prepare_painted_group_forward(pin,w,cx)}))
             }))
             .when(final_deliverable, |p| {
                 p.child(
@@ -633,7 +633,7 @@ impl View {
                         .label("Export Markdown")
                         .tooltip("Save only this final to a new local Markdown file")
                         .on_click(
-                            cx.listener(move |v, _, w, cx| v.open_group_final_export(&pin, w, cx)),
+                            actions.listener(move |v, _, w, cx| v.open_group_final_export(&pin, w, cx)),
                         ),
                 )
             })

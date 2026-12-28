@@ -105,6 +105,8 @@ mod direct_article;
 mod direct_copy;
 #[path = "conclave/direct_reader.rs"]
 mod direct_reader;
+#[path = "conclave/group_transcript_rows.rs"]
+mod group_transcript_rows;
 #[path = "conclave/history_part_save.rs"]
 mod history_part_save;
 #[path = "conclave/library_url_save.rs"]
@@ -169,6 +171,7 @@ mod sidebar_preview;
 mod signed_files;
 #[path = "conclave/unsent.rs"]
 mod unsent;
+
 #[path = "conclave/virtual_direct.rs"]
 mod virtual_direct;
 use conclave::{
@@ -12773,6 +12776,15 @@ impl View {
             .or_else(|| hits.first().copied());
         let current_index = current.and_then(|m| hits.iter().position(|hit| *hit == m));
         let group_current = room.then(|| self.group_find_selected(id)).flatten();
+        let group_row_actions = group_transcript_rows::GroupRowActions::new(cx.weak_entity());
+        let group_public_paint = group_transcript_rows::GroupPublicPaint {
+            group: id,
+            current: group_current,
+            rich_start,
+            busy,
+            reply_scope: group_reply_scope.as_ref(),
+            attachment_index: group_attachment_paint_index.as_ref(),
+        };
         let filtering = search.is_some_and(|pin| pin.filter) && !query.trim().is_empty();
         let matched: BTreeSet<_> = if filtering && virtual_timeline.is_none() {
             hits.iter().copied().collect()
@@ -12904,25 +12916,7 @@ impl View {
                         .when(room,|list|{
                             let room_data=self.data.rooms.iter().find(|r|r.id==id);
                             list.children(room_data.into_iter().flat_map(|r|r.members.iter().map(move|member|(r,*member))).filter_map(|(r,member)|{
-                                let account=self.data.account(member).ok()?;
-                                let limit=self.room_history_limits.get(&member).copied().unwrap_or(0);
-                                let (total,rows)=self.retained_member_rows(r,member,limit);
-                                if total==0{return None;}
-                                let shown=rows.len();
-                                Some(v_flex().w_full().max_w(px(if room {780.} else {796.})).gap_1().py_1().px_2().rounded_md().mb_2()
-                                    .child(h_flex().gap_2().items_center()
-                                        .child(v_flex().flex_1().min_w_0().gap_1()
-                                            .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).truncate().child(if limit==0{format!("{} · {total} retained messages · local only",account.name)}else{format!("{} · {shown} of {total} retained · local only",account.name)})))
-                                        .when(total>shown && limit<200,|bar|bar.child(Button::new(SharedString::from(format!("expand-group-history-{member}"))).small().label(if limit==0{"Show history"}else{"Show 20 older"}).on_click(cx.listener(move|this,_,_,cx|this.expand_group_history(id,member,true,cx)))))
-                                        .when(limit>0,|bar|bar.child(Button::new(SharedString::from(format!("collapse-group-history-{member}"))).small().label("Hide history").on_click(cx.listener(move|this,_,_,cx|this.expand_group_history(id,member,false,cx))))))
-                                    .when(limit>0,|p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Never sent to other bots or used as group context.")))
-                                    .when(total>200&&limit==200,|p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("200-message display bound; full history is preserved locally.")))
-                                    .children(rows.into_iter().map(|m|{
-                                        v_flex().id(SharedString::from(format!("group-retained-row-{}",m.id))).gap_1()
-                                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{:?} · {:?}",m.role,m.delivery)))
-                                            .child(div().text_sm().child(conclave::export::current_transcript_row(&self.data,conclave::export_html::TranscriptTarget::DirectAccount(member),m).text.clone()))
-                                            .test_support()
-                                    })))
+                                self.render_retained_group_section(r,member,&group_row_actions,cx)
                             }))
                         })
                         .children(messages.iter().enumerate().filter(|(_,m)|!filtering||matched.contains(&m.id)).map(
@@ -12933,92 +12927,7 @@ impl View {
                                 previous_direct=Some(m);
                                 return virtual_direct::render_row(m,index,chronology,current,rich_start,author,colors,direct_replies.get(&m.id),reply_action.as_ref(),copy_action.as_ref(),is_dot).into_any_element();
                             }
-                            let author = match m.role {
-                                Role::User => "You".into(),
-                                Role::System => "System".into(),
-                                Role::Assistant => m
-                                    .member
-                                    .and_then(|id| {
-                                        self.data
-                                            .accounts
-                                            .iter()
-                                            .find(|a| a.id == id)
-                                            .map(|a| a.name.clone())
-                                    })
-                                    .or_else(|| (!room).then(||self.data.account(id).ok().map(|a|a.name.clone())).flatten())
-                                    .unwrap_or_else(|| "Agent".into()),
-                            };
-                            let first_in_run = index == 0 || filtering || messages.get(index.saturating_sub(1)).is_none_or(|prev|prev.role!=m.role || prev.member!=m.member);
-                            let deleted=conclave::export::is_remote_deleted(&self.data,target,m);
-                            let assistant=m.role==Role::Assistant;
-                            let user=m.role==Role::User;
-                            h_flex().w_full().max_w(px(if room {780.} else {796.})).min_w_0().gap(px(if room {12.} else {10.})).items_start()
-                                .mt(px(if room {20.} else if first_in_run && index>0 {12.} else if index>0 {4.} else {0.}))
-                                .when(assistant && !m.final_deliverable,|row|row.child(div().w(px(28.)).flex_shrink_0().mt(px(2.)).when(first_in_run,|avatar|avatar.child(gpui_kit::component::avatar::Avatar::new().name(author.clone()).with_size(px(28.))))))
-                                .child(v_flex().flex_1().min_w_0().items_start()
-                                .when(user,|column|column.items_end())
-                                .when(m.role==Role::System,|column|column.items_center())
-                                .when(assistant && room,|column|column.child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).mb_1().child(author.clone())))
-                                .child(v_flex()
-                                .id(SharedString::from(format!("chat-message-{}",m.id)))
-                                .min_w_0().max_w(relative(if m.final_deliverable || (room && !user) {1.0} else if room {0.76} else {0.78}))
-                                .when(m.final_deliverable,|bubble|bubble.w_full())
-                                .px(px(if room {16.} else {14.})).py(px(if room && assistant {12.} else {8.}))
-                                .rounded(px(if room && user {20.} else {18.}))
-                                .border_1().border_color(cx.theme().border)
-                                .when(m.final_deliverable,|bubble|bubble.border_1().border_color(cx.theme().primary))
-                                .when(group_current==Some(m.id),|bubble|bubble.border_2().border_color(colors.ring).child(div().id("group-search-current").text_xs().child("Current search match").test_support()))
-                                .bg(if user {colors.secondary}else{colors.surface})
-                                .text_color(if user {colors.secondary_foreground}else{colors.surface_foreground})
-                                .gap_1()
-                                .child(
-                                    {
-                                        let body=conclave::artifact_gallery::group_reply_text(m);
-                                        let code_body=(!deleted && m.role == Role::Assistant && index >= rich_start && body.contains("```"))
-                                            .then(||group_reply_scope.as_ref()?.pin(m))
-                                            .flatten()
-                                            .and_then(|pin|self.render_group_code_body(pin,body,colors,cx));
-                                        code_body.unwrap_or_else(||{let body=body.to_owned();div().text_size(px(14.)).line_height(px(22.)).child(body.clone().test_text(body))})
-                                    },
-                                )
-                                .when_some(m.dot_observation.as_ref().filter(|_|!room),|p,metadata|
-                                    p.children(metadata.display_lines().into_iter().enumerate().map(|(line_id,line)|div().id(SharedString::from(format!("dot-observation-label-{}-{line_id}",m.id))).text_xs().text_color(cx.theme().muted_foreground).child(line.clone().test_text(line)).test_support())))
-                                .when_some(m.dot_observation.as_ref().filter(|_|!room).and_then(|o|o.elicitation.as_ref()).filter(|e|!matches!(e,conclave::dot_elicitation::PassiveElicitation::Cleared)),|p,card|p.child(virtual_direct::render_elicitation(m.id,card,colors)))
-                                .children(m.dot_attachments.iter().map(|att| {
-                                    h_flex().gap_2().flex_wrap().items_center().child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
-                                        "Remote attachment: {} • {} • {}",
-                                        att.name.as_deref().unwrap_or("unnamed"),
-                                        att.mime_type.as_deref().unwrap_or("unknown type"),
-                                        att.file_id
-                                            .as_deref()
-                                            .or(att.attachment_id.as_deref())
-                                            .unwrap_or("unidentified")
-                                    ))).when_some((!deleted).then(||self.group_attachment_save_button(id,m,att,group_attachment_paint_index.as_ref(),cx)).flatten(),|row,button|row.child(button))
-                                    .when_some((!deleted).then(||self.group_attachment_preview_button(id,m,att,group_attachment_paint_index.as_ref(),cx)).flatten(),|row,button|row.child(button))
-                                }))
-                                .when_some(m.dot_file_upload.as_ref(), |element, journal| {
-                                    element.when(m.text.is_empty(), |p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Files only (no caption)"))).children(journal.files.iter().map(|file| div().text_xs().text_color(cx.theme().muted_foreground).child(format!("File: {} • {} • {} bytes • SHA-256 {}",file.name,file.mime_type,file.bytes,file.sha256))))
-                                })
-                                .when_some(m.image.as_ref(), |element, image| {
-                                    element.when(m.text.is_empty(),|p|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Image only (no caption)"))).child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                        format!(
-                                            "Image: {}×{} • {} bytes • stored only as metadata",
-                                            image.width, image.height, image.bytes
-                                        ),
-                                    ))
-                                })
-                                .test_support())
-                                .when_some(group_reply_scope.as_ref().filter(|_|!deleted).and_then(|s|s.pin(m)), |column,pin|column.child(self.group_reply_actions(pin,m,cx)))
-                                 .when(!deleted && room && m.role==Role::Assistant && m.delivery==Delivery::Accepted && m.member.is_some(),|column|{
-                                    let pin=group_reply_scope.as_ref().and_then(|scope|scope.pin(m));
-                                    let author=m.member;
-                                    column.child(h_flex().flex_wrap().gap_1().children(self.data.rooms.iter().filter(|r|r.id==id).flat_map(|r|r.members.iter()).filter_map(|target|{
-                                        if Some(*target)==author{return None;}
-                                        let account=self.data.account(*target).ok()?;
-                                        Some(self.manual_group_forward_button(pin.as_ref(),m,account,busy,cx))
-                                    })))
-                                })
-                                .child(div().px(px(6.)).mt_1().min_h(px(20.)).text_size(px(11.)).line_height(px(16.)).text_color(cx.theme().muted_foreground).child(format!("{:?}",m.delivery)))).into_any_element()
+                            self.render_group_public_row(index,m,messages.get(index.saturating_sub(1)),&group_public_paint,&group_row_actions,cx)
                         },
                     ));
                 if room {list.test_support().into_any_element()} else { self.short_direct_jump_view(id,messages,list.test_support().into_any_element(),cx) }
