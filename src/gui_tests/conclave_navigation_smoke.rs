@@ -3178,6 +3178,43 @@ fn exercise_verified_history_guards(width: f32, height: f32) {
     .unwrap();
 }
 
+/// Schedule cards live inside a real scroll viewport. Kit's pointer click
+/// targets the full element center even when clipped; reveal that center
+/// through the actual scroll owner before dispatching a pointer event.
+fn click_schedule_list_control(w: &mut gpui_kit::Window, id: SharedString, cx: &mut gpui_kit::App) {
+    w.render_frame(cx);
+    for _ in 0..12 {
+        let scroll = w.find("schedule-list").bounds();
+        let target = w.find(id.clone());
+        let center = target.bounds().center();
+        if target.visible()
+            && center.y >= scroll.origin.y + px(2.)
+            && center.y <= scroll.origin.y + scroll.size.height - px(2.)
+            && center.y >= px(2.)
+            && center.y <= w.viewport_size().height - px(2.)
+        {
+            w.click(id, cx);
+            return;
+        }
+        assert!(
+            scroll.size.height > px(4.),
+            "schedule list has no clickable viewport: {scroll:?}"
+        );
+        // Exact displacement rather than a fixed wheel increment, which
+        // can overshoot on compact windows or different CI font metrics.
+        w.scroll(
+            "schedule-list",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), scroll.center().y - center.y)),
+            cx,
+        );
+    }
+    panic!(
+        "schedule control {id} is not reachable: target {:?}, list {:?}",
+        w.find(id.clone()).bounds(),
+        w.find("schedule-list").bounds()
+    );
+}
+
 #[test]
 fn native_schedule_creation_review_stale_form_guard() {
     for (width, height) in [(1440., 900.), (1024., 768.)] {
@@ -3298,13 +3335,13 @@ fn exercise_schedule_creation_review(width: f32, height: f32) {
         let sid = v.data.schedules[0].id;
         let timing_button = SharedString::from(format!("timing-local-schedule-{sid}"));
         assert_eq!(w.find(timing_button.clone()).disabled(), Some(true));
-        w.click(SharedString::from(format!("toggle-schedule-{sid}")), cx);
+        click_schedule_list_control(w, SharedString::from(format!("toggle-schedule-{sid}")), cx);
         w.render_frame(cx);
         let original = view.read(cx).data.schedules[0].clone();
         assert!(original.next_at_ms.is_none());
         let paused_bytes = std::fs::read(&path).unwrap();
         assert_ne!(w.find(timing_button.clone()).disabled(), Some(true));
-        w.click(timing_button.clone(), cx);
+        click_schedule_list_control(w, timing_button.clone(), cx);
         w.render_frame(cx);
         assert!(w.try_find("review-schedule-create").is_none());
         assert!(w.try_find("confirm-schedule-timing").is_none());
@@ -3335,7 +3372,7 @@ fn exercise_schedule_creation_review(width: f32, height: f32) {
         w.render_frame(cx);
         assert_eq!(view.read(cx).data.schedules[0], original);
         assert_eq!(std::fs::read(&path).unwrap(), paused_bytes);
-        w.click(timing_button, cx);
+        click_schedule_list_control(w, timing_button, cx);
         view.update(cx, |v, cx| {
             v.schedule_delay
                 .update(cx, |i, cx| i.set_value("1440", w, cx));
@@ -3514,7 +3551,7 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
         w.render_frame(cx);
         let timing_button = SharedString::from(format!("timing-local-schedule-{sid}"));
         assert_ne!(w.find(timing_button.clone()).disabled(), Some(true));
-        w.click(timing_button, cx);
+        click_schedule_list_control(w, timing_button, cx);
         w.render_frame(cx);
         // Calendar helper may author only the field for this pinned
         // previously-run account. It cannot enable a schedule.
@@ -3580,7 +3617,7 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
         let toggle = SharedString::from(format!("schedule-history-toggle-{sid}"));
         assert!(w.try_find(records.clone()).is_none());
         let after_confirm = std::fs::read(&path).unwrap();
-        w.click(toggle.clone(), cx);
+        click_schedule_list_control(w, toggle.clone(), cx);
         w.render_frame(cx);
         assert!(w.try_find(records.clone()).is_some());
         assert_eq!(
@@ -3610,12 +3647,12 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
                 .any(|t| t.text().contains("Previous cadence: Daily 09:30 UTC"))
         );
         assert_eq!(std::fs::read(&path).unwrap(), after_confirm);
-        w.click(toggle.clone(), cx);
+        click_schedule_list_control(w, toggle.clone(), cx);
         w.render_frame(cx);
         assert!(w.try_find(records.clone()).is_none());
         assert!(view.read(cx).schedule_history_expanded.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), after_confirm);
-        w.click(toggle, cx);
+        click_schedule_list_control(w, toggle, cx);
         w.render_frame(cx);
         view.update(cx, |v, cx| v.navigate(Selection::Workspace, w, cx));
         assert!(view.read(cx).schedule_history_expanded.is_empty());
@@ -3758,7 +3795,7 @@ fn exercise_schedule_delete_review(width: f32, height: f32) {
             .disabled(),
             Some(true)
         );
-        w.click(button.clone(), cx);
+        click_schedule_list_control(w, button.clone(), cx);
         w.render_frame(cx);
         assert!(w.find("schedule-delete-confirm").visible());
         assert!(view.read(cx).schedule_delete_dialog.is_some());
@@ -3773,7 +3810,7 @@ fn exercise_schedule_delete_review(width: f32, height: f32) {
         w.render_frame(cx);
         assert!(view.read(cx).schedule_delete_dialog.is_none());
         assert_eq!(std::fs::read(&path).unwrap(), baseline);
-        w.click(button.clone(), cx);
+        click_schedule_list_control(w, button.clone(), cx);
         w.render_frame(cx);
         w.press("escape", cx);
     })
@@ -3784,7 +3821,7 @@ fn exercise_schedule_delete_review(width: f32, height: f32) {
         w.render_frame(cx);
         assert!(view.read(cx).schedule_delete_dialog.is_none());
         assert_eq!(std::fs::read(&path).unwrap(), baseline);
-        w.click(button.clone(), cx);
+        click_schedule_list_control(w, button.clone(), cx);
         w.render_frame(cx);
         // A stale review must not delete a newly modified history.
         view.update(cx, |v, cx| {
@@ -3807,7 +3844,7 @@ fn exercise_schedule_delete_review(width: f32, height: f32) {
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        w.click(button.clone(), cx);
+        click_schedule_list_control(w, button.clone(), cx);
         w.render_frame(cx);
         view.update(cx, |v, cx| v.navigate(Selection::Workspace, w, cx));
         assert!(view.read(cx).schedule_delete_dialog.is_none());
@@ -3819,7 +3856,7 @@ fn exercise_schedule_delete_review(width: f32, height: f32) {
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        w.click(button, cx);
+        click_schedule_list_control(w, button, cx);
         w.render_frame(cx);
         assert_ne!(w.find("schedule-delete-confirm").disabled(), Some(true));
         w.click("schedule-delete-confirm", cx);

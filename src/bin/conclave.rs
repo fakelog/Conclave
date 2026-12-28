@@ -8819,7 +8819,7 @@ impl View {
                     .child(Button::new("confirm-schedule-timing").label("Confirm timing & enable").primary().disabled(!current).on_click(cx.listener(|this,_,w,cx|this.confirm_schedule_timing_edit(w,cx)))))
             })
             .when_some(self.schedule_edit, |v, id| v.child(div().text_xs().child(format!("Editing local schedule {id}; target and recurrence remain pinned"))).child(h_flex().gap_2().child(Button::new("save-schedule-edit").label("Save edit and pause").primary().on_click(cx.listener(|this,_,w,cx|this.save_schedule_edit(w,cx)))).child(Button::new("cancel-schedule-edit").label("Cancel edit").on_click(cx.listener(|this,_,w,cx|this.cancel_schedule_edit(w,cx))))))
-            .child(div().id("schedule-list").flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2().children(self.data.schedules.iter().map(|s|{
+            .child(div().id("schedule-list").test_support().flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2().children(self.data.schedules.iter().map(|s|{
                 let id=s.id;
                 let enabled=s.next_at_ms.is_some();
                 let expanded=self.schedule_history_expanded.contains(&id);
@@ -8835,6 +8835,8 @@ impl View {
                         .child(Button::new(SharedString::from(format!("timing-local-schedule-{id}"))).label("Change timing").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||!s.timing_edit_eligible()||self.vault_busy||self.schedule_calendar.is_some()||self.data.active_account_for(&s.target,conclave::active_route::RouteUse::Direct).is_err()).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_timing_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_delete_dialog.is_some()||!self.schedule_delete_scope_idle()||enabled||s.pending()).on_click(cx.listener(move |this,_,w,cx|this.open_schedule_delete(id,w,cx))))
                         .when(!enabled&&!s.is_recurring()&&s.absolute_once.is_none()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit==Some(id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
+                    .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.absolute_once.is_some()||!s.calendar_available()||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
+                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else if s.absolute_once.is_some(){"Resume exact instant"}else{"Resume recurring"}).disabled((self.schedule_timing_edit==Some(id)&&!enabled)||!enabled&&((!s.is_recurring()&&!s.can_resume_absolute(now))||!s.calendar_available()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
                     .child(Button::new(SharedString::from(format!("schedule-history-toggle-{id}"))).small().ghost()
                         .label(if expanded{"Hide run history".into()}else{format!("Run history ({})",s.history.len())})
                         .accessibility_label(format!("{} run history for {}",if expanded{"Hide"}else{"Show"},s.name))
@@ -8845,8 +8847,6 @@ impl View {
                             .child(div().child({let label=r.history_slot_label();label.clone().test_text(label)}))
                             .child(div().text_color(cx.theme().muted_foreground).child({let label=r.history_finished_label();label.clone().test_text(label)}))
                             .when_some(r.archived_recurrence_label(),|row,rule|row.child(div().text_color(cx.theme().muted_foreground).child({let label=format!("Previous cadence: {rule}");label.clone().test_text(label)})))))))
-                    .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.absolute_once.is_some()||!s.calendar_available()||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
-                    .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else if s.absolute_once.is_some(){"Resume exact instant"}else{"Resume recurring"}).disabled((self.schedule_timing_edit==Some(id)&&!enabled)||!enabled&&((!s.is_recurring()&&!s.can_resume_absolute(now))||!s.calendar_available()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
             }))))
     }
     fn current_draft_pin(&self) -> conclave::Result<conclave::local_drafts::RoutePin> {
