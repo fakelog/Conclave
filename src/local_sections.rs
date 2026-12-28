@@ -177,6 +177,12 @@ pub enum SectionChangeSummary {
         from: Option<LocalSection>,
         to: Option<LocalSection>,
     },
+    Reorder {
+        section: LocalSection,
+        before: Option<LocalSection>,
+        original_order: Vec<LocalSection>,
+        successor_order: Vec<LocalSection>,
+    },
 }
 
 /// Session-only immutable review of one local display preference change.
@@ -265,6 +271,49 @@ impl SectionChangeReview {
             SectionChangeSummary::Remove {
                 section,
                 moved_to_default,
+            },
+        )
+    }
+    /// Move a named local section before another exact section, or to the
+    /// end. The fixed Bots default, pin grid and collaboration rooms are not
+    /// section records and cannot be moved by this operation.
+    pub fn reorder(state: &Snapshot, section_id: Id, before: Option<Id>) -> Result<Self> {
+        if before == Some(section_id) {
+            return Err(Error::Invalid("same local section reorder target"));
+        }
+        let mut next = state.local_sections.clone();
+        let original_order = next.sections.clone();
+        let from = next
+            .sections
+            .iter()
+            .position(|s| s.id == section_id)
+            .ok_or(Error::NotFound)?;
+        let section = next.sections.remove(from);
+        let target = before
+            .map(|id| next.section(id).cloned().ok_or(Error::NotFound))
+            .transpose()?;
+        let at = match before {
+            Some(id) => next
+                .sections
+                .iter()
+                .position(|s| s.id == id)
+                .ok_or(Error::NotFound)?,
+            None => next.sections.len(),
+        };
+        next.sections.insert(at, section.clone());
+        if next.sections == original_order {
+            return Err(Error::Invalid("unchanged local section order"));
+        }
+        let successor_order = next.sections.clone();
+        Self::prepare(
+            state,
+            next,
+            None,
+            SectionChangeSummary::Reorder {
+                section,
+                before: target,
+                original_order,
+                successor_order,
             },
         )
     }
@@ -603,6 +652,150 @@ mod tests {
         );
         assert_ne!(state.local_sections().revision(), before_section);
         state.validate().unwrap();
+    }
+
+    #[test]
+    fn named_section_reorder_exact_review_persists_and_preserves_every_other_record() {
+        let (mut state, a, b, c) = fixture();
+        state.set_account_pinned(c.id, true).unwrap();
+        let room = state
+            .create_owned_room("Group", vec![b.id], RoomMode::Manual)
+            .unwrap();
+        state
+            .append(
+                c.id,
+                Message::new(
+                    Role::Assistant,
+                    "Local retained fixture".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state
+            .schedules
+            .push(Schedule::new(c.clone(), "Schedule", "fixture prompt", 1, 10, None).unwrap());
+        let mut credentials = Credentials::default();
+        credentials
+            .set(c.id, "synthetic-section-order-only".into())
+            .unwrap();
+        let generation = credentials.generation(c.id);
+        let baseline = other_state(&state);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut sections = Vec::new();
+        for name in ["Work", "Research", "Personal"] {
+            let review = SectionChangeReview::create(&state, name).unwrap();
+            sections.push(created_id(&review));
+            store
+                .confirm_section_change(&mut state, review, true)
+                .unwrap();
+        }
+        for (account, section) in [
+            (a.id, sections[0]),
+            (b.id, sections[1]),
+            (c.id, sections[2]),
+        ] {
+            let review = SectionChangeReview::assign(&state, account, Some(section)).unwrap();
+            store
+                .confirm_section_change(&mut state, review, true)
+                .unwrap();
+        }
+        let revision = state.local_sections().revision();
+        store
+            .toggle_local_section(&mut state, sections[1], revision, false)
+            .unwrap();
+        let original = state.local_sections().clone();
+        let bytes = std::fs::read(&path).unwrap();
+        for (source, target) in [
+            (sections[0], Some(sections[0])),
+            (sections[0], Some(sections[1])),
+            (sections[2], None),
+            (Id::new_v4(), None),
+            (sections[0], Some(Id::new_v4())),
+        ] {
+            assert!(SectionChangeReview::reorder(&state, source, target).is_err());
+        }
+        let review = SectionChangeReview::reorder(&state, sections[2], Some(sections[0])).unwrap();
+        let ids = |order: &[LocalSection]| order.iter().map(LocalSection::id).collect::<Vec<_>>();
+        match review.summary() {
+            SectionChangeSummary::Reorder {
+                section,
+                before,
+                original_order,
+                successor_order,
+            } => {
+                assert_eq!(section.id(), sections[2]);
+                assert_eq!(before.as_ref().map(LocalSection::id), Some(sections[0]));
+                assert_eq!(ids(original_order), sections);
+                assert_eq!(
+                    ids(successor_order),
+                    vec![sections[2], sections[0], sections[1]]
+                );
+            }
+            _ => panic!("expected reorder review"),
+        }
+        assert_eq!(state.local_sections(), &original);
+        assert!(
+            store
+                .confirm_section_change(&mut state, review, false)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let stale = SectionChangeReview::reorder(&state, sections[0], None).unwrap();
+        let fresh = SectionChangeReview::reorder(&state, sections[2], Some(sections[0])).unwrap();
+        store
+            .confirm_section_change(&mut state, fresh, true)
+            .unwrap();
+        assert_eq!(
+            ids(state.local_sections().sections()),
+            vec![sections[2], sections[0], sections[1]]
+        );
+        let changed = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .confirm_section_change(&mut state, stale, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        let stale_roundtrip = SectionChangeReview::reorder(&state, sections[0], None).unwrap();
+        let restore = SectionChangeReview::reorder(&state, sections[2], None).unwrap();
+        store
+            .confirm_section_change(&mut state, restore, true)
+            .unwrap();
+        let restore_move =
+            SectionChangeReview::reorder(&state, sections[2], Some(sections[0])).unwrap();
+        store
+            .confirm_section_change(&mut state, restore_move, true)
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            store
+                .confirm_section_change(&mut state, stale_roundtrip, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_ne!(state.local_sections().revision(), original.revision());
+        assert_eq!(other_state(&state), baseline);
+        assert_eq!(state.local_sections().assignments, original.assignments);
+        assert!(
+            state
+                .local_sections()
+                .section(sections[1])
+                .unwrap()
+                .collapsed()
+        );
+        assert!(state.require_group_owner(room, b.id).is_ok());
+        assert!(state.require_direct_owner(b.id).is_err());
+        assert!(state.is_account_pinned(c.id));
+        assert_eq!(credentials.generation(c.id), generation);
+
+        drop(store);
+        let reopened = Store::new(path).lock().unwrap().load().unwrap();
+        assert_eq!(reopened.local_sections(), state.local_sections());
+        assert_eq!(other_state(&reopened), baseline);
     }
 
     #[test]

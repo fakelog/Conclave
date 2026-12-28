@@ -433,6 +433,26 @@ impl View {
         let review = SectionChangeReview::remove(&self.data, section);
         self.set_section_review(review, w, cx);
     }
+    fn review_section_reorder(
+        &mut self,
+        handle: DialogId,
+        screen_id: Id,
+        section: Id,
+        before: Option<Id>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sections_screen_current(handle, screen_id, cx)
+            || !self
+                .sections_dialog
+                .as_ref()
+                .is_some_and(|d| d.row.is_none() && matches!(d.screen, SectionScreen::List))
+        {
+            return;
+        }
+        let review = SectionChangeReview::reorder(&self.data, section, before);
+        self.set_section_review(review, w, cx);
+    }
     fn set_section_review(
         &mut self,
         review: conclave::Result<SectionChangeReview>,
@@ -581,69 +601,153 @@ impl View {
                     .when(sections.sections().is_empty(), |b| {
                         b.child(div().text_sm().child("No named sections yet."))
                     })
-                    .children(sections.sections().iter().map(|section| {
-                        let id = section.id();
-                        let count = sections.members(id).count();
-                        h_flex()
-                            .id(SharedString::from(format!("section-row-{id}")))
-                            .test_support()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
+                    .children(
+                        sections
+                            .sections()
+                            .iter()
+                            .enumerate()
+                            .map(|(position, section)| {
+                                let id = section.id();
+                                let count = sections.members(id).count();
+                                let previous = position
+                                    .checked_sub(1)
+                                    .and_then(|i| sections.sections().get(i))
+                                    .map(|s| s.id());
+                                // Moving down means inserting before the section after
+                                // the next one (or at the end), not moving ownership.
+                                let down_before =
+                                    sections.sections().get(position + 2).map(|s| s.id());
+                                let can_down = position + 1 < sections.sections().len();
+                                h_flex()
+                                    .id(SharedString::from(format!("section-row-{id}")))
+                                    .test_support()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
                                     .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .truncate()
-                                            .child(section.name().to_owned()),
-                                    )
-                                    .child(div().text_xs().text_color(muted).child(format!(
-                                        "{count} assigned account{}",
-                                        if count == 1 { "" } else { "s" }
-                                    ))),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("section-rename-{id}")))
-                                    .small()
-                                    .label("Rename")
-                                    .accessibility_label(format!(
-                                        "Rename section {}",
-                                        section.name()
-                                    ))
-                                    .on_click(app_settings::settings_click(
-                                        weak,
-                                        move |v, w, cx| {
-                                            v.begin_section_editor(
-                                                handle,
-                                                screen,
-                                                EditSection::Rename(id),
-                                                w,
-                                                cx,
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .truncate()
+                                                    .child(section.name().to_owned()),
                                             )
-                                        },
-                                    )),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("section-remove-{id}")))
-                                    .small()
-                                    .ghost()
-                                    .label("Remove")
-                                    .accessibility_label(format!(
-                                        "Remove section {}",
-                                        section.name()
-                                    ))
-                                    .on_click(app_settings::settings_click(
-                                        weak,
-                                        move |v, w, cx| {
-                                            v.review_section_remove(handle, screen, id, w, cx)
-                                        },
-                                    )),
-                            )
-                    }));
+                                            .child(div().text_xs().text_color(muted).child(
+                                                format!(
+                                                    "{count} assigned account{}",
+                                                    if count == 1 { "" } else { "s" }
+                                                ),
+                                            )),
+                                    )
+                                    .when(sections.sections().len() > 1, |row| {
+                                        row.child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "section-up-{id}"
+                                                    )))
+                                                    .small()
+                                                    .ghost()
+                                                    .icon(gpui_kit::assets::IconName::ArrowUp)
+                                                    .accessibility_label(format!(
+                                                        "Move section {} up",
+                                                        section.name()
+                                                    ))
+                                                    .tooltip("Move section up")
+                                                    .disabled(previous.is_none())
+                                                    .on_click(app_settings::settings_click(
+                                                        weak,
+                                                        move |v, w, cx| {
+                                                            if let Some(previous) = previous {
+                                                                v.review_section_reorder(
+                                                                    handle,
+                                                                    screen,
+                                                                    id,
+                                                                    Some(previous),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "section-down-{id}"
+                                                    )))
+                                                    .small()
+                                                    .ghost()
+                                                    .icon(gpui_kit::assets::IconName::ArrowDown)
+                                                    .accessibility_label(format!(
+                                                        "Move section {} down",
+                                                        section.name()
+                                                    ))
+                                                    .tooltip("Move section down")
+                                                    .disabled(!can_down)
+                                                    .on_click(app_settings::settings_click(
+                                                        weak,
+                                                        move |v, w, cx| {
+                                                            if can_down {
+                                                                v.review_section_reorder(
+                                                                    handle,
+                                                                    screen,
+                                                                    id,
+                                                                    down_before,
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "section-rename-{id}"
+                                        )))
+                                        .small()
+                                        .label("Rename")
+                                        .accessibility_label(format!(
+                                            "Rename section {}",
+                                            section.name()
+                                        ))
+                                        .on_click(
+                                            app_settings::settings_click(weak, move |v, w, cx| {
+                                                v.begin_section_editor(
+                                                    handle,
+                                                    screen,
+                                                    EditSection::Rename(id),
+                                                    w,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "section-remove-{id}"
+                                        )))
+                                        .small()
+                                        .ghost()
+                                        .label("Remove")
+                                        .accessibility_label(format!(
+                                            "Remove section {}",
+                                            section.name()
+                                        ))
+                                        .on_click(
+                                            app_settings::settings_click(weak, move |v, w, cx| {
+                                                v.review_section_remove(handle, screen, id, w, cx)
+                                            }),
+                                        ),
+                                    )
+                            }),
+                    );
             }
             SectionScreen::Editor { kind, name } => {
                 body=body
@@ -690,6 +794,38 @@ impl View {
                                 let label=self.data.account(*id).map_or_else(|_|"Local account".to_owned(),|a|a.name.clone());
                                 v_flex().id(SharedString::from(format!("sections-moved-{id}"))).gap_1().child(div().text_sm().child(label)).child(div().text_xs().text_color(muted).child(id.to_string()))
                             }));
+                    }
+                    SectionChangeSummary::Reorder {
+                        section,
+                        before,
+                        original_order,
+                        successor_order,
+                    } => {
+                        let description = before.as_ref().map_or_else(
+                            || format!("Move {} to the end of named sections.", section.name()),
+                            |before| format!("Move {} before {}.", section.name(), before.name()),
+                        );
+                        body = body.child(
+                            div()
+                                .text_sm()
+                                .child(description.clone().test_text(description)),
+                        );
+                        for (heading, order) in [
+                            ("Current order", original_order),
+                            ("New order", successor_order),
+                        ] {
+                            let order = format!(
+                                "{heading}: {}",
+                                order
+                                    .iter()
+                                    .map(|s| s.name())
+                                    .collect::<Vec<_>>()
+                                    .join(" → ")
+                            );
+                            body =
+                                body.child(div().text_sm().child(order.clone().test_text(order)));
+                        }
+                        body = body.child(div().text_xs().text_color(muted).child("Only named section order changes. Account assignments, collapsed sections, Bots, Pinned and Group chats stay unchanged."));
                     }
                     SectionChangeSummary::Assign {
                         account,
@@ -740,6 +876,247 @@ mod tests {
             .join()
             .unwrap();
     }
+    #[::core::prelude::v1::test]
+    fn native_named_section_reorder_exact_review_and_sidebar_order() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .name(format!("section-order-{width}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_reorder(width, height))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    fn exercise_reorder(width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut ids = Vec::new();
+        for name in [
+            "Work account",
+            "Research account",
+            "Personal account",
+            "Default account",
+            "Grouped account",
+            "Pinned account",
+        ] {
+            let account =
+                Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            ids.push(account.id);
+            data.add_account(account).unwrap();
+        }
+        let [a, b, c, default, grouped, pinned]: [Id; 6] = ids.try_into().unwrap();
+        let room = data
+            .create_owned_room("Pinned group", vec![grouped], RoomMode::Manual)
+            .unwrap();
+        data.set_account_pinned(pinned, true).unwrap();
+        data.set_room_pinned(room, false, true).unwrap();
+        store.save(&data).unwrap();
+        let unchanged = other_state(&data);
+        let mut sections = Vec::new();
+        for name in ["Work", "Research", "Personal"] {
+            let review = SectionChangeReview::create(&data, name).unwrap();
+            let SectionChangeSummary::Create { section } = review.summary() else {
+                panic!("create review")
+            };
+            sections.push(section.id());
+            store
+                .confirm_section_change(&mut data, review, true)
+                .unwrap();
+        }
+        let [work, research, personal]: [Id; 3] = sections.try_into().unwrap();
+        for (account, section) in [
+            (a, work),
+            (b, research),
+            (c, personal),
+            (grouped, research),
+            (pinned, personal),
+        ] {
+            let review = SectionChangeReview::assign(&data, account, Some(section)).unwrap();
+            store
+                .confirm_section_change(&mut data, review, true)
+                .unwrap();
+        }
+        let revision = data.local_sections().revision();
+        store
+            .toggle_local_section(&mut data, research, revision, false)
+            .unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                app,
+                move |w, app| {
+                    let view = app.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let order = |state: &Snapshot| {
+            state
+                .local_sections()
+                .sections()
+                .iter()
+                .map(|s| s.id())
+                .collect::<Vec<_>>()
+        };
+        let node = |prefix: &str, id: Id| SharedString::from(format!("{prefix}-{id}"));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            let by = |id| w.find(node("sidebar-section", id)).bounds().origin.y;
+            assert!(by(work) < by(research) && by(research) < by(personal));
+            w.click("app-settings-open", app);
+            crate::app_settings::click_settings_page(w, "ChatGPT Dot accounts", app);
+            query(&view, "Configure sections", w, app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window,|_,w,app|{
+            w.render_frame(app);
+            w.click("app-settings-configure-sections",app);
+            w.render_frame(app);
+            assert_eq!(w.find(node("section-up",work)).disabled(),Some(true));
+            assert_eq!(w.find(node("section-down",personal)).disabled(),Some(true));
+            let button=node("section-up",personal);
+            assert!(w.find(button.clone()).visible());
+            assert_ne!(w.find(button.clone()).disabled(),Some(true));
+            assert_eq!(w.find(button.clone()).label(),Some("Move section Personal up"));
+            let d=view.read(app).sections_dialog.as_ref().unwrap();
+            let (handle,list_screen)=(d.handle,d.screen_id);
+            w.click(button.clone(),app);
+            w.render_frame(app);
+            let d=view.read(app).sections_dialog.as_ref().unwrap();
+            let SectionScreen::Review(review)=&d.screen else {panic!("reorder review")};
+            let old_review=review.id();
+            assert!(matches!(review.summary(),SectionChangeSummary::Reorder{section,before,..} if section.id()==personal && before.as_ref().map(|s|s.id())==Some(research)));
+            let texts=gpui_kit::base::test_support::texts(w);
+            assert!(texts.iter().any(|t|t.visible() && t.text()=="Current order: Work → Research → Personal"));
+            assert!(texts.iter().any(|t|t.visible() && t.text()=="New order: Work → Personal → Research"));
+            assert_eq!(order(&view.read(app).data),vec![work,research,personal]);
+            assert_eq!(std::fs::read(&path).unwrap(),baseline);
+            w.click("sections-back",app);
+            view.update(app,|v,cx|{
+                v.review_section_reorder(handle,list_screen,personal,Some(research),w,cx);
+                v.confirm_section_dialog(handle,old_review,w,cx);
+            });
+            assert!(matches!(view.read(app).sections_dialog.as_ref().unwrap().screen,SectionScreen::List));
+            assert_eq!(std::fs::read(&path).unwrap(),baseline);
+            w.render_frame(app);
+            w.click(button,app);
+            let d=view.read(app).sections_dialog.as_ref().unwrap();
+            let SectionScreen::Review(review)=&d.screen else {panic!("fresh reorder review")};
+            let fresh=review.id();
+            assert_ne!(fresh,old_review);
+            view.update(app,|v,cx|v.confirm_section_dialog(handle,old_review,w,cx));
+            assert!(matches!(&view.read(app).sections_dialog.as_ref().unwrap().screen,SectionScreen::Review(review) if review.id()==fresh));
+            assert_eq!(std::fs::read(&path).unwrap(),baseline);
+            w.render_frame(app);
+            w.click("sections-confirm",app);
+            assert_eq!(order(&view.read(app).data),vec![work,personal,research]);
+        }).unwrap();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window,|_,w,app|{
+            w.render_frame(app);
+            w.click("app-settings-configure-sections",app);
+            w.render_frame(app);
+            let button=node("section-down",work);
+            assert!(w.find(button.clone()).visible());
+            assert_ne!(w.find(button.clone()).disabled(),Some(true));
+            w.click(button,app);
+            w.render_frame(app);
+            let d=view.read(app).sections_dialog.as_ref().unwrap();
+            let SectionScreen::Review(review)=&d.screen else {panic!("move down review")};
+            assert!(matches!(review.summary(),SectionChangeSummary::Reorder{section,before,..} if section.id()==work && before.as_ref().map(|s|s.id())==Some(research)));
+            w.click("sections-confirm",app);
+            assert_eq!(order(&view.read(app).data),vec![personal,work,research]);
+            assert_eq!(other_state(&view.read(app).data),unchanged);
+        }).unwrap();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("app-settings-back", app);
+            view.update(app, |v, cx| {
+                let saved = v.store.load().unwrap();
+                assert_eq!(order(&saved), vec![personal, work, research]);
+                assert_eq!(other_state(&saved), unchanged);
+                v.data = saved;
+                cx.notify();
+            });
+            w.render_frame(app);
+            let by = |id| w.find(node("sidebar-section", id)).bounds().origin.y;
+            assert!(w.find("sidebar-section-default").bounds().origin.y < by(personal));
+            assert!(by(personal) < by(work) && by(work) < by(research));
+            assert!(
+                w.within("sidebar-section-default")
+                    .find(node("account", default))
+                    .visible()
+            );
+            assert!(
+                w.within(node("sidebar-section", personal))
+                    .find(node("account", c))
+                    .visible()
+            );
+            assert!(
+                w.within(node("sidebar-section", work))
+                    .find(node("account", a))
+                    .visible()
+            );
+            assert!(w.try_find(node("account", b)).is_none());
+            assert!(w.try_find(node("account", grouped)).is_none());
+            assert!(
+                w.within("sidebar-pinned-grid")
+                    .find(node("account", pinned))
+                    .visible()
+            );
+            assert!(
+                w.within("sidebar-pinned-grid")
+                    .find(node("room", room))
+                    .visible()
+            );
+            let v = view.read(app);
+            assert!(
+                v.data
+                    .local_sections()
+                    .section(research)
+                    .unwrap()
+                    .collapsed()
+            );
+            assert_eq!(
+                v.data.local_sections().assigned_section(grouped),
+                Some(research)
+            );
+            assert!(v.data.require_group_owner(room, grouped).is_ok());
+            assert!(v.credentials.is_empty() && v.busy.is_empty());
+        })
+        .unwrap();
+    }
+
     fn other_state(state: &Snapshot) -> serde_json::Value {
         let mut value = serde_json::to_value(state).unwrap();
         value.as_object_mut().unwrap().remove("local_sections");
