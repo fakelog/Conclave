@@ -220,7 +220,11 @@ impl View {
             .count();
         let count = needs.len();
         let ready = total - count;
-        let count_label = format!("{count} need local setup · {total} Dot accounts");
+        let count_label = if total == 0 {
+            "No Dot accounts yet.".to_owned()
+        } else {
+            format!("{count} need local setup · {total} Dot accounts")
+        };
         let configured_label = format!("{ready}: Local prerequisites present; remote not checked");
         let scope = self.workspace_setup_scope(cx);
         let muted = cx.theme().muted_foreground;
@@ -238,7 +242,7 @@ impl View {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Accounts"),
                             )
@@ -261,24 +265,12 @@ impl View {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(configured_label.clone().test_text(configured_label)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Local setup only. No connection check or credential validation."),
-            )
-            .when(total == 0, |section| {
+            .when(total > 0, |section| {
                 section.child(
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child("No Dot accounts yet."),
+                        .child(configured_label.clone().test_text(configured_label)),
                 )
             })
             .children(

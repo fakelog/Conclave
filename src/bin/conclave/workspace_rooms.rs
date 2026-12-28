@@ -161,23 +161,25 @@ impl View {
                     .gap_2()
                     .child(
                         div()
-                            .text_lg()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Group rooms"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{total} local · {archived} archived")),
-                    ),
+                    .when(total > 0, |header| {
+                        header.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("{total} local · {archived} archived")),
+                        )
+                    }),
             )
             .when(total == 0, |section| {
                 section.child(
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child("No group rooms yet. Create a group chat from the sidebar."),
+                        .child("No group rooms yet."),
                 )
             })
             .children(self.data.rooms.iter().map(|room| {

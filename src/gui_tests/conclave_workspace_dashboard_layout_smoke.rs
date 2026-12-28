@@ -174,6 +174,7 @@ fn exercise_dashboard(width: f32, height: f32, screenshot: &str) {
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
+        assert_workspace_overview_composition(w, width);
         let v = view.read(cx);
         let summary = summarize(&v.data, v.busy.keys().copied());
         assert_eq!(summary.routes.len(), 2);
@@ -1338,4 +1339,109 @@ fn exercise_workspace_group_rooms(width: f32, height: f32) {
         });
     })
     .unwrap();
+}
+
+fn assert_workspace_overview_composition(w: &gpui_kit::Window, width: f32) {
+    let summary = w.find("workspace-overview-summary").bounds();
+    let quick = w.find("workspace-quick-brief").bounds();
+    let rooms = w.find("workspace-rooms").bounds();
+    let left = w.find("workspace-overview-left").bounds();
+    let right = w.find("workspace-overview-right").bounds();
+    let scroll = w.find("workspace-overview-scroll").bounds();
+    assert!(summary.origin.y >= scroll.origin.y);
+    assert!(quick.origin.y >= summary.origin.y + summary.size.height);
+    assert!(rooms.origin.y >= quick.origin.y + quick.size.height);
+    assert!(left.origin.y >= rooms.origin.y + rooms.size.height);
+    if width >= 1200. {
+        assert!(right.origin.x >= left.origin.x + left.size.width);
+        assert!((right.origin.y - left.origin.y).abs() <= px(1.));
+        assert!(right.origin.x + right.size.width <= scroll.origin.x + scroll.size.width);
+    } else {
+        assert!((left.origin.x - right.origin.x).abs() <= px(1.));
+        assert!(right.origin.y >= left.origin.y + left.size.height);
+        assert!(right.origin.x + right.size.width <= scroll.origin.x + scroll.size.width);
+    }
+}
+
+#[test]
+fn workspace_cleanup_empty_standard_layout_offscreen() {
+    run_empty(1440., 900., "CONCLAVE_WORKSPACE_EMPTY_STANDARD_SCREENSHOT");
+}
+#[test]
+fn workspace_cleanup_empty_compact_layout_offscreen() {
+    run_empty(1024., 768., "CONCLAVE_WORKSPACE_EMPTY_COMPACT_SCREENSHOT");
+}
+fn run_empty(width: f32, height: f32, screenshot: &'static str) {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("workspace.json");
+            let store = Store::new(path.clone()).lock().unwrap();
+            let data = Snapshot::default();
+            store.save(&data).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+                gpui_kit::platform::current_platform(true).text_system(),
+                Arc::new(gpui_kit::assets::Assets),
+                gpui_kit::platform::current_headless_renderer,
+            );
+            cx.update(gpui_kit::init);
+            cx.update(|cx| {
+                gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Light, None, cx)
+            });
+            let opening = cx.update(move |cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Default::default(),
+                            size: size(px(width), px(height)),
+                        })),
+                        focus: false,
+                        show: false,
+                        ..Default::default()
+                    },
+                    cx,
+                    move |w, cx| cx.new(move |cx| View::new(store, data, w, cx)),
+                )
+            });
+            cx.run_until_parked();
+            let window = cx.update(|cx| cx.windows().last().copied()).unwrap();
+            drop(opening);
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert_workspace_overview_composition(w, width);
+                for id in [
+                    "dashboard-add",
+                    "quick-brief-target",
+                    "workspace-needs-review",
+                    "workspace-local-activity",
+                    "workspace-schedules-manage",
+                    "workspace-dot-accounts-manage",
+                ] {
+                    assert_eq!(w.find_all(id).len(), 1, "missing/duplicate {id}");
+                }
+                assert!(w.try_find("workspace-final-deliverables").is_none());
+                assert!(w.try_find("workbench-container").is_none());
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let shot = cx
+                .capture_screenshot(window)
+                .expect("actual empty WGPU workspace");
+            assert!(shot.pixels().any(|p| p.0 != shot.get_pixel(0, 0).0));
+            if let Some(path) = std::env::var_os(screenshot) {
+                shot.save(path).unwrap();
+            }
+            cx.update_window(window, |_, w, cx| {
+                // Both controls stay reachable in one scroll, including compact.
+                reveal_workspace_button(w, "workspace-schedules-manage".into(), cx);
+                reveal_workspace_button(w, "workspace-dot-accounts-manage".into(), cx);
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

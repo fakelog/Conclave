@@ -263,6 +263,11 @@ impl View {
         let text = self.quick_brief.input.read(cx).value();
         let bytes = text.len();
         let action = self.quick_brief_action_pin(cx);
+        let ready = self
+            .quick_brief
+            .choices
+            .iter()
+            .any(|choice| !choice.unavailable);
         v_flex()
             .id("workspace-quick-brief")
             .gap_2()
@@ -312,14 +317,20 @@ impl View {
                             .min_w_0()
                             .text_xs()
                             .text_color(muted)
-                            .child("Local draft only. Review and send in chat."),
+                            .child(if ready {
+                                "Local draft · review in chat."
+                            } else {
+                                "No ready Dot chat. Brief stays local."
+                            }),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{bytes} / {MAX_BRIEF_BYTES} bytes")),
-                    )
+                    .when(bytes > 0, |footer| {
+                        footer.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("{bytes} / {MAX_BRIEF_BYTES} bytes")),
+                        )
+                    })
                     .child(
                         Button::new("quick-brief-review")
                             .small()
@@ -340,20 +351,6 @@ impl View {
                     ),
                 )
             })
-            .when(
-                self.quick_brief
-                    .choices
-                    .iter()
-                    .all(|choice| choice.unavailable),
-                |p| {
-                    p.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("No locally ready, idle Dot chat available."),
-                    )
-                },
-            )
             .when_some(self.quick_brief.error, |p, error| {
                 p.child(div().text_xs().text_color(cx.theme().danger).child(error))
             })

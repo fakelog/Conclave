@@ -10979,7 +10979,7 @@ impl View {
         cx.notify();
         true
     }
-    fn dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn dashboard(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::{
             Icon, IconName,
             tab::{Tab, TabBar},
@@ -11063,7 +11063,7 @@ impl View {
                     .child(if self.workspace_artifacts {
                         self.artifact_gallery(cx).into_any_element()
                     } else {
-                        self.dashboard_overview(cx).into_any_element()
+                        self.dashboard_overview(narrow, cx).into_any_element()
                     }),
             )
     }
@@ -11344,7 +11344,7 @@ impl View {
                     .child(div().text_sm().child(row.preview.clone()))
             }))).into_any_element()
     }
-    fn dashboard_overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn dashboard_overview(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         use conclave::workspace_status::{Target, summarize, upcoming_schedules};
         let summary = summarize(&self.data, self.busy.keys().copied());
         let upcoming = upcoming_schedules(&self.data, conclave::now_ms());
@@ -11355,7 +11355,14 @@ impl View {
             .flat_map(|r| {
                 r.messages
                     .iter()
-                    .filter(|m| m.final_deliverable)
+                    .filter(move |m| {
+                        m.final_deliverable
+                            && !conclave::export::is_remote_deleted(
+                                &self.data,
+                                conclave::export_html::TranscriptTarget::Group(r.id),
+                                m,
+                            )
+                    })
                     .map(move |m| {
                         (
                             r.id,
@@ -11524,262 +11531,332 @@ impl View {
             .values()
             .any(|s| s.attention() > 0 && s.active());
         let header_pin = self.workspace_header_pin();
-        v_flex()
-            .size_full()
-            .min_h_0()
+        let muted = cx.theme().muted_foreground;
+        let attention_section = v_flex()
+            .id("workspace-needs-review")
+            .test_support()
             .min_w_0()
-            .gap_3()
-            .p_4()
+            .gap_1()
             .child(
                 h_flex()
+                    .justify_between()
+                    .items_center()
                     .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Needs review"),
+                    )
+                    .when(attention_count > 0, |header| {
+                        header.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "{attention_count} route{}",
+                                    if attention_count == 1 { "" } else { "s" }
+                                )),
+                        )
+                    }),
+            )
+            .when(attention_count == 0, |p| {
+                p.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No unresolved local records."),
+                )
+            })
+            .children(attention_rows);
+        let activity_section = v_flex()
+            .id("workspace-local-activity")
+            .test_support()
+            .min_w_0()
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                        if has_overlap {
+                            "Other local activity"
+                        } else {
+                            "Local activity"
+                        },
+                    ))
+                    .when(activity_count > 0, |header| {
+                        header.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "{activity_count} route{}",
+                                    if activity_count == 1 { "" } else { "s" }
+                                )),
+                        )
+                    }),
+            )
+            .when(has_overlap, |p| {
+                p.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Active routes needing review are listed in Needs review."),
+                )
+            })
+            .when(activity_count == 0 && !has_overlap, |p| {
+                p.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No outstanding local activity."),
+                )
+            })
+            .children(activity_rows);
+        let final_section = v_flex()
+            .id("workspace-final-deliverables")
+            .test_support()
+            .min_w_0()
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_between()
                     .items_center()
                     .child(
-                        div().id("workspace-overview-summary").flex_1().min_w_0()
-                            .text_xs().text_color(cx.theme().muted_foreground).child(format!(
-                                "{} account{} · {} group{}",
-                                self.data.accounts.len(),
-                                if self.data.accounts.len() == 1 { "" } else { "s" },
-                                self.data.rooms.len(),
-                                if self.data.rooms.len() == 1 { "" } else { "s" }
-                            )).test_support(),
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Final deliverables"),
                     )
                     .child(
-                        Button::new("dashboard-add")
-                            .primary()
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{finals_count} recent")),
+                    ),
+            )
+            .children(finals.into_iter().map(|(room, msg, name, _, text)| {
+                let snippet: String = text.chars().take(140).collect();
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .p_2()
+                    .border_1()
+                    .rounded_md()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(name.to_string()),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("workspace-final-{msg}")))
+                                    .small()
+                                    .label("Open group")
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.navigate(Selection::Room(room), w, cx)
+                                    })),
+                            ),
+                    )
+                    .child(div().text_xs().truncate().child(snippet))
+            }));
+        let schedule_section = v_flex()
+            .id("workspace-upcoming-schedules")
+            .test_support()
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Scheduled prompts"),
+                            )
+                            .when(!self.data.schedules.is_empty(), |header| {
+                                header.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{} local schedule{}",
+                                            self.data.schedules.len(),
+                                            if self.data.schedules.len() == 1 {
+                                                ""
+                                            } else {
+                                                "s"
+                                            }
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new("workspace-schedules-manage")
                             .small()
-                            .label("Connect provider")
-                            .disabled(header_pin.is_none())
-                            .on_click(cx.listener(move|this,_,w,cx| {
-                                if header_pin.as_ref().is_some_and(|pin|!pin.artifacts && this.workspace_header_current(pin,w,cx)) {
-                                    this.open_add_dialog(w,cx);
-                                }
+                            .label("Manage schedules")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.navigate(Selection::Schedules, w, cx)
                             })),
                     ),
             )
-            .child(
-                h_flex().gap_2().children(
-                    [
-                        ("LOCAL ACTIVITY", summary.active_routes, "Owner routes"),
-                        ("NEEDS REVIEW", summary.attention_records, "Local records"),
-                    ]
-                    .into_iter()
-                    .map(|(label, n, scope)| {
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(label))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xl()
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(n.to_string()),
-                                    )
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(scope)),
-                            )
-                    }),
-                ),
-            )
-            .child(
-                div().text_xs().text_color(cx.theme().muted_foreground).child(
-                    "Local workers, queues and delivery records only — not remote bot status.",
-                ),
-            )
-            .child(
-                div()
-                    .id("workspace-overview-scroll")
+            .when(!upcoming.is_empty(), |section| {
+                section.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Recorded local slots; delivery not confirmed."),
+                )
+            })
+            .when(upcoming.is_empty(), |section| {
+                section.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            "No planned slots."
+                                .to_owned()
+                                .test_text("No planned slots."),
+                        ),
+                )
+            })
+            .children(upcoming.into_iter().map(|item| {
+                let label = format!("Recorded slot: {}", item.slot_label());
+                v_flex()
+                    .id(SharedString::from(format!(
+                        "workspace-schedule-{}",
+                        item.id
+                    )))
                     .test_support()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                    .min_w_0()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
                     .child(
-                        v_flex()
-                            .gap_3()
-                            .child(self.quick_brief_card(cx))
-                            .child(self.workspace_rooms_card(&summary, cx))
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_lg()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("Needs review"),
-                                            )
-                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                                format!(
-                                                    "{attention_count} route{}",
-                                                    if attention_count == 1 { "" } else { "s" }
-                                                ),
-                                            )),
-                                    )
-                                    .when(attention_count == 0, |p| {
-                                        p.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("No unresolved local records."),
-                                        )
-                                    })
-                                    .children(attention_rows),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_lg()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(if has_overlap {
-                                                        "Other local activity"
-                                                    } else {
-                                                        "Local activity"
-                                                    }),
-                                            )
-                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                                format!(
-                                                    "{activity_count} route{}",
-                                                    if activity_count == 1 { "" } else { "s" }
-                                                ),
-                                            )),
-                                    )
-                                    .when(has_overlap, |p| {
-                                        p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                            "Active routes needing review are listed above.",
-                                        ))
-                                    })
-                                    .when(activity_count == 0 && !has_overlap, |p| {
-                                        p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                            "No local workers, queued turns or Native claims.",
-                                        ))
-                                    })
-                                    .children(activity_rows),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_lg()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("Final deliverables"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(format!("{finals_count} recent")),
-                                            ),
-                                    )
-                                    .when(finals_count == 0, |p| {
-                                        p.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("No group final deliverables yet."),
-                                        )
-                                    })
-                                    .children(finals.into_iter().map(
-                                        |(room, msg, name, _, text)| {
-                                            let snippet: String = text.chars().take(280).collect();
-                                            v_flex()
-                                                .min_w_0()
-                                                .gap_1()
-                                                .p_2()
-                                                .border_1()
-                                                .rounded_md()
-                                                .border_color(cx.theme().border)
-                                                .child(
-                                                    h_flex()
-                                                        .gap_2()
-                                                        .items_start()
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .text_xs()
-                                                                .text_color(cx.theme().muted_foreground)
-                                                                .child(name.to_string()),
-                                                        )
-                                                        .child(
-                                                            Button::new(SharedString::from(
-                                                                format!("workspace-final-{msg}"),
-                                                            ))
-                                                            .small()
-                                                            .label("Open group")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, w, cx| {
-                                                                    this.navigate(
-                                                                        Selection::Room(room),
-                                                                        w,
-                                                                        cx,
-                                                                    )
-                                                                },
-                                                            )),
-                                                        ),
-                                                )
-                                                .child(div().text_sm().child(snippet))
-                                        },
-                                    )),
-                            )
-                            .child(
-                                v_flex()
-                                    .id("workspace-upcoming-schedules")
-                                    .test_support()
-                                    .gap_1()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                v_flex().min_w_0().gap_1()
-                                                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Scheduled prompts"))
-                                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} local schedule{}",self.data.schedules.len(),if self.data.schedules.len()==1{""}else{"s"}))),
-                                            )
-                                            .child(Button::new("workspace-schedules-manage").small().label("Manage schedules")
-                                                .on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Schedules,w,cx)))),
-                                    )
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Recorded local next slots only — not a promise of delivery."))
-                                    .when(upcoming.is_empty(),|section|section.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No planned slots.".to_owned().test_text("No planned slots."))))
-                                    .children(upcoming.into_iter().map(|item|{
-                                        let label=format!("Recorded slot: {}",item.slot_label());
-                                        v_flex().id(SharedString::from(format!("workspace-schedule-{}",item.id))).test_support()
-                                            .min_w_0().gap_1().p_2().rounded_md().border_1().border_color(cx.theme().border)
-                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(item.name.to_owned()))
-                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Pinned account: {}",item.target_name)))
-                                            .child(div().text_xs().child(label.clone().test_text(label)))
-                                            .when(item.requires_review,|row|row.child(div().text_xs().child("Route or timezone needs review.".to_owned().test_text("Route or timezone needs review."))))
-                                            .when(item.pending,|row|row.child(div().text_xs().child("Previous local result pending.".to_owned().test_text("Previous local result pending."))))
-                                            .when(item.due_or_elapsed,|row|row.child(div().text_xs().child("Due or elapsed recorded slot.".to_owned().test_text("Due or elapsed recorded slot."))))
-                                    })),
-                            )
-                            .child(self.workspace_accounts_setup_card(cx)),
-                    ),
-            )
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(item.name.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("Pinned account: {}", item.target_name)),
+                    )
+                    .child(div().text_xs().child(label.clone().test_text(label)))
+                    .when(item.requires_review, |row| {
+                        row.child(
+                            div().text_xs().child(
+                                "Route or timezone needs review."
+                                    .to_owned()
+                                    .test_text("Route or timezone needs review."),
+                            ),
+                        )
+                    })
+                    .when(item.pending, |row| {
+                        row.child(
+                            div().text_xs().child(
+                                "Previous local result pending."
+                                    .to_owned()
+                                    .test_text("Previous local result pending."),
+                            ),
+                        )
+                    })
+                    .when(item.due_or_elapsed, |row| {
+                        row.child(
+                            div().text_xs().child(
+                                "Due or elapsed recorded slot."
+                                    .to_owned()
+                                    .test_text("Due or elapsed recorded slot."),
+                            ),
+                        )
+                    })
+            }));
+        let left = v_flex()
+            .id("workspace-overview-left")
+            .test_support()
+            .min_w_0()
+            .when(narrow, |column| column.w_full())
+            .when(!narrow, |column| column.flex_1())
+            .gap_3()
+            .child(attention_section)
+            .when(finals_count > 0, |column| column.child(final_section));
+        let right = v_flex()
+            .id("workspace-overview-right")
+            .test_support()
+            .min_w_0()
+            .when(narrow, |column| column.w_full())
+            .when(!narrow, |column| column.flex_1())
+            .gap_3()
+            .child(activity_section)
+            .child(schedule_section)
+            .child(self.workspace_accounts_setup_card(cx));
+        let lower = if narrow {
+            v_flex()
+                .id("workspace-overview-lower")
+                .test_support()
+                .gap_3()
+                .child(left)
+                .child(right)
+                .into_any_element()
+        } else {
+            h_flex()
+                .id("workspace-overview-lower")
+                .test_support()
+                .items_start()
+                .gap_4()
+                .child(left)
+                .child(right)
+                .into_any_element()
+        };
+        // One scroll owner for the complete overview, like WorkspaceCanvas.
+        // All counts are local and retain the same exact owner aggregation.
+        div()
+            .id("workspace-overview-scroll")
+            .test_support()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .child(v_flex().min_w_0().gap_3().p_4()
+                .child(h_flex().gap_2().items_center()
+                    .child(div().id("workspace-overview-summary").test_support().flex_1().min_w_0().text_sm().text_color(muted).child(format!(
+                            "{} account{} · {} group{} · {} active local route{} · {} local review record{}",
+                            self.data.accounts.len(),
+                            if self.data.accounts.len()==1{""}else{"s"},
+                            self.data.rooms.len(),
+                            if self.data.rooms.len()==1{""}else{"s"},
+                            summary.active_routes,
+                            if summary.active_routes==1{""}else{"s"},
+                            summary.attention_records,
+                            if summary.attention_records==1{""}else{"s"},
+                        )))
+                    .child(Button::new("dashboard-add").primary().small().label("Connect provider").disabled(header_pin.is_none())
+                        .on_click(cx.listener(move|this,_,w,cx|{
+                            if header_pin.as_ref().is_some_and(|pin|!pin.artifacts && this.workspace_header_current(pin,w,cx)){
+                                this.open_add_dialog(w,cx);
+                            }
+                        }))))
+                .child(self.quick_brief_card(cx))
+                .child(self.workspace_rooms_card(&summary,cx))
+                .child(lower))
     }
     fn retained_member_rows<'a>(
         &'a self,
@@ -16303,7 +16380,7 @@ impl Render for View {
                 .into_any_element()
         } else {
             match self.selection {
-                Selection::Workspace => self.dashboard(cx).into_any_element(),
+                Selection::Workspace => self.dashboard(workbench_narrow, cx).into_any_element(),
                 Selection::LiveRuns => self.live_runs_view(cx).into_any_element(),
                 Selection::Mcp => self.mcp_view(cx).into_any_element(),
                 Selection::Search => self.search_view(cx).into_any_element(),
@@ -16316,13 +16393,13 @@ impl Render for View {
                     Ok(a) => self
                         .chat(a.name.clone(), id, self.data.messages(id), false, cx)
                         .into_any_element(),
-                    Err(_) => self.dashboard(cx).into_any_element(),
+                    Err(_) => self.dashboard(workbench_narrow, cx).into_any_element(),
                 },
                 Selection::Room(id) => match self.data.rooms.iter().find(|r| r.id == id) {
                     Some(r) => self
                         .chat(r.name.clone(), id, &r.messages, true, cx)
                         .into_any_element(),
-                    None => self.dashboard(cx).into_any_element(),
+                    None => self.dashboard(workbench_narrow, cx).into_any_element(),
                 },
             }
         };
