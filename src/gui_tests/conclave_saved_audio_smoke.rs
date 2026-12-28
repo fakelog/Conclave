@@ -179,7 +179,11 @@ fn exercise() {
         assert!(view.read(cx).audio_test_review_id().is_none());
         w.click("dot-saved-audio-review-button", cx);
         assert!(w.find("dot-saved-audio-review").visible());
-        assert_eq!(w.find("dot-saved-audio-play").disabled(), Some(false));
+        // A stock enabled GPUI Kit button may omit the disabled semantic
+        // state (None), unlike an explicitly disabled button (Some(true)).
+        let play = w.find("dot-saved-audio-play");
+        assert!(play.visible());
+        assert_ne!(play.disabled(), Some(true));
         let old_review = view.read(cx).audio_test_review_id().unwrap();
         // Reselect/re-review the same exact source/output: review UUID is
         // renewed. A stale painted Play callback cannot consume the new pin.
