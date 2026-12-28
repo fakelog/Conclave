@@ -48,7 +48,8 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(actual, expected)
             self.assertEqual((root / ".DirIcon").readlink(), Path("conclave.svg"))
             desktop = (root / "conclave.desktop").read_text()
-            for field in ("Name=Conclave", "Exec=conclave", "Icon=conclave"):
+            for field in ("Name=Conclave", "Exec=conclave", "Icon=conclave",
+                          f"StartupWMClass={(root / 'conclave.desktop').stem}"):
                 self.assertIn(field, desktop.splitlines())
             self.assertEqual((root / "usr/share/applications/conclave.desktop").read_text(), desktop)
             self.assertEqual((root / "usr/share/licenses/conclave/LICENSE").read_bytes(),

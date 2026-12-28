@@ -16846,6 +16846,45 @@ fn bind_navigation_keys(cx: &mut App) {
     }
 }
 
+fn main_window_options(bounds: WindowBounds) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Conclave".into()),
+            ..Default::default()
+        }),
+        // The Linux platform's set_app_identity sets the notification name,
+        // not the Wayland toplevel app ID or X11 WM_CLASS. Match the packaged
+        // AppImage desktop entry basename without changing either identity.
+        #[cfg(target_os = "linux")]
+        app_id: Some("conclave".into()),
+        ..Default::default()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_window_identity_tests {
+    use super::main_window_options;
+    use gpui_kit::{Bounds, WindowBounds, px, size};
+    use std::path::Path;
+
+    #[test]
+    fn main_window_identity_matches_packaged_desktop_entry() {
+        let options = main_window_options(WindowBounds::Windowed(Bounds {
+            origin: Default::default(),
+            size: size(px(1260.), px(820.)),
+        }));
+        let desktop_path = Path::new("conclave.desktop");
+        let desktop_basename = desktop_path.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(options.app_id.as_deref(), Some(desktop_basename));
+        let desktop = include_str!("../../packaging/linux/conclave.desktop");
+        let startup_class = desktop
+            .lines()
+            .find_map(|line| line.strip_prefix("StartupWMClass="));
+        assert_eq!(startup_class, options.app_id.as_deref());
+    }
+}
+
 fn main() {
     #[cfg(not(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64")))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--internal-pdf-worker"))
@@ -16874,14 +16913,8 @@ fn main() {
             gpui_kit::init(cx);
             cx.set_app_identity(live_notices::APP_ID, "Conclave");
             bind_navigation_keys(cx);
-            let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1260.), px(820.)), cx)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Conclave".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let opts =
+                main_window_options(WindowBounds::centered(None, size(px(1260.), px(820.)), cx));
             gpui_kit::open_window(opts, cx, move |window, cx| {
                 cx.new(|cx| View::new(store, data, window, cx))
             })

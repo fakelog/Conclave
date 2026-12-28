@@ -4,5 +4,6 @@ Name=Conclave
 Comment=Native multi-agent workspace for Dot
 Exec=conclave
 Icon=conclave
+StartupWMClass=conclave
 Terminal=false
 Categories=Utility;
