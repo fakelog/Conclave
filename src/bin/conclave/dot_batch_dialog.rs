@@ -85,6 +85,7 @@ impl View {
             && self.rename_dialog.is_none()
             && self.clear_account_dialog.is_none()
             && self.remove_unused_dialog.is_none()
+            && self.sections_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.group_final_dialog.is_none()
             && self.metadata_dialog.is_none()

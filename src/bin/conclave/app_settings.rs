@@ -96,6 +96,7 @@ struct SettingsAccountInfo {
     state: String,
     has_credential: bool,
     quarantine_count: usize,
+    section_label: Option<String>,
 }
 impl SettingsAccountInfo {
     fn open_label(&self) -> &'static str {
@@ -137,6 +138,10 @@ impl SettingsAccountInfo {
         if self.remove_visible(a) {
             words.push("Remove unused local Dot account".into());
         }
+        if let Some(section) = &self.section_label {
+            words.push(section.clone().into());
+            words.push("Move section".into());
+        }
         if self.quarantine_count > 0 {
             words.push(format!("Quarantined unsent ({})", self.quarantine_count).into());
         }
@@ -174,6 +179,7 @@ impl View {
     pub(super) fn leave_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.close_dot_batch_dialog(w, cx);
         self.close_remove_unused_review(w, cx);
+        self.close_sections_review(w, cx);
         if self.app_settings_open {
             self.discard_vault_passphrase(w, cx);
             self.app_settings_scope_generation = Id::new_v4();
@@ -191,6 +197,7 @@ impl View {
             && self.rename_dialog.is_none()
             && self.clear_account_dialog.is_none()
             && self.remove_unused_dialog.is_none()
+            && self.sections_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.metadata_dialog.is_none()
             && self.dot_batch_dialog.is_none()
@@ -259,6 +266,20 @@ impl View {
         } else {
             0
         };
+        let sections = self.data.local_sections();
+        let section_label = (!sections.sections().is_empty()).then(|| {
+            let name = sections
+                .assigned_section(id)
+                .and_then(|section| sections.section(section))
+                .map_or("Bots (default)", |s| s.name());
+            if grouped {
+                format!("Section after leaving group: {name}")
+            } else if self.data.is_account_pinned(id) {
+                format!("Section when unpinned: {name}")
+            } else {
+                format!("Section: {name}")
+            }
+        });
         SettingsAccountInfo {
             owner_label,
             grouped,
@@ -266,6 +287,7 @@ impl View {
             state,
             has_credential,
             quarantine_count,
+            section_label,
         }
     }
     fn settings_account_accessible_name(&self, a: &Account) -> String {
@@ -354,6 +376,7 @@ impl View {
             && self.rename_dialog.is_none()
             && self.clear_account_dialog.is_none()
             && self.remove_unused_dialog.is_none()
+            && self.sections_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.metadata_dialog.is_none()
             && self.dot_batch_dialog.is_none()
@@ -393,6 +416,7 @@ impl View {
     ) {
         self.close_dot_batch_dialog(w, cx);
         self.close_remove_unused_review(w, cx);
+        self.close_sections_review(w, cx);
         self.clear_quarantine_settings();
         self.app_settings_scope_generation = Id::new_v4();
         self.app_settings_state.update(cx, |state, cx| {
@@ -609,6 +633,14 @@ impl View {
                             .child(format!("{} · {}", a.provider.label(), info.owner_label)),
                     )
                     .child(div().text_xs().child(info.state.clone()))
+                    .when_some(info.section_label.clone(), |p, label| {
+                        p.child(
+                            div()
+                                .text_xs()
+                                .text_color(app.theme().muted_foreground)
+                                .child(label),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -618,6 +650,7 @@ impl View {
                     ),
             );
         let remove_pin = row_pin.clone();
+        let section_pin = row_pin.clone();
         let actions = div()
             .flex()
             .flex_shrink_0()
@@ -683,6 +716,15 @@ impl View {
                             }
                         })),
                 )
+            })
+            .when(info.section_label.is_some(), |p| {
+                p.child(self.section_assignment_button(
+                    id,
+                    section_pin,
+                    &accessible_name,
+                    disabled,
+                    weak,
+                ))
             })
             .when(info.remove_visible(a), |p| {
                 p.child(
@@ -793,6 +835,25 @@ impl View {
                 )))
                 .keywords([page.title(), "new bot", "local accounts"]),
             );
+        let section_weak = weak.clone();
+        header = header.item(SettingItem::new(
+            "Configure sections",
+            SettingField::render(move |_, _, app| {
+                let target = section_weak.upgrade().map(|entity| {
+                    let v = entity.read(app);
+                    (v.app_settings_scope_pin(app), v.data.local_sections().revision())
+                });
+                Button::new("app-settings-configure-sections").small().label("Configure")
+                    .disabled(target.is_none())
+                    .on_click(settings_click(&section_weak, move |v,w,cx| {
+                        if let Some((scope, revision)) = &target {
+                            v.open_sections_configure(scope, *revision, w, cx);
+                        }
+                    }))
+            }),
+        ).id(SharedString::from(format!("settings-sections-{}",page.slug())))
+         .description("Organize accounts into local sidebar sections; group chats and routes are unchanged.")
+         .keywords([page.title(), "Configure sections", "local sidebar", "sections"]));
         if page == AppSettingsPage::DotAccounts {
             let batch_weak = weak.clone();
             header = header.item(SettingItem::new(

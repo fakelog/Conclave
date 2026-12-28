@@ -22,6 +22,8 @@ mod account_clear;
 mod account_remove_unused;
 #[path = "conclave/account_rename.rs"]
 mod account_rename;
+#[path = "conclave/sections_dialog.rs"]
+mod sections_dialog;
 
 #[path = "conclave/composer_attachments.rs"]
 mod composer_attachments;
@@ -1643,6 +1645,7 @@ struct View {
     rename_dialog: Option<account_rename::RenameDialog>,
     clear_account_dialog: Option<account_clear::ClearAccountDialog>,
     remove_unused_dialog: Option<account_remove_unused::RemoveUnusedAccountDialog>,
+    sections_dialog: Option<sections_dialog::SectionsDialog>,
     install_account_dialog: Option<account_install::InstallAccountDialog>,
 }
 fn appearance_dark(preference: AppearancePreference, actual: WindowAppearance) -> bool {
@@ -1841,6 +1844,7 @@ impl View {
                 this.clear_quarantine_settings();
                 this.close_dot_batch_dialog(window, cx);
                 this.close_remove_unused_review(window, cx);
+                this.close_sections_review(window, cx);
                 cx.notify();
             }
         })
@@ -2233,6 +2237,7 @@ impl View {
             rename_dialog: None,
             clear_account_dialog: None,
             remove_unused_dialog: None,
+            sections_dialog: None,
             install_account_dialog: None,
         }
     }
@@ -2311,6 +2316,7 @@ impl View {
             || self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
+            || self.sections_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.vault_busy
         {
@@ -6119,6 +6125,7 @@ impl View {
             || self.install_account_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
+            || self.sections_dialog.is_some()
             || self.rename_dialog.is_some()
             || self.workbench_tool.is_some()
             || self
@@ -6163,7 +6170,7 @@ impl View {
                 this.dot_picker_request=None;
                 if this.selection!=Selection::Account(id) || this.group_management || this.app_settings_open
                     || this.dot_pane!=DotPane::Media || !this.inspector
-                    || this.install_account_dialog.is_some() || this.clear_account_dialog.is_some() || this.remove_unused_dialog.is_some() || this.rename_dialog.is_some()
+                    || this.install_account_dialog.is_some() || this.clear_account_dialog.is_some() || this.remove_unused_dialog.is_some() || this.sections_dialog.is_some() || this.rename_dialog.is_some()
                     || this.workbench_tool.is_some()
                     || this.data.active_account_for(&account,conclave::active_route::RouteUse::Direct).is_err()
                     || this.proxy_locked(id) || this.generic_files_pending(cx) || this.dot_image.is_some()
@@ -9629,6 +9636,7 @@ impl View {
             || self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
+            || self.sections_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.adding
             || self.room_creating
@@ -10704,6 +10712,7 @@ impl View {
             && self.rename_dialog.is_none()
             && self.clear_account_dialog.is_none()
             && self.remove_unused_dialog.is_none()
+            && self.sections_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.saved_document.is_none()
     }
@@ -13470,6 +13479,7 @@ impl View {
         if self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
+            || self.sections_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.metadata_dialog.is_some()
             || self.dot_batch_dialog.is_some()

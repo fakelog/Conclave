@@ -19,6 +19,7 @@ impl View {
         if !self.clear_account_route_idle(id, cx)
             || self.clear_account_dialog.is_some()
             || self.dot_batch_dialog.is_some()
+            || self.sections_dialog.is_some()
             || self.metadata_dialog.is_some()
             || self.room_caps_dialog.is_some()
             || self.room_rename_dialog.is_some()
