@@ -390,6 +390,11 @@ fn send_signed(
     let init = path(&root, &["files"])?;
     let send = path(&root, &["messaging", "rooms", room, "messages"])?;
     let mut ids = BTreeSet::new();
+    // Signed URL query credentials can rotate without changing the addressed
+    // storage path. Conservatively reject a repeated origin/path in one batch
+    // rather than overwrite a previous reviewed file. Keep only a temporary
+    // digest, never the signed capability or destination string in the journal.
+    let mut destinations = BTreeSet::new();
     let mut attachments = Vec::new();
     for (receipt, bytes) in prepared.receipts.into_iter().zip(prepared.contents) {
         progress.phase = FileSendPhase::SignedInitialize;
@@ -415,6 +420,11 @@ fn send_signed(
             .and_then(Value::as_str)
             .ok_or(Error::Protocol)?;
         let (url, azure) = signed_url(raw, storage)?;
+        let mut destination = url.clone();
+        destination.set_query(None);
+        if !destinations.insert(hash(destination.as_str().as_bytes())) {
+            return Err(Error::Protocol);
+        }
         // The signed destination receives only literal reviewed bytes and
         // MIME; no bearer, workspace headers, Origin, Referer or redirect.
         progress.phase = FileSendPhase::SignedStoragePut;

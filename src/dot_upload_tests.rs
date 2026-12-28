@@ -1936,6 +1936,8 @@ fn combined_reply_files_default_scope_evidence_is_pinned_without_header_inferenc
 enum SignedMode {
     Accepted,
     UnsafeStorage,
+    DuplicateStorageUrl,
+    DuplicateStoragePathNewSig,
     PutPartial,
     FinalizeFailed,
     ChangedDm,
@@ -1955,6 +1957,7 @@ fn signed_transport_fixture(
             SignedMode::UnsafeStorage | SignedMode::ScopeMismatch => 3,
             SignedMode::PutPartial => 4,
             SignedMode::FinalizeFailed => 5,
+            SignedMode::DuplicateStorageUrl | SignedMode::DuplicateStoragePathNewSig => 6,
             SignedMode::ChangedDm => 10,
             _ => 11,
         };
@@ -2046,6 +2049,10 @@ fn signed_transport_fixture(
                     );
                     let url = if matches!(mode, SignedMode::UnsafeStorage) {
                         "http://127.0.0.1:1/never?sig=bad".into()
+                    } else if i == 1 && matches!(mode, SignedMode::DuplicateStorageUrl) {
+                        format!("{origin}/storage/0?sig=synthetic")
+                    } else if i == 1 && matches!(mode, SignedMode::DuplicateStoragePathNewSig) {
+                        format!("{origin}/storage/0?sig=rotated")
                     } else {
                         format!("{origin}/storage/{i}?sig=synthetic")
                     };
@@ -2171,6 +2178,16 @@ fn explicit_botark_signed_batches_exact_scope_bytes_and_no_fallback() {
             0,
         ),
         (
+            SignedMode::DuplicateStorageUrl,
+            Some(FileSendPhase::SignedInitialize),
+            1,
+        ),
+        (
+            SignedMode::DuplicateStoragePathNewSig,
+            Some(FileSendPhase::SignedInitialize),
+            1,
+        ),
+        (
             SignedMode::PutPartial,
             Some(FileSendPhase::SignedStoragePut),
             0,
@@ -2242,6 +2259,19 @@ fn explicit_botark_signed_batches_exact_scope_bytes_and_no_fallback() {
                 .count(),
             usize::from(matches!(mode, SignedMode::Accepted | SignedMode::BadAck))
         );
+        if matches!(
+            mode,
+            SignedMode::DuplicateStorageUrl | SignedMode::DuplicateStoragePathNewSig
+        ) {
+            assert_eq!(requests.len(), 6);
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.line.starts_with("PUT "))
+                    .count(),
+                1
+            );
+        }
         let accepted = store.finish_dot_signed_files(&mut state, &credentials, completion);
         assert_eq!(accepted.is_ok(), expected_phase.is_none());
         let row = state.messages(a.id).last().unwrap();
@@ -2258,6 +2288,8 @@ fn explicit_botark_signed_batches_exact_scope_bytes_and_no_fallback() {
             Some(expected.id)
         );
         state.validate().unwrap();
+        let persisted = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!persisted.contains("/storage/") && !persisted.contains("sig="));
     }
 }
 #[test]
