@@ -113,15 +113,14 @@ impl View {
         }
         Some((a, self.credentials.generation(id)?))
     }
-    fn remote_room_preview_pin(
+    fn remote_room_preview_source(
         &self,
         id: Id,
         local: Id,
         remote: &str,
         file: &str,
         attachment: &RemoteAttachment,
-    ) -> Option<PreviewPin> {
-        let (a, generation) = self.remote_preview_account(id, DotPane::Media)?;
+    ) -> Option<Source> {
         self.data.dot_download_target(id, remote, file).ok()?;
         let mut rows = self
             .data
@@ -150,19 +149,117 @@ impl View {
         {
             return None;
         }
+        Some(Source::Room {
+            local,
+            remote: remote.into(),
+            file: file.into(),
+            attachment: attachment.clone(),
+            revision: super::direct_copy::revision(row)?,
+        })
+    }
+    fn remote_room_preview_pin(
+        &self,
+        id: Id,
+        local: Id,
+        remote: &str,
+        file: &str,
+        attachment: &RemoteAttachment,
+    ) -> Option<PreviewPin> {
+        let (account, generation) = self.remote_preview_account(id, DotPane::Media)?;
         Some(PreviewPin {
-            account: a.clone(),
+            account: account.clone(),
             generation,
             route_generation: self.profile_switch_route_generation,
             settings_generation: self.app_settings_scope_generation,
-            source: Source::Room {
-                local,
-                remote: remote.into(),
-                file: file.into(),
-                attachment: attachment.clone(),
-                revision: super::direct_copy::revision(row)?,
-            },
+            source: self.remote_room_preview_source(id, local, remote, file, attachment)?,
         })
+    }
+    /// A local transition from direct chat to the already existing Media
+    /// review. Never stop an explicit observer or discard attachment/reply
+    /// preparation in order to reach that pane. Plain composer text stays.
+    pub(super) fn direct_attachment_preview_local_ready(&self, cx: &App) -> bool {
+        matches!(self.dot_pane, DotPane::Chat | DotPane::Media)
+            && self.remote_preview_review.is_none()
+            && self.dot_watch.is_none()
+            && self.dot_watch_leases.is_empty()
+            && self.dot_live.is_none()
+            && self.dot_picker_request.is_none()
+            && !self.attachment_draft_pending(cx)
+            && !self.reply_intent_pending()
+            && !self.native.has_draft(cx)
+            && self.secret.read(cx).value().is_empty()
+            && self.prompt_fill.is_none()
+    }
+    pub(super) fn open_direct_attachment_preview(
+        &mut self,
+        painted: &super::direct_copy::DirectAttachmentPin,
+        attachment: &RemoteAttachment,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = painted.account_id();
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || !self.direct_attachment_button_enabled(id)
+            || !self.direct_attachment_preview_local_ready(cx)
+            || !self.remote_preview_idle(id)
+        {
+            return;
+        }
+        let Some(row) = self.resolve_current_attachment_row(painted, cx) else {
+            return;
+        };
+        let Some(remote) = row.remote_id.clone() else {
+            return;
+        };
+        let local = row.id;
+        let Some(file) = attachment
+            .file_id
+            .as_deref()
+            .filter(|file| conclave::dot::valid_id(file))
+        else {
+            return;
+        };
+        let Some(source) = self.remote_room_preview_source(id, local, &remote, file, attachment)
+        else {
+            return;
+        };
+        let Ok(account) = self.data.account(id).cloned() else {
+            return;
+        };
+        let Some(generation) = self.credentials.generation(id) else {
+            return;
+        };
+        // No network, credentials or file bytes are touched by this change
+        // of inspector presentation. The existing review remains sole gate.
+        if !self.open_inspector_pane(id, DotPane::Media, w, cx) {
+            return;
+        }
+        self.inspector = true;
+        let Some(review) = self.remote_room_preview_pin(id, local, &remote, file, attachment)
+        else {
+            cx.notify();
+            return;
+        };
+        // The pane transition deliberately changes the old navigation epoch.
+        // Reacquire an exact visible row under the new epoch, but do not
+        // silently adopt any changed account, credential, row or attachment.
+        let visible = self
+            .data
+            .messages(id)
+            .iter()
+            .find(|m| m.id == local)
+            .and_then(|row| self.direct_copy_action(id, cx)?.attachment_pin(row))
+            .is_some_and(|pin| self.resolve_current_attachment_row(&pin, cx).is_some());
+        if !visible
+            || review.account != account
+            || review.generation != generation
+            || review.source != source
+        {
+            cx.notify();
+            return;
+        }
+        self.open_remote_preview_review(&review, w, cx);
     }
     fn remote_library_preview_pin(&self, id: Id, node: &LibraryNode) -> Option<PreviewPin> {
         let (a, generation) = self.remote_preview_account(id, DotPane::Library)?;
@@ -546,6 +643,286 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+    #[::core::prelude::v1::test]
+    fn native_direct_known_attachment_preview_short_and_virtual_exact_media_review() {
+        std::thread::Builder::new()
+            .name("direct-row-file-preview".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_direct_row_preview)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise_direct_row_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let path = store.path().to_owned();
+        let mut data = Snapshot::default();
+        let mut fixtures = Vec::new();
+        for (suffix, count) in [
+            ("short", 2),
+            (
+                "retained",
+                super::super::virtual_direct::VIRTUAL_THRESHOLD + 1,
+            ),
+        ] {
+            let mut a =
+                Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("profile-{suffix}"));
+            a.remote_room = Some(format!("room-{suffix}"));
+            let aid = a.id;
+            data.add_account(a).unwrap();
+            let mut row = Message::new(
+                Role::Assistant,
+                "Exact visible preview attachment".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            row.remote_id = Some(format!("fixture-{suffix}"));
+            row.dot_attachments.push(RemoteAttachment {
+                attachment_id: Some("fixture-part".into()),
+                file_id: Some("CalpicoFile_fixture".into()),
+                name: Some("report.txt".into()),
+                mime_type: Some("text/plain".into()),
+            });
+            let local = data.append(aid, row).unwrap();
+            let mut part = Message::new(
+                Role::Assistant,
+                "Part only fixture".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            part.remote_id = Some(format!("part-{suffix}"));
+            part.dot_attachments.push(RemoteAttachment {
+                attachment_id: Some("part-only".into()),
+                file_id: None,
+                name: Some("other.txt".into()),
+                mime_type: Some("text/plain".into()),
+            });
+            let part_id = data.append(aid, part).unwrap();
+            for n in 2..count {
+                data.append(
+                    aid,
+                    Message::new(
+                        Role::Assistant,
+                        format!("Cached history row {n}"),
+                        None,
+                        Delivery::Accepted,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            fixtures.push((aid, local, part_id, count > 2));
+        }
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        for (aid, local, part_id, retained) in fixtures {
+            let button = SharedString::from(format!(
+                "direct-attachment-preview-{local}-CalpicoFile_fixture"
+            ));
+            let save = SharedString::from(format!(
+                "direct-attachment-save-{local}-CalpicoFile_fixture"
+            ));
+            let capture = |v: &View, cx: &Context<View>| {
+                let row = v.data.messages(aid).iter().find(|m| m.id == local).unwrap();
+                (
+                    v.direct_copy_action(aid, cx)
+                        .unwrap()
+                        .attachment_pin(row)
+                        .unwrap(),
+                    row.dot_attachments[0].clone(),
+                )
+            };
+            app.update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    // Hard synthetic transport before setting credentials.
+                    v.remote_preview_test_transport = Some((
+                        "text/plain".into(),
+                        b"Exact bounded preview fixture".to_vec(),
+                    ));
+                    v.navigate(Selection::Account(aid), w, cx);
+                    v.credentials.set(aid, TOKEN.into()).unwrap();
+                    v.dot_pane = DotPane::Chat;
+                    v.inspector = false;
+                    let (pin, attachment) = capture(v, cx);
+                    let mut wrong = attachment.clone();
+                    wrong.file_id = Some("different-file".into());
+                    v.open_direct_attachment_preview(&pin, &wrong, w, cx);
+                    assert!(v.remote_preview_review.is_none() && v.dot_pane == DotPane::Chat);
+                    let original = v.data.clone();
+                    v.data.conversations.get_mut(&aid).unwrap().messages[0]
+                        .text
+                        .push_str(" changed");
+                    v.open_direct_attachment_preview(&pin, &attachment, w, cx);
+                    assert!(v.remote_preview_review.is_none() && v.dot_pane == DotPane::Chat);
+                    v.data = original;
+                    v.credentials
+                        .set(aid, "synthetic-preview-replaced".into())
+                        .unwrap();
+                    v.open_direct_attachment_preview(&pin, &attachment, w, cx);
+                    assert!(v.remote_preview_review.is_none() && v.dot_pane == DotPane::Chat);
+                    let (pin, attachment) = capture(v, cx);
+                    v.dot_files_input.update(cx, |input, cx| {
+                        input.set_value("Unsent attachment row", w, cx)
+                    });
+                    v.open_direct_attachment_preview(&pin, &attachment, w, cx);
+                    assert!(v.remote_preview_review.is_none() && v.dot_pane == DotPane::Chat);
+                    assert_eq!(
+                        v.dot_files_input.read(cx).value().as_ref(),
+                        "Unsent attachment row"
+                    );
+                    v.dot_files_input
+                        .update(cx, |input, cx| input.set_value("", w, cx));
+                    v.navigate(Selection::Workspace, w, cx);
+                    v.navigate(Selection::Account(aid), w, cx);
+                    v.dot_pane = DotPane::Chat;
+                    v.inspector = false;
+                    v.open_direct_attachment_preview(&pin, &attachment, w, cx);
+                    assert!(v.remote_preview_review.is_none() && v.dot_pane == DotPane::Chat);
+                    v.composer.update(cx, |input, cx| {
+                        input.set_value("Unsent composer caption", w, cx)
+                    });
+                    cx.notify();
+                })
+            })
+            .unwrap();
+            app.run_until_parked();
+            let open = |app: &mut gpui_kit::HeadlessAppContext| {
+                app.update_window(window, |_, w, cx| {
+                    w.set_view_retention(false);
+                    w.render_frame(cx);
+                    assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+                    assert!(w.find(button.clone()).visible() && w.find(save.clone()).visible());
+                    assert!(
+                        w.try_find(SharedString::from(format!(
+                            "direct-attachment-preview-{part_id}-part-only"
+                        )))
+                        .is_none()
+                    );
+                    assert_ne!(w.find(button.clone()).disabled(), Some(true));
+                    w.click(button.clone(), cx);
+                    let v = view.read(cx);
+                    assert!(
+                        v.remote_preview_review.is_some()
+                            && v.dot_pane == DotPane::Media
+                            && v.inspector
+                            && v.selection == Selection::Account(aid)
+                    );
+                    assert!(v.remote_preview_test_pending.is_none() && v.busy.is_empty());
+                    assert_eq!(
+                        v.composer.read(cx).value().as_ref(),
+                        "Unsent composer caption"
+                    );
+                })
+                .unwrap();
+                app.run_until_parked();
+            };
+            open(&mut app);
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find("remote-preview-review").visible());
+                w.click("remote-preview-cancel", cx);
+                assert!(view.read(cx).remote_preview_test_pending.is_none());
+            })
+            .unwrap();
+            app.advance_clock(std::time::Duration::from_secs(1));
+            app.run_until_parked();
+            // Return by the ordinary local pane command, not a new account.
+            app.update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    assert!(v.open_inspector_pane(aid, DotPane::Chat, w, cx));
+                    v.inspector = false;
+                    cx.notify();
+                })
+            })
+            .unwrap();
+            app.run_until_parked();
+            open(&mut app);
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("remote-preview-confirm", cx);
+                view.update(cx, |v, cx| {
+                    let p = v.remote_preview_test_pending.take().unwrap();
+                    v.finish_remote_preview(p.worker, p.id, p.pin, p.result, cx);
+                    assert!(
+                        v.dot_saved_preview
+                            .as_ref()
+                            .is_some_and(|s| s.transient.is_some() && s.snapshot.path().is_none())
+                    );
+                    assert_eq!(
+                        v.composer.read(cx).value().as_ref(),
+                        "Unsent composer caption"
+                    );
+                });
+            })
+            .unwrap();
+            app.advance_clock(std::time::Duration::from_secs(1));
+            app.run_until_parked();
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                crate::reveal_inspector_section(w, "dot-saved-text-open", cx);
+                w.click("dot-saved-text-open", cx);
+                w.render_frame(cx);
+                assert!(w.find("dot-saved-literal-body").visible());
+                w.click("dot-saved-document-close", cx);
+                view.update(cx, |v, cx| {
+                    assert!(
+                        v.dot_saved_preview.is_none()
+                            && v.saved_document.is_none()
+                            && v.busy.is_empty()
+                    );
+                    assert_eq!(
+                        v.composer.read(cx).value().as_ref(),
+                        "Unsent composer caption"
+                    );
+                    v.composer
+                        .update(cx, |input, cx| input.set_value("", w, cx));
+                    cx.notify();
+                });
+            })
+            .unwrap();
+            app.advance_clock(std::time::Duration::from_secs(1));
+            app.run_until_parked();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        assert!(!dir.path().join("report.txt").exists());
     }
     fn exercise() {
         let dir = tempfile::tempdir().unwrap();

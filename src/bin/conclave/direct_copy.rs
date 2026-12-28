@@ -33,6 +33,7 @@ pub(super) struct CopyRowAction {
     attachment_generation: Option<Id>,
     attachment_navigation: Id,
     attachment_enabled: bool,
+    attachment_preview_enabled: bool,
 }
 
 fn attachment_row(message: &Message) -> bool {
@@ -112,11 +113,11 @@ impl CopyRowAction {
             navigation: self.attachment_navigation,
         })
     }
-    pub(super) fn attachment_button(
+    pub(super) fn attachment_actions(
         &self,
         message: &Message,
         attachment: &conclave::dot::RemoteAttachment,
-    ) -> Option<Button> {
+    ) -> Option<Div> {
         if !attachment_row(message) {
             return None;
         }
@@ -128,18 +129,41 @@ impl CopyRowAction {
         let painted = self.attachment_pin(message);
         let owner = self.owner.clone();
         let enabled = self.attachment_enabled && painted.is_some();
-        let button=Button::new(SharedString::from(format!("direct-attachment-save-{}-{identity}",message.id))).small().outline()
+        let save=Button::new(SharedString::from(format!("direct-attachment-save-{}-{identity}",message.id))).small().outline()
             .label("Save attachment…").accessibility_label(format!("Save attachment {}",attachment.name.as_deref().unwrap_or("attachment")))
             .tooltip("Choose a new local file, review the exact latest-history attachment, then explicitly download. Stop active observation first; no automatic fallback.")
             .disabled(!enabled);
-        let attachment = attachment.clone();
-        Some(button.on_click(move |_, w, app| {
-            if let Some(pin) = painted.as_ref() {
-                let _ = owner.update(app, |view, cx| {
-                    view.choose_direct_attachment_destination(pin, &attachment, w, cx)
+        let save_pin = painted.clone();
+        let save_attachment = attachment.clone();
+        let save_owner = owner.clone();
+        let save = save.on_click(move |_, w, app| {
+            if let Some(pin) = save_pin.as_ref() {
+                let _ = save_owner.update(app, |view, cx| {
+                    view.choose_direct_attachment_destination(pin, &save_attachment, w, cx)
                 });
             }
-        }))
+        });
+        // Only the existing verified room-file preview route is supported.
+        // A part-only identity must never be minted into a file ID.
+        let preview=attachment.file_id.as_deref().filter(|file|conclave::dot::valid_id(file)
+            && message.dot_attachments.iter().filter(|candidate|candidate.file_id.as_deref()==Some(*file)).count()==1
+            && attachment.attachment_id.as_ref().is_none_or(|part|message.dot_attachments.iter().filter(|candidate|candidate.attachment_id.as_ref()==Some(part)).count()==1)
+        ).map(|file| {
+            let preview_attachment=attachment.clone();
+            Button::new(SharedString::from(format!("direct-attachment-preview-{}-{file}",message.id))).small().outline()
+                .label("Review preview").accessibility_label(format!("Review preview {}",attachment.name.as_deref().unwrap_or("attachment")))
+                .tooltip("Open the existing Media review for this exact file. Nothing fetched before confirmation; no output file or alternate route.")
+                .disabled(!self.attachment_preview_enabled||painted.is_none())
+                .on_click(move|_,w,app|if let Some(pin)=painted.as_ref(){let _=owner.update(app,|view,cx|view.open_direct_attachment_preview(pin,&preview_attachment,w,cx));})
+        });
+        Some(
+            h_flex()
+                .gap_1()
+                .flex_wrap()
+                .items_center()
+                .child(save)
+                .when_some(preview, |row, button| row.child(button)),
+        )
     }
     pub(super) fn code_button(&self, pin: &DirectCopyPin, range: std::ops::Range<usize>) -> Button {
         let owner = self.owner.clone();
@@ -282,17 +306,21 @@ impl View {
             .filter(|account| account.id == id && account.provider == Provider::Dot)
     }
     pub(super) fn direct_copy_action(&self, id: Id, cx: &Context<Self>) -> Option<CopyRowAction> {
+        let account = self.direct_copy_route(id)?.clone();
+        let attachment_enabled = self.direct_attachment_button_enabled(id);
         Some(CopyRowAction {
             owner: cx.weak_entity(),
             scope: Arc::new(Scope {
-                account: self.direct_copy_route(id)?.clone(),
+                account,
                 scroll_generation: self.direct_scroll_generation,
                 settings_generation: self.app_settings_scope_generation,
             }),
             expanded: Rc::new(self.direct_article_expanded.clone()),
             attachment_generation: self.credentials.generation(id),
             attachment_navigation: self.profile_switch_route_generation,
-            attachment_enabled: self.direct_attachment_button_enabled(id),
+            attachment_enabled,
+            attachment_preview_enabled: attachment_enabled
+                && self.direct_attachment_preview_local_ready(cx),
         })
     }
 
