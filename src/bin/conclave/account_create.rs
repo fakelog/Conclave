@@ -18,7 +18,6 @@ pub(super) struct AddAccountFormPin {
     model: SharedString,
     proxy: SharedString,
     workspace: SharedString,
-    credential_kind: NewDotCredentialKind,
 }
 impl AddAccountFormPin {
     pub(super) fn account(&self) -> conclave::Result<Account> {
@@ -70,40 +69,21 @@ impl View {
             model: self.model.read(cx).value(),
             proxy: self.new_proxy.read(cx).value(),
             workspace: self.add_dot_workspace.read(cx).value(),
-            credential_kind: self.add_dot_credential_kind,
         }
     }
-    pub(super) fn choose_add_dot_credential_kind(
-        &mut self,
-        handle: DialogId,
-        kind: NewDotCredentialKind,
-        cx: &mut Context<Self>,
-    ) {
-        if self.add_scope_current(handle, cx)
-            && self.new_provider == Provider::Dot
-            && self.add_review.is_none()
-        {
-            self.add_dot_credential_kind = kind;
-            self.add_error = None;
-            cx.notify();
-        }
-    }
-    pub(super) fn add_dot_format_error(kind: NewDotCredentialKind, error: &Error) -> String {
+    pub(super) fn add_dot_format_error(error: &Error) -> String {
         match error {
-            Error::Invalid("select matching workspace before session JSON import") =>
-                "Workspace required for session JSON: enter its account.id in ChatGPT workspace ID. No workspace is selected automatically.".into(),
             Error::Conflict =>
-                "Credential workspace/account conflicts with the selected destination. Check the explicit workspace ID and token; no workspace is selected automatically.".into(),
+                "Credential workspace conflicts with the selected destination. Check Advanced settings and the pasted credential.".into(),
             Error::Invalid("Dot credential workspace ID") =>
-                "Invalid workspace ID in credential JSON. Use the exact account ID, or paste only the raw accessToken value.".into(),
-            Error::Limit => "Credential exceeds the local input limit (64 KiB JSON / 16 KiB access token).".into(),
+                "Invalid workspace ID in credential JSON. Use the exact account ID, or paste only accessToken.".into(),
+            Error::Limit => "Credential exceeds the local limit (64 KiB JSON / 16 KiB access token).".into(),
             Error::Invalid("Dot access token") =>
-                "Invalid access token. Paste only accessToken without quotes or Bearer prefix; select a JSON format for an object. Refresh tokens are unsupported.".into(),
-            Error::Invalid(_) => match kind {
-                NewDotCredentialKind::AccessToken => "Invalid raw access token. Select a JSON format if pasting an object.".into(),
-                NewDotCredentialKind::MinimalJson => "Invalid minimal credential JSON. Use a single accessToken/access_token and optional matching workspace ID only. For a full session record select ChatGPT session JSON.".into(),
-                NewDotCredentialKind::SessionJson => "Invalid ChatGPT session JSON. Expected a single supported session object with accessToken and account.id; refresh tokens, cookies and extra credential fields are unsupported. Alternatively paste only accessToken as Raw access token.".into(),
-            },
+                "Invalid access token. Paste the accessToken value without quotes or Bearer prefix, or a supported ChatGPT session JSON. Refresh tokens are unsupported.".into(),
+            Error::Invalid("Dot session JSON") =>
+                "Invalid ChatGPT session JSON. Expected accessToken and account.id; refresh tokens, cookies and extra credential fields are unsupported. Alternatively paste only accessToken.".into(),
+            Error::Invalid("Dot credential JSON") =>
+                "Invalid credential JSON. Paste one access-token record or supported ChatGPT session object, not a collection or credential bundle.".into(),
             _ => error.to_string(),
         }
     }
@@ -192,21 +172,26 @@ impl View {
         };
         let account = review.prepared.account();
         let muted = cx.theme().muted_foreground;
+        let session_candidate = review.prepared.kind() == NewDotCredentialKind::SessionJson
+            && review.form.workspace.trim().is_empty();
         v_flex().id("add-dot-review").gap_3().min_h_0().min_w_0().max_h(max_height).overflow_y_scroll()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Review new Dot account"))
-            .child(div().text_sm().text_color(muted).child("Only local metadata will be saved. The reviewed credential is session-only and will not be displayed or verified remotely."))
+            .child(div().text_sm().text_color(muted).child(if session_candidate {
+                "Review the workspace candidate from the pasted session. Create confirms this exact local destination; remote identity is not verified."
+            } else {
+                "Only local metadata will be saved. The credential is session-only and not verified remotely."
+            }))
             .children([
                 ("Account",account.name.clone()),
-                ("Local ID",account.id.to_string()),
+                (if session_candidate {"Workspace from session (unverified)"} else {"Workspace"},account.dot_account_id.clone().unwrap_or_else(|| "Default / not selected".into())),
+                ("Credential format",review.prepared.kind().label().into()),
                 ("Provider",account.provider.label().into()),
                 ("Endpoint",account.base_url.clone()),
-                ("Model",if account.model.is_empty(){"Not applicable".into()}else{account.model.clone()}),
-                ("Workspace",account.dot_account_id.clone().unwrap_or_else(|| "Default / not selected".into())),
                 ("Network route",account.proxy.clone().unwrap_or_else(|| "Direct".into())),
-                ("Credential format",review.prepared.kind().label().into()),
+                ("Local ID",account.id.to_string()),
             ].into_iter().map(|(label,value)| v_flex().gap_1().min_w_0()
-                .child(div().text_xs().text_color(muted).child(label))
-                .child(div().text_sm().child(value))))
+                .child(div().text_xs().text_color(muted).child(label.test_text(label)))
+                .child(div().text_sm().child(value.clone().test_text(value)))))
             .test_support().into_any_element()
     }
 }

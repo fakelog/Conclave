@@ -1558,7 +1558,6 @@ struct View {
     add_error: Option<String>,
     add_secret: Entity<InputState>,
     add_dot_workspace: Entity<InputState>,
-    add_dot_credential_kind: conclave::dot_account_create::NewDotCredentialKind,
     add_dot_advanced: bool,
     add_provider_expanded: bool,
     new_provider: Provider,
@@ -2330,8 +2329,6 @@ impl View {
             add_error: None,
             add_secret,
             add_dot_workspace,
-            add_dot_credential_kind:
-                conclave::dot_account_create::NewDotCredentialKind::AccessToken,
             add_dot_advanced: false,
             add_provider_expanded: false,
             new_provider: Provider::Dot,
@@ -2695,8 +2692,6 @@ impl View {
         self.new_provider = p;
         self.add_dot_advanced = false;
         self.add_provider_expanded = false;
-        self.add_dot_credential_kind =
-            conclave::dot_account_create::NewDotCredentialKind::AccessToken;
         self.add_review = None;
         self.add_dot_workspace
             .update(cx, |i, cx| i.set_value("", w, cx));
@@ -2782,7 +2777,6 @@ impl View {
                     };
                     let review_id = view.add_dot_review_id();
                     let provider = view.new_provider;
-                    let credential_kind = view.add_dot_credential_kind;
                     let review_credential =
                         provider == Provider::Dot && !view.add_secret.read(cx).value().is_empty();
                     h_flex()
@@ -2826,14 +2820,7 @@ impl View {
                                     })
                                     .disabled(view.vault_busy)
                                     .on_click(cx.listener(move |this, _, w, cx| {
-                                        this.add_account(
-                                            handle,
-                                            provider,
-                                            review_credential,
-                                            credential_kind,
-                                            w,
-                                            cx,
-                                        )
+                                        this.add_account(handle, provider, review_credential, w, cx)
                                     })),
                             )
                         })
@@ -2868,7 +2855,6 @@ impl View {
         handle: gpui_kit::component::dialog::DialogId,
         provider: Provider,
         review_credential: bool,
-        credential_kind: conclave::dot_account_create::NewDotCredentialKind,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2876,7 +2862,6 @@ impl View {
             || self.add_review.is_some()
             || self.vault_busy
             || self.new_provider != provider
-            || self.add_dot_credential_kind != credential_kind
             || review_credential
                 != (provider == Provider::Dot && !self.add_secret.read(cx).value().is_empty())
         {
@@ -2892,10 +2877,9 @@ impl View {
             if account.provider == Provider::Dot && !self.add_secret.read(cx).value().is_empty() {
                 let prepared = {
                     let raw = self.add_secret.read(cx).value();
-                    conclave::dot_account_create::NewDotAccountReview::prepare_kind(
+                    conclave::dot_account_create::NewDotAccountReview::prepare_pasted(
                         &account,
                         raw.as_bytes(),
-                        credential_kind,
                     )
                 };
                 // Neither a failed parse nor a pending review leaves the
@@ -2905,7 +2889,7 @@ impl View {
                 let prepared = match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
-                        self.add_error = Some(Self::add_dot_format_error(credential_kind, &error));
+                        self.add_error = Some(Self::add_dot_format_error(&error));
                         self.status =
                             "Account not saved. Review the credential format and workspace.".into();
                         return Ok(None);
@@ -10666,7 +10650,6 @@ impl View {
             .into_any_element()
     }
     fn add_form(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
-        use conclave::dot_account_create::NewDotCredentialKind as Kind;
         use gpui_kit::component::{
             form::{Field, Form},
             input::InputContentType,
@@ -10697,8 +10680,7 @@ impl View {
         let muted = cx.theme().muted_foreground;
         let dot = self.new_provider == Provider::Dot;
         let advanced = !dot || self.add_dot_advanced;
-        let workspace_visible =
-            dot && (self.add_dot_advanced || self.add_dot_credential_kind == Kind::SessionJson);
+        let workspace_visible = dot && self.add_dot_advanced;
         let custom_route = dot
             && (self.endpoint.read(cx).value().as_ref() != Provider::Dot.default_url()
                 || !self.new_proxy.read(cx).value().is_empty()
@@ -10795,31 +10777,12 @@ impl View {
                     .description("HTTP(S) / SOCKS5(H), no credentials")
                     .child(Input::new(&self.new_proxy).id("add-account-proxy")
                         .accessibility_id("conclave.add-bot.proxy").aria_label("Per-account proxy (optional)"))))
-                .when(workspace_visible, |form| form.child(Field::new().label(if self.add_dot_credential_kind == Kind::SessionJson {"ChatGPT workspace ID (required for session JSON)"} else {"ChatGPT workspace ID (optional)"})
-                    .description(if self.add_dot_credential_kind == Kind::SessionJson {"Enter the exact account.id from your session JSON."} else {"Select explicitly before importing a credential for this workspace."})
+                .when(workspace_visible, |form| form.child(Field::new().label("ChatGPT workspace ID (optional)")
+                    .description("Explicit workspace override; must match credential JSON when present.")
                     .child(Input::new(&self.add_dot_workspace).id("add-dot-workspace")
-                        .accessibility_id("conclave.add-bot.dot-workspace").aria_label(if self.add_dot_credential_kind == Kind::SessionJson {"ChatGPT workspace ID (required for session JSON)"} else {"ChatGPT workspace ID (optional)"}))))
-                .when(self.new_provider == Provider::Dot, |form| form.child(Field::new().label("Credential format")
-                    .child(div().flex().flex_wrap().gap_1().children([
-                        (Kind::AccessToken, "add-dot-format-raw", "Raw access token"),
-                        (Kind::MinimalJson, "add-dot-format-minimal", "Minimal JSON"),
-                        (Kind::SessionJson, "add-dot-format-session", "ChatGPT session JSON"),
-                    ].into_iter().map(|(kind, id, label)| {
-                        let handle = self.add_dialog;
-                        Button::new(id).small().label(label).aria_selected(self.add_dot_credential_kind == kind)
-                            .when(self.add_dot_credential_kind == kind, |b| b.primary())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(handle) = handle {
-                                    this.choose_add_dot_credential_kind(handle, kind, cx);
-                                }
-                            }))
-                    })))))
+                        .accessibility_id("conclave.add-bot.dot-workspace").aria_label("ChatGPT workspace ID (optional)"))))
                 .child(Field::new().label("Credential (optional)")
-                    .description(if self.new_provider==Provider::Dot {match self.add_dot_credential_kind {
-                        Kind::AccessToken => "Paste only the accessToken value, without quotes or Bearer prefix. No refresh token.",
-                        Kind::MinimalJson => "Single object: accessToken/access_token and optional matching workspace ID only.",
-                        Kind::SessionJson => "Paste session JSON with accessToken and account.id. No refresh tokens or cookies.",
-                    }} else {"Masked, session-only. Saved only on explicit Save."})
+                    .description(if dot {"Paste accessToken or ChatGPT session JSON. No refresh tokens."} else {"Masked, session-only. Saved only on explicit Save."})
                     .child(Input::new(&self.add_secret).id("add-account-credential")
                         .accessibility_id("conclave.add-bot.credential").aria_label("New account session credential (optional)")
                         .content_type(InputContentType::Password))))

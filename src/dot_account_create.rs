@@ -2,7 +2,7 @@
 //! refresh, remote verification, credential persistence or provider I/O.
 use crate::{
     Account, Credentials, Error, Id, Provider, Result, Snapshot, Store,
-    dot_credentials::CredentialImport,
+    dot_credentials::{CredentialImport, json_is_session_record},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,16 +38,29 @@ impl NewDotAccountReview {
         };
         Self::prepare_kind(account, raw, kind)
     }
+    /// One pasted New bot field: pick exactly one strict parser from the
+    /// bounded top-level shape, never retry or infer credentials from values.
+    /// A session's exact account.id is only a new-account review candidate,
+    /// and is not committed until the separate explicit creation approval.
+    pub fn prepare_pasted(account: &Account, raw: &[u8]) -> Result<Self> {
+        Self::validate_new_account(account)?;
+        let kind = match raw.iter().copied().find(|b| !b.is_ascii_whitespace()) {
+            Some(b'{') if json_is_session_record(raw)? => NewDotCredentialKind::SessionJson,
+            Some(b'{') => NewDotCredentialKind::MinimalJson,
+            Some(b'[') => return Err(Error::Invalid("Dot credential JSON")),
+            _ => NewDotCredentialKind::AccessToken,
+        };
+        if kind == NewDotCredentialKind::SessionJson {
+            let import = CredentialImport::prepare_new_session_candidate(account, raw)?;
+            return Ok(Self { import, kind });
+        }
+        Self::prepare_kind(account, raw, kind)
+    }
+
     /// The New bot form explicitly selects one parser. Full session JSON
     /// requires the already configured workspace to match account.id exactly.
     pub fn prepare_kind(account: &Account, raw: &[u8], kind: NewDotCredentialKind) -> Result<Self> {
-        if account.provider != Provider::Dot
-            || account.remote_profile.is_some()
-            || account.remote_room.is_some()
-            || account.local_session.is_some()
-        {
-            return Err(Error::Conflict);
-        }
+        Self::validate_new_account(account)?;
         let import = match kind {
             NewDotCredentialKind::AccessToken => {
                 CredentialImport::prepare_access_token(account, raw)?
@@ -58,6 +71,16 @@ impl NewDotAccountReview {
             }
         };
         Ok(Self { import, kind })
+    }
+    fn validate_new_account(account: &Account) -> Result<()> {
+        if account.provider != Provider::Dot
+            || account.remote_profile.is_some()
+            || account.remote_room.is_some()
+            || account.local_session.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
     }
     pub fn account(&self) -> &Account {
         self.import.target()
@@ -200,6 +223,90 @@ mod tests {
         ] {
             assert!(!saved.contains(secret));
         }
+    }
+    #[test]
+    fn single_pasted_field_classifies_exactly_and_reviews_new_workspace_candidate() {
+        let a = account();
+        let raw = br#"{"accessToken":"fixture-pasted","account":{"id":"workspace-from-session","planType":"plus"},"user":{"name":"Discard me"}}"#;
+        assert!(
+            NewDotAccountReview::prepare_pasted(&a, b"fixture-raw")
+                .unwrap()
+                .kind()
+                == NewDotCredentialKind::AccessToken
+        );
+        assert!(
+            NewDotAccountReview::prepare_pasted(&a, br#"{"accessToken":"fixture-minimal"}"#)
+                .unwrap()
+                .kind()
+                == NewDotCredentialKind::MinimalJson
+        );
+        let review = NewDotAccountReview::prepare_pasted(&a, raw).unwrap();
+        assert!(review.kind() == NewDotCredentialKind::SessionJson);
+        assert_eq!(
+            review.account().dot_account_id.as_deref(),
+            Some("workspace-from-session")
+        );
+        assert!(a.dot_account_id.is_none());
+        assert_eq!(review.account().id, a.id);
+        let mut explicit = a.clone();
+        explicit.set_dot_account_id("different-workspace").unwrap();
+        assert!(matches!(
+            NewDotAccountReview::prepare_pasted(&explicit, raw),
+            Err(Error::Conflict)
+        ));
+        explicit
+            .set_dot_account_id("workspace-from-session")
+            .unwrap();
+        assert_eq!(
+            NewDotAccountReview::prepare_pasted(&explicit, raw)
+                .unwrap()
+                .account(),
+            &explicit
+        );
+        // No fallback to minimal/raw for any malformed or forbidden format.
+        for rejected in [
+            br#"{"accessToken":"fixture","account":null}"#.as_slice(),
+            br#"{"accessToken":"fixture","account":{"id":"workspace-from-session"},"refreshToken":"NEVER"}"#,
+            br#"{"accessToken":"fixture","account":{"id":"workspace-from-session"},"sessionToken":"NEVER"}"#,
+            br#"{"accessToken":"fixture","account":{"id":"workspace-from-session"},"cookies":[]}"#,
+            br#"{"accessToken":"fixture","account":{"id":"workspace-from-session"},"account":{"id":"workspace-from-session"}}"#,
+            br#"{"accessToken":"fixture","accessToken":"fixture"}"#,
+            br#"{"accessToken":"fixture","account":{"id":"workspace-from-session"}} trailing"#,
+            br#"[{"accessToken":"fixture"}]"#,
+            br#"{"tokens":{"accessToken":"fixture"}}"#,
+            br#"{"accessToken":"fixture","chatgptAccountId":"workspace-from-session"}"#,
+        ] {
+            assert!(NewDotAccountReview::prepare_pasted(&a, rejected).is_err());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut state = Snapshot::default();
+        store.save(&state).unwrap();
+        let baseline = std::fs::read(store.path()).unwrap();
+        let mut credentials = Credentials::default();
+        assert!(
+            review
+                .commit(&store, &mut state, &mut credentials, false)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(store.path()).unwrap(), baseline);
+        assert!(state.accounts.is_empty() && credentials.is_empty());
+        let fresh = NewDotAccountReview::prepare_pasted(&a, raw).unwrap();
+        assert_eq!(
+            fresh
+                .commit(&store, &mut state, &mut credentials, true)
+                .unwrap(),
+            a.id
+        );
+        assert_eq!(
+            state.account(a.id).unwrap().dot_account_id.as_deref(),
+            Some("workspace-from-session")
+        );
+        assert_eq!(credentials.get(a.id).unwrap().as_str(), "fixture-pasted");
+        let saved = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!saved.contains("fixture-pasted") && !saved.contains("Discard me"));
     }
     #[test]
     fn approval_and_locked_commit_never_persist_secret_or_change_other_account() {

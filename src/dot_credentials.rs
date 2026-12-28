@@ -325,6 +325,44 @@ struct PastedSessionRecord {
     _is_new_user: DiscardedBool,
 }
 
+/// Classify a bounded JSON object's *top-level* account marker only.
+/// All values are discarded here; the selected strict parser runs once next.
+/// Duplicate/malformed objects never reach a different parser.
+pub(crate) fn json_is_session_record(json: &[u8]) -> Result<bool> {
+    if json.len() > MAX_DOT_CREDENTIAL_JSON {
+        return Err(Error::Limit);
+    }
+    struct Shape;
+    impl<'de> de::Visitor<'de> for Shape {
+        type Value = bool;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("single credential object")
+        }
+        fn visit_map<A: de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<bool, A::Error> {
+            let mut seen = KeySet::new();
+            let mut session = false;
+            while let Some(key) = map.next_key::<String>()? {
+                let key = Zeroizing::new(key);
+                unique_key(&mut seen, &key)?;
+                session |= key.as_str() == "account";
+                map.next_value::<de::IgnoredAny>()?;
+            }
+            Ok(session)
+        }
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(json);
+    let session = deserializer
+        .deserialize_map(Shape)
+        .map_err(|_| Error::Invalid("Dot credential JSON"))?;
+    deserializer
+        .end()
+        .map_err(|_| Error::Invalid("Dot credential JSON"))?;
+    Ok(session)
+}
+
 /// A non-cloneable, one-use import preview, pinned to an exact local account.
 /// Nothing about it proves an access token is current or valid on the server.
 pub struct CredentialImport {
@@ -384,9 +422,33 @@ impl CredentialImport {
     /// metadata, expiry strings and plans never enter this preview.
     pub fn prepare_session_record(account: &Account, json: &[u8]) -> Result<Self> {
         validate_account(account)?;
-        let configured = account.dot_account_id.as_deref().ok_or(Error::Invalid(
-            "select matching workspace before session JSON import",
-        ))?;
+        if account.dot_account_id.is_none() {
+            return Err(Error::Invalid(
+                "select matching workspace before session JSON import",
+            ));
+        }
+        Self::prepare_session_candidate(account, json, false)
+    }
+
+    /// Only a new, unbound local account can present account.id from a pasted
+    /// session as a candidate destination. The caller owns a separate explicit
+    /// creation review; the borrowed account and live state are not modified.
+    pub(crate) fn prepare_new_session_candidate(account: &Account, json: &[u8]) -> Result<Self> {
+        validate_account(account)?;
+        if account.remote_profile.is_some()
+            || account.remote_room.is_some()
+            || account.local_session.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        Self::prepare_session_candidate(account, json, true)
+    }
+
+    fn prepare_session_candidate(
+        account: &Account,
+        json: &[u8],
+        allow_new_candidate: bool,
+    ) -> Result<Self> {
         if json.len() > MAX_DOT_CREDENTIAL_JSON {
             return Err(Error::Limit);
         }
@@ -401,14 +463,17 @@ impl CredentialImport {
         if !workspace.is_ascii() || !crate::dot::valid_id(&workspace) {
             return Err(Error::Invalid("Dot credential workspace ID"));
         }
-        if configured != workspace.as_str() {
-            return Err(Error::Conflict);
+        let mut candidate = account.clone();
+        match candidate.dot_account_id.as_deref() {
+            Some(configured) if configured == workspace.as_str() => {}
+            None if allow_new_candidate => candidate.set_dot_account_id(&workspace)?,
+            _ => return Err(Error::Conflict),
         }
         // Unverified JWT hints may reject a known conflict, never establish
-        // identity or select a route. Opaque/absent hints remain unknown.
-        crate::dot_room_proof::check_account_hint(account, &access_token)?;
+        // identity or choose a route. Candidate metadata is not live state.
+        crate::dot_room_proof::check_account_hint(&candidate, &access_token)?;
         Ok(Self {
-            account: account.clone(),
+            account: candidate,
             access_token,
         })
     }

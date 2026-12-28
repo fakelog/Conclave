@@ -1,6 +1,6 @@
 //! Native AddBot accessibility integration. Synthetic local fixtures only.
 use super::{Selection, View};
-use conclave::{Provider, Snapshot, Store, dot_account_create::NewDotCredentialKind as Kind};
+use conclave::{Provider, Snapshot, Store};
 use gpui_kit::{
     AppContext as _, Bounds, Entity, Focusable as _, Role, ScrollDelta, WindowBounds,
     WindowOptions, point, px, size,
@@ -85,8 +85,16 @@ fn exercise(width: f32, height: f32, screenshot: &str) {
         ] {
             assert!(w.try_find(id).is_none(), "unexpected default field {id}");
         }
-        assert_eq!(w.find("add-dot-format-raw").selected(), Some(true));
-        assert_eq!(w.find("add-dot-format-session").selected(), Some(false));
+        for id in [
+            "add-dot-format-raw",
+            "add-dot-format-minimal",
+            "add-dot-format-session",
+        ] {
+            assert!(
+                w.try_find(id).is_none(),
+                "format selector should not be required"
+            );
+        }
         for (id, author, label, role) in [
             (
                 "add-account-name",
@@ -381,14 +389,12 @@ fn exercise_reviewed_dot_creation(
         assert!(view.read(app).add_secret.read(app).value().is_empty());
         let handle = view.read(app).add_dialog.unwrap();
         view.update(app, |v, cx| {
-            v.add_account(handle, Provider::Dot, true, Kind::AccessToken, w, cx)
+            v.add_account(handle, Provider::Dot, true, w, cx)
         });
         assert_eq!(
             std::fs::read(view.read(app).store.path()).unwrap(),
             baseline
         );
-        w.click("add-dot-format-minimal", app);
-        w.render_frame(app);
         type_secret(
             w,
             app,
@@ -401,8 +407,16 @@ fn exercise_reviewed_dot_creation(
             std::fs::read(view.read(app).store.path()).unwrap(),
             baseline
         );
-        w.click("add-dot-format-raw", app);
-        w.render_frame(app);
+        type_secret(w, app, r#"{"accessToken":"fixture-minimal-not-real"}"#);
+        w.click("save-account", app);
+        assert!(w.find("add-dot-review").visible());
+        assert!(
+            gpui_kit::base::test_support::texts(w)
+                .iter()
+                .any(|t| t.text() == "Single access-token JSON record")
+        );
+        w.click("back-add-dot-review", app);
+        assert!(view.read(app).add_secret.read(app).value().is_empty());
         type_secret(w, app, "fixture-raw-not-real");
         w.click("save-account", app);
         assert!(w.find("add-dot-review").visible());
@@ -514,20 +528,10 @@ fn exercise_reviewed_dot_creation(
     cx.update_window(handle, |_, w, app| {
         const SESSION: &str = r#"{"accessToken":"fixture-json-not-real","account":{"id":"fixture-workspace","planType":"plus"},"user":{"name":"Fixture discarded user"},"expires":"Fixture discarded expiry","authProvider":"fixture"}"#;
         assert!(w.try_find("add-dot-workspace").is_none());
-        w.click("add-dot-format-session", app);
+        // Explicit nonmatching advanced workspace is rejected, never
+        // silently replaced by the account.id from pasted session JSON.
+        w.click("add-dot-advanced", app);
         w.render_frame(app);
-        assert_eq!(w.find("add-dot-format-session").selected(), Some(true));
-        assert_eq!(w.find("add-dot-workspace").label(), Some("ChatGPT workspace ID (required for session JSON)"));
-        type_secret(w, app, SESSION);
-        let dialog = view.read(app).add_dialog.unwrap();
-        // Delayed raw-format Save cannot reinterpret the current JSON.
-        view.update(app, |v, cx| v.add_account(dialog, Provider::Dot, true, Kind::AccessToken, w, cx));
-        assert_eq!(view.read(app).add_secret.read(app).value().as_ref(), SESSION);
-        w.click("save-account", app);
-        assert!(view.read(app).add_review.is_none());
-        assert!(view.read(app).add_error.as_deref().unwrap().contains("Workspace required"));
-        assert!(view.read(app).add_secret.read(app).value().is_empty());
-        assert_eq!(std::fs::read(view.read(app).store.path()).unwrap(), baseline);
         let input = view.read(app).add_dot_workspace.clone();
         input.read(app).focus_handle(app).focus(w, app);
         w.input("wrong-workspace", app);
@@ -536,12 +540,26 @@ fn exercise_reviewed_dot_creation(
         assert!(view.read(app).add_review.is_none());
         assert!(view.read(app).add_error.as_deref().unwrap().contains("conflicts"));
         assert!(view.read(app).add_secret.read(app).value().is_empty());
+        assert_eq!(std::fs::read(view.read(app).store.path()).unwrap(), baseline);
         view.update(app, |v, cx| {
-            v.add_dot_workspace.update(cx, |i, cx| i.set_value("fixture-workspace", w, cx));
+            v.add_dot_workspace.update(cx, |i, cx| i.set_value("", w, cx));
         });
+        // Collapse optional fields, paste the full session directly into
+        // the single default credential field. The candidate is shown only
+        // in the explicit review; nothing has been saved or installed.
+        w.render_frame(app);
+        w.click("add-dot-advanced", app);
+        w.render_frame(app);
+        assert!(w.try_find("add-dot-workspace").is_none());
         type_secret(w, app, SESSION);
         w.click("save-account", app);
         assert!(w.find("add-dot-review").visible());
+        let labels = gpui_kit::base::test_support::texts(w);
+        assert!(labels.iter().any(|t| t.visible() && t.text() == "Workspace from session (unverified)"));
+        assert!(labels.iter().any(|t| t.visible() && t.text() == "fixture-workspace"));
+        assert!(view.read(app).add_dot_workspace.read(app).value().is_empty());
+        assert!(view.read(app).credentials.is_empty());
+        assert_eq!(view.read(app).data.accounts.len(), old_count);
         assert_ne!(w.find("confirm-add-dot").disabled(), Some(true));
         assert_eq!(
             std::fs::read(view.read(app).store.path()).unwrap(),
