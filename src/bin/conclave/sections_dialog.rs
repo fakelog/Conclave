@@ -1451,7 +1451,7 @@ mod tests {
         let node = |prefix: &str, id: Id| SharedString::from(format!("{prefix}-{id}"));
         app.update_window(window, |_, w, cx| {
             w.render_frame(cx);
-            let by = |id| {
+            let mut by = |id| {
                 w.within(node("sidebar-section", section))
                     .find(node("account", id))
                     .bounds()
@@ -1545,7 +1545,7 @@ mod tests {
                 cx.notify();
             });
             w.render_frame(cx);
-            let by = |id| {
+            let mut by = |id| {
                 w.within(node("sidebar-section", section))
                     .find(node("account", id))
                     .bounds()
