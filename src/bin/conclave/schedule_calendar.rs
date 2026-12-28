@@ -802,6 +802,122 @@ mod tests {
             assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
         })
         .unwrap();
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.schedule_delay
+                    .update(cx, |i, cx| i.set_value("17", w, cx));
+            });
+            w.render_frame(cx);
+            w.click("schedule-calendar-open", cx);
+            choose(w, "schedule-calendar-frequency", 4, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let helper = view.read(cx).schedule_calendar.as_ref().unwrap();
+            assert_eq!(helper.frequency(cx), Some("Interval"));
+            assert!(helper.interval_amount.read(cx).value().is_empty());
+            assert!(helper.interval_unit.read(cx).selected_value().is_none());
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            assert!(w.try_find("schedule-calendar-zone").is_none());
+            assert!(w.try_find("schedule-calendar-clock").is_none());
+            w.click("schedule-interval-amount", cx);
+            w.input("8761", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            choose(w, "schedule-interval-unit", 1, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .schedule_calendar
+                    .as_ref()
+                    .unwrap()
+                    .interval_unit
+                    .read(cx)
+                    .selected_value()
+                    .copied(),
+                Some("Hours")
+            );
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            w.click("schedule-interval-amount", cx);
+            w.press("ctrl-a", cx);
+            w.input("01", cx);
+            w.render_frame(cx);
+            preview(w, "60");
+            let h = view.read(cx).schedule_calendar.as_ref().unwrap();
+            let session = h.id;
+            let pin = h.interval_pin(cx).unwrap();
+            w.click("schedule-interval-amount", cx);
+            w.press("ctrl-a", cx);
+            w.input("1", cx);
+            w.render_frame(cx);
+            // Same canonical period, different raw amount: old Apply rejected.
+            view.update(cx, |v, cx| {
+                v.apply_schedule_calendar(session, "60", None, Some(&pin), w, cx)
+            });
+            assert_eq!(
+                view.read(cx).schedule_repeat.read(cx).value().as_ref(),
+                "once@2027-01-04T09:30:00+05:00"
+            );
+            let pin = view
+                .read(cx)
+                .schedule_calendar
+                .as_ref()
+                .unwrap()
+                .interval_pin(cx)
+                .unwrap();
+            view.update(cx, |v, cx| {
+                v.schedule_delay
+                    .update(cx, |i, cx| i.set_value("18", w, cx));
+                v.apply_schedule_calendar(session, "60", None, Some(&pin), w, cx);
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
+            assert_eq!(
+                view.read(cx).schedule_repeat.read(cx).value().as_ref(),
+                "once@2027-01-04T09:30:00+05:00"
+            );
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+            w.click("schedule-calendar-cancel", cx);
+            w.render_frame(cx);
+            w.click("schedule-calendar-open", cx);
+            choose(w, "schedule-calendar-frequency", 4, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("schedule-interval-amount", cx);
+            w.input("60", cx);
+            choose(w, "schedule-interval-unit", 0, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            preview(w, "60");
+            w.click("schedule-calendar-apply", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.schedule_calendar.is_none() && v.schedule_create_review.is_none());
+            assert_eq!(v.schedule_repeat.read(cx).value().as_ref(), "60");
+            assert_eq!(v.schedule_delay.read(cx).value().as_ref(), "18");
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+            w.click("review-schedule-create", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            let candidate = v.schedule_create_review.as_ref().unwrap().candidate();
+            assert_eq!(candidate.repeat_minutes, Some(60));
+            assert_eq!(candidate.target.id, second);
+            assert!(v.data.schedules.is_empty() && v.busy.is_empty() && v.credentials.is_empty());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        })
+        .unwrap();
         println!(
             "Native calendar helper {width}x{height}: real Select and HH:MM keyboard, canonical explicit zone, cancel/stale/target gates, existing review only, no enable/send"
         );
@@ -1301,8 +1417,21 @@ mod tests {
                 )))
                 .is_none()
             );
-            w.press("escape", cx);
+            // The fourth item is Interval, not Once. Select it explicitly.
+            w.click(
+                SharedString::from(format!("list-item-{}", IndexPath::new(3))),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
+            let h = view.read(cx).schedule_calendar.as_ref().unwrap();
+            assert_eq!(h.frequency(cx), Some("Interval"));
+            assert!(h.interval_amount.read(cx).value().is_empty());
+            assert!(h.interval_unit.read(cx).selected_value().is_none());
+            assert!(view.read(cx).schedule_delay.read(cx).value().is_empty());
             w.click("schedule-calendar-cancel", cx);
             w.render_frame(cx);
             assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
