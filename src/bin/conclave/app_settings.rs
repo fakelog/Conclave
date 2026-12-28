@@ -108,6 +108,14 @@ impl SettingsAccountInfo {
     fn clear_visible(&self, a: &Account) -> bool {
         a.provider == Provider::Dot && self.has_credential
     }
+    fn remove_visible(&self, a: &Account) -> bool {
+        a.provider == Provider::Dot
+            && a.remote_room.is_none()
+            && a.remote_profile.is_none()
+            && a.local_session.is_none()
+            && !self.grouped
+            && !self.conflict
+    }
     fn keywords(&self, a: &Account, page: AppSettingsPage) -> Vec<SharedString> {
         let mut words = vec![
             a.name.clone().into(),
@@ -125,6 +133,9 @@ impl SettingsAccountInfo {
         ];
         if self.clear_visible(a) {
             words.push("Clear session credential".into());
+        }
+        if self.remove_visible(a) {
+            words.push("Remove unused local Dot account".into());
         }
         if self.quarantine_count > 0 {
             words.push(format!("Quarantined unsent ({})", self.quarantine_count).into());
@@ -162,6 +173,7 @@ impl View {
     }
     pub(super) fn leave_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.close_dot_batch_dialog(w, cx);
+        self.close_remove_unused_review(w, cx);
         if self.app_settings_open {
             self.discard_vault_passphrase(w, cx);
             self.app_settings_scope_generation = Id::new_v4();
@@ -178,6 +190,7 @@ impl View {
             && self.workbench_tool.is_none()
             && self.rename_dialog.is_none()
             && self.clear_account_dialog.is_none()
+            && self.remove_unused_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.metadata_dialog.is_none()
             && self.dot_batch_dialog.is_none()
@@ -340,6 +353,7 @@ impl View {
             && self.saved_document.is_none()
             && self.rename_dialog.is_none()
             && self.clear_account_dialog.is_none()
+            && self.remove_unused_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.metadata_dialog.is_none()
             && self.dot_batch_dialog.is_none()
@@ -378,6 +392,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         self.close_dot_batch_dialog(w, cx);
+        self.close_remove_unused_review(w, cx);
         self.clear_quarantine_settings();
         self.app_settings_scope_generation = Id::new_v4();
         self.app_settings_state.update(cx, |state, cx| {
@@ -602,6 +617,7 @@ impl View {
                             .child(format!("Local ID: {id}")),
                     ),
             );
+        let remove_pin = row_pin.clone();
         let actions = div()
             .flex()
             .flex_shrink_0()
@@ -666,6 +682,26 @@ impl View {
                                 this.open_account_clear(pin, w, cx);
                             }
                         })),
+                )
+            })
+            .when(info.remove_visible(a), |p| {
+                p.child(
+                    Button::new(SharedString::from(format!(
+                        "app-account-remove-unused-{id}"
+                    )))
+                    .small()
+                    .ghost()
+                    .label("Remove unused local")
+                    .accessibility_label(format!(
+                        "Remove unused local Dot account: {}",
+                        accessible_name
+                    ))
+                    .disabled(disabled || !self.unused_dot_removal_idle(id, app))
+                    .on_click(settings_click(weak, move |this, w, cx| {
+                        if let Some(pin) = &remove_pin {
+                            this.open_remove_unused_account(pin, w, cx);
+                        }
+                    })),
                 )
             });
         // A long account name or narrow page keeps the actions on their own
