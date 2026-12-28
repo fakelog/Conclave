@@ -112,7 +112,17 @@ impl CalendarHelper {
         // Date-only picker starts unselected. The calendar's display of
         // "today" uses UTC; it never supplies the chosen civil timezone.
         // A separate empty HH:MM input avoids DatePicker's default midnight.
-        let once_date = cx.new(|cx| DatePickerState::new(w, cx).time_zone(jiff::tz::TimeZone::UTC));
+        // Kit exposes a separate Jiff major version through PickerDate.
+        // Infer that exact type from a fixed, never-selected civil anchor;
+        // TimeZone itself has no FromStr or direct serde implementation.
+        let picker_utc = PickerDate::Single(Some("2000-01-01".parse().map_err(|_| Error::Local)?))
+            .start()
+            .ok_or(Error::Local)?
+            .in_tz("UTC")
+            .map_err(|_| Error::Local)?
+            .time_zone()
+            .clone();
+        let once_date = cx.new(|cx| DatePickerState::new(w, cx).time_zone(picker_utc));
         let once_clock = cx.new(|cx| InputState::new(w, cx).placeholder("HH:MM"));
         let zone = cx.new(|cx| InputState::new(w, cx).placeholder("UTC or Area/Place"));
         cx.observe(&frequency, |_, _, cx| cx.notify()).detach();
@@ -161,9 +171,13 @@ impl CalendarHelper {
         if !self.allow_once || self.frequency(cx) != Some("Once") {
             return Err(Error::Conflict);
         }
-        let PickerDate::Single(Some(date)) = self.once_date.read(cx).date() else {
+        let PickerDate::Single(Some(picked)) = self.once_date.read(cx).date() else {
             return Err(Error::Invalid("choose run date"));
         };
+        // Only explicit civil fields cross the Kit/core Jiff boundary.
+        // The pinned core TZDB resolves the user's separately chosen zone.
+        let date = jiff::civil::Date::new(picked.year(), picked.month(), picked.day())
+            .map_err(|_| Error::Invalid("choose run date"))?;
         let clock = self.once_clock.read(cx).value().to_string();
         let zone = self.zone.read(cx).value().to_string();
         let preview = conclave::schedule_once::resolve_civil_once(date, &clock, &zone)?;
@@ -1120,15 +1134,20 @@ mod tests {
             assert!(w.find(day_id.clone()).visible());
             w.click(day_id.clone(), cx);
             w.render_frame(cx);
+            let PickerDate::Single(Some(picked)) = view
+                .read(cx)
+                .schedule_calendar
+                .as_ref()
+                .unwrap()
+                .once_date
+                .read(cx)
+                .date()
+            else {
+                panic!("explicit civil date not selected");
+            };
             assert_eq!(
-                view.read(cx)
-                    .schedule_calendar
-                    .as_ref()
-                    .unwrap()
-                    .once_date
-                    .read(cx)
-                    .date(),
-                PickerDate::Single(Some(date))
+                (picked.year(), picked.month(), picked.day()),
+                (date.year(), date.month(), date.day())
             );
             assert_eq!(w.find("schedule-calendar-apply").disabled(), Some(true));
             enter(w, "schedule-calendar-once-clock", "09:30", cx);
