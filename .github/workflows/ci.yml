@@ -45,6 +45,11 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo test --locked --no-default-features
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - name: Verify Linux PDF worker isolation and protocol
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --no-default-features --features pdf-preview --test pdf_worker_e2e
+          cargo test --locked --no-default-features --features pdf-preview --lib pdf_worker::tests
   desktop:
     timeout-minutes: 45
     strategy:
@@ -112,6 +117,7 @@ jobs:
           python3 packaging/linux/build_appimage.py \
             --gui target/debug/conclave --cli target/debug/conclavectl \
             --arch x86_64 --appdir "$smoke/Conclave.AppDir"
+          python3 packaging/linux/smoke_pdf_worker.py "$smoke/Conclave.AppDir/usr/bin/conclave"
           mkdir -m 700 "$smoke/home" "$smoke/config" "$smoke/data" "$smoke/cache" "$smoke/state" "$smoke/runtime"
           env -i PATH=/usr/bin:/bin HOME="$smoke/home" \
             XDG_CONFIG_HOME="$smoke/config" XDG_DATA_HOME="$smoke/data" \

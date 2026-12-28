@@ -237,6 +237,14 @@ jobs:
           test -x "$extracted/AppRun"
           test -f "$extracted/conclave.desktop"
           test -f "$extracted/conclave.svg"
+          # Historical explicitly selected CI-verified ancestors may predate
+          # PDF support. Require the offline smoke for any source declaring it.
+          pdf_feature="$(python3 -c 'import tomllib; print(int("pdf-preview" in tomllib.load(open("Cargo.toml", "rb")).get("features", {})))')"
+          if [[ "$pdf_feature" == 1 ]]; then
+            python3 packaging/linux/smoke_pdf_worker.py "$extracted/usr/bin/conclave"
+          elif [[ "$pdf_feature" != 0 ]]; then
+            exit 1
+          fi
           python3 - "$image" "$extracted/usr/share/conclave/runtime-dependencies.json" <<'PY'
           import hashlib, json, sys
           with open(sys.argv[1], "rb") as image:
