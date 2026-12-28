@@ -982,7 +982,14 @@ impl DownloadTarget {
         state: &Snapshot,
         credentials: &crate::Credentials,
     ) -> Result<crate::download_preview::SavedPdfScope> {
-        crate::download_preview::SavedPdfScope::capture(
+        self.capture_media_scope(state, credentials)
+    }
+    pub fn capture_media_scope(
+        &self,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+    ) -> Result<crate::download_preview::SavedMediaScope> {
+        crate::download_preview::SavedMediaScope::capture(
             state,
             credentials,
             &self.account,
@@ -1327,6 +1334,26 @@ impl Downloaded {
     ) -> Result<Option<crate::download_preview::SavedAudioCandidate>> {
         self.save_pinned(output)?;
         Ok(crate::download_preview::SavedAudioCandidate::after_save(
+            output.path(),
+            &self.receipt,
+            &self.bytes,
+        ))
+    }
+    /// Exclusive save once, exact authenticated receipt scope, then inert
+    /// WAV source admission. No provider call, path reread or audio output.
+    #[cfg(target_os = "linux")]
+    pub fn save_pinned_with_scoped_audio_candidate(
+        &self,
+        output: &crate::export::PinnedOutput,
+        scope: crate::download_preview::SavedMediaScope,
+    ) -> Result<Option<crate::download_preview::SavedAudioSource>> {
+        let (account, credential_sha) = self.source.as_ref().ok_or(Error::Conflict)?;
+        if !scope.matches_download(account, credential_sha, &self.receipt) {
+            return Err(Error::Conflict);
+        }
+        self.save_pinned(output)?;
+        Ok(crate::download_preview::SavedAudioSource::after_save(
+            scope,
             output.path(),
             &self.receipt,
             &self.bytes,
@@ -3778,6 +3805,114 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_saved_wav_source_rechecks_exact_receipt_owner_generation_and_pane() {
+        use crate::download_preview::SavedMediaPane;
+        let (mut state, id) = fixture();
+        let account = state.account(id).unwrap().clone();
+        let mut credentials = crate::Credentials::default();
+        credentials.set(id, "fixture-audio-token".into()).unwrap();
+        let page = parse_page(&account,None,32,&json!({"items":[{"id":"audio-message","role":"assistant","content":{"attachments":[{"file_id":"audio-file"}]}}]})).unwrap();
+        state.merge_dot_page(id, page).unwrap();
+        let target = state
+            .dot_download_target(id, "audio-message", "audio-file")
+            .unwrap();
+        let scope = || target.capture_media_scope(&state, &credentials).unwrap();
+        let bytes = [
+            b'R', b'I', b'F', b'F', 38, 0, 0, 0, b'W', b'A', b'V', b'E', b'f', b'm', b't', b' ',
+            16, 0, 0, 0, 1, 0, 1, 0, 64, 31, 0, 0, 128, 62, 0, 0, 2, 0, 16, 0, b'd', b'a', b't',
+            b'a', 2, 0, 0, 0, 0, 0,
+        ]
+        .to_vec();
+        let make = |file: &str, secret: &str, mime: &str| Downloaded {
+            source: Some((
+                account.clone(),
+                ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
+            )),
+            receipt: DownloadReceipt {
+                message_id: Some("audio-message".into()),
+                library_node_id: None,
+                file_id: file.into(),
+                bytes: bytes.len(),
+                sha256: ring::digest::digest(&ring::digest::SHA256, &bytes)
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+                mime_type: Some("audio/wav".into()),
+                transport_mime_type: Some(mime.into()),
+                room_declared_mime_type: None,
+            },
+            bytes: bytes.clone(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exact.wav");
+        let output = crate::export::PinnedOutput::prepare(&path).unwrap();
+        for wrong in [
+            make("different", "fixture-audio-token", "audio/wav"),
+            make("audio-file", "wrong-token", "audio/wav"),
+        ] {
+            assert!(
+                wrong
+                    .save_pinned_with_scoped_audio_candidate(&output, scope())
+                    .is_err()
+            );
+            assert!(!path.exists());
+        }
+        let item = make("audio-file", "fixture-audio-token", "audio/wav");
+        let audio = item
+            .save_pinned_with_scoped_audio_candidate(&output, scope())
+            .unwrap()
+            .unwrap();
+        assert!(
+            item.save_pinned_with_scoped_audio_candidate(&output, scope())
+                .is_err()
+        );
+        assert_eq!(audio.candidate().sha256(), item.receipt().sha256);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::write(&path, b"replaced path").unwrap();
+        let candidate = audio
+            .review_candidate(&state, &credentials, SavedMediaPane::Media)
+            .unwrap();
+        assert_eq!(candidate.pcm_le(), &[0, 0]);
+        assert_eq!(candidate.frames(), 1);
+        assert!(
+            audio
+                .review_candidate(&state, &credentials, SavedMediaPane::Library)
+                .is_err()
+        );
+        let generic_path = dir.path().join("generic.wav");
+        let generic_output = crate::export::PinnedOutput::prepare(&generic_path).unwrap();
+        assert!(
+            make(
+                "audio-file",
+                "fixture-audio-token",
+                "application/octet-stream"
+            )
+            .save_pinned_with_scoped_audio_candidate(&generic_output, scope())
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(std::fs::read(generic_path).unwrap(), bytes);
+        let mut grouped = state.clone();
+        grouped
+            .create_owned_room("fixture group", vec![id], crate::RoomMode::Manual)
+            .unwrap();
+        assert!(!audio.matches_current(&grouped, &credentials, SavedMediaPane::Media));
+        let mut deleted = state.clone();
+        let tombstone = parse_page(
+            &account,
+            None,
+            32,
+            &json!({"items":[{"id":"audio-message","deleted_at":"2026-01-01T00:00:05Z"}]}),
+        )
+        .unwrap();
+        deleted.merge_dot_page(id, tombstone).unwrap();
+        assert!(!audio.matches_current(&deleted, &credentials, SavedMediaPane::Media));
+        credentials.set(id, "changed-token".into()).unwrap();
+        assert!(!audio.matches_current(&state, &credentials, SavedMediaPane::Media));
     }
     use super::*;
     use serde_json::json;

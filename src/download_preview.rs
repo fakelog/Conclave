@@ -149,23 +149,27 @@ impl SavedAudioCandidate {
 pub const MAX_PDF_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SavedPdfPane {
+pub enum SavedMediaPane {
     Media,
     Library,
 }
+/// Backwards-compatible PDF API name; both exact saved-media types use the
+/// same account/credential/receipt/pane guard.
+pub type SavedPdfPane = SavedMediaPane;
 
 /// Origin captured before download from its exact observed target. Not a
 /// reusable network authorization or a persisted setting.
-pub struct SavedPdfScope {
+pub struct SavedMediaScope {
     account: crate::Account,
     generation: crate::Id,
     credential_sha: ring::digest::Digest,
     message: Option<String>,
     library_node: Option<String>,
     file: String,
-    pane: SavedPdfPane,
+    pane: SavedMediaPane,
 }
-impl SavedPdfScope {
+pub type SavedPdfScope = SavedMediaScope;
+impl SavedMediaScope {
     pub(crate) fn capture(
         state: &crate::Snapshot,
         credentials: &crate::Credentials,
@@ -175,8 +179,8 @@ impl SavedPdfScope {
         file: String,
     ) -> crate::Result<Self> {
         let pane = match (&message, &library_node) {
-            (Some(message), None) if crate::dot::valid_id(message) => SavedPdfPane::Media,
-            (None, Some(node)) if crate::dot::valid_id(node) => SavedPdfPane::Library,
+            (Some(message), None) if crate::dot::valid_id(message) => SavedMediaPane::Media,
+            (None, Some(node)) if crate::dot::valid_id(node) => SavedMediaPane::Library,
             _ => return Err(crate::Error::Conflict),
         };
         if account.provider != crate::Provider::Dot || !crate::dot::valid_id(&file) {
@@ -215,7 +219,7 @@ impl SavedPdfScope {
         &self,
         state: &crate::Snapshot,
         credentials: &crate::Credentials,
-        pane: SavedPdfPane,
+        pane: SavedMediaPane,
     ) -> crate::Result<()> {
         state.active_account_for(&self.account, crate::active_route::RouteUse::Direct)?;
         if pane != self.pane || credentials.generation(self.account.id) != Some(self.generation) {
@@ -225,6 +229,50 @@ impl SavedPdfScope {
             state.dot_download_target(self.account.id, message, &self.file)?;
         }
         Ok(())
+    }
+}
+
+/// Scoped immutable PCM from one successful explicit save. No probe or
+/// playback capability is invoked by construction or by rendering metadata.
+#[cfg(target_os = "linux")]
+pub struct SavedAudioSource {
+    scope: SavedMediaScope,
+    candidate: std::sync::Arc<SavedAudioCandidate>,
+}
+#[cfg(target_os = "linux")]
+impl SavedAudioSource {
+    pub(crate) fn after_save(
+        scope: SavedMediaScope,
+        path: &Path,
+        receipt: &DownloadReceipt,
+        bytes: &[u8],
+    ) -> Option<Self> {
+        Some(Self {
+            scope,
+            candidate: std::sync::Arc::new(SavedAudioCandidate::after_save(path, receipt, bytes)?),
+        })
+    }
+    pub fn candidate(&self) -> &SavedAudioCandidate {
+        &self.candidate
+    }
+    pub fn matches_current(
+        &self,
+        state: &crate::Snapshot,
+        credentials: &crate::Credentials,
+        pane: SavedMediaPane,
+    ) -> bool {
+        self.scope.check_current(state, credentials, pane).is_ok()
+    }
+    /// Explicit review obtains exactly this immutable candidate after a
+    /// fresh local scope check. Any later play/callback rechecks the pin.
+    pub fn review_candidate(
+        &self,
+        state: &crate::Snapshot,
+        credentials: &crate::Credentials,
+        pane: SavedMediaPane,
+    ) -> crate::Result<std::sync::Arc<SavedAudioCandidate>> {
+        self.scope.check_current(state, credentials, pane)?;
+        Ok(self.candidate.clone())
     }
 }
 
