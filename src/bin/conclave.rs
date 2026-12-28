@@ -54,6 +54,8 @@ mod room_rename;
 mod saved_document;
 #[path = "conclave/schedule_calendar.rs"]
 mod schedule_calendar;
+#[path = "conclave/schedule_delete.rs"]
+mod schedule_delete;
 #[path = "conclave/unsent.rs"]
 mod unsent;
 #[path = "conclave/virtual_direct.rs"]
@@ -1468,6 +1470,7 @@ struct View {
     schedule_edit: Option<Id>,
     schedule_timing_edit: Option<Id>,
     schedule_timing_review: Option<conclave::schedule::ScheduleTimingEditReview>,
+    schedule_delete_dialog: Option<schedule_delete::ScheduleDeleteDialog>,
     slack_app: Entity<InputState>,
     slack_bot: Entity<InputState>,
     slack_channel: Entity<InputState>,
@@ -2039,6 +2042,7 @@ impl View {
             schedule_edit: None,
             schedule_timing_edit: None,
             schedule_timing_review: None,
+            schedule_delete_dialog: None,
             slack_app,
             slack_bot,
             slack_channel,
@@ -8579,23 +8583,6 @@ impl View {
         };
         cx.notify();
     }
-    fn remove_schedule(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.schedule_timing_edit == Some(id) {
-            return;
-        }
-        let result = (|| -> conclave::Result<()> {
-            let mut next = self.data.clone();
-            next.delete_schedule(id)?;
-            self.store.save(&next)?;
-            self.data = next;
-            Ok(())
-        })();
-        self.status = match result {
-            Ok(()) => "Local schedule and run history deleted; chat preserved.".into(),
-            Err(e) => e.to_string(),
-        };
-        cx.notify();
-    }
     fn rearm_schedule_once(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.schedule_timing_edit == Some(id) {
             return;
@@ -8826,7 +8813,7 @@ impl View {
                     .child(h_flex().gap_1()
                         .child(Button::new(SharedString::from(format!("edit-local-schedule-{id}"))).label("Edit name/prompt").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||s.pending()||(!s.is_recurring()&&!s.history.is_empty())).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("timing-local-schedule-{id}"))).label("Change timing").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||!s.timing_edit_eligible()||self.vault_busy||self.schedule_calendar.is_some()||self.data.active_account_for(&s.target,conclave::active_route::RouteUse::Direct).is_err()).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_timing_edit(id,w,cx))))
-                        .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit==Some(id)||enabled||s.pending()).on_click(cx.listener(move |this,_,_,cx|this.remove_schedule(id,cx))))
+                        .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_delete_dialog.is_some()||!self.schedule_delete_scope_idle()||enabled||s.pending()).on_click(cx.listener(move |this,_,w,cx|this.open_schedule_delete(id,w,cx))))
                         .when(!enabled&&!s.is_recurring()&&s.absolute_once.is_none()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit==Some(id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
                     .child(div().text_xs().children(s.history.iter().map(|r|div().child(format!("{:?} • {} {}",r.outcome,if r.manual{"manual run"}else{"slot"},r.slot_ms))
                         .when_some(r.archived_recurrence_label(),|row,rule|row.child(div().text_color(cx.theme().muted_foreground).child({let label=format!("Previous cadence: {rule}");label.clone().test_text(label)}))))))
@@ -9161,6 +9148,7 @@ impl View {
                 return;
             }
             self.close_install_review(w, cx);
+            self.close_schedule_delete_review(w, cx);
             self.schedule_calendar = None;
             if self.schedule_timing_edit.is_some() {
                 self.cancel_schedule_timing_edit(w, cx);

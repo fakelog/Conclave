@@ -1071,6 +1071,56 @@ impl Store {
     }
 }
 
+/// Session-local review of a destructive operation on one exact inactive
+/// schedule. This is not a remote deletion or a credential-scoped action;
+/// stale historical routes may still be removed explicitly.
+pub struct ScheduleDeleteReview {
+    original: Schedule,
+}
+impl ScheduleDeleteReview {
+    pub fn prepare(state: &Snapshot, id: Id) -> Result<Self> {
+        let mut rows = state.schedules.iter().filter(|s| s.id == id);
+        let original = rows.next().ok_or(Error::NotFound)?;
+        if rows.next().is_some() || original.next_at_ms.is_some() || original.pending() {
+            return Err(Error::Conflict);
+        }
+        original.validate()?;
+        Ok(Self {
+            original: original.clone(),
+        })
+    }
+    pub fn schedule(&self) -> &Schedule {
+        &self.original
+    }
+    pub fn current(&self, state: &Snapshot) -> bool {
+        let mut rows = state.schedules.iter().filter(|s| s.id == self.original.id);
+        rows.next() == Some(&self.original)
+            && rows.next().is_none()
+            && self.original.next_at_ms.is_none()
+            && !self.original.pending()
+    }
+}
+impl Store {
+    /// Delete only the reviewed inactive local schedule and its retained run
+    /// history. Preserve chats/accounts and write before replacing live state.
+    /// Cancel, stale history or failed persistence cannot mutate live state.
+    pub fn confirm_schedule_delete(
+        &self,
+        state: &mut Snapshot,
+        review: ScheduleDeleteReview,
+        explicit_confirm: bool,
+    ) -> Result<()> {
+        if !explicit_confirm || !review.current(state) {
+            return Err(Error::Conflict);
+        }
+        let mut candidate = state.clone();
+        candidate.delete_schedule(review.original.id)?;
+        self.save(&candidate)?;
+        *state = candidate;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Dispatch {
     pub schedule: Id,
