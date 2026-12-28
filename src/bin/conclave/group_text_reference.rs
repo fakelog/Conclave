@@ -565,10 +565,14 @@ impl View {
             .child(div().id("group-text-status").text_xs().text_color(cx.theme().muted_foreground).child(state.status.clone().test_text(state.status.clone())).test_support())
             .child(v_flex().gap_1().id("group-text-scroll").max_h(height*0.42).overflow_y_scroll()
                 .when_some(state.choice.as_ref().filter(|_|state.prepared.is_none()),|list,choice|{
-                    list.children(choice.rows.iter().map(|row|v_flex().gap_1()
-                        .child(div().text_sm().child(row.name.clone()))
-                        .child(div().text_xs().child(row.path.display().to_string()))
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Declared MIME hint: {} · size checked on Prepare",row.mime)))))
+                    list.children(choice.rows.iter().map(|row|{
+                        let path = row.path.display().to_string();
+                        let mime = format!("Declared MIME hint: {} · size checked on Prepare",row.mime);
+                        v_flex().gap_1()
+                            .child(div().text_sm().child(row.name.clone().test_text(row.name.clone())))
+                            .child(div().text_xs().child(path.clone().test_text(path)))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(mime.clone().test_text(mime)))
+                    }))
                 })
                 .when_some(state.prepared.as_ref(),|list,prepared|{
                     list.children(prepared.added().iter().map(|reference|{
@@ -581,7 +585,10 @@ impl View {
                             .child(Button::new(SharedString::from(format!("group-text-remove-{candidate}"))).small().label("Remove")
                                 .on_click(cx.listener(move|this,_,_,cx|this.remove_group_text_candidate(id,candidate,cx)))))
                             .child(reference_metadata(reference,cx))
-                    })).children(prepared.skipped().iter().map(|s|div().text_xs().child(format!("{}: {}",s.name(),reason(s.reason())))))
+                    })).children(prepared.skipped().iter().map(|s|{
+                        let label = format!("{}: {}",s.name(),reason(s.reason()));
+                        div().text_xs().child(label.clone().test_text(label))
+                    }))
                 }).test_support())
             .when_some(selected,|panel,reference|panel.child(div().id("group-text-literal-scroll").max_h(height*0.35).overflow_y_scroll()
                 .child(div().id("group-text-literal-body").text_sm().font_family("monospace").child(reference.text().to_owned().test_text(reference.text().to_owned())).test_support()).test_support()))

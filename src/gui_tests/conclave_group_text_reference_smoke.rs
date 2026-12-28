@@ -95,11 +95,26 @@ fn exercise() {
         });
         w.render_frame(cx);
         assert!(view.read(cx).group_text_fixture_ids().is_empty());
+        assert!(w.find("group-text-status").visible());
         assert!(
-            texts(w)
-                .iter()
-                .any(|t| t.text().contains("size checked on Prepare"))
+            texts(w).iter().any(|t| t.text()
+                == "Review exact selected paths, names and MIME hints, then Prepare locally. Size checked only on Prepare.")
         );
+        // Exact rendered review, before any filesystem read.
+        for (path, name, mime) in [
+            (&one, "notes.txt", "text/plain"),
+            (&two, "data.json", "application/json"),
+            (&empty, "empty.txt", "text/plain"),
+        ] {
+            let path = path.display().to_string();
+            let mime = format!("Declared MIME hint: {mime} · size checked on Prepare");
+            let rendered = texts(w);
+            assert!(rendered.iter().any(|t| t.text() == name));
+            assert!(rendered.iter().any(|t| t.text() == path));
+            assert!(rendered.iter().any(|t| t.text() == mime));
+        }
+        assert!(w.find("group-text-scroll").visible());
+        assert_ne!(w.find("group-text-prepare").disabled(), Some(true));
         assert!(!texts(w).iter().any(|t| t.text().contains("BEFORE_CHOOSER")));
         // A chooser does not read bytes; explicit Prepare sees this revision.
         std::fs::write(&one, "EXACT @Alpha literal after chooser").unwrap();
@@ -114,8 +129,9 @@ fn exercise() {
         assert!(
             texts(w)
                 .iter()
-                .any(|t| t.text().contains("empty.txt: Empty text"))
+                .any(|t| t.text() == "2 prepared, 1 skipped. Local only; nothing inserted or sent.")
         );
+        assert!(texts(w).iter().any(|t| t.text() == "empty.txt: Empty text"));
         std::fs::write(&one, "DISK_REPLACEMENT_NEVER_DISPLAY").unwrap();
         let first = SharedString::from(format!("group-text-preview-{}", ids[0]));
         w.click(first, cx);
