@@ -5,13 +5,15 @@
 use super::*;
 use gpui_kit::component::{
     ActiveTheme as _,
+    calendar::Date as PickerDate,
+    date_picker::{DatePicker, DatePickerState},
     form::{Field, Form},
     group_box::{GroupBox, GroupBoxVariants},
     select::{Select, SelectState},
     time_field::{HourCycle, TimeField, TimeFieldState, TimePrecision},
 };
 
-const FREQUENCIES: [&str; 3] = ["Daily", "Weekdays (Mon–Fri)", "Weekly"];
+const FREQUENCIES: [&str; 4] = ["Daily", "Weekdays (Mon–Fri)", "Weekly", "Once"];
 const DAYS: [&str; 7] = [
     "Monday",
     "Tuesday",
@@ -61,14 +63,27 @@ fn calendar_rule(
     }
 }
 
+/// Exact authoring witness, including the civil inputs that may collapse
+/// to the same UTC instant across a clock gap. Never persisted.
+#[derive(Clone, PartialEq, Eq)]
+struct OnceRulePin {
+    date: jiff::civil::Date,
+    clock: String,
+    zone: String,
+    preview: conclave::schedule_once::CivilOncePreview,
+}
+
 pub(super) struct CalendarHelper {
     id: Id,
     target: Option<(Account, Option<Id>)>,
     timing_schedule: Option<Id>,
+    allow_once: bool,
     original_repeat: String,
     frequency: Entity<SelectState<Vec<&'static str>>>,
     weekday: Entity<SelectState<Vec<&'static str>>>,
     clock: Entity<TimeFieldState>,
+    once_date: Entity<DatePickerState>,
+    once_clock: Entity<InputState>,
     zone: Entity<InputState>,
 }
 impl CalendarHelper {
@@ -77,35 +92,54 @@ impl CalendarHelper {
             .schedule_helper_target()?
             .map(|account| (account.clone(), view.credentials.generation(account.id)));
         let timing_schedule = view.schedule_timing_edit;
+        let allow_once = view.schedule_helper_once_allowed();
         let repeat = view.schedule_repeat.read(cx).value();
         if repeat.len() > 1024 {
             return Err(Error::Limit);
         }
-        let frequency = cx.new(|cx| SelectState::new(FREQUENCIES.to_vec(), None, w, cx));
+        let frequencies = if allow_once {
+            &FREQUENCIES[..]
+        } else {
+            &FREQUENCIES[..3]
+        };
+        let frequency = cx.new(|cx| SelectState::new(frequencies.to_vec(), None, w, cx));
         let weekday = cx.new(|cx| SelectState::new(DAYS.to_vec(), None, w, cx));
         let clock = cx.new(|cx| {
             TimeFieldState::new(w, cx)
                 .precision(TimePrecision::Minute)
                 .hour_cycle(HourCycle::H23)
         });
+        // Date-only picker starts unselected. The calendar's display of
+        // "today" uses UTC; it never supplies the chosen civil timezone.
+        // A separate empty HH:MM input avoids DatePicker's default midnight.
+        let once_date = cx.new(|cx| DatePickerState::new(w, cx).time_zone(jiff::tz::TimeZone::UTC));
+        let once_clock = cx.new(|cx| InputState::new(w, cx).placeholder("HH:MM"));
         let zone = cx.new(|cx| InputState::new(w, cx).placeholder("UTC or Area/Place"));
         cx.observe(&frequency, |_, _, cx| cx.notify()).detach();
         cx.observe(&weekday, |_, _, cx| cx.notify()).detach();
         cx.observe(&clock, |_, _, cx| cx.notify()).detach();
+        cx.observe(&once_date, |_, _, cx| cx.notify()).detach();
+        cx.observe(&once_clock, |_, _, cx| cx.notify()).detach();
         cx.observe(&zone, |_, _, cx| cx.notify()).detach();
         Ok(Self {
             id: Id::new_v4(),
             target,
             timing_schedule,
+            allow_once,
             original_repeat: repeat.to_string(),
             frequency,
             weekday,
             clock,
+            once_date,
+            once_clock,
             zone,
         })
     }
     pub(super) fn route_matches(&self, view: &View) -> bool {
-        if !view.schedule_helper_route_ok() || view.schedule_timing_edit != self.timing_schedule {
+        if !view.schedule_helper_route_ok()
+            || view.schedule_timing_edit != self.timing_schedule
+            || view.schedule_helper_once_allowed() != self.allow_once
+        {
             return false;
         }
         match (&self.target, view.schedule_helper_target()) {
@@ -123,7 +157,27 @@ impl CalendarHelper {
     fn frequency(&self, cx: &App) -> Option<&'static str> {
         self.frequency.read(cx).selected_value().copied()
     }
+    fn once_pin(&self, cx: &App) -> conclave::Result<OnceRulePin> {
+        if !self.allow_once || self.frequency(cx) != Some("Once") {
+            return Err(Error::Conflict);
+        }
+        let PickerDate::Single(Some(date)) = self.once_date.read(cx).date() else {
+            return Err(Error::Invalid("choose run date"));
+        };
+        let clock = self.once_clock.read(cx).value().to_string();
+        let zone = self.zone.read(cx).value().to_string();
+        let preview = conclave::schedule_once::resolve_civil_once(date, &clock, &zone)?;
+        Ok(OnceRulePin {
+            date,
+            clock,
+            zone,
+            preview,
+        })
+    }
     fn rule(&self, cx: &App) -> conclave::Result<String> {
+        if self.frequency(cx) == Some("Once") {
+            return Ok(self.once_pin(cx)?.preview.rule_text().to_owned());
+        }
         let time = self.clock.read(cx).time();
         calendar_rule(
             self.frequency(cx),
@@ -164,6 +218,14 @@ impl View {
             })
             .transpose()
     }
+    fn schedule_helper_once_allowed(&self) -> bool {
+        self.schedule_timing_edit.is_none_or(|id| {
+            self.data
+                .schedules
+                .iter()
+                .any(|s| s.id == id && s.history.is_empty())
+        })
+    }
     fn schedule_helper_route_ok(&self) -> bool {
         self.selection == Selection::Schedules
             && !self.app_settings_open
@@ -201,10 +263,11 @@ impl View {
         }
         cx.notify();
     }
-    pub(super) fn apply_schedule_calendar(
+    fn apply_schedule_calendar(
         &mut self,
         session: Id,
         expected: &str,
+        expected_once: Option<&OnceRulePin>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -218,8 +281,13 @@ impl View {
             {
                 return Err(Error::Conflict);
             }
+            let fresh_once = if helper.frequency(cx) == Some("Once") {
+                Some(helper.once_pin(cx)?)
+            } else {
+                None
+            };
             let fresh = helper.rule(cx)?;
-            if fresh != expected {
+            if fresh != expected || fresh_once.as_ref() != expected_once {
                 return Err(Error::Conflict);
             }
             Ok(fresh)
@@ -263,11 +331,13 @@ impl View {
         };
         let session = helper.id;
         let matches = helper.original_matches(self, cx);
+        let once = helper.frequency(cx) == Some("Once");
+        let once_expected = if once { helper.once_pin(cx).ok() } else { None };
         let rule = helper.rule(cx);
         let expected = rule.as_ref().cloned().unwrap_or_default();
         let error = rule.as_ref().err().map(ToString::to_string);
         let muted = cx.theme().muted_foreground;
-        GroupBox::new().outline().flex_shrink_0().title("Calendar recurrence").child(
+        GroupBox::new().outline().flex_shrink_0().title(if once{"One-time calendar rule"}else{"Calendar recurrence"}).child(
             v_flex().id("schedule-calendar-helper").gap_2()
                 .child(div().text_xs().text_color(muted).child("Choose an explicit clock and zone. The helper changes only the recurrence field; it does not enable a schedule."))
                 .child(Form::new().columns(if helper.frequency(cx)==Some("Weekly"){3}else{2})
@@ -277,21 +347,37 @@ impl View {
                     .when(helper.frequency(cx)==Some("Weekly"),|form|form.child(Field::new().label("Day of week").required(true)
                         .child(Select::new(&helper.weekday).id("schedule-calendar-weekday").placeholder("Choose day")
                             .accessibility_label("Day of week").accessibility_id("conclave.schedule.calendar.weekday").w_full())))
-                    .child(Field::new().label("Time (24-hour)").required(true).child(
+                    .when(!once,|form|form.child(Field::new().label("Time (24-hour)").required(true).child(
                         div().id("schedule-calendar-clock").child(TimeField::new(&helper.clock)).test_support())))
-                .child(Form::new().child(Field::new().label("Timezone").required(true).child(
+                    .when(once,|form|form.child(Field::new().label("Run date").required(true).child(
+                        div().id("schedule-calendar-once-date").child(DatePicker::new(&helper.once_date)
+                            .placeholder("Choose date").accessibility_label("Run date").accessibility_id("conclave.schedule.once.date").w_full()).test_support()))))
+                .child(Form::new().columns(if once{2}else{1})
+                    .when(once,|form|form.child(Field::new().label("Time (HH:MM)").required(true).child(
+                        div().id("schedule-calendar-once-clock").child(Input::new(&helper.once_clock)
+                            .aria_label("Explicit once time HH:MM").accessibility_id("conclave.schedule.once.clock")).test_support())))
+                    .child(Field::new().label("Timezone").required(true).child(
                     div().id("schedule-calendar-zone").child(Input::new(&helper.zone)
                         .aria_label("Explicit UTC or IANA zone").accessibility_id("conclave.schedule.calendar.zone")).test_support())))
-                .child(div().text_xs().text_color(muted).child("UTC uses Z; an IANA zone uses the bundled timezone database. No system timezone is inferred."))
+                .child(div().text_xs().text_color(muted).child(if once{"Choose date, enter HH:MM and an explicit UTC/IANA zone. The exact UTC instant is fixed after review; no system timezone is inferred."}else{"UTC uses Z; an IANA zone uses the bundled timezone database. No system timezone is inferred."}))
+                .when_some(once_expected.as_ref(),|p,pin|{
+                    use conclave::schedule_once::CivilOnceResolution;
+                    let resolution=match pin.preview.resolution(){
+                        CivilOnceResolution::Exact=>"Exact civil minute",
+                        CivilOnceResolution::FirstFoldOccurrence=>"Clock rollback: first occurrence",
+                        CivilOnceResolution::GapEndTransition=>"Nonexistent time: exact gap-end transition",
+                    };
+                    p.child(div().text_xs().text_color(muted).child({let label=format!("{} (tzdb {}) · {resolution}",pin.preview.timezone(),pin.preview.tzdb_version());label.clone().test_text(label)}))
+                })
                 .when_some(rule.ok(),|p,rule|p.child(v_flex().id("schedule-calendar-preview").gap_1()
-                    .child(div().text_xs().text_color(muted).child("Exact recurrence to copy"))
+                    .child(div().text_xs().text_color(muted).child(if once{"Exact one-time UTC rule to copy"}else{"Exact recurrence to copy"}))
                     .child(div().text_sm().child(rule.clone().test_text(rule))).test_support()))
                 .when_some(error,|p,error|p.child(div().text_xs().child(format!("Calendar rule not ready: {error}"))))
                 .when(!matches,|p|p.child(div().text_xs().child("The original recurrence or target changed. Cancel and reopen; nothing will be overwritten.")))
                 .child(h_flex().gap_2().child(Button::new("schedule-calendar-apply")
                     .label(if helper.original_repeat.is_empty(){"Use calendar rule"}else{"Replace recurrence field"})
                     .disabled(expected.is_empty()||!matches)
-                    .on_click(cx.listener(move|this,_,w,cx|this.apply_schedule_calendar(session,&expected,w,cx))))
+                    .on_click(cx.listener(move|this,_,w,cx|this.apply_schedule_calendar(session,&expected,once_expected.as_ref(),w,cx))))
                     .child(Button::new("schedule-calendar-cancel").label("Cancel").on_click(cx.listener(move|this,_,_,cx|this.cancel_schedule_calendar(session,cx)))))
                 .test_support()
         ).into_any_element()
@@ -603,7 +689,7 @@ mod tests {
                     i.set_value("once@2027-01-04T09:30:00+05:00", w, cx)
                 });
                 // Stale callback must not overwrite the later manual grammar.
-                v.apply_schedule_calendar(id, &expected, w, cx);
+                v.apply_schedule_calendar(id, &expected, None, w, cx);
                 v.preview_schedule_create(cx);
                 assert!(v.schedule_create_review.is_none());
                 assert_eq!(
@@ -814,7 +900,7 @@ mod tests {
             assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
             view.update(cx, |v, cx| {
                 v.navigate(Selection::Schedules, w, cx);
-                v.apply_schedule_calendar(stale_session, &exact, w, cx);
+                v.apply_schedule_calendar(stale_session, &exact, None, w, cx);
                 assert!(v.schedule_repeat.read(cx).value().is_empty());
             });
             w.render_frame(cx);
