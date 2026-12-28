@@ -203,7 +203,7 @@ impl View {
                     .w_full()
                     .min_w_0()
                     .h(rems(4.5))
-                    .accessibility_label(format!("Open group {} · {chips}", room.name))
+                    .accessibility_label(self.group_unread_workspace_label(room, &chips))
                     .accessibility_id(format!("conclave.workspace.room.{id}"))
                     .child(
                         h_flex()
@@ -243,7 +243,10 @@ impl View {
                                             .truncate()
                                             .child(chips.clone().test_text(chips)),
                                     ),
-                            ),
+                            )
+                            .when_some(self.group_unread_summary(id), |row, summary| {
+                                row.child(self.group_unread_tag(id, summary, true))
+                            }),
                     )
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.open_workspace_room(&pin, w, cx)),

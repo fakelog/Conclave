@@ -18,6 +18,8 @@ mod dot_batch_dialog;
 mod dot_delete_ui;
 #[path = "conclave/dot_starters.rs"]
 mod dot_starters;
+#[path = "conclave/group_observed_unread_ui.rs"]
+mod group_observed_unread_ui;
 #[path = "conclave/live_notices.rs"]
 mod live_notices;
 #[path = "conclave/live_runs.rs"]
@@ -10159,17 +10161,17 @@ impl View {
             .size(px(44.))
             .p_0()
             .rounded(px(11.))
-            .accessibility_label(format!(
-                "{} · {} members{}",
-                r.name,
-                r.members.len(),
-                if pinned { " · pinned" } else { "" }
-            ))
+            .accessibility_label(self.group_unread_room_label(r, pinned))
             .accessibility_id(format!("conclave.sidebar.room.{id}"))
             .aria_selected(self.selection == Selection::Room(id))
             .tooltip(r.name.clone())
             .when(self.selection == Selection::Room(id), |b| b.primary())
-            .child(self.pinned_room_avatar(r, px(34.), px(19.)))
+            .child(self.group_unread_avatar(
+                id,
+                self.pinned_room_avatar(r, px(34.), px(19.)),
+                9,
+                cx,
+            ))
             .on_click(cx.listener(move |this, _, w, cx| this.navigate(Selection::Room(id), w, cx)))
     }
     fn pinned_room_tile(&self, r: &conclave::Room, cx: &mut Context<Self>) -> Button {
@@ -10179,7 +10181,7 @@ impl View {
             .min_w_0()
             .h(px(98.))
             .rounded(px(16.))
-            .accessibility_label(format!("{} · {} members · pinned", r.name, r.members.len()))
+            .accessibility_label(self.group_unread_room_label(r, true))
             .accessibility_id(format!("conclave.sidebar.room.{id}"))
             .aria_selected(self.selection == Selection::Room(id))
             .tooltip(r.name.clone())
@@ -10197,7 +10199,12 @@ impl View {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(self.pinned_room_avatar(r, px(48.), px(26.))),
+                            .child(self.group_unread_avatar(
+                                id,
+                                self.pinned_room_avatar(r, px(48.), px(26.)),
+                                99,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
@@ -10772,7 +10779,7 @@ impl View {
                             let secondary=last.map(|m|preview(&conclave::export::current_transcript_row(&self.data,conclave::export_html::TranscriptTarget::Group(id),m).text)).filter(|s|!s.is_empty()).unwrap_or_else(||format!("{} member{}",r.members.len(),if r.members.len()==1{""}else{"s"}));
                             let avatars:Vec<_>=r.members.iter().filter_map(|member|self.data.account(*member).ok()).map(|a|Avatar::new().name(a.name.clone())).collect();
                             Button::new(SharedString::from(format!("room-{id}"))).ghost().w_full().min_w_0().h(px(54.)).px_2().rounded(px(11.))
-                                .accessibility_label(format!("{} · {} members",r.name,r.members.len()))
+                                .accessibility_label(self.group_unread_room_label(r,false))
                                 .accessibility_id(format!("conclave.sidebar.room.{id}"))
                                 .aria_selected(selected).tooltip(r.name.clone())
                                 .when(selected,|b|b.primary())
@@ -10786,7 +10793,8 @@ impl View {
                                         .child(h_flex().items_center().min_w_0().gap_1()
                                             .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(r.name.clone()))
                                             .when(!stamp.is_empty(),|row|row.child(div().flex_shrink_0().text_xs().text_color(muted).child(stamp))))
-                                        .child(div().text_xs().text_color(muted).truncate().child(secondary.clone().test_text(secondary)))))
+                                        .child(div().text_xs().text_color(muted).truncate().child(secondary.clone().test_text(secondary))))
+                                    .when_some(self.group_unread_summary(id),|row,summary|row.child(self.group_unread_tag(id,summary,false))))
                                 .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Room(id),w,cx)))
                         })).test_support()))))
             .child(v_flex().flex_shrink_0().gap_1().px_2().py_2().border_t_1().border_color(cx.theme().sidebar_border)
@@ -12720,6 +12728,7 @@ impl View {
                     .test_support(),
             )
             .when_some((!room && is_dot).then(||self.direct_unread_strip(id,cx)).flatten(),|panel,strip|panel.child(strip))
+            .when_some(room.then(||self.group_unread_strip(id,cx)).flatten(),|panel,strip|panel.child(strip))
             .when_some(empty_history_account,|panel,account|panel.child(
                 h_flex().id("dot-empty-history").flex_shrink_0().flex_wrap().gap_2().items_center().justify_center().px_4().py_2()
                     .child(div().text_sm().text_color(cx.theme().muted_foreground)
