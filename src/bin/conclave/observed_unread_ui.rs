@@ -223,7 +223,7 @@ mod tests {
         let before = v.data.clone();
         let mut after = before.clone();
         let row=conclave::dot::verified_message_for_desktop_fixture(&a,&serde_json::json!({
-            "id":remote,"room_id":a.remote_room.as_deref().unwrap(),"account_user_id":"opaque-dot-member",
+            "id":remote,"room_id":a.remote_room.as_deref().unwrap(),"account_user_id":"fixture-dot-member",
             "created_at":"1970-01-01T00:01:40.020Z","content":{"text":"Synthetic local observed reply"}
         })).unwrap();
         after.append(id, row).unwrap();
