@@ -67,6 +67,7 @@ impl View {
             && !self.native.has_draft(cx)
             && !self.restored_draft_stale()
             && self.account_notes_dialog.is_none()
+            && self.account_facts_dialog.is_none()
             && self.room_notes_dialog.is_none()
             && self.memory_migration_dialog.is_none()
             && !self.sealed_memory.has_scope(cx)

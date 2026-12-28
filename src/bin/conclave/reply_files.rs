@@ -93,6 +93,7 @@ impl View {
             || self.direct_reader.is_some()
             || self.vault_busy
             || self.account_notes_dialog.is_some()
+            || self.account_facts_dialog.is_some()
             || self.room_notes_dialog.is_some()
             || self.memory_migration_dialog.is_some()
             || self.sealed_memory.has_scope(cx)

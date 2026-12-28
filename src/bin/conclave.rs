@@ -28,6 +28,8 @@ mod workspace_rooms;
 #[path = "conclave/account_clear.rs"]
 mod account_clear;
 
+#[path = "conclave/account_facts.rs"]
+mod account_facts;
 #[path = "conclave/account_notes.rs"]
 mod account_notes;
 #[path = "conclave/account_remove_unused.rs"]
@@ -1589,6 +1591,8 @@ struct View {
     room_move_dialog: Option<room_member_move::RoomMoveDialog>,
     room_notes_dialog: Option<room_notes::RoomNotesDialog>,
     account_notes_dialog: Option<account_notes::AccountNotesDialog>,
+    account_facts_dialog: Option<account_facts::AccountFactsDialog>,
+    account_fact_scope_generation: Id,
     room_note_prompt_dialog: Option<room_note_prompt::RoomNotePromptDialog>,
     room_remove_empty_dialog: Option<room_remove_empty::RemoveEmptyRoomDialog>,
     artifact_final_path: Entity<InputState>,
@@ -2373,6 +2377,8 @@ impl View {
             room_move_dialog: None,
             room_notes_dialog: None,
             account_notes_dialog: None,
+            account_facts_dialog: None,
+            account_fact_scope_generation: Id::new_v4(),
             room_note_prompt_dialog: None,
             room_remove_empty_dialog: None,
             artifact_final_path,
@@ -3610,6 +3616,7 @@ impl View {
             && self.room_move_dialog.is_none()
             && self.room_notes_dialog.is_none()
             && self.account_notes_dialog.is_none()
+            && self.account_facts_dialog.is_none()
             && self.room_note_prompt_dialog.is_none()
             && self.room_remove_empty_dialog.is_none()
             && self.schedule_delete_dialog.is_none()
@@ -9118,6 +9125,7 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        self.account_fact_scope_generation = Id::new_v4();
         self.reconcile_sealed_memory_scope();
         self.schedule_row_action_generation = Id::new_v4();
         self.reconcile_goal_editor_scope();
@@ -9528,6 +9536,7 @@ impl View {
         self.close_room_move(w, cx);
         self.close_room_notes(w, cx);
         self.close_account_notes(w, cx);
+        self.close_account_facts(w, cx);
         self.close_empty_room_removal(w, cx);
         self.close_current_group_text_reference(w, cx);
         self.direct_reader = None;
@@ -12080,9 +12089,14 @@ impl View {
         }
     }
     fn toggle_conversation_details(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
         // Same owner command for capsule and icon. A modal/settings route
         // cannot dispatch a stale header action through a preserved chat.
-        if self.app_settings_open
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self.account_facts_dialog.is_some()
+            || self.signed_files_dialog.is_some()
+            || self.app_settings_open
             || self.adding
             || self.room_creating
             || self.group_management
@@ -14038,6 +14052,7 @@ impl View {
             || self.room_move_dialog.is_some()
             || self.room_notes_dialog.is_some()
             || self.account_notes_dialog.is_some()
+            || self.account_facts_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
@@ -14727,7 +14742,9 @@ impl View {
                 && !self.group_management
                 && self.data.require_direct_owner(id).is_ok()
             {
-                scroll = scroll.child(self.account_notes_section(id, cx));
+                scroll = scroll
+                    .child(self.account_facts_section(id, cx))
+                    .child(self.account_notes_section(id, cx));
             }
         } else if let Some(room) = room {
             let id = room.id;
@@ -16112,6 +16129,7 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.reconcile_account_notes(window, cx);
+        self.reconcile_account_facts(window, cx);
         self.sync_group_find(cx);
         self.reconcile_goal_editor_scope();
         self.reconcile_page_editor_scope();

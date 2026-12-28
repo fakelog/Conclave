@@ -25,7 +25,7 @@ struct AccountNotePin {
     pane: DotPane,
 }
 impl View {
-    fn account_notes_route_ok(&self, id: Id) -> bool {
+    pub(super) fn account_notes_route_ok(&self, id: Id) -> bool {
         self.selection == Selection::Account(id)
             && self.data.require_direct_owner(id).is_ok()
             && self.details_visible()
