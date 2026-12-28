@@ -145,6 +145,29 @@ fn hash(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+/// image 0.25 recognizes PNM/PAM from its first two bytes alone.
+/// A reviewed, UTF-8 text report beginning "P1:"…"P7:" cannot be PNM:
+/// the pinned decoder requires a numeric/whitespace/comment header (P1–P6)
+/// or a newline immediately after P7. Do not classify such plain text as an
+/// image. Keep every other image guess, including ambiguous PNM, blocked.
+fn requires_image_preparation(bytes: &[u8], mime: &str) -> bool {
+    match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Pnm)
+            if mime.starts_with("text/")
+                && bytes.get(2) == Some(&b':')
+                && std::str::from_utf8(bytes).is_ok_and(|text| {
+                    !text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                }) =>
+        {
+            false
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
 pub struct PreparedFiles {
     account: Account,
     receipts: Vec<FileReceipt>,
@@ -238,7 +261,7 @@ impl PreparedFiles {
             }
             // Supported image payloads continue through the separate, sanitized
             // image workflow; no generic binary bypass of that workflow.
-            if image::guess_format(bytes.as_slice()).is_ok() {
+            if requires_image_preparation(bytes.as_slice(), selection.mime_type) {
                 return Err(Error::Invalid("use image preparation for images"));
             }
             let bytes_len = bytes.len() as u64;

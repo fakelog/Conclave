@@ -2380,3 +2380,89 @@ fn explicit_botark_signed_review_is_not_ordinary_multipart_and_stale_scope_refus
             .is_none()
     );
 }
+
+#[test]
+fn reviewed_plain_text_with_pnm_like_prefix_is_not_an_image_upload() {
+    let a = account();
+    let dir = tempfile::tempdir().unwrap();
+    let scope = crate::workspace::Scope::new(&[dir.path().to_owned()]).unwrap();
+    let first = dir.path().join("priority.txt");
+    let second = dir.path().join("incident.csv");
+    let payload_a = b"P1: incident report\nExact UTF-8 text; no image magic header.\n";
+    let payload_b = b"P7: status,closed\n";
+    for payload in [payload_a.as_slice(), payload_b.as_slice()] {
+        assert_eq!(
+            image::guess_format(payload).unwrap(),
+            image::ImageFormat::Pnm
+        );
+        assert!(!requires_image_preparation(payload, "text/plain"));
+        assert!(requires_image_preparation(
+            payload,
+            "application/octet-stream"
+        ));
+    }
+    for bytes in [
+        b"P1 1 1\n0\n".as_slice(),
+        b"P6\n1 1\n255\n\x00\x00\x00",
+        b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nENDHDR\n\x00",
+        b"P1# header\n1 1\n0",
+        b"P1:\x00binary",
+        b"P1:\xffbinary",
+    ] {
+        assert!(requires_image_preparation(bytes, "text/plain"));
+    }
+    std::fs::write(&first, payload_a).unwrap();
+    std::fs::write(&second, payload_b).unwrap();
+    let prepared = PreparedFiles::open(
+        &scope,
+        &a,
+        &[
+            FileSelection {
+                path: &first,
+                name: "priority.txt",
+                mime_type: "text/plain",
+            },
+            FileSelection {
+                path: &second,
+                name: "incident.csv",
+                mime_type: "text/csv",
+            },
+        ],
+        true,
+    )
+    .unwrap();
+    let receipts = prepared.receipts().to_vec();
+    assert_eq!(receipts[0].sha256, hash(payload_a));
+    assert_eq!(receipts[1].sha256, hash(payload_b));
+    let caption = "Reviewed text files";
+    let journal = DotFileJournal::new(&a, caption, &receipts).unwrap();
+    let m = Message::new_dot_file(&a, caption.into(), journal).unwrap();
+    let mut state = Snapshot::default();
+    state.add_account(a.clone()).unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    store
+        .claim_dot_file_message(&mut state, a.id, m.clone())
+        .unwrap();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let (root, witness) = room_fixture_expected(
+        RoomFixture::Success,
+        cancel.clone(),
+        caption,
+        [
+            ("priority.txt", "text/plain", payload_a.to_vec()),
+            ("incident.csv", "text/csv", payload_b.to_vec()),
+        ],
+    );
+    let result = prepared
+        .approve(&a, &m, &receipts, true)
+        .unwrap()
+        .send_room_inner(&a, &m, Some("fixture-room-token"), &cancel, root);
+    assert!(matches!(&result,Ok(SendOutcome::Accepted{remote_id:Some(id)})if id=="room-message"));
+    assert_eq!(witness.join().unwrap().len(), 5);
+    store
+        .finish_dot_file_message(&mut state, a.id, &m, result)
+        .unwrap();
+    assert_eq!(state.messages(a.id)[0].delivery, Delivery::Accepted);
+}
