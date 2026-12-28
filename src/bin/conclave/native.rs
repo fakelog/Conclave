@@ -1627,7 +1627,7 @@ impl View {
         cx.notify();
         true
     }
-    fn native_current_item_text<'a>(
+    fn native_resolve_item_text<'a>(
         &'a self,
         pin: &NativeItemReadPin,
         cx: &App,
@@ -1650,10 +1650,46 @@ impl View {
             .take(NATIVE_ITEM_PAGE_SIZE)
             .filter(|m| m.item_id == pin.item_id);
         let item = exact.next()?;
-        if exact.next().is_some() || item.text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_none() {
+        if exact.next().is_some() {
             return None;
         }
         Some(&item.text)
+    }
+
+    fn native_current_item_text<'a>(
+        &'a self,
+        pin: &NativeItemReadPin,
+        cx: &App,
+    ) -> Option<&'a str> {
+        self.native_resolve_item_text(pin, cx)
+            .filter(|text| text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_some())
+    }
+
+    fn native_copy_short_item(
+        &mut self,
+        pin: &NativeItemReadPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        if w.has_active_dialog(cx) || w.has_active_sheet(cx) {
+            return false;
+        }
+        let Some(text) = self
+            .native_resolve_item_text(pin, cx)
+            .filter(|text| {
+                !text.is_empty() && text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_none()
+            })
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        // Only the complete already displayed item. Longer items still
+        // require their exact explicit full-reader dialog.
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = "Native assistant item copy requested locally".into();
+        cx.notify();
+        true
     }
 
     fn native_copy_item_reader(
@@ -2030,7 +2066,7 @@ impl View {
             let rid = r.id();
             let final_items = r.state() == NativeState::Completed;
             let messages = r.messages();
-            let reader_scope= (final_items && (messages.len()>NATIVE_ITEM_PAGE_SIZE || messages.iter().any(|m|m.text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_some())))
+            let reader_scope= (final_items && !messages.is_empty())
                 .then(||self.native_journal_row_pin(id,r,painted_page,cx)).flatten();
             let item_page=reader_scope.as_ref().map_or(0,|row|self.native_visible_item_page(row));
             let item_start=item_page.saturating_mul(NATIVE_ITEM_PAGE_SIZE);
@@ -2227,7 +2263,14 @@ impl View {
                                         .text_color(cx.theme().foreground)
                                         .text_sm()
                                         .child(preview_text(&m.text, NATIVE_ITEM_PREVIEW_CHARS)),
-                                ),
+                                )
+                                .when_some(reader_scope.as_ref().filter(|_|!m.text.is_empty()&&m.text.chars().nth(NATIVE_ITEM_PREVIEW_CHARS).is_none()), |item,row|{
+                                    let pin=NativeItemReadPin{row:row.clone(),view_nonce:self.native.item_page_nonce,item_page,item_id:m.item_id.clone()};
+                                    item.child(Button::new(SharedString::from(format!("native-item-copy-{rid}-{}",m.item_id)))
+                                        .small().ghost().compact().icon(gpui_kit::assets::IconName::Copy)
+                                        .tooltip("Copy exact assistant item").accessibility_label("Copy exact assistant item")
+                                        .on_click(cx.listener(move|this,_,w,cx|{this.native_copy_short_item(&pin,w,cx);})))
+                                }),
                         ).test_support()
                 }))
                 .when(messages.len() > NATIVE_ITEM_PAGE_SIZE && reader_scope.is_none(), |p| {
@@ -3369,6 +3412,12 @@ mod tests {
                 assert!(w.find(read.clone()).visible());
                 assert!(
                     w.try_find(SharedString::from(format!(
+                        "native-item-copy-{rid}-fixture-full"
+                    )))
+                    .is_none()
+                );
+                assert!(
+                    w.try_find(SharedString::from(format!(
                         "native-item-read-{rid}-fixture-adjacent"
                     )))
                     .is_none()
@@ -3598,6 +3647,14 @@ mod tests {
                     nonce: old.view_nonce,
                     expected_page: 0,
                 };
+                let old_short = super::NativeItemReadPin {
+                    item_id: "fixture-1".into(),
+                    ..old.clone()
+                };
+                assert_eq!(
+                    view.read(cx).native_resolve_item_text(&old_short, cx),
+                    Some("Item 1")
+                );
                 assert_eq!(
                     view.read(cx).native_current_item_text(&old, cx),
                     Some(first.as_str())
@@ -3614,6 +3671,7 @@ mod tests {
                 view.update(cx, |v, cx| {
                     assert!(!v.native_change_item_page(&action, 1, w, cx));
                     assert!(!v.native_open_item_reader(&old, w, cx));
+                    assert!(!v.native_copy_short_item(&old_short, w, cx));
                 });
                 let read = SharedString::from(format!("native-item-read-{rid}-fixture-16"));
                 for _ in 0..12 {
@@ -3816,6 +3874,217 @@ mod tests {
         assert!(*wrap_rows > 1 && *long_rows > 8);
         assert!(*newline > *empty && *wrap > *empty && *capped > *newline);
         assert!((*cleared - *empty).abs() <= px(1.));
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[::core::prelude::v1::test]
+    fn native_short_completed_item_copy_exact_visible_literal() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_native_short_copy)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    fn exercise_native_short_copy() {
+        use gpui_kit::{
+            ClipboardItem, ParentElement as _, ScrollDelta, component::WindowExt as _, point,
+            test::TestWindowExt,
+        };
+        use std::{cell::RefCell, rc::Rc};
+        let (mut data, one, two) = fixture();
+        let account = data.account(one).unwrap().clone();
+        let literal = "Exact literal 日本語 Ω\n  indented **not rendered** ";
+        let boundary = "Ω".repeat(super::NATIVE_ITEM_PREVIEW_CHARS);
+        let too_long = format!("{boundary}x");
+        let claim = data
+            .native_journal
+            .claim(
+                &account,
+                "fixture-short-copy",
+                NativeMode::ExistingThread,
+                "fixture-model",
+                "medium",
+                "PRIVATE PROMPT",
+                10,
+            )
+            .unwrap();
+        let rid = claim.id();
+        let target = claim.draft().target();
+        let turn = rid.to_string();
+        data.native_journal
+            .event(
+                rid,
+                target,
+                NativeTurnEvent::Accepted {
+                    turn_id: turn.clone(),
+                },
+                11,
+            )
+            .unwrap();
+        data.native_journal
+            .finish(
+                rid,
+                target,
+                Ok(NativeTurnObservation {
+                    target: target.clone(),
+                    turn_id: turn,
+                    messages: vec![
+                        NativeMessageObservation {
+                            item_id: "visible-short".into(),
+                            text: literal.into(),
+                        },
+                        NativeMessageObservation {
+                            item_id: "boundary".into(),
+                            text: boundary.clone(),
+                        },
+                        NativeMessageObservation {
+                            item_id: "too-long".into(),
+                            text: too_long.clone(),
+                        },
+                    ],
+                    tools: vec![],
+                }),
+                12,
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1024.), px(768.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Account(one), w, cx);
+                assert!(v.open_inspector_pane(one, DotPane::Native, w, cx));
+            });
+            w.render_frame(cx);
+            w.click("native-index-select-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let pin = cx
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                let copy = SharedString::from(format!("native-item-copy-{rid}-visible-short"));
+                for _ in 0..12 {
+                    if w.try_find(copy.clone()).is_some_and(|r| r.visible()) {
+                        break;
+                    }
+                    w.scroll(
+                        "native-journal",
+                        ScrollDelta::Pixels(point(px(0.), px(-160.))),
+                        cx,
+                    );
+                }
+                assert!(w.find(copy.clone()).visible());
+                assert!(
+                    w.try_find(SharedString::from(format!(
+                        "native-item-copy-{rid}-boundary"
+                    )))
+                    .is_some()
+                );
+                assert!(
+                    w.try_find(SharedString::from(format!(
+                        "native-item-copy-{rid}-too-long"
+                    )))
+                    .is_none()
+                );
+                let pin = view.update(cx, |v, cx| super::NativeItemReadPin {
+                    row: v
+                        .native_journal_row_pin(one, v.data.native_journal.get(rid).unwrap(), 0, cx)
+                        .unwrap(),
+                    view_nonce: v.native.item_page_nonce,
+                    item_page: 0,
+                    item_id: "visible-short".into(),
+                });
+                cx.write_to_clipboard(ClipboardItem::new_string("SENTINEL".into()));
+                w.click(copy, cx);
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                    Some(literal)
+                );
+                view.update(cx, |v, cx| {
+                    let long = super::NativeItemReadPin {
+                        item_id: "too-long".into(),
+                        ..pin.clone()
+                    };
+                    assert!(!v.native_copy_short_item(&long, w, cx));
+                    let limit = super::NativeItemReadPin {
+                        item_id: "boundary".into(),
+                        ..pin.clone()
+                    };
+                    assert_eq!(
+                        v.native_resolve_item_text(&limit, cx),
+                        Some(boundary.as_str())
+                    );
+                    assert!(v.native_current_item_text(&limit, cx).is_none());
+                });
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                    Some(literal)
+                );
+                let modal = w.open_dialog(cx, |d, _, _| {
+                    d.title("Synthetic unrelated dialog").child("No copying")
+                });
+                view.update(cx, |v, cx| assert!(!v.native_copy_short_item(&pin, w, cx)));
+                w.close_dialog_by_id(modal, cx);
+                pin
+            })
+            .unwrap();
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.native_set_journal_filter(JournalFilter::Terminal, cx);
+                v.native_set_journal_filter(JournalFilter::All, cx);
+                assert!(!v.native_copy_short_item(&pin, w, cx));
+                let fresh = super::NativeItemReadPin {
+                    view_nonce: v.native.item_page_nonce,
+                    ..pin.clone()
+                };
+                v.navigate(Selection::Account(two), w, cx);
+                assert!(!v.native_copy_short_item(&fresh, w, cx));
+                assert!(v.credentials.is_empty() && v.native.jobs.is_empty());
+            });
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some(literal)
+            );
+        })
+        .unwrap();
         assert_eq!(std::fs::read(path).unwrap(), baseline);
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
