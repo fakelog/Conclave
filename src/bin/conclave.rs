@@ -15289,9 +15289,12 @@ impl View {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_group_watch(id, cx))),
             )
-            .when(has_dot && r.paused == Some(conclave::PauseReason::DeliveryUnknown) && !r.queue.is_empty(), |p| {
-                p.child(self.group_queue_resume_button(id, cx))
-            })
+            .when(
+                has_dot
+                    && r.paused == Some(conclave::PauseReason::DeliveryUnknown)
+                    && !r.queue.is_empty(),
+                |p| p.child(self.group_queue_resume_button(id, cx)),
+            )
             .when_some(
                 GroupNextTurnPin::capture(&self.data, &self.credentials, id).ok(),
                 |p, pin| {
