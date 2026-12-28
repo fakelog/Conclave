@@ -1814,6 +1814,7 @@ struct View {
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
     live_notice_gate: conclave::local_settings::LiveNoticeGate,
+    observed_unread: conclave::observed_unread::ObservedUnread,
     dot_threads_observed: Option<(Account, conclave::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, conclave::dot_goal::GoalObservation)>,
     dot_auth_hints_open: bool,
@@ -2635,6 +2636,7 @@ impl View {
             dot_live: None,
             dot_live_mode: DotLiveMode::Sse,
             live_notice_gate: Default::default(),
+            observed_unread: Default::default(),
             dot_threads_observed: None,
             dot_goal_observed: None,
             dot_auth_hints_open: false,
@@ -4641,6 +4643,19 @@ impl View {
                         let notice = merged.added > 0
                             && this.qualifies_live_dot_notice(&next, id, live_started_ms, cx);
                         this.store.save(&next)?;
+                        // This callback has verified the current authenticated
+                        // account, credential generation and exact live lease.
+                        // Only the already committed new assistant rows can
+                        // create session-local unread observations.
+                        this.observed_unread.observe_live(
+                            &this.data, &next, &this.credentials,
+                            conclave::observed_unread::Observation {
+                                account: &expected, generation,
+                                started_ms: live_started_ms,
+                                now_ms: conclave::now_ms(),
+                                window_inactive: cx.active_window().is_none(),
+                            },
+                        );
                         this.data = next;
                         if notice {
                             this.request_live_dot_notice(cx);
@@ -9171,6 +9186,7 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        self.observed_unread.reconcile(&self.data, &self.credentials);
         self.account_fact_scope_generation = Id::new_v4();
         self.reconcile_sealed_memory_scope();
         self.schedule_row_action_generation = Id::new_v4();

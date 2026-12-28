@@ -60,36 +60,11 @@ pub fn fresh_live_dot_reply(
     started_ms: u64,
     now_ms: u64,
 ) -> bool {
-    if started_ms == 0
-        || now_ms < started_ms
-        || !before.local_settings.dot_live_notifications
-        || before.require_direct_owner(id).is_err()
-        || after.require_direct_owner(id).is_err()
-    {
-        return false;
-    }
-    let Ok(account) = before.account(id) else {
-        return false;
-    };
-    if account.provider != crate::Provider::Dot
-        || account.remote_profile.is_none()
-        || account.remote_room.is_none()
-        || after.account(id).ok() != Some(account)
-    {
-        return false;
-    }
-    let known: std::collections::BTreeSet<_> = before
-        .messages(id)
-        .iter()
-        .filter_map(|m| m.remote_id.as_deref())
-        .collect();
-    after.messages(id).iter().any(|m|m.role==crate::Role::Assistant && m.member.is_none() && m.delivery==crate::Delivery::Accepted
-        && m.created_at_ms>=started_ms && m.created_at_ms<=now_ms
-        // Avoid old events replayed in a long-running subscription: only
-        // server-dated messages no older than one minute are eligible.
-        && now_ms.saturating_sub(m.created_at_ms)<=60_000
-        && m.remote_id.as_deref().is_some_and(|r|!known.contains(r)&&after.dot_message_deleted_at(id,r).is_none())
-        && !m.dot_observation.as_ref().is_some_and(|o|o.elicitation.is_some()))
+    before.local_settings.dot_live_notifications
+        && !crate::observed_unread::fresh_live_dot_message_ids(
+            before, after, id, started_ms, now_ms,
+        )
+        .is_empty()
 }
 
 /// Rate limit one generic notification per five monotonic seconds; a burst
@@ -280,6 +255,18 @@ mod tests {
             let mut m = Message::new(role, "private fixture text".into(), None, delivery).unwrap();
             m.remote_id = remote.map(str::to_owned);
             m.created_at_ms = stamp;
+            if delivery == Delivery::Accepted
+                && matches!(role, Role::Assistant | Role::User)
+                && stamp != 0
+                && remote.is_some_and(crate::dot::valid_id)
+            {
+                crate::dot_observation::record_verified_created_at(
+                    &mut m,
+                    "fixture-room",
+                    stamp * 1_000_000,
+                )
+                .unwrap();
+            }
             m
         };
         let mut after = before.clone();
