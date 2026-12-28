@@ -49,6 +49,9 @@ mod sections_dialog;
 
 #[path = "conclave/composer_attachments.rs"]
 mod composer_attachments;
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "conclave/composer_grow.rs"]
+mod composer_grow;
 #[path = "conclave/goal_editor.rs"]
 mod goal_editor;
 #[path = "conclave/group_brief.rs"]
@@ -2185,7 +2188,14 @@ impl View {
                 .placeholder("Vault passphrase (12+ characters)")
                 .masked(true)
         });
-        let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a message…"));
+        // GPUI measures actual wrapped rows at the available width (including
+        // wide glyphs and trailing newlines), unlike a fixed character count.
+        // Eight 22px rows plus stock input padding stay below the 200px cap.
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .placeholder("Write a message…")
+        });
         cx.observe(&composer, |this, _, cx| {
             let empty = this.composer.read(cx).value().is_empty();
             if this.dot_starter_draft_empty != empty {
@@ -12824,10 +12834,7 @@ impl View {
                             })
                             .child(Button::new("workbench-prompts").icon(IconName::BookOpen).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Prompt library").accessibility_label("Prompt library").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
                             .when(!room,|bar|bar.child(Button::new("workbench-context").icon(IconName::FolderOpen).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Workspace context").accessibility_label("Workspace context").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Context,w,cx)))))
-                            .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer).appearance(false).bordered(false).h(px({
-                                    let draft=self.composer.read(cx).value();
-                                    (32.+22.*(draft.lines().map(|line|line.chars().count().saturating_sub(1)/55+1).sum::<usize>().saturating_sub(1) as f32)).min(200.)
-                                })).text_size(px(14.)).line_height(px(22.))))
+                            .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer).appearance(false).bordered(false).text_size(px(14.)).line_height(px(22.))))
                             .when(is_dot, |bar|bar.child(Button::new("queue-locally").small().ghost().label("Queue").disabled(self.unsent_disabled_reason(id,cx).is_some()).tooltip(self.unsent_disabled_reason(id,cx).unwrap_or(if cx.platform_info().is_mac() {"Queue text locally without sending (Cmd+Enter)"} else {"Queue text locally without sending (Ctrl+Enter)"})).on_click(cx.listener(move|this,_,w,cx|this.enqueue_unsent(id,w,cx)))))
                             .child(
                                 Button::new("send")
