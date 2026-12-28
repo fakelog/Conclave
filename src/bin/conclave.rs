@@ -8,6 +8,8 @@ mod account_install;
 
 #[path = "conclave/app_settings.rs"]
 mod app_settings;
+#[path = "conclave/details_shortcut.rs"]
+mod details_shortcut;
 #[path = "conclave/dot_batch_dialog.rs"]
 mod dot_batch_dialog;
 #[path = "conclave/dot_delete_ui.rs"]
@@ -173,7 +175,7 @@ use std::{
     },
 };
 
-gpui_kit::actions!(conclave_nav, [OpenPalette, OpenSearch]);
+gpui_kit::actions!(conclave_nav, [OpenPalette, OpenSearch, ToggleDetails]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
@@ -12344,7 +12346,11 @@ impl View {
             .rounded_full()
             .w(rems(2.))
             .h(rems(2.))
-            .tooltip(title)
+            .tooltip(if cx.platform_info().is_mac() {
+                title.to_owned()
+            } else {
+                format!("{title} (Ctrl+I)")
+            })
             .accessibility_label(title)
             .aria_expanded(self.details_visible())
             .on_click(cx.listener(|this, _, w, cx| this.toggle_conversation_details(w, cx)))
@@ -16408,6 +16414,9 @@ impl Render for View {
             .on_action(
                 cx.listener(|this, _: &OpenSearch, w, cx| this.navigate(Selection::Search, w, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ToggleDetails, w, cx| this.keyboard_toggle_details(w, cx)),
+            )
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -16510,6 +16519,9 @@ fn bind_navigation_keys(cx: &mut App) {
             Some("Conclave"),
         ),
     ]);
+    if !mac {
+        cx.bind_keys([KeyBinding::new("ctrl-i", ToggleDetails, Some("Conclave"))]);
+    }
 }
 
 fn main() {
