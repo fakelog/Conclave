@@ -1,17 +1,182 @@
-//! Local reviewed Save for part-only attachments. An exact fresh history
+//! Local reviewed Save for typed part-only and known-file attachments. An exact fresh history
 //! proof is required, with no URL persistence or file-ID fallback.
 use super::*;
 use conclave::{
     active_route::{RouteUse, WorkerRoutePin},
     dot::{
-        HistoryPartDownloadError, HistoryPartDownloadPlan, HistoryPartDownloadResult,
-        HistoryPartDownloaded, RemoteAttachment,
+        HistoryFileDownloadPlan, HistoryFileDownloaded, HistoryPartDownloadError,
+        HistoryPartDownloadPlan, HistoryPartDownloadResult, HistoryPartDownloaded,
+        RemoteAttachment,
     },
     export::PinnedOutput,
 };
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Part,
+    File,
+}
+impl SourceKind {
+    fn identity(self, a: &RemoteAttachment) -> Option<&str> {
+        match self {
+            Self::Part if a.file_id.is_none() => a.attachment_id.as_deref(),
+            Self::File => a.file_id.as_deref(),
+            _ => None,
+        }
+    }
+    fn review_title(self) -> &'static str {
+        match self {
+            Self::Part => "Review history attachment save",
+            Self::File => "Review fresh-history file save",
+        }
+    }
+    fn review_element(self) -> &'static str {
+        match self {
+            Self::Part => "history-part-review",
+            Self::File => "history-file-review",
+        }
+    }
+    fn confirm_element(self) -> &'static str {
+        match self {
+            Self::Part => "history-part-confirm",
+            Self::File => "history-file-confirm",
+        }
+    }
+    fn cancel_element(self) -> &'static str {
+        match self {
+            Self::Part => "history-part-cancel",
+            Self::File => "history-file-cancel",
+        }
+    }
+}
+enum Plan {
+    Part(HistoryPartDownloadPlan),
+    File(HistoryFileDownloadPlan),
+}
+impl Plan {
+    fn prepare(
+        scope: &PartScope,
+        state: &Snapshot,
+        credentials: &Credentials,
+    ) -> conclave::Result<Self> {
+        let identity = scope
+            .kind
+            .identity(&scope.attachment)
+            .ok_or(Error::Conflict)?;
+        match scope.kind {
+            SourceKind::Part => Ok(Self::Part(HistoryPartDownloadPlan::prepare(
+                state,
+                credentials,
+                scope.account.id,
+                scope.local_message,
+                identity,
+            )?)),
+            SourceKind::File => Ok(Self::File(HistoryFileDownloadPlan::prepare(
+                state,
+                credentials,
+                scope.account.id,
+                scope.local_message,
+                identity,
+            )?)),
+        }
+    }
+    fn account(&self) -> &Account {
+        match self {
+            Self::Part(p) => p.account(),
+            Self::File(p) => p.account(),
+        }
+    }
+    fn attachment(&self) -> &RemoteAttachment {
+        match self {
+            Self::Part(p) => p.attachment(),
+            Self::File(p) => p.attachment(),
+        }
+    }
+    fn message_id(&self) -> &str {
+        match self {
+            Self::Part(p) => p.message_id(),
+            Self::File(p) => p.message_id(),
+        }
+    }
+    fn kind(&self) -> SourceKind {
+        match self {
+            Self::Part(_) => SourceKind::Part,
+            Self::File(_) => SourceKind::File,
+        }
+    }
+    fn identity(&self) -> &str {
+        match self {
+            Self::Part(p) => p.attachment_id(),
+            Self::File(p) => p.file_id(),
+        }
+    }
+    fn current(&self, state: &Snapshot, credentials: &Credentials) -> bool {
+        match self {
+            Self::Part(p) => p.current(state, credentials),
+            Self::File(p) => p.current(state, credentials),
+        }
+    }
+    fn fetch(
+        &self,
+        adapter: &Adapter,
+        account: &Account,
+        secret: &str,
+        cancel: &AtomicBool,
+    ) -> HistoryPartDownloadResult<Downloaded> {
+        match self {
+            Self::Part(p) => adapter
+                .dot_download_history_part(account, Some(secret), p, cancel)
+                .map(Downloaded::Part),
+            Self::File(p) => adapter
+                .dot_download_history_file(account, Some(secret), p, cancel)
+                .map(Downloaded::File),
+        }
+    }
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    fn fixture(&self, bytes: Vec<u8>) -> HistoryPartDownloadResult<Downloaded> {
+        match self {
+            Self::Part(p) => conclave::dot::history_part_downloaded_for_desktop_fixture(p, bytes)
+                .map(Downloaded::Part),
+            Self::File(p) => conclave::dot::history_file_downloaded_for_desktop_fixture(p, bytes)
+                .map(Downloaded::File),
+        }
+        .map_err(HistoryPartDownloadError::from)
+    }
+}
+enum Downloaded {
+    Part(HistoryPartDownloaded),
+    File(HistoryFileDownloaded),
+}
+impl Downloaded {
+    fn save_pinned(
+        &self,
+        plan: &Plan,
+        state: &Snapshot,
+        credentials: &Credentials,
+        out: &PinnedOutput,
+    ) -> conclave::Result<()> {
+        match (self, plan) {
+            (Self::Part(d), Plan::Part(p)) => d.save_pinned(p, state, credentials, out),
+            (Self::File(d), Plan::File(p)) => d.save_pinned(p, state, credentials, out),
+            _ => Err(Error::Conflict),
+        }
+    }
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Part(d) => d.receipt().bytes,
+            Self::File(d) => d.receipt().bytes,
+        }
+    }
+    fn sha256(&self) -> &str {
+        match self {
+            Self::Part(d) => &d.receipt().sha256,
+            Self::File(d) => &d.receipt().sha256,
+        }
+    }
+}
 #[derive(Clone, PartialEq, Eq)]
 struct PartScope {
+    kind: SourceKind,
     account: Account,
     generation: Id,
     route_generation: Id,
@@ -25,7 +190,7 @@ pub(super) struct PartReview {
     id: Id,
     handle: DialogId,
     scope: PartScope,
-    plan: HistoryPartDownloadPlan,
+    plan: Plan,
     destination: PinnedOutput,
     invalidated: bool,
 }
@@ -37,14 +202,14 @@ pub(super) struct PartWorker {
 struct Transfer {
     id: Id,
     scope: PartScope,
-    plan: HistoryPartDownloadPlan,
+    plan: Plan,
     destination: PinnedOutput,
 }
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 pub(super) struct PartTestCompletion {
     pin: WorkerRoutePin,
     transfer: Transfer,
-    result: HistoryPartDownloadResult<HistoryPartDownloaded>,
+    result: HistoryPartDownloadResult<Downloaded>,
 }
 impl View {
     fn history_part_route(&self, id: Id) -> bool {
@@ -74,14 +239,13 @@ impl View {
         id: Id,
         local_message: Id,
         remote: &str,
-        attachment: &RemoteAttachment,
+        source: (SourceKind, &RemoteAttachment),
         cx: &App,
     ) -> Option<PartScope> {
+        let (kind, attachment) = source;
         if !self.history_part_route(id)
-            || attachment.file_id.is_some()
-            || !attachment
-                .attachment_id
-                .as_deref()
+            || !kind
+                .identity(attachment)
                 .is_some_and(conclave::dot::valid_id)
             || !conclave::dot::valid_id(remote)
         {
@@ -108,6 +272,7 @@ impl View {
             return None;
         }
         Some(PartScope {
+            kind,
             account: account.clone(),
             generation: self.credentials.generation(id)?,
             route_generation: self.profile_switch_route_generation,
@@ -123,7 +288,7 @@ impl View {
             scope.account.id,
             scope.local_message,
             &scope.remote,
-            &scope.attachment,
+            (scope.kind, &scope.attachment),
             cx,
         )
         .as_ref()
@@ -169,13 +334,31 @@ impl View {
             .child(div().text_xs().child("Observed attachment parts without a file ID. A fresh exact attachment URL is required."))
             .child(div().id("history-part-save-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.into_iter().map(|(local,remote,attachment)|{
                 let part=attachment.attachment_id.as_deref().unwrap();
-                let painted=self.history_part_scope(id,local,remote,attachment,cx);
+                let painted=self.history_part_scope(id,local,remote,(SourceKind::Part,attachment),cx);
                 Button::new(SharedString::from(format!("history-part-save-{local}-{part}"))).small().outline()
                     .label(format!("Review history attachment save: {}",attachment.name.as_deref().unwrap_or(part)))
                     .tooltip("Only a fresh latest-history URL for this exact part. No filename fallback.")
                     .disabled(painted.is_none()||self.history_part_review.is_some()||!self.history_part_idle(id))
                     .on_click(cx.listener(move|v,_,w,cx|{if let Some(scope)=painted.as_ref(){v.open_history_part(scope,w,cx)}}))
             })))))
+    }
+    pub(super) fn history_file_save_button(
+        &self,
+        id: Id,
+        local: Id,
+        remote: &str,
+        attachment: &RemoteAttachment,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let painted =
+            self.history_part_scope(id, local, remote, (SourceKind::File, attachment), cx);
+        let file = attachment.file_id.as_deref().unwrap_or("unavailable");
+        Button::new(SharedString::from(format!("history-file-save-{local}-{file}"))).small().outline()
+            .label("Review fresh-history file save")
+            .accessibility_label(format!("Review fresh-history file save {}",attachment.name.as_deref().unwrap_or(file)))
+            .tooltip("Separate alternative using only a current exact history storage URL. Never automatic fallback.")
+            .disabled(painted.is_none()||self.history_part_review.is_some()||!self.history_part_idle(id))
+            .on_click(cx.listener(move|v,_,w,cx|{if let Some(scope)=painted.as_ref(){v.open_history_part(scope,w,cx)}}))
     }
     fn open_history_part(&mut self, scope: &PartScope, w: &mut Window, cx: &mut Context<Self>) {
         if self.history_part_review.is_some()
@@ -187,20 +370,11 @@ impl View {
             return;
         }
         let result = (|| -> conclave::Result<_> {
-            let plan = HistoryPartDownloadPlan::prepare(
-                &self.data,
-                &self.credentials,
-                scope.account.id,
-                scope.local_message,
-                scope
-                    .attachment
-                    .attachment_id
-                    .as_deref()
-                    .ok_or(Error::Conflict)?,
-            )?;
+            let plan = Plan::prepare(scope, &self.data, &self.credentials)?;
             if plan.account() != &scope.account
                 || plan.attachment() != &scope.attachment
                 || plan.message_id() != scope.remote
+                || plan.kind() != scope.kind
             {
                 return Err(Error::Conflict);
             }
@@ -225,20 +399,20 @@ impl View {
             let ready=v.history_part_ready(d,app);
             let account=d.scope.account.name.clone();let workspace=d.scope.account.dot_account_id.as_deref().unwrap_or("Credential default").to_owned();
             let profile=d.scope.account.remote_profile.clone().unwrap_or_default();let room=d.scope.account.remote_room.clone().unwrap_or_default();
-            let name=d.scope.attachment.name.clone().unwrap_or_else(||"Unnamed attachment".into());let part=d.plan.attachment_id().to_owned();let remote=d.plan.message_id().to_owned();
+            let name=d.scope.attachment.name.clone().unwrap_or_else(||"Unnamed attachment".into());let part=d.plan.identity().to_owned();let remote=d.plan.message_id().to_owned();
             let output=d.destination.path().display().to_string();let cancel=weak.clone();let confirm=weak.clone();let closed=weak.clone();
-            dialog.title("Review history attachment save").width(window.rem_size()*34.).overlay_closable(false)
-                .child(v_flex().id("history-part-review").gap_2().test_support()
+            dialog.title(d.scope.kind.review_title()).width(window.rem_size()*34.).overlay_closable(false)
+                .child(v_flex().id(d.scope.kind.review_element()).gap_2().test_support()
                     .child(div().text_sm().child(format!("Account: {account} • Workspace: {workspace}")))
                     .child(div().text_xs().child(format!("Profile: {profile} • Room: {room}")))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
-                    .child(div().text_xs().child(format!("Message: {remote} • Attachment part: {part}")))
+                    .child(div().text_xs().child(format!("Message: {remote} • {}: {part}",if d.scope.kind==SourceKind::Part{"Attachment part"}else{"Existing file ID"})))
                     .child(div().text_xs().whitespace_normal().child(format!("New local output: {output}")))
-                    .child(div().text_xs().child("Checks the exact latest verified room history (up to 32 messages), then downloads only the current permitted storage URL for this observed part. No file ID inferred, no filename fallback, no bearer to storage, no overwrite or automatic retry."))
+                    .child(div().text_xs().child(if d.scope.kind==SourceKind::Part{"Checks the exact latest verified room history (up to 32 messages), then downloads only the current permitted storage URL for this observed part. No file ID inferred, no filename fallback, no bearer to storage, no overwrite or automatic retry."}else{"Separate alternative: checks the exact latest verified room history (up to 32 messages), then downloads only the current permitted storage URL for this exact known file ID. This does not use room-file or account-file metadata. No bearer to storage, overwrite, automatic retry or fallback."}))
                     .when(!ready,|p|p.child(div().text_xs().child("Route, attachment or output changed; cancel and review again."))))
                 .footer(h_flex().gap_2().flex_wrap()
-                    .child(Button::new("history-part-cancel").label("Cancel").on_click(move|_,w,app|{let _=cancel.update(app,|v,cx|v.close_history_part(handle,id,w,cx));}))
-                    .child(Button::new("history-part-confirm").primary().label("Save reviewed attachment").disabled(!ready).on_click(move|_,w,app|{let _=confirm.update(app,|v,cx|v.confirm_history_part(handle,id,w,cx));})))
+                    .child(Button::new(d.scope.kind.cancel_element()).label("Cancel").on_click(move|_,w,app|{let _=cancel.update(app,|v,cx|v.close_history_part(handle,id,w,cx));}))
+                    .child(Button::new(d.scope.kind.confirm_element()).primary().label("Save reviewed attachment").disabled(!ready).on_click(move|_,w,app|{let _=confirm.update(app,|v,cx|v.confirm_history_part(handle,id,w,cx));})))
                 .on_close(move|_,_,app|{let _=closed.update(app,|v,cx|{if v.history_part_review.as_ref().is_some_and(|d|d.id==id&&d.handle==handle){v.history_part_review=None;cx.notify();}});})
         });
         opening.set(Some(handle));
@@ -362,11 +536,7 @@ impl View {
         cx.notify();
         #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
         if let Some(bytes) = self.history_part_fixture_transport.as_ref() {
-            let result = conclave::dot::history_part_downloaded_for_desktop_fixture(
-                &transfer.plan,
-                bytes.clone(),
-            )
-            .map_err(HistoryPartDownloadError::from);
+            let result = transfer.plan.fixture(bytes.clone());
             self.history_part_fixture_pending = Some(PartTestCompletion {
                 pin,
                 transfer,
@@ -379,10 +549,10 @@ impl View {
                 .adapter()
                 .map_err(HistoryPartDownloadError::from)
                 .and_then(|adapter| {
-                    adapter.dot_download_history_part(
+                    transfer.plan.fetch(
+                        &adapter,
                         pin.account(),
-                        Some(secret.as_str()),
-                        &transfer.plan,
+                        secret.as_str(),
                         &pin.cancellation(),
                     )
                 });
@@ -398,7 +568,7 @@ impl View {
         &mut self,
         pin: WorkerRoutePin,
         transfer: Transfer,
-        result: HistoryPartDownloadResult<HistoryPartDownloaded>,
+        result: HistoryPartDownloadResult<Downloaded>,
         cx: &mut Context<Self>,
     ) {
         let aid = transfer.scope.account.id;
@@ -428,7 +598,7 @@ impl View {
         self.status = if current {
             match result{
             Ok(download)=>match download.save_pinned(&transfer.plan,&self.data,&self.credentials,&transfer.destination){
-                Ok(())=>format!("Saved exact history attachment: {} bytes • SHA-256 {}",download.receipt().bytes,download.receipt().sha256),
+                Ok(())=>format!("Saved exact history attachment: {} bytes • SHA-256 {}",download.bytes(),download.sha256()),
                 Err(e)=>format!("History attachment not saved: {e}. No overwrite."),
             },
             Err(HistoryPartDownloadError::LatestPageMiss)=>"Message not verified in the latest page (up to 32 messages). No file downloaded or written. Loading older local history does not expand this proof.".into(),
@@ -457,12 +627,22 @@ mod tests {
         std::thread::Builder::new()
             .name("history-part-save".into())
             .stack_size(64 * 1024 * 1024)
-            .spawn(exercise)
+            .spawn(|| exercise(SourceKind::Part))
             .unwrap()
             .join()
             .unwrap();
     }
-    fn exercise() {
+    #[::core::prelude::v1::test]
+    fn native_known_file_fresh_history_alternative_exact_save_and_stale_route() {
+        std::thread::Builder::new()
+            .name("history-known-file-save".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| exercise(SourceKind::File))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise(kind: SourceKind) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
@@ -490,7 +670,7 @@ mod tests {
         row.remote_id = Some("fixture-message".into());
         row.dot_attachments = vec![RemoteAttachment {
             attachment_id: Some("fixture-part".into()),
-            file_id: None,
+            file_id: (kind == SourceKind::File).then(|| "CalpicoFile_fixture".into()),
             name: Some("part.txt".into()),
             mime_type: Some("text/plain".into()),
         }];
@@ -533,7 +713,11 @@ mod tests {
         let view = slot.borrow_mut().take().unwrap();
         let output = dir.path().join("saved.txt");
         let stale = dir.path().join("stale.txt");
-        let button = SharedString::from(format!("history-part-save-{local}-fixture-part"));
+        let button = SharedString::from(match kind {
+            SourceKind::Part => format!("history-part-save-{local}-fixture-part"),
+            SourceKind::File => format!("history-file-save-{local}-CalpicoFile_fixture"),
+        });
+        let stale_review = RefCell::new(None);
         cx.update_window(window, |_, w, app| {
             view.update(app, |v, cx| {
                 v.history_part_fixture_transport = Some(b"exact local fixture bytes".to_vec());
@@ -563,14 +747,48 @@ mod tests {
                 w.render_frame(app);
                 crate::reveal_inspector_section(w, button.clone(), app);
                 assert_ne!(w.find(button.clone()).disabled(), Some(true));
-                assert!(w.try_find("dot-download-0").is_none());
+                assert_eq!(
+                    w.try_find("dot-download-0").is_some(),
+                    kind == SourceKind::File
+                );
+                if kind == SourceKind::File {
+                    assert!(
+                        w.try_find(SharedString::from(format!(
+                            "history-part-save-{local}-fixture-part"
+                        )))
+                        .is_none()
+                    );
+                    assert!(
+                        w.try_find(SharedString::from(format!(
+                            "dot-account-file-{local}-CalpicoFile_fixture"
+                        )))
+                        .is_none()
+                    );
+                }
                 w.click(button.clone(), app);
                 let d = view.read(app).history_part_review.as_ref().unwrap();
-                assert_eq!(d.plan.attachment_id(), "fixture-part");
-                assert!(d.plan.attachment().file_id.is_none());
+                assert_eq!(
+                    d.plan.identity(),
+                    if kind == SourceKind::Part {
+                        "fixture-part"
+                    } else {
+                        "CalpicoFile_fixture"
+                    }
+                );
+                assert!(d.plan.kind() == kind);
+                assert_eq!(
+                    d.plan.attachment().file_id.is_some(),
+                    kind == SourceKind::File
+                );
+                if let Some((handle, id)) = stale_review.borrow_mut().take() {
+                    view.update(app, |v, cx| v.confirm_history_part(handle, id, w, cx));
+                    assert!(view.read(app).history_part_fixture_pending.is_none());
+                    assert!(view.read(app).history_part_review.is_some());
+                }
                 w.render_frame(app);
-                assert_ne!(w.find("history-part-confirm").disabled(), Some(true));
-                w.click("history-part-confirm", app);
+                assert!(w.try_find(kind.review_element()).is_some());
+                assert_ne!(w.find(kind.confirm_element()).disabled(), Some(true));
+                w.click(kind.confirm_element(), app);
                 assert!(view.read(app).history_part_fixture_pending.is_some());
             })
             .unwrap();
@@ -592,6 +810,21 @@ mod tests {
             cx.run_until_parked();
         };
         set_path(&mut cx, &stale);
+        if kind == SourceKind::File {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                crate::reveal_inspector_section(w, button.clone(), app);
+                w.click(button.clone(), app);
+                let d = view.read(app).history_part_review.as_ref().unwrap();
+                *stale_review.borrow_mut() = Some((d.handle, d.id));
+                w.render_frame(app);
+                w.click(kind.cancel_element(), app);
+                assert!(view.read(app).history_part_review.is_none());
+            })
+            .unwrap();
+            cx.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
         confirm(&mut cx);
         assert!(!stale.exists());
         set_path(&mut cx, &output);
@@ -600,6 +833,23 @@ mod tests {
         assert!(!stale.exists() && !output.exists());
         assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
         set_path(&mut cx, &output);
+        if kind == SourceKind::File {
+            // Same path and same local message, but different credential
+            // generation while the exact synthetic worker is held.
+            confirm(&mut cx);
+            cx.update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    v.credentials
+                        .set(id, "replacement-synthetic-no-provider".into())
+                        .unwrap();
+                    v.invalidate_history_part_scope(w, cx);
+                    cx.notify();
+                })
+            })
+            .unwrap();
+            complete(&mut cx);
+            assert!(!output.exists());
+        }
         confirm(&mut cx);
         complete(&mut cx);
         assert_eq!(

@@ -15571,10 +15571,12 @@ impl View {
                                 self.data.messages(id).iter().rev().filter_map(|m|m.remote_id.as_ref().filter(|remote|self.data.dot_message_deleted_at(id,remote).is_none()).map(|remote|(remote,m))).flat_map(|(remote,m)|m.dot_attachments.iter().filter_map(move|att|att.file_id.as_ref().filter(|file|conclave::dot::valid_id(file)).map(|file|(remote,file,att,m.id)))).take(32).enumerate().map(|(n,(remote,file,att,local_message))|{
                                     let alternative=conclave::dot::account_file_id(file).then(||self.account_file_save_button(id,local_message,remote,file,att,cx));
                                     let preview=self.room_file_preview_button(id,local_message,remote,file,att,cx);
+                                    let history_alternative=self.history_file_save_button(id,local_message,remote,att,cx);
                                     let remote=remote.clone();let file=file.clone();
                                     v_flex().gap_1()
                                         .child(Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx))))
                                         .child(preview)
+                                        .child(history_alternative)
                                         .when_some(alternative,|row,button|row.child(button))
                                 })
                             )))

@@ -740,3 +740,34 @@ pub fn history_part_downloaded_for_desktop_fixture(
         bytes,
     })
 }
+
+/// Synthetic native save fixture for the distinct known-file review only.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn history_file_downloaded_for_desktop_fixture(
+    plan: &HistoryFileDownloadPlan,
+    bytes: Vec<u8>,
+) -> Result<HistoryFileDownloaded> {
+    if bytes.len() as u64 > MAX_DOWNLOAD {
+        return Err(Error::Limit);
+    }
+    let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(HistoryFileDownloaded {
+        nonce: plan.0.nonce,
+        receipt: HistoryFileReceipt {
+            message_id: plan.message_id().to_owned(),
+            file_id: plan.file_id().to_owned(),
+            attachment_id: plan.attachment().attachment_id.clone(),
+            bytes: bytes.len(),
+            sha256,
+            mime_type: Some("application/octet-stream".into()),
+            transport_mime_type: Some("application/octet-stream".into()),
+            room_declared_mime_type: None,
+        },
+        bytes,
+    })
+}

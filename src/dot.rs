@@ -13993,4 +13993,6 @@ pub use history_part::{
 
 #[cfg(feature = "desktop-smoke")]
 #[doc(hidden)]
-pub use history_part::history_part_downloaded_for_desktop_fixture;
+pub use history_part::{
+    history_file_downloaded_for_desktop_fixture, history_part_downloaded_for_desktop_fixture,
+};
