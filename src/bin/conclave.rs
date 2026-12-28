@@ -67,6 +67,7 @@ mod other_profile_runtime;
 mod page_create;
 #[path = "conclave/profile_create.rs"]
 mod profile_create;
+mod selected_runtime;
 
 #[path = "conclave/account_file_save.rs"]
 mod account_file_save;
@@ -1835,6 +1836,13 @@ struct View {
     page_editor_fixture_last: Option<(String, conclave::dot::PageLayout)>,
     dot_runtime_status: Option<conclave::active_route::SelectedRuntimeObservation>,
     dot_runtime_change: Option<conclave::active_route::SelectedRuntimeReview>,
+    selected_runtime_editor: selected_runtime::SelectedRuntimeEditor,
+    #[cfg(test)]
+    selected_runtime_fixture_read: Option<conclave::dot::RuntimeObservation>,
+    #[cfg(test)]
+    selected_runtime_fixture_attempts: usize,
+    #[cfg(test)]
+    selected_runtime_fixture_last: Option<(conclave::dot::RuntimeObservation, bool)>,
     other_profile_runtime_draft: Option<conclave::dot::OtherProfileRuntimeDraft>,
     other_profile_runtime_generation: Option<Id>,
     other_profile_runtime_action_generation: Id,
@@ -2587,6 +2595,13 @@ impl View {
             page_editor_fixture_last: None,
             dot_runtime_status: None,
             dot_runtime_change: None,
+            selected_runtime_editor: selected_runtime::SelectedRuntimeEditor::default(),
+            #[cfg(test)]
+            selected_runtime_fixture_read: None,
+            #[cfg(test)]
+            selected_runtime_fixture_attempts: 0,
+            #[cfg(test)]
+            selected_runtime_fixture_last: None,
             other_profile_runtime_draft: None,
             other_profile_runtime_generation: None,
             other_profile_runtime_action_generation: Id::new_v4(),
@@ -3104,8 +3119,7 @@ impl View {
                 self.invalidate_page_editor_scope();
                 self.invalidate_profile_create_scope();
                 self.dot_delete_draft = None;
-                self.dot_runtime_status = None;
-                self.dot_runtime_change = None;
+                self.invalidate_selected_runtime_scope();
                 self.dot_image = None;
                 self.invalidate_picker_grant(None);
                 self.dot_files = None;
@@ -3159,8 +3173,7 @@ impl View {
         self.invalidate_page_editor_scope();
         self.invalidate_profile_create_scope();
         self.dot_delete_draft = None;
-        self.dot_runtime_status = None;
-        self.dot_runtime_change = None;
+        self.invalidate_selected_runtime_scope();
         self.dot_image = None;
         self.invalidate_picker_grant(Some(id));
         self.dot_files = None;
@@ -3207,8 +3220,7 @@ impl View {
         self.invalidate_page_editor_scope();
         self.invalidate_profile_create_scope();
         self.dot_delete_draft = None;
-        self.dot_runtime_status = None;
-        self.dot_runtime_change = None;
+        self.invalidate_selected_runtime_scope();
         self.dot_image = None;
         self.invalidate_picker_grant(None);
         self.dot_files = None;
@@ -3515,6 +3527,7 @@ impl View {
         self.invalidate_page_editor_scope();
         self.invalidate_profile_create_scope();
         self.invalidate_other_profile_runtime_scope();
+        self.invalidate_selected_runtime_scope();
     }
     fn profile_switch_blocked_ids(&self) -> BTreeSet<Id> {
         self.data
@@ -4209,173 +4222,6 @@ impl View {
             && self.rename_dialog.is_none()
             && self.saved_document.is_none()
             && self.data.require_direct_owner(id).is_ok()
-    }
-    fn read_dot_runtime(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
-            &self.data,
-            &self.credentials,
-            id,
-            conclave::active_route::RouteUse::Management,
-        ) else {
-            return;
-        };
-        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        self.busy.insert(id, pin.cancellation());
-        self.dot_runtime_status = None;
-        self.dot_runtime_change = None;
-        self.status = "Reading selected Dot runtime…".into();
-        cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            let result = pin.adapter().and_then(|adapter| {
-                adapter.dot_runtime_status(pin.account(), Some(secret.as_str()))
-            });
-            (pin, result)
-        });
-        cx.spawn(async move |weak, cx| {
-            let (pin, result) = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                let Some(current) =
-                    pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
-                else {
-                    return;
-                };
-                if this.selection != Selection::Account(id) || current.is_err() {
-                    cx.notify();
-                    return;
-                }
-                let result = result.and_then(|observed| {
-                    conclave::active_route::SelectedRuntimeObservation::from_worker(
-                        pin,
-                        &this.data,
-                        &this.credentials,
-                        observed,
-                    )
-                });
-                this.status = match result {
-                    Ok(observed) => {
-                        let label = if observed.observed().paused {
-                            "Dot runtime paused"
-                        } else {
-                            "Dot runtime not paused"
-                        };
-                        this.dot_runtime_status = Some(observed);
-                        label.into()
-                    }
-                    Err(e) => e.to_string(),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    fn preview_dot_runtime(&mut self, id: Id, paused: bool, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Some(observed) = self
-            .dot_runtime_status
-            .as_ref()
-            .filter(|o| o.account_id() == id)
-        else {
-            return;
-        };
-        self.dot_runtime_change = None;
-        self.status = match observed.review(&self.data, &self.credentials, paused) {
-            Ok(change) => {
-                self.dot_runtime_change = Some(change);
-                "Review selected profile runtime change. No request sent.".into()
-            }
-            Err(e) => e.to_string(),
-        };
-        cx.notify();
-    }
-    fn apply_dot_runtime(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) || self.vault_busy {
-            return;
-        }
-        let Some(review) = self.dot_runtime_change.take() else {
-            return;
-        };
-        let Some(observed) = self
-            .dot_runtime_status
-            .as_ref()
-            .filter(|o| o.account_id() == id)
-        else {
-            return;
-        };
-        let Ok((pin, change)) = observed.confirm(&self.data, &self.credentials, review) else {
-            self.status = "Runtime review expired; refresh state".into();
-            cx.notify();
-            return;
-        };
-        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        self.dot_runtime_status = None;
-        self.busy.insert(id, pin.cancellation());
-        self.status = "Rechecking runtime, then one reviewed pause/resume operation…".into();
-        cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            let result = pin.adapter().and_then(|adapter| {
-                adapter.dot_change_runtime(
-                    pin.account(),
-                    Some(secret.as_str()),
-                    change,
-                    &pin.cancellation(),
-                )
-            });
-            (pin, result)
-        });
-        cx.spawn(async move |weak, cx| {
-            let (pin, result) = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                let Some(current) =
-                    pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
-                else {
-                    return;
-                };
-                if this.selection != Selection::Account(id) || current.is_err() {
-                    this.status =
-                        "Runtime change not confirmed; re-read selected state. No automatic retry."
-                            .into();
-                    cx.notify();
-                    return;
-                }
-                let result = result.and_then(|observed| {
-                    conclave::active_route::SelectedRuntimeObservation::from_worker(
-                        pin,
-                        &this.data,
-                        &this.credentials,
-                        observed,
-                    )
-                });
-                this.status = match result {
-                    Ok(observed) => {
-                        let label = if observed.observed().paused {
-                            "Pause confirmed by profile read-back"
-                        } else {
-                            "Resume confirmed by profile read-back"
-                        };
-                        this.dot_runtime_status = Some(observed);
-                        label.into()
-                    }
-                    Err(e) => {
-                        format!("Runtime change not confirmed: {e}. Re-read state; no retry.")
-                    }
-                };
-                cx.notify();
-            });
-        })
-        .detach();
     }
     fn read_dot_library(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.library_url_review_dialog.is_some()
@@ -9258,6 +9104,7 @@ impl View {
         self.reconcile_page_editor_scope();
         self.reconcile_profile_create_scope();
         self.reconcile_other_profile_runtime_scope();
+        self.reconcile_selected_runtime_scope();
         self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_export();
         self.invalidate_paused_schedule_run_review();
@@ -9631,7 +9478,7 @@ impl View {
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_create_color
                 .update(cx, |i, cx| i.set_value("", w, cx));
-            self.dot_runtime_change = None;
+            self.invalidate_selected_runtime_scope();
             self.mcp_preview = None;
             self.stop_dot_watch();
             if let Some((_, flag)) = &self.dot_live {
@@ -15665,16 +15512,7 @@ impl View {
                             );
                         }
                         if self.dot_pane == DotPane::Runtime {
-                            panel=panel
-                            .child(div().text_sm().child("Selected Dot runtime"))
-                            .child(Button::new("dot-runtime-read").small().label("Read pause state").disabled(self.proxy_locked(id)||a.remote_profile.is_none()).on_click(cx.listener(move|this,_,_,cx|this.read_dot_runtime(id,cx))))
-                            .when_some(self.dot_runtime_status.as_ref().filter(|o|o.account_id()==id&&o.is_current(&self.data,&self.credentials)).map(|o|o.observed()),|panel,observed|panel
-                                .child(div().text_xs().child(format!("Profile {} • {}",observed.profile,if observed.paused{"paused"}else{"not paused"})))
-                                .child(Button::new("dot-runtime-preview").label(if observed.paused{"Review resume"}else{"Review pause"}).disabled(self.proxy_locked(id)).on_click(cx.listener({let desired=!observed.paused;move|this,_,_,cx|this.preview_dot_runtime(id,desired,cx)}))))
-                            .when_some(self.dot_runtime_change.as_ref().filter(|review|self.dot_runtime_status.as_ref().is_some_and(|o|o.account_id()==id&&o.review_current(&self.data,&self.credentials,review))).map(|review|review.change()),|panel,change|panel
-                                .child(div().text_xs().child(format!("{} runtime of {}. Local schedules are unchanged; this is not one-turn cancellation.",if change.desired_paused(){"Pause"}else{"Resume"},change.before().profile)))
-                                .child(Button::new("dot-runtime-confirm").primary().label("Apply reviewed runtime change once").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.apply_dot_runtime(id,cx))))
-                                .child(Button::new("dot-runtime-cancel").label("Discard runtime review").on_click(cx.listener(|this,_,_,cx|{this.dot_runtime_change=None;cx.notify();}))));
+                            panel = panel.child(self.selected_runtime_panel(id, cx));
                         }
                         if self.dot_pane == DotPane::Library {
                             panel=panel
@@ -16224,6 +16062,7 @@ impl Render for View {
         self.reconcile_page_editor_scope();
         self.reconcile_profile_create_scope();
         self.reconcile_other_profile_runtime_scope();
+        self.reconcile_selected_runtime_scope();
         self.sync_quick_brief(window, cx);
         self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_path(cx);
@@ -16903,6 +16742,10 @@ mod desktop_memory_migration_smoke;
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_goal_editor_smoke.rs"]
 mod desktop_goal_editor_smoke;
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "../gui_tests/conclave_selected_runtime_smoke.rs"]
+mod desktop_selected_runtime_smoke;
 
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 #[path = "../gui_tests/conclave_page_create_smoke.rs"]
