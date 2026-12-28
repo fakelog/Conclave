@@ -1120,6 +1120,309 @@ impl Snapshot {
         })
     }
 }
+/// BotArk account-file metadata IDs are not a proof of transport origin.
+/// This shape only makes the separately reviewed account-file route eligible.
+pub fn account_file_id(id: &str) -> bool {
+    valid_id(id)
+        && id
+            .strip_prefix("file_")
+            .or_else(|| id.strip_prefix("file-"))
+            .is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+}
+
+/// Explicit alternative to the normal room attachment route. The exact
+/// local source and session credential are pinned; no filename or arbitrary
+/// URL may mint this capability. A fresh verified DM observation is required.
+pub struct AccountFileDownloadPlan {
+    target: DownloadTarget,
+    local_message: Id,
+    role: Role,
+    attachment: RemoteAttachment,
+    generation: Id,
+    credential_sha: ring::digest::Digest,
+}
+impl AccountFileDownloadPlan {
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        id: Id,
+        message: &str,
+        file: &str,
+    ) -> Result<Self> {
+        if !account_file_id(file) {
+            return Err(Error::Invalid("account-file ID"));
+        }
+        crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
+        let target = state.dot_download_target(id, message, file)?;
+        // This alternative reaches an account-wide metadata route. Refuse
+        // a second local alias of either remote profile or room, even idle.
+        if state
+            .accounts
+            .iter()
+            .any(|other| crate::room_dispatch_fence::dot_alias(&target.account, other))
+        {
+            return Err(Error::Conflict);
+        }
+        let row = state
+            .messages(id)
+            .iter()
+            .find(|row| row.remote_id.as_deref() == Some(message))
+            .ok_or(Error::NotFound)?;
+        if row.delivery != Delivery::Accepted || !matches!(row.role, Role::User | Role::Assistant) {
+            return Err(Error::Conflict);
+        }
+        let mut attachments = row
+            .dot_attachments
+            .iter()
+            .filter(|a| a.file_id.as_deref() == Some(file));
+        let attachment = attachments.next().ok_or(Error::NotFound)?;
+        if attachments.next().is_some()
+            || attachment.attachment_id.as_ref().is_some_and(|part| {
+                row.dot_attachments
+                    .iter()
+                    .filter(|other| other.attachment_id.as_ref() == Some(part))
+                    .count()
+                    != 1
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        attachment.validate()?;
+        let credential = credentials.get(id).ok_or(Error::MissingCredential)?;
+        crate::dot_room_proof::check_account_hint(&target.account, credential.as_str())?;
+        Ok(Self {
+            target,
+            local_message: row.id,
+            role: row.role,
+            attachment: attachment.clone(),
+            generation: credentials.generation(id).ok_or(Error::MissingCredential)?,
+            credential_sha: ring::digest::digest(&ring::digest::SHA256, credential.as_bytes()),
+        })
+    }
+    pub fn account(&self) -> &Account {
+        &self.target.account
+    }
+    pub fn message_id(&self) -> &str {
+        self.target
+            .message_id
+            .as_deref()
+            .expect("account-file plan has message")
+    }
+    pub fn file_id(&self) -> &str {
+        &self.target.file_id
+    }
+    pub fn attachment(&self) -> &RemoteAttachment {
+        &self.attachment
+    }
+    /// Recheck exact local source, route, alias/durable claim and credential
+    /// generation immediately before dispatch and before writing output.
+    pub fn current(&self, state: &Snapshot, credentials: &crate::Credentials) -> bool {
+        Self::prepare(
+            state,
+            credentials,
+            self.account().id,
+            self.message_id(),
+            self.file_id(),
+        )
+        .is_ok_and(|fresh| {
+            fresh.account() == self.account()
+                && fresh.local_message == self.local_message
+                && fresh.role == self.role
+                && fresh.attachment == self.attachment
+                && fresh.generation == self.generation
+                && fresh.credential_sha.as_ref() == self.credential_sha.as_ref()
+        })
+    }
+    fn matches_transport(&self, account: &Account, secret: &str) -> bool {
+        self.account() == account
+            && self.credential_sha.as_ref()
+                == ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()).as_ref()
+    }
+}
+
+/// Scope fields are evidence only, never a selector for the credential's
+/// default workspace. Explicit scope evidence requires an already pinned
+/// local workspace; Default is supported only when both authenticated
+/// history and metadata omit scope, with the exact same credential and DM.
+fn account_file_scope<'a>(a: &'a Account, docs: &[&'a Value]) -> Result<Option<&'a str>> {
+    let scope = a.dot_account_id.as_deref();
+    for doc in docs {
+        for key in ["account_id", "workspace_id"] {
+            if let Some(value) = doc.get(key) {
+                let id = value
+                    .as_str()
+                    .filter(|id| valid_id(id))
+                    .ok_or(Error::Protocol)?;
+                if scope != Some(id) {
+                    return Err(Error::Conflict);
+                }
+            }
+        }
+    }
+    Ok(scope)
+}
+/// The ordinary history normalizer coalesces repeated attachment metadata.
+/// This account-wide capability needs exactly one raw occurrence, with no
+/// contradictory aliases concealed by that normalizer.
+fn verify_account_file_history(
+    plan: &AccountFileDownloadPlan,
+    proof: &crate::dot_room_proof::DotRoomProof,
+    page: &HistoryPage,
+    wire: &Value,
+) -> Result<Option<String>> {
+    let rows = match (wire.get("items"), wire.get("data")) {
+        (Some(rows), None) | (None, Some(rows)) => rows.as_array().ok_or(Error::Protocol)?,
+        _ => return Err(Error::Protocol),
+    };
+    if page.skipped() != 0
+        || page
+            .tombstones()
+            .iter()
+            .any(|t| t.remote_id() == plan.message_id())
+    {
+        return Err(Error::Conflict);
+    }
+    let mut local = page
+        .messages()
+        .iter()
+        .filter(|m| m.remote_id.as_deref() == Some(plan.message_id()));
+    let observed = local.next().ok_or(Error::NotFound)?;
+    if local.next().is_some() || observed.role != plan.role {
+        return Err(Error::Conflict);
+    }
+    let mut attachments = observed
+        .dot_attachments
+        .iter()
+        .filter(|a| a.file_id.as_deref() == Some(plan.file_id()));
+    if attachments.next() != Some(&plan.attachment) || attachments.next().is_some() {
+        return Err(Error::Conflict);
+    }
+    // Match either native alias independently before counting rows. This
+    // cannot use the legacy primary-field helper, which would conceal an
+    // alternate target identity behind a different primary ID.
+    let mut exact_row = None;
+    for row in rows {
+        let ids = [row.get("id"), row.get("message_id")];
+        let normalized = ids.map(|raw| {
+            raw.and_then(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| value.as_u64().map(|n| n.to_string()))
+            })
+        });
+        if !normalized
+            .iter()
+            .any(|id| id.as_deref() == Some(plan.message_id()))
+        {
+            continue;
+        }
+        if ids
+            .iter()
+            .zip(normalized.iter())
+            .any(|(raw, id)| raw.is_some() && id.as_deref() != Some(plan.message_id()))
+            || exact_row.replace(row).is_some()
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    let row = exact_row.ok_or(Error::NotFound)?;
+    if has_deletion_marker(row) || proof.role_for_message(row)? != plan.role {
+        return Err(Error::Conflict);
+    }
+    let mut exact_part = None;
+    for key in ["attachments", "images", "videos", "media", "files"] {
+        let Some(parts) = row
+            .pointer(&format!("/content/{key}"))
+            .filter(|v| !v.is_null())
+        else {
+            continue;
+        };
+        let parts = parts.as_array().ok_or(Error::Protocol)?;
+        for part in parts {
+            let top = part.get("file_id").filter(|v| !v.is_null());
+            let nested = part.pointer("/file/id").filter(|v| !v.is_null());
+            let matching = [top, nested]
+                .into_iter()
+                .flatten()
+                .any(|v| v.as_str() == Some(plan.file_id()));
+            let same_part =
+                plan.attachment.attachment_id.as_deref().is_some_and(|id| {
+                    part.get("attachment_id").and_then(Value::as_str) == Some(id)
+                });
+            if !matching && !same_part {
+                continue;
+            }
+            if !matching
+                || [top, nested]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| v.as_str() != Some(plan.file_id()))
+                || part
+                    .get("type")
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some("file"))
+            {
+                return Err(Error::Conflict);
+            }
+            if exact_part.replace(part).is_some() {
+                return Err(Error::Conflict);
+            }
+        }
+    }
+    let part = exact_part.ok_or(Error::Conflict)?;
+    let mut scope_documents = vec![wire, row, part];
+    if let Some(file) = part.get("file").filter(|value| !value.is_null()) {
+        if !file.is_object() {
+            return Err(Error::Protocol);
+        }
+        scope_documents.push(file);
+    }
+    Ok(account_file_scope(plan.account(), &scope_documents)?.map(str::to_owned))
+}
+fn resolve_account_file_metadata(
+    plan: &AccountFileDownloadPlan,
+    history_scope: Option<&str>,
+    v: &Value,
+) -> Result<DownloadUrl> {
+    if !v.is_object() {
+        return Err(Error::Protocol);
+    }
+    for (key, expected) in [
+        ("id", Some(plan.file_id())),
+        ("file_id", Some(plan.file_id())),
+        ("room_id", plan.account().remote_room.as_deref()),
+        ("profile_id", plan.account().remote_profile.as_deref()),
+        ("aeon_id", plan.account().remote_profile.as_deref()),
+        ("message_id", Some(plan.message_id())),
+        ("attachment_id", plan.attachment.attachment_id.as_deref()),
+    ] {
+        if v.get(key)
+            .is_some_and(|value| expected.is_none() || value.as_str() != expected)
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    let scope = account_file_scope(plan.account(), &[v])?;
+    if scope.is_some_and(|s| Some(s) != history_scope) {
+        return Err(Error::Conflict);
+    }
+    let resolved = download_url(
+        v.get("download_url")
+            .and_then(Value::as_str)
+            .ok_or(Error::Protocol)?,
+    )?;
+    // The account-file route may return signed storage only. Do not widen
+    // any existing room/library authenticated same-origin URL capability.
+    if resolved.send_bearer {
+        return Err(Error::Protocol);
+    }
+    Ok(resolved)
+}
 const MAX_DOWNLOAD: u64 = 16 * 1024 * 1024;
 struct DownloadUrl {
     url: url::Url,
@@ -2949,6 +3252,46 @@ impl<'a> DotHttp<'a> {
         }
         resolve_download_metadata(&v, &target.file_id, room.as_deref())
     }
+    fn resolve_account_file(
+        &self,
+        plan: &AccountFileDownloadPlan,
+        cancel: &AtomicBool,
+    ) -> Result<DownloadUrl> {
+        let secret = Adapter::cred(self.account, self.secret)?;
+        if !plan.matches_transport(self.account, secret) {
+            return Err(Error::Conflict);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        // Explicit BotArk account-file route. A single fresh verified latest
+        // DM page must prove exact current source; no fallback or auto retry.
+        let (verified, wire) = self.verified_history_page_with_wire(None, MAX_PAGE, cancel)?;
+        let scope = verify_account_file_history(plan, verified.proof(), verified.page(), &wire)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let url = path(&self.root, &["files", "download", plan.file_id()])?;
+        let metadata = Adapter::json(self.adapter.request(
+            self.account,
+            self.secret,
+            url,
+            reqwest::Method::GET,
+            None,
+        )?)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        resolve_account_file_metadata(plan, scope.as_deref(), &metadata)
+    }
+    fn download_account_file(
+        &self,
+        plan: &AccountFileDownloadPlan,
+        cancel: &AtomicBool,
+    ) -> Result<Downloaded> {
+        let resolved = self.resolve_account_file(plan, cancel)?;
+        fetch_file(self, &plan.target, resolved, cancel)
+    }
     fn account_memories(&self, cancel: &AtomicBool) -> Result<AccountMemoryObservation> {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
@@ -3505,6 +3848,16 @@ impl<'a> DotHttp<'a> {
         limit: usize,
         cancel: &AtomicBool,
     ) -> Result<VerifiedHistoryPage> {
+        Ok(self
+            .verified_history_page_with_wire(after, limit, cancel)?
+            .0)
+    }
+    fn verified_history_page_with_wire(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<(VerifiedHistoryPage, Value)> {
         if !(1..=MAX_PAGE).contains(&limit) || after.is_some_and(|id| !valid_id(id)) {
             return Err(Error::Invalid("history page"));
         }
@@ -3536,7 +3889,7 @@ impl<'a> DotHttp<'a> {
             return Err(Error::Cancelled);
         }
         let page = parse_page_with_proof(self.account, after, limit, &response, Some(&proof))?;
-        Ok(VerifiedHistoryPage { proof, page })
+        Ok((VerifiedHistoryPage { proof, page }, response))
     }
     fn older_history_page(
         &self,
@@ -3709,6 +4062,18 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<Downloaded> {
         DotHttp::new(self, a, secret)?.download(target, cancel)
+    }
+    /// Explicit account-file alternative, never automatically selected by
+    /// the ordinary room-file downloader. Caller must recheck plan.current
+    /// and own its exact route/credential lease at confirmation and save.
+    pub fn dot_download_account_file(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        plan: &AccountFileDownloadPlan,
+        cancel: &AtomicBool,
+    ) -> Result<Downloaded> {
+        DotHttp::new(self, a, secret)?.download_account_file(plan, cancel)
     }
     /// Explicit read only; no profile or room request, no automatic persistence.
     /// The credential default workspace is used only when the caller selected it.
@@ -9141,6 +9506,456 @@ mod verified_history_tests {
         assert_eq!(state.messages(a.id)[0].role, Role::Assistant);
         assert_eq!(state.messages(a.id)[0].text, "exact assistant");
         assert!(state.dot_message_deleted_at(a.id, "deleted").is_some());
+    }
+
+    const ACCOUNT_FILE_META: &str = "GET /backend-api/files/download/file_fixture HTTP/1.1";
+    const ACCOUNT_FILE_WS: &str = "fixture-workspace";
+    const ACCOUNT_FILE_TOKEN: &str = "synthetic-proof-token";
+    fn account_file_fixture() -> (Snapshot, crate::Credentials, Account, Value, Value, Value) {
+        let (mut a, p, r) = fixture();
+        a.dot_account_id = Some(ACCOUNT_FILE_WS.into());
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let raw = json!({"account_id":ACCOUNT_FILE_WS,"items":[{
+            "id":"generic-msg","room_id":"fixture-room","role":"assistant",
+            "account_user_id":"opaque-dot-member","created_at":"2026-01-01T00:00:00Z",
+            "content":{"text":"fixture file","attachments":[{
+                "type":"file","attachment_id":"part-generic","file_id":"file_fixture",
+                "file":{"id":"file_fixture","name":"report.txt","mime_type":"text/plain"}
+            }]}
+        }]});
+        state
+            .merge_dot_page(a.id, parse_page(&a, None, 32, &raw).unwrap())
+            .unwrap();
+        let mut credentials = crate::Credentials::default();
+        credentials.set(a.id, ACCOUNT_FILE_TOKEN.into()).unwrap();
+        (state, credentials, a, p, r, raw)
+    }
+    fn account_file_plan(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        a: &Account,
+    ) -> AccountFileDownloadPlan {
+        AccountFileDownloadPlan::prepare(state, credentials, a.id, "generic-msg", "file_fixture")
+            .unwrap()
+    }
+    fn account_file_metadata() -> Value {
+        json!({"file_id":"file_fixture","account_id":ACCOUNT_FILE_WS,
+            "download_url":"https://files.oaiusercontent.com/file_fixture?sig=synthetic-only"})
+    }
+    fn account_file_storage(status: &'static str) -> (url::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = url::Url::parse(&format!(
+            "http://{}/file_fixture",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = thread::spawn(move || {
+            let start = Instant::now();
+            let mut tcp = loop {
+                match listener.accept() {
+                    Ok((tcp, _)) => break tcp,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(8) =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut tcp);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "GET /file_fixture HTTP/1.1");
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line.is_empty());
+                let name = line.split_once(':').unwrap().0.to_ascii_lowercase();
+                assert!(!matches!(
+                    name.as_str(),
+                    "authorization"
+                        | "chatgpt-account-id"
+                        | "x-openai-expected-account-id"
+                        | "origin"
+                        | "referer"
+                        | "cookie"
+                        | "range"
+                ));
+            }
+            let body = "fixture exact bytes";
+            write!(tcp,"HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            assert!(listener.accept().is_err());
+        });
+        (base, worker)
+    }
+    #[test]
+    fn account_file_alternative_exact_history_metadata_storage_and_pinned_save_loopback() {
+        let (state, credentials, a, p, r, history) = account_file_fixture();
+        let plan = account_file_plan(&state, &credentials, &a);
+        let baseline = serde_json::to_vec(&state).unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let (root, worker) = server_with_workspace(
+            vec![
+                (PROFILE, p),
+                (ROOM, r),
+                (HISTORY, history),
+                (ACCOUNT_FILE_META, account_file_metadata()),
+            ],
+            Some(ACCOUNT_FILE_WS),
+        );
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        let cancel = AtomicBool::new(false);
+        let resolved = http.resolve_account_file(&plan, &cancel).unwrap();
+        worker.join().unwrap();
+        assert!(!resolved.send_bearer);
+        assert_eq!(
+            resolved.url.as_str(),
+            "https://files.oaiusercontent.com/file_fixture?sig=synthetic-only"
+        );
+        // Rewrite exclusively after the real URL capability has passed
+        // validation, so every fixture transfer remains literal loopback.
+        let (local, storage) = account_file_storage("200 OK");
+        let download = fetch_file(
+            &http,
+            &plan.target,
+            DownloadUrl {
+                url: local,
+                ..resolved
+            },
+            &cancel,
+        )
+        .unwrap();
+        storage.join().unwrap();
+        assert_eq!(
+            download.receipt().message_id.as_deref(),
+            Some("generic-msg")
+        );
+        assert_eq!(download.receipt().file_id, "file_fixture");
+        let expected = b"fixture exact bytes";
+        assert_eq!(download.receipt().bytes, expected.len());
+        let digest = ring::digest::digest(&ring::digest::SHA256, expected)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(download.receipt().sha256, digest);
+        assert!(plan.current(&state, &credentials));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        let output = crate::export::PinnedOutput::prepare(&path).unwrap();
+        download.save_pinned(&output).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert!(download.save_pinned(&output).is_err());
+        let (local, storage) = account_file_storage("206 Partial Content");
+        assert!(
+            fetch_file(
+                &http,
+                &plan.target,
+                DownloadUrl {
+                    url: local,
+                    send_bearer: false,
+                    room_declared_mime: None
+                },
+                &cancel
+            )
+            .is_err()
+        );
+        storage.join().unwrap();
+        assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+    }
+    #[test]
+    fn account_file_alternative_refuses_missing_foreign_duplicate_tombstone_or_changed_scope_before_metadata()
+     {
+        let (state, credentials, a, p, r, history) = account_file_fixture();
+        let plan = account_file_plan(&state, &credentials, &a);
+        let adapter = Adapter::for_account(&a).unwrap();
+        let mut cases = Vec::new();
+        let mut wrong = history.clone();
+        wrong["items"][0]["id"] = json!("other-message");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["message_id"] = json!("other-message");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        let mut hidden_alias = history["items"][0].clone();
+        hidden_alias["id"] = json!("other-message");
+        hidden_alias["message_id"] = json!("generic-msg");
+        wrong["items"].as_array_mut().unwrap().push(hidden_alias);
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"].as_array_mut().unwrap().push(json!({
+            "id":"other-message","message_id":"generic-msg","room_id":"fixture-room","deleted_at":"2026-01-02T00:00:00Z"
+        }));
+        cases.push(wrong);
+
+        let mut wrong = history.clone();
+        wrong["items"][0]["room_id"] = json!("other-room");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["account_user_id"] = json!("foreign-actor");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["account_user_id"] = json!("human-member");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["account_id"] = json!("foreign-workspace");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["workspace_id"] = json!("foreign-workspace");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["content"]["attachments"][0]["account_id"] = json!("foreign-workspace");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["content"]["attachments"][0]["file"]["account_id"] =
+            json!("foreign-workspace");
+        cases.push(wrong);
+
+        let mut wrong = history.clone();
+        wrong["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(history["items"][0].clone());
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["content"]["attachments"]
+            .as_array_mut()
+            .unwrap()
+            .push(history["items"][0]["content"]["attachments"][0].clone());
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["content"]["files"] =
+            history["items"][0]["content"]["attachments"].clone();
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["content"]["attachments"][0]["file"]["id"] = json!("file_foreign");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["content"]["attachments"][0]["file"]["name"] = json!("changed.txt");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["items"][0]["content"]["attachments"][0]["type"] = json!("widget");
+        cases.push(wrong);
+        let mut wrong = history.clone();
+        wrong["data"] = wrong["items"].clone();
+        cases.push(wrong);
+        cases.push(json!({"items":[{"id":"generic-msg","room_id":"fixture-room","deleted_at":"2026-01-02T00:00:00Z"}]}));
+        cases.push(json!({"items":[],"has_more":true}));
+        for bad in cases {
+            let (root, worker) = server_with_workspace(
+                vec![(PROFILE, p.clone()), (ROOM, r.clone()), (HISTORY, bad)],
+                Some(ACCOUNT_FILE_WS),
+            );
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(ACCOUNT_FILE_TOKEN),
+                root,
+            };
+            assert!(
+                http.resolve_account_file(&plan, &AtomicBool::new(false))
+                    .is_err()
+            );
+            worker.join().unwrap();
+        }
+        let mut foreign = r.clone();
+        foreign["aeon_id"] = json!("foreign");
+        let (root, worker) =
+            server_with_workspace(vec![(PROFILE, p), (ROOM, foreign)], Some(ACCOUNT_FILE_WS));
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        assert!(
+            http.resolve_account_file(&plan, &AtomicBool::new(false))
+                .is_err()
+        );
+        worker.join().unwrap();
+    }
+    #[test]
+    fn account_file_alternative_default_workspace_omission_only_no_inference() {
+        let (source, credentials, mut a, p, r, mut history) = account_file_fixture();
+        a.dot_account_id = None;
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        state
+            .append(a.id, source.messages(a.id)[0].clone())
+            .unwrap();
+        let plan = account_file_plan(&state, &credentials, &a);
+        let adapter = Adapter::for_account(&a).unwrap();
+        let cancel = AtomicBool::new(false);
+        // A newly seen explicit workspace does not authorize switching the
+        // credential-default route or making a header inference.
+        let (root, worker) = server(vec![
+            (PROFILE, p.clone()),
+            (ROOM, r.clone()),
+            (HISTORY, history.clone()),
+        ]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        assert!(http.resolve_account_file(&plan, &cancel).is_err());
+        worker.join().unwrap();
+        history.as_object_mut().unwrap().remove("account_id");
+        let mut metadata = account_file_metadata();
+        let (root, worker) = server(vec![
+            (PROFILE, p.clone()),
+            (ROOM, r.clone()),
+            (HISTORY, history.clone()),
+            (ACCOUNT_FILE_META, metadata.clone()),
+        ]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        assert!(http.resolve_account_file(&plan, &cancel).is_err());
+        worker.join().unwrap();
+        metadata.as_object_mut().unwrap().remove("account_id");
+        // Same opaque credential, exact DM proof and both scopes omitted:
+        // default remains default, with no fallback or actual storage fetch.
+        let (root, worker) = server(vec![
+            (PROFILE, p),
+            (ROOM, r),
+            (HISTORY, history),
+            (ACCOUNT_FILE_META, metadata),
+        ]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        assert!(
+            !http
+                .resolve_account_file(&plan, &cancel)
+                .unwrap()
+                .send_bearer
+        );
+        worker.join().unwrap();
+        assert!(state.account(a.id).unwrap().dot_account_id.is_none());
+    }
+
+    #[test]
+    fn account_file_alternative_metadata_host_and_local_review_fences() {
+        let (mut state, mut credentials, a, p, r, history) = account_file_fixture();
+        let plan = account_file_plan(&state, &credentials, &a);
+        let adapter = Adapter::for_account(&a).unwrap();
+        for (key, value) in [
+            ("id", json!("foreign")),
+            ("file_id", json!("file_other")),
+            ("room_id", json!("foreign-room")),
+            ("message_id", json!("wrong-message")),
+            ("profile_id", json!("foreign-profile")),
+            ("attachment_id", json!("foreign-part")),
+            ("account_id", json!("foreign-workspace")),
+            ("workspace_id", json!("foreign-workspace")),
+            (
+                "download_url",
+                json!("https://files.oaiusercontent.com.attacker.invalid/file"),
+            ),
+            (
+                "download_url",
+                json!("https://chatgpt.com/backend-api/files/file_fixture"),
+            ),
+            (
+                "download_url",
+                json!("https://chatgpt.com/backend-api/estuary/content?id=file_fixture"),
+            ),
+            (
+                "download_url",
+                json!("http://files.oaiusercontent.com/file_fixture"),
+            ),
+        ] {
+            let mut metadata = account_file_metadata();
+            metadata[key] = value;
+            let (root, worker) = server_with_workspace(
+                vec![
+                    (PROFILE, p.clone()),
+                    (ROOM, r.clone()),
+                    (HISTORY, history.clone()),
+                    (ACCOUNT_FILE_META, metadata),
+                ],
+                Some(ACCOUNT_FILE_WS),
+            );
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(ACCOUNT_FILE_TOKEN),
+                root,
+            };
+            assert!(
+                http.resolve_account_file(&plan, &AtomicBool::new(false))
+                    .is_err(),
+                "{key}"
+            );
+            worker.join().unwrap();
+        }
+        // Prefix is eligibility only; exact local nondeleted observation,
+        // single owner, credentials and generation are mandatory.
+        assert!(!account_file_id("CalpicoFile_fixture"));
+        assert!(!account_file_id("file_"));
+        assert!(account_file_id("file-abc"));
+        assert!(
+            AccountFileDownloadPlan::prepare(
+                &state,
+                &credentials,
+                a.id,
+                "generic-msg",
+                "file_foreign"
+            )
+            .is_err()
+        );
+        credentials.set(a.id, "changed-token".into()).unwrap();
+        assert!(!plan.current(&state, &credentials));
+        credentials.set(a.id, ACCOUNT_FILE_TOKEN.into()).unwrap();
+        assert!(!plan.current(&state, &credentials));
+        let renewed = account_file_plan(&state, &credentials, &a);
+        let (root, worker) = server_with_workspace(vec![], Some(ACCOUNT_FILE_WS));
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some("wrong-token"),
+            root,
+        };
+        assert!(
+            http.resolve_account_file(&renewed, &AtomicBool::new(false))
+                .is_err()
+        );
+        worker.join().unwrap();
+        let mut alias = Account::new(
+            "local alias",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        alias.remote_profile = a.remote_profile.clone();
+        alias.remote_room = a.remote_room.clone();
+        let mut ambiguous = state.clone();
+        ambiguous.add_account(alias).unwrap();
+        assert!(!renewed.current(&ambiguous, &credentials));
+        let tombstone=parse_page(&a,None,32,&json!({"items":[{"id":"generic-msg","room_id":"fixture-room","deleted_at":"2026-01-02T00:00:00Z"}]})).unwrap();
+        state.merge_dot_page(a.id, tombstone).unwrap();
+        assert!(!renewed.current(&state, &credentials));
     }
 
     #[test]
