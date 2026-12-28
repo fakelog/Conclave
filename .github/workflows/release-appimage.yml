@@ -7,6 +7,10 @@ on:
         required: true
         type: string
         default: 'v0.1.2'
+      expected_sha:
+        description: 'Full 40-character lowercase SHA of the reviewed main commit (must match dispatch SHA)'
+        required: true
+        type: string
       prerelease:
         description: 'Mark release as prerelease (recommended until real-account validation)'
         type: boolean
@@ -36,11 +40,21 @@ jobs:
       glibc: ${{ steps.package.outputs.glibc }}
       source_sha: ${{ steps.source.outputs.sha }}
     steps:
-      - name: Require main branch
+      - name: Require the exact reviewed main commit
         shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main ]]; then
             echo "::error::Run this workflow manually on the main branch."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Enter the full 40-character lowercase SHA of the reviewed commit."
+            exit 1
+          fi
+          if [[ "$EXPECTED_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::The dispatched main commit does not match the reviewed SHA. No release will be built."
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
