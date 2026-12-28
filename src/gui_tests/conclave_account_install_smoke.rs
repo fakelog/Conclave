@@ -90,6 +90,9 @@ fn exercise() {
         super::open_inspector_section(w, "dot-pane-Settings", cx);
         super::reveal_inspector_section(w, "unlock", cx);
         assert_eq!(w.find("unlock").disabled(), Some(true));
+        assert_eq!(w.find("unlock").label(), Some("Review credential"));
+        assert!(w.try_find("dot-json-import").is_none());
+        assert!(w.try_find("dot-session-json-import").is_none());
         set_input(w, cx, "rt_synthetic-fixture");
         w.click("unlock", cx);
         w.render_frame(cx);
@@ -135,8 +138,8 @@ fn exercise() {
             cx,
             r#"{"accessToken":"synthetic-json-A","chatgptAccountId":"fixture-workspace"}"#,
         );
-        super::reveal_inspector_section(w, "dot-json-import", cx);
-        w.click("dot-json-import", cx);
+        super::reveal_inspector_section(w, "unlock", cx);
+        w.click("unlock", cx);
     })
     .unwrap();
     cx.advance_clock(Duration::from_secs(1));
@@ -179,9 +182,25 @@ fn exercise() {
     cx.run_until_parked();
     cx.update_window(handle,|_,w,cx|{
         w.render_frame(cx);
+        for (raw, expected) in [
+            (r#"{"accessToken":"synthetic-wrong-A","account":{"id":"other-workspace"}}"#, "conflicts"),
+            (r#"{"accessToken":"synthetic-forbidden-A","account":{"id":"fixture-workspace"},"sessionToken":"PRIVATE_METADATA"}"#, "invalid session JSON"),
+        ] {
+            set_input(w, cx, raw);
+            super::reveal_inspector_section(w, "unlock", cx);
+            w.click("unlock", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.install_account_dialog.is_none());
+            assert!(v.secret.read(cx).value().is_empty());
+            assert!(v.status.contains(expected));
+            assert_eq!(v.credentials.get(a).unwrap().as_str(), "synthetic-json-A");
+            assert_eq!(v.data.account(a).unwrap().dot_account_id.as_deref(), Some("fixture-workspace"));
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        }
         set_input(w,cx,r#"{"accessToken":"synthetic-session-A","account":{"id":"fixture-workspace","planType":"private-plan"},"user":{"name":"PRIVATE_METADATA"}}"#);
-        super::reveal_inspector_section(w,"dot-session-json-import",cx);
-        w.click("dot-session-json-import",cx);
+        super::reveal_inspector_section(w,"unlock",cx);
+        w.click("unlock",cx);
         w.render_frame(cx);
         assert!(w.find("account-install-confirm").visible());
         assert!(view.read(cx).secret.read(cx).value().is_empty());
@@ -285,7 +304,7 @@ fn exercise_credential_draft_scope(
             view.update(app, |v, cx| {
                 // A stale review opener cannot consume invisible input.
                 assert!(!v.install_account_route_idle(a, cx));
-                v.open_account_install(a, false, w, cx);
+                v.open_account_install(a, w, cx);
                 assert!(v.install_account_dialog.is_none());
             });
         })

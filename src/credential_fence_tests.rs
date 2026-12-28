@@ -699,3 +699,83 @@ fn pasted_session_review_pins_exact_generation_and_approval() {
     assert_eq!(next.get(a.id).unwrap().as_str(), "new-session-fixture");
     assert_eq!(current.get(a.id).unwrap().as_str(), "replacement-fixture");
 }
+
+#[test]
+fn one_pasted_existing_credential_never_infers_or_replaces_workspace() {
+    use crate::dot_account_create::NewDotCredentialKind as Kind;
+    let mut state = Snapshot::default();
+    let unbound = Account::new(
+        "Default workspace",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let mut explicit = Account::new(
+        "Explicit workspace",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    explicit.set_dot_account_id("fixture-workspace").unwrap();
+    state.add_account(unbound.clone()).unwrap();
+    state.add_account(explicit.clone()).unwrap();
+    let mut credentials = Credentials::default();
+    credentials.set(explicit.id, "fixture-old".into()).unwrap();
+    let old_generation = credentials.generation(explicit.id);
+    let session = br#"{"accessToken":"fixture-session","account":{"id":"fixture-workspace","planType":"plus"},"user":{"name":"Discarded fixture"}}"#;
+    assert!(matches!(
+        InstallSessionReview::prepare_pasted(&state, &credentials, unbound.id, session),
+        Err(Error::Invalid(
+            "select matching workspace before session JSON import"
+        ))
+    ));
+    assert!(state.account(unbound.id).unwrap().dot_account_id.is_none());
+
+    for (raw, kind) in [
+        (b"fixture-raw".as_slice(), Kind::AccessToken),
+        (
+            br#"{"accessToken":"fixture-minimal","chatgptAccountId":"fixture-workspace"}"#,
+            Kind::MinimalJson,
+        ),
+        (session, Kind::SessionJson),
+    ] {
+        let (review, observed) =
+            InstallSessionReview::prepare_pasted(&state, &credentials, explicit.id, raw).unwrap();
+        assert!(observed == kind);
+        assert_eq!(review.account(), &explicit);
+        assert!(review.replacing());
+        assert!(review.candidate(&state, &credentials, false).is_err());
+        assert_eq!(credentials.generation(explicit.id), old_generation);
+    }
+    for rejected in [
+        br#"{"accessToken":"fixture","account":{"id":"different-workspace"}}"#.as_slice(),
+        br#"{"accessToken":"fixture","account":null}"#,
+        br#"{"accessToken":"fixture","account":{"id":"fixture-workspace"},"sessionToken":"NEVER"}"#,
+        br#"{"accessToken":"fixture","account":{"id":"fixture-workspace"},"refreshToken":"NEVER"}"#,
+        br#"{"accessToken":"fixture","account":{"id":"fixture-workspace"},"cookies":[]}"#,
+        br#"{"accessToken":"fixture","accessToken":"duplicate"}"#,
+        br#"[{"accessToken":"fixture"}]"#,
+    ] {
+        assert!(
+            InstallSessionReview::prepare_pasted(&state, &credentials, explicit.id, rejected)
+                .is_err()
+        );
+    }
+    let (review, _) =
+        InstallSessionReview::prepare_pasted(&state, &credentials, explicit.id, session).unwrap();
+    let mut changed = credentials.clone();
+    changed.set(explicit.id, "newer-credential".into()).unwrap();
+    assert!(review.candidate(&state, &changed, true).is_err());
+    let (review, _) =
+        InstallSessionReview::prepare_pasted(&state, &credentials, explicit.id, session).unwrap();
+    let next = review.candidate(&state, &credentials, true).unwrap();
+    assert_eq!(next.get(explicit.id).unwrap().as_str(), "fixture-session");
+    assert_eq!(
+        credentials.get(explicit.id).unwrap().as_str(),
+        "fixture-old"
+    );
+    assert!(!next.contains(unbound.id));
+    assert_eq!(state.account(explicit.id).unwrap(), &explicit);
+}

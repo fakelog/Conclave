@@ -12,6 +12,16 @@ pub enum NewDotCredentialKind {
     SessionJson,
 }
 impl NewDotCredentialKind {
+    /// Shared strict shape classifier for manually pasted single records.
+    /// Selection is not authority to change an existing workspace.
+    pub(crate) fn classify_pasted(raw: &[u8]) -> Result<Self> {
+        match raw.iter().copied().find(|b| !b.is_ascii_whitespace()) {
+            Some(b'{') if json_is_session_record(raw)? => Ok(Self::SessionJson),
+            Some(b'{') => Ok(Self::MinimalJson),
+            Some(b'[') => Err(Error::Invalid("Dot credential JSON")),
+            _ => Ok(Self::AccessToken),
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::AccessToken => "Raw access-token syntax",
@@ -44,12 +54,7 @@ impl NewDotAccountReview {
     /// and is not committed until the separate explicit creation approval.
     pub fn prepare_pasted(account: &Account, raw: &[u8]) -> Result<Self> {
         Self::validate_new_account(account)?;
-        let kind = match raw.iter().copied().find(|b| !b.is_ascii_whitespace()) {
-            Some(b'{') if json_is_session_record(raw)? => NewDotCredentialKind::SessionJson,
-            Some(b'{') => NewDotCredentialKind::MinimalJson,
-            Some(b'[') => return Err(Error::Invalid("Dot credential JSON")),
-            _ => NewDotCredentialKind::AccessToken,
-        };
+        let kind = NewDotCredentialKind::classify_pasted(raw)?;
         if kind == NewDotCredentialKind::SessionJson {
             let import = CredentialImport::prepare_new_session_candidate(account, raw)?;
             return Ok(Self { import, kind });

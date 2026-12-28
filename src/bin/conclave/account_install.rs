@@ -1,14 +1,10 @@
 //! Local-only reviewed installation of a single user-entered Dot credential.
 use super::*;
-use conclave::{credential_fence::InstallSessionReview, room_ownership::RoomOwner};
+use conclave::{
+    credential_fence::InstallSessionReview, dot_account_create::NewDotCredentialKind,
+    room_ownership::RoomOwner,
+};
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
-
-#[derive(Clone, Copy)]
-enum CredentialInput {
-    Raw,
-    MinimalJson,
-    SessionJson,
-}
 
 pub(super) struct InstallAccountDialog {
     handle: DialogId,
@@ -64,39 +60,7 @@ impl View {
                         && matches!(active.owner(), RoomOwner::Group(_)) == self.group_management
                 })
     }
-    pub(super) fn open_account_install(
-        &mut self,
-        id: Id,
-        json: bool,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_account_install_kind(
-            id,
-            if json {
-                CredentialInput::MinimalJson
-            } else {
-                CredentialInput::Raw
-            },
-            w,
-            cx,
-        );
-    }
-    pub(super) fn open_account_session_record(
-        &mut self,
-        id: Id,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_account_install_kind(id, CredentialInput::SessionJson, w, cx);
-    }
-    fn open_account_install_kind(
-        &mut self,
-        id: Id,
-        kind: CredentialInput,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_account_install(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if self.install_account_dialog.is_some() || !self.install_account_route_idle(id, cx) {
             self.status = "Finish active work or copy drafts before reviewing a credential.".into();
             cx.notify();
@@ -104,37 +68,30 @@ impl View {
         }
         let draft = {
             let raw = self.secret.read(cx).value();
-            match kind {
-                CredentialInput::Raw => InstallSessionReview::prepare(
-                    &self.data,
-                    &self.credentials,
-                    id,
-                    raw.as_bytes(),
-                    false,
-                ),
-                CredentialInput::MinimalJson => InstallSessionReview::prepare(
-                    &self.data,
-                    &self.credentials,
-                    id,
-                    raw.as_bytes(),
-                    true,
-                ),
-                CredentialInput::SessionJson => InstallSessionReview::prepare_session_record(
-                    &self.data,
-                    &self.credentials,
-                    id,
-                    raw.as_bytes(),
-                ),
-            }
+            InstallSessionReview::prepare_pasted(&self.data, &self.credentials, id, raw.as_bytes())
         };
         // The masked input is not the retained approval. Never display the new
         // token or reuse edited input on confirmation, and drop on cancellation.
         self.secret
             .update(cx, |input, cx| input.set_value("", w, cx));
-        let review = match draft {
-            Ok(review) => review,
+        let (review, kind) = match draft {
+            Ok(prepared) => prepared,
             Err(e) => {
-                self.status = format!("Credential not changed: {e}");
+                self.status = match e {
+                    Error::Invalid("select matching workspace before session JSON import") =>
+                        "Credential not changed: session JSON requires this account’s matching workspace. Set it explicitly before profile selection, or paste only accessToken.".into(),
+                    Error::Conflict =>
+                        "Credential not changed: workspace/account conflicts with this existing destination. No route was changed.".into(),
+                    Error::Invalid("Dot credential workspace ID") =>
+                        "Credential not changed: invalid workspace ID in JSON.".into(),
+                    Error::Invalid("Dot session JSON") =>
+                        "Credential not changed: invalid session JSON. Paste one supported object with accessToken and account.id, or only accessToken; no refresh tokens or cookies.".into(),
+                    Error::Invalid("Dot credential JSON") =>
+                        "Credential not changed: invalid credential JSON. Paste one access-token record or session object, not a bundle.".into(),
+                    Error::Invalid("Dot access token") =>
+                        "Credential not changed: paste accessToken without quotes or Bearer prefix, or supported ChatGPT session JSON. No refresh tokens.".into(),
+                    _ => format!("Credential not changed: {e}"),
+                };
                 cx.notify();
                 return;
             }
@@ -165,9 +122,9 @@ impl View {
                 .as_deref()
                 .unwrap_or("default / not selected"),
             match kind {
-                CredentialInput::Raw => "Reviewed raw access-token syntax",
-                CredentialInput::MinimalJson => "Reviewed single JSON record",
-                CredentialInput::SessionJson =>
+                NewDotCredentialKind::AccessToken => "Reviewed raw access-token syntax",
+                NewDotCredentialKind::MinimalJson => "Reviewed single JSON record",
+                NewDotCredentialKind::SessionJson =>
                     "Reviewed pasted session JSON; only access token retained, other metadata discarded",
             }
         );

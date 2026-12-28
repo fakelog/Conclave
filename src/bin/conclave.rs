@@ -3187,7 +3187,7 @@ impl View {
             .account(id)
             .is_ok_and(|a| a.provider == Provider::Dot)
         {
-            self.open_account_install(id, false, w, cx);
+            self.open_account_install(id, w, cx);
             return;
         }
         // Empty input is not a credential removal command.
@@ -3241,9 +3241,6 @@ impl View {
         };
         self.secret.update(cx, |i, cx| i.set_value("", w, cx));
         cx.notify();
-    }
-    fn import_dot_credentials(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        self.open_account_install(id, true, w, cx);
     }
     fn vault_action(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.vault_busy
@@ -15136,11 +15133,15 @@ impl View {
                             } else {
                                 "No session credential"
                             }))
+                            .when(a.provider == Provider::Dot, |panel| panel.child(
+                                div().text_xs().text_color(cx.theme().muted_foreground)
+                                    .child("Paste accessToken or ChatGPT session JSON. Existing workspace must match.")
+                            ))
                             .child(Input::new(&self.secret))
                             .child(
                                 Button::new("unlock")
                                     .label(if a.provider == Provider::Dot {
-                                        "Review access token"
+                                        "Review credential"
                                     } else {
                                         "Set session credential"
                                     })
@@ -15418,12 +15419,6 @@ impl View {
                                 }
                             }
                             panel = panel
-                                .child(div().text_xs().child("Optional: paste a single access-token JSON record into the masked credential field above. Review the destination before installing; no browser extraction."))
-                                .child(Button::new("dot-json-import").label("Review JSON import").disabled(self.secret.read(cx).value().trim().is_empty() || !self.install_account_route_idle(id,cx)).on_click(cx.listener(move|this,_,w,cx|this.import_dot_credentials(id,w,cx))))
-                                .child(div().text_xs().child("Session JSON requires the already configured matching workspace. Only accessToken is retained; other credentials are not supported."))
-                                .child(Button::new("dot-session-json-import").label("Review pasted session JSON").disabled(self.secret.read(cx).value().trim().is_empty() || !self.install_account_route_idle(id,cx)).on_click(cx.listener(move|this,_,w,cx|this.open_account_session_record(id,w,cx))))
-
-
                                 .child(div().text_xs().child(format!(
                                     "ChatGPT workspace: {}",
                                     a.dot_account_id.as_deref().unwrap_or("default")

@@ -156,6 +156,25 @@ impl InstallSessionReview {
         })
     }
 
+    /// Same one-field strict classifier as New bot, but an existing account
+    /// must retain its exact workspace. A session may not create a candidate
+    /// workspace here; the existing strict explicit-route parser is used.
+    pub fn prepare_pasted(
+        state: &Snapshot,
+        credentials: &Credentials,
+        id: Id,
+        raw: &[u8],
+    ) -> Result<(Self, crate::dot_account_create::NewDotCredentialKind)> {
+        use crate::dot_account_create::NewDotCredentialKind as Kind;
+        let kind = Kind::classify_pasted(raw)?;
+        let review = match kind {
+            Kind::AccessToken => Self::prepare(state, credentials, id, raw, false)?,
+            Kind::MinimalJson => Self::prepare(state, credentials, id, raw, true)?,
+            Kind::SessionJson => Self::prepare_session_record(state, credentials, id, raw)?,
+        };
+        Ok((review, kind))
+    }
+
     fn prepare_with(
         state: &Snapshot,
         credentials: &Credentials,
