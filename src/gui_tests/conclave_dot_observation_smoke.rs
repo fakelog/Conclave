@@ -750,10 +750,20 @@ fn exercise_reply_selection(width: f32, height: f32) {
     let bid = b.id;
     data.add_account(a.clone()).unwrap();
     data.add_account(b).unwrap();
-    let message=verified_message_for_desktop_fixture(&a,&json!({"id":"target-live","room_id":a.remote_room,"account_user_id":"fixture-dot-member","text":"Exact reply target preview"})).unwrap();
+    let retained = width < 1200.;
+    let actor = if retained {
+        "fixture-dot-member"
+    } else {
+        "fixture-human"
+    };
+    let message=verified_message_for_desktop_fixture(&a,&json!({"id":"target-live","room_id":a.remote_room,"account_user_id":actor,"text":"Exact reply target preview"})).unwrap();
     let target = message.id;
     data.append(aid, message).unwrap();
-    for n in 0..=super::virtual_direct::VIRTUAL_THRESHOLD {
+    for n in 0..if retained {
+        super::virtual_direct::VIRTUAL_THRESHOLD + 1
+    } else {
+        0
+    } {
         data.append(
             aid,
             Message::new(
@@ -804,7 +814,8 @@ fn exercise_reply_selection(width: f32, height: f32) {
         w.render_frame(cx);
         w.click(button("account", aid), cx);
         w.render_frame(cx);
-        assert!(view.read(cx).virtual_direct.is_some());
+        assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+        view.update(cx, |v, _| v.reply_test_forbid_dispatch = true);
         let action = button("reply-to", target);
         assert!(w.try_find(action.clone()).is_none());
         // Local fake credential only. No enabled remote send is clicked.
@@ -817,6 +828,46 @@ fn exercise_reply_selection(width: f32, height: f32) {
         w.render_frame(cx);
         assert!(w.find(action.clone()).visible());
         assert_ne!(w.find(action.clone()).disabled(), Some(true));
+        // Exact painted row: same UUID mutation, credential rotation,
+        // a filter hiding the row, and route ABA all reject old callbacks.
+        let (old_pin, old_generation) = view.update(cx, |v, cx| {
+            let row = &v.data.messages(aid)[0];
+            let pin = v
+                .direct_copy_action(aid, cx)
+                .unwrap()
+                .reply_pin(row)
+                .unwrap();
+            (pin, v.credentials.generation(aid).unwrap())
+        });
+        view.update(cx, |v, cx| {
+            let row = &mut v.data.conversations.get_mut(&aid).unwrap().messages[0];
+            row.text = "Different text, same UUID".into();
+            v.begin_dot_reply(&old_pin, old_generation, w, cx);
+            assert!(!v.reply_intent_pending());
+            v.data.conversations.get_mut(&aid).unwrap().messages[0].text =
+                "Exact reply target preview".into();
+            v.credentials
+                .set(aid, "changed-local-reply-credential".into())
+                .unwrap();
+            v.begin_dot_reply(&old_pin, old_generation, w, cx);
+            assert!(!v.reply_intent_pending());
+            let generation = v.credentials.generation(aid).unwrap();
+            v.toggle_direct_search(aid, w, cx);
+            v.direct_search_query.update(cx, |input, cx| {
+                input.set_value("No such fixture text", w, cx)
+            });
+            v.direct_search_changed(cx);
+            v.toggle_direct_search_filter(cx);
+            v.begin_dot_reply(&old_pin, generation, w, cx);
+            assert!(!v.reply_intent_pending());
+            v.toggle_direct_search(aid, w, cx);
+            v.navigate(Selection::Account(bid), w, cx);
+            v.navigate(Selection::Account(aid), w, cx);
+            v.begin_dot_reply(&old_pin, generation, w, cx);
+            assert!(!v.reply_intent_pending());
+            cx.notify();
+        });
+        w.render_frame(cx);
         w.click(action.clone(), cx);
         w.render_frame(cx);
         assert_eq!(
@@ -851,6 +902,8 @@ fn exercise_reply_selection(width: f32, height: f32) {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         w.click(button("account", bid), cx);
         assert!(view.read(cx).selection == Selection::Account(aid));
+        let old_review = view.read(cx).dot_reply_review;
+        let old_caption = super::reply_send::reply_caption_digest("My unsent reply");
         w.click("dot-reply-cancel", cx);
         w.render_frame(cx);
         assert!(!view.read(cx).reply_intent_pending());
@@ -862,6 +915,21 @@ fn exercise_reply_selection(width: f32, height: f32) {
         w.click(action, cx);
         w.render_frame(cx);
         view.update(cx, |v, cx| {
+            let review = v.dot_reply_review;
+            assert_ne!(review, old_review); // even the same target and caption
+            assert!(v.reply_confirmation_current(aid, review, old_caption, cx));
+            v.cancel_dot_reply(old_review, w, cx);
+            v.send_dot_reply(aid, old_review, old_caption, w, cx);
+            assert_eq!(v.dot_reply_review, review);
+            assert!(v.reply_intent_pending());
+            v.composer
+                .update(cx, |input, cx| input.set_value("Edited after paint", w, cx));
+            v.send_dot_reply(aid, review, old_caption, w, cx);
+            assert_eq!(v.dot_reply_review, review);
+            assert_eq!(v.composer.read(cx).value().as_ref(), "Edited after paint");
+            assert!(v.busy.is_empty());
+            v.composer
+                .update(cx, |input, cx| input.set_value("My unsent reply", w, cx));
             v.credentials
                 .set(aid, "replacement-fixture-token".into())
                 .unwrap();

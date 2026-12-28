@@ -1,13 +1,15 @@
 //! Explicit text-only reply selection/commit. Ordinary composer, uploads
 //! and queue are fenced while this local intent is present.
+use super::direct_copy::DirectCopyPin;
 use super::*;
 use conclave::dot_reply_send::ReplyDraft;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::WindowExt as _;
 
 #[derive(Clone)]
 pub(super) struct ReplyRowAction {
     pub(super) owner: WeakEntity<View>,
-    pub(super) account: Id,
+    pub(super) generation: Id,
     pub(super) enabled: bool,
 }
 impl View {
@@ -46,24 +48,32 @@ impl View {
             && self.dot_watch.is_none()
             && !self.dot_watch_leases.contains_key(&id)
             && self.dot_live.is_none()
-            && self.dot_image.is_none()
+            && !self.attachment_draft_pending(cx)
             && !self.generic_files_pending(cx)
             && self.prompt_fill.is_none()
             && !self.restored_draft_stale()
     }
     pub(super) fn begin_dot_reply(
         &mut self,
-        id: Id,
-        target: Id,
+        pin: &DirectCopyPin,
+        generation: Id,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dot_reply_draft.is_some() || !self.reply_route_idle(id, cx) {
+        let id = pin.account_id();
+        if self.reply_intent_pending()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || !self.reply_route_idle(id, cx)
+            || self.credentials.generation(id) != Some(generation)
+            || self.resolve_current_reply_row(pin, cx).is_none()
+        {
             return;
         }
-        match ReplyDraft::prepare(&self.data, &self.credentials, id, target) {
+        match ReplyDraft::prepare(&self.data, &self.credentials, id, pin.message_id()) {
             Ok(draft) => {
                 self.dot_reply_draft = Some(draft);
+                self.dot_reply_review = Some(Id::new_v4());
                 self.status="Reply target selected locally. Review text and choose Send reply; nothing sent.".into();
                 self.composer.read(cx).focus_handle(cx).focus(w, cx);
             }
@@ -71,24 +81,64 @@ impl View {
         }
         cx.notify();
     }
-    fn cancel_dot_reply(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cancel_dot_reply(
+        &mut self,
+        review: Option<Id>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.reply_intent_pending()
+            || self.dot_reply_review != review
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+        {
+            return;
+        }
+        self.dot_reply_review = None;
+        self.dot_reply_blocked = false;
         self.dot_reply_draft = None;
         self.status = "Reply selection cancelled. Draft text unchanged; nothing sent.".into();
         cx.notify();
     }
-    fn send_dot_reply(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.reply_route_idle(id, cx) || !self.restored_draft_send_ok(cx) {
-            return;
-        }
-        if !self
-            .dot_reply_draft
-            .as_ref()
-            .is_some_and(|d| d.account_id() == id && d.current(&self.data, &self.credentials))
+    pub(super) fn reply_confirmation_current(
+        &self,
+        id: Id,
+        review: Option<Id>,
+        caption: [u8; 32],
+        cx: &App,
+    ) -> bool {
+        review.is_some()
+            && self.dot_reply_review == review
+            && reply_caption_digest(&self.composer.read(cx).value()) == caption
+            && !self.composer.read(cx).value().trim().is_empty()
+            && self.reply_route_idle(id, cx)
+            && self
+                .dot_reply_draft
+                .as_ref()
+                .is_some_and(|d| d.account_id() == id && d.current(&self.data, &self.credentials))
+    }
+    pub(super) fn send_dot_reply(
+        &mut self,
+        id: Id,
+        review: Option<Id>,
+        caption: [u8; 32],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.reply_confirmation_current(id, review, caption, cx)
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || !self.restored_draft_send_ok(cx)
         {
-            self.status = "Reply target changed. Cancel and select again; no send.".into();
-            cx.notify();
             return;
         }
+        // Native regression fixtures forbid all dispatch before the durable
+        // claim, even if an obsolete approval wrongly passes admission.
+        #[cfg(test)]
+        assert!(
+            !self.reply_test_forbid_dispatch,
+            "fixture must not dispatch a reply"
+        );
         let text = self.composer.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
@@ -113,6 +163,7 @@ impl View {
                 }
             };
         self.dot_reply_blocked = false;
+        self.dot_reply_review = None;
         self.restored_draft = None;
         self.composer
             .update(cx, |input, cx| input.set_value("", w, cx));
@@ -163,6 +214,8 @@ impl View {
             .dot_reply_draft
             .as_ref()
             .filter(|d| d.account_id() == id && d.current(&self.data, &self.credentials));
+        let review = self.dot_reply_review;
+        let caption = reply_caption_digest(&self.composer.read(cx).value());
         v_flex().id("dot-reply-composer").w_full().min_w_0().gap_1().p_2().border_1().border_color(cx.theme().color_tokens().border).rounded_md()
             .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Reply to a message (text-only extension)"))
             .child(div().text_xs().child("Uses the selected Dot room and exact message reference. No attachment, queue or ordinary-text fallback."))
@@ -172,10 +225,18 @@ impl View {
             })
             .when(current.is_none(),|p|p.child(div().text_xs().child("Reply selection changed or claim was blocked. Cancel and select again.")))
             .child(h_flex().gap_2().flex_wrap()
-                .child(Button::new("dot-reply-cancel").small().label("Cancel reply").on_click(cx.listener(|this,_,_,cx|{this.dot_reply_blocked=false;this.cancel_dot_reply(cx);})))
+                .child(Button::new("dot-reply-cancel").small().label("Cancel reply").on_click(cx.listener(move|this,_,w,cx|this.cancel_dot_reply(review,w,cx))))
                 .child(Button::new("dot-reply-send").small().primary().label("Send reply")
                     .disabled(current.is_none()||!self.reply_route_idle(id,cx)||self.composer.read(cx).value().trim().is_empty())
-                    .on_click(cx.listener(move|this,_,w,cx|this.send_dot_reply(id,w,cx)))))
+                    .on_click(cx.listener(move|this,_,w,cx|this.send_dot_reply(id,review,caption,w,cx)))))
             .test_support()
     }
+}
+
+/// Fingerprint only; the rendered callback never retains another copy of the draft.
+pub(super) fn reply_caption_digest(text: &str) -> [u8; 32] {
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA256 digest length")
 }

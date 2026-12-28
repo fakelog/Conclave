@@ -1625,6 +1625,9 @@ struct View {
     dot_image: Option<DotImageDraft>,
     dot_reply_draft: Option<conclave::dot_reply_send::ReplyDraft>,
     dot_reply_blocked: bool,
+    dot_reply_review: Option<Id>,
+    #[cfg(test)]
+    reply_test_forbid_dispatch: bool,
     dot_files: Option<DotFilesDraft>,
     picked_dot_files: Option<PickedDotFiles>,
     dot_picker_request: Option<Id>,
@@ -2261,6 +2264,9 @@ impl View {
             dot_image: None,
             dot_reply_draft: None,
             dot_reply_blocked: false,
+            dot_reply_review: None,
+            #[cfg(test)]
+            reply_test_forbid_dispatch: false,
             dot_files: None,
             picked_dot_files: None,
             dot_picker_request: None,
@@ -12446,18 +12452,15 @@ impl View {
             .virtual_direct
             .as_ref()
             .filter(|timeline| !room && self.data.account(id).is_ok_and(|a| timeline.matches(a)));
-        let reply_action = if is_dot
-            && self.credentials.contains(id)
-            && self.data.require_direct_owner(id).is_ok()
-        {
-            Some(reply_send::ReplyRowAction {
+        let reply_action = self
+            .credentials
+            .generation(id)
+            .filter(|_| is_dot && self.data.require_direct_owner(id).is_ok())
+            .map(|generation| reply_send::ReplyRowAction {
                 owner: cx.weak_entity(),
-                account: id,
+                generation,
                 enabled: !self.reply_intent_pending() && self.reply_route_idle(id, cx),
-            })
-        } else {
-            None
-        };
+            });
         let copy_action = (!room && is_dot)
             .then(|| self.direct_copy_action(id, cx))
             .flatten();

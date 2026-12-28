@@ -62,6 +62,17 @@ impl CopyRowAction {
         })
     }
 
+    pub(super) fn reply_pin(&self, message: &Message) -> Option<DirectCopyPin> {
+        if !conclave::dot_reply_send::text_target(message) {
+            return None;
+        }
+        Some(DirectCopyPin {
+            scope: self.scope.clone(),
+            message: message.id,
+            revision: revision(message)?,
+        })
+    }
+
     pub(super) fn owner(&self) -> WeakEntity<View> {
         self.owner.clone()
     }
@@ -134,6 +145,13 @@ impl DirectCopyPin {
         self.message
     }
     fn resolve<'a>(&self, state: &'a Snapshot) -> Option<&'a Message> {
+        self.resolve_with(state, copyable)
+    }
+    fn resolve_with<'a>(
+        &self,
+        state: &'a Snapshot,
+        eligible: impl FnOnce(&Message) -> bool,
+    ) -> Option<&'a Message> {
         let id = self.scope.account.id;
         state
             .active_account_for(
@@ -144,7 +162,7 @@ impl DirectCopyPin {
         let mut exact = state.messages(id).iter().filter(|m| m.id == self.message);
         let message = exact.next()?;
         if exact.next().is_some()
-            || !copyable(message)
+            || !eligible(message)
             || conclave::export::is_remote_deleted(
                 state,
                 conclave::export_html::TranscriptTarget::DirectAccount(id),
@@ -216,6 +234,17 @@ impl View {
             return None;
         }
         let message = pin.resolve(&self.data)?;
+        self.direct_row_visible(pin, message, cx).then_some(message)
+    }
+    pub(super) fn resolve_current_reply_row<'a>(
+        &'a self,
+        pin: &DirectCopyPin,
+        cx: &App,
+    ) -> Option<&'a Message> {
+        if !self.direct_row_scope_current(pin) {
+            return None;
+        }
+        let message = pin.resolve_with(&self.data, conclave::dot_reply_send::text_target)?;
         self.direct_row_visible(pin, message, cx).then_some(message)
     }
     pub(super) fn copy_direct_message(

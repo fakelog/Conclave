@@ -726,13 +726,13 @@ pub(super) fn render_row(
                         ),
                 )
                 .when_some(
-                    reply_action.filter(|_| {
-                        conclave::dot_reply_send::text_target(m)
-                            && m.text != conclave::export::REMOTE_DELETED_NOTICE
+                    reply_action.and_then(|action| {
+                        let pin = copy_action?.reply_pin(m)?;
+                        (m.text != conclave::export::REMOTE_DELETED_NOTICE).then_some((action, pin))
                     }),
-                    |column, action| {
+                    |column, (action, pin)| {
                         let weak = action.owner.clone();
-                        let account = action.account;
+                        let generation = action.generation;
                         let target = m.id;
                         column.child(
                             Button::new(SharedString::from(format!("reply-to-{target}")))
@@ -742,7 +742,7 @@ pub(super) fn render_row(
                                 .disabled(!action.enabled)
                                 .on_click(move |_, w, app| {
                                     let _ = weak.update(app, |this, cx| {
-                                        this.begin_dot_reply(account, target, w, cx)
+                                        this.begin_dot_reply(&pin, generation, w, cx)
                                     });
                                 }),
                         )
