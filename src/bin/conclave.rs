@@ -82,6 +82,8 @@ mod saved_document;
 mod schedule_calendar;
 #[path = "conclave/schedule_delete.rs"]
 mod schedule_delete;
+#[path = "conclave/schedule_paused_run.rs"]
+mod schedule_paused_run;
 #[path = "conclave/selected_export.rs"]
 mod selected_export;
 #[path = "conclave/short_direct_jump.rs"]
@@ -1529,6 +1531,11 @@ struct View {
     schedule_timing_edit: Option<Id>,
     schedule_timing_review: Option<conclave::schedule::ScheduleTimingEditReview>,
     schedule_delete_dialog: Option<schedule_delete::ScheduleDeleteDialog>,
+    paused_schedule_run_dialog: Option<schedule_paused_run::PausedScheduleRunDialog>,
+    #[cfg(all(test, feature = "desktop-smoke"))]
+    schedule_test_hold_worker: bool,
+    #[cfg(all(test, feature = "desktop-smoke"))]
+    schedule_test_worker: Option<conclave::schedule::ScheduleWorker>,
     schedule_history_expanded: BTreeSet<Id>,
     slack_app: Entity<InputState>,
     slack_bot: Entity<InputState>,
@@ -2142,6 +2149,11 @@ impl View {
             schedule_timing_edit: None,
             schedule_timing_review: None,
             schedule_delete_dialog: None,
+            paused_schedule_run_dialog: None,
+            #[cfg(all(test, feature = "desktop-smoke"))]
+            schedule_test_hold_worker: false,
+            #[cfg(all(test, feature = "desktop-smoke"))]
+            schedule_test_worker: None,
             schedule_history_expanded: BTreeSet::new(),
             slack_app,
             slack_bot,
@@ -8759,6 +8771,22 @@ impl View {
                 return;
             }
         };
+        self.spawn_schedule_worker(worker, cx);
+    }
+    fn spawn_schedule_worker(
+        &mut self,
+        worker: conclave::schedule::ScheduleWorker,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(all(test, feature = "desktop-smoke"))]
+        if self.schedule_test_hold_worker {
+            // Only an explicitly enabled synthetic UI fixture can intercept
+            // an already-durable and admitted worker, before any transport.
+            assert!(self.schedule_test_worker.is_none());
+            self.schedule_test_worker = Some(worker);
+            cx.notify();
+            return;
+        }
         self.status = "Scheduled prompt dispatched • no automatic retry".into();
         cx.notify();
         let task = cx.background_executor().spawn(async move { worker.send() });
@@ -9294,7 +9322,8 @@ impl View {
                         .child(Button::new(SharedString::from(format!("timing-local-schedule-{id}"))).label("Change timing").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||!s.timing_edit_eligible()||self.vault_busy||self.schedule_calendar.is_some()||self.data.active_account_for(&s.target,conclave::active_route::RouteUse::Direct).is_err()).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_timing_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_delete_dialog.is_some()||!self.schedule_delete_scope_idle()||enabled||s.pending()).on_click(cx.listener(move |this,_,w,cx|this.open_schedule_delete(id,w,cx))))
                         .when(!enabled&&!s.is_recurring()&&s.absolute_once.is_none()&&s.history.is_empty(),|row|row.child(Button::new(SharedString::from(format!("rearm-once-{id}"))).label("Rearm once using delay").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit==Some(id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.rearm_schedule_once(id,cx))))))
-                    .child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.absolute_once.is_some()||!s.calendar_available()||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx))))
+                    .when(!enabled&&s.is_recurring(),|row| row.child(Button::new(SharedString::from(format!("review-run-paused-{id}"))).label("Run now (review)").disabled(!self.paused_schedule_run_available(s)).on_click(cx.listener(move|this,_,w,cx|this.open_paused_schedule_run(id,w,cx)))))
+                    .when(enabled||!s.is_recurring(),|row| row.child(Button::new(SharedString::from(format!("run-schedule-{id}"))).label("Run now").disabled(!enabled||s.absolute_once.is_some()||!s.calendar_available()||s.pending()||self.proxy_locked(s.target.id)||self.data.require_direct_owner(s.target.id).is_err()).on_click(cx.listener(move |this,_,_,cx|this.manual_schedule(id,cx)))))
                     .child(Button::new(SharedString::from(format!("toggle-schedule-{id}"))).label(if enabled{"Pause"}else if s.absolute_once.is_some(){"Resume exact instant"}else{"Resume recurring"}).disabled((self.schedule_timing_edit==Some(id)&&!enabled)||!enabled&&((!s.is_recurring()&&!s.can_resume_absolute(now))||!s.calendar_available()||s.pending()||self.data.require_direct_owner(s.target.id).is_err())).on_click(cx.listener(move |this,_,_,cx|this.toggle_schedule(id,cx))))
                     .child(Button::new(SharedString::from(format!("schedule-history-toggle-{id}"))).small().ghost()
                         .label(if expanded{"Hide run history".into()}else{format!("Run history ({})",s.history.len())})
@@ -9328,6 +9357,7 @@ impl View {
     // Reconcile immediately after successful route/credential/ownership
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
+        self.invalidate_paused_schedule_run_review();
         if self
             .schedule_create_review
             .as_ref()
@@ -9637,6 +9667,7 @@ impl View {
             }
             self.close_install_review(w, cx);
             self.close_schedule_delete_review(w, cx);
+            self.close_current_paused_schedule_run(w, cx);
             self.schedule_history_expanded.clear();
             self.schedule_calendar = None;
             if self.schedule_timing_edit.is_some() {
@@ -15949,6 +15980,7 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_group_find(cx);
+        self.invalidate_paused_schedule_run_review();
         if !self.workspace_artifacts || !self.artifact_route_ok() {
             self.artifact_open = None;
         } else if self
