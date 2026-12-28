@@ -8,6 +8,8 @@ pub mod antigravity;
 pub mod artifact_gallery;
 pub mod attachment;
 pub mod audio_pcm;
+#[cfg(target_os = "linux")]
+pub mod audio_supervisor;
 pub mod credential_fence;
 pub mod cue;
 pub mod dot;
