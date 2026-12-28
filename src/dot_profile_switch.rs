@@ -167,6 +167,27 @@ impl VerifiedProfileSwitch {
         })
     }
 }
+/// Synthetic native fixture only: the exact same strict profile parser,
+/// candidate identity and DM participant proof construct the opaque result.
+/// No network and no bypass of either the proof or Store admission checks.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn verified_profile_switch_for_desktop_fixture(
+    plan: ProfileSwitchPlan,
+    secret: &str,
+    profile: &serde_json::Value,
+    room: &serde_json::Value,
+) -> Result<VerifiedProfileSwitch> {
+    // Prevent accidental use with a real credential in a smoke build.
+    if secret != "synthetic-profile-switch-roundtrip-only" {
+        return Err(Error::Conflict);
+    }
+    let profile = crate::dot::parse_profile(profile)?;
+    let candidate = plan.candidate(&profile)?;
+    let proof = DotRoomProof::from_observed(&candidate, secret, profile.clone(), room)?;
+    VerifiedProfileSwitch::observed(plan, profile, candidate, proof, secret)
+}
+
 impl Store {
     /// Revalidate current source and prospective aliases, apply local archive
     /// switch to a scratch snapshot, save atomically, then publish. No

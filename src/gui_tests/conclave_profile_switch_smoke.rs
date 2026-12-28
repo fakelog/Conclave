@@ -250,3 +250,229 @@ fn exercise() {
     })
     .unwrap();
 }
+
+#[test]
+fn native_verified_profile_switch_roundtrip_restores_only_exact_local_history() {
+    std::thread::Builder::new()
+        .name("profile-switch-roundtrip-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_roundtrip)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_roundtrip() {
+    use conclave::{Delivery, Message, Role};
+    use serde_json::{Value, json};
+    fn profile(id: &str) -> Value {
+        json!({"id":format!("profile-{id}"),"display_name":format!("Dot {id}"),"messaging_room_id":format!("room-{id}"),"status":"active"})
+    }
+    fn room(id: &str) -> Value {
+        json!({"type":"DM","app_source":"chatgpt:messaging","id":format!("room-{id}"),"aeon_id":format!("profile-{id}"),"members":[
+            {"account_user_id":format!("fixture-dot-{id}"),"aeon_id":format!("profile-{id}")},
+            {"account_user_id":"fixture-human"}
+        ]})
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut state = Snapshot::default();
+    let account = Account::new(
+        "Synthetic local roundtrip",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    let id = account.id;
+    state.add_account(account).unwrap();
+    let roster = ["a", "b", "c"]
+        .into_iter()
+        .map(|name| conclave::dot::parse_profile(&profile(name)).unwrap())
+        .collect::<Vec<_>>();
+    let mut a_row = Message::new(
+        Role::Assistant,
+        "Exact cached A only".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    a_row.remote_id = Some("cached-a".into());
+    let mut b_row = Message::new(
+        Role::Assistant,
+        "Exact cached B only".into(),
+        None,
+        Delivery::Accepted,
+    )
+    .unwrap();
+    b_row.remote_id = Some("cached-b".into());
+    state.choose_dot(id, &roster[1]).unwrap();
+    state.append(id, b_row.clone()).unwrap();
+    state.choose_dot(id, &roster[0]).unwrap();
+    state.append(id, a_row.clone()).unwrap();
+    store.save(&state).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, state, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|cx| cx.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let original = cx
+        .update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                // Enable the no-transport fixture before installing any key.
+                v.profile_switch_fixture_no_transport = true;
+                v.navigate(Selection::Account(id), w, cx);
+                assert!(v.open_inspector_pane(id, DotPane::Profiles, w, cx));
+                v.inspector = true;
+                v.credentials
+                    .set(id, "synthetic-profile-switch-roundtrip-only".into())
+                    .unwrap();
+                v.dots.insert(id, roster.clone());
+                let original = v.data.clone();
+                cx.notify();
+                original
+            })
+        })
+        .unwrap();
+    for (step, target, expected, hidden) in [(1, "b", &b_row, &a_row), (2, "a", &a_row, &b_row)] {
+        let button = SharedString::from(format!("dot-profile-{target}"));
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.profile_switch_fixture_response = Some((profile(target), room(target)));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            crate::reveal_inspector_section(w, button.clone(), cx);
+            assert_ne!(w.find(button.clone()).disabled(), Some(true));
+            w.click(button.clone(), cx);
+            assert_eq!(view.read(cx).profile_switch_fixture_attempts, step);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.busy.is_empty());
+            assert_eq!(
+                v.data.account(id).unwrap().remote_room.as_deref(),
+                Some(format!("room-{target}").as_str())
+            );
+            assert_eq!(v.data.messages(id), std::slice::from_ref(expected));
+            assert!(w.try_find("dot-empty-history").is_none());
+            assert!(
+                w.try_find(SharedString::from(format!("chat-message-{}", expected.id)))
+                    .is_some()
+            );
+            assert!(
+                w.try_find(SharedString::from(format!("chat-message-{}", hidden.id)))
+                    .is_none()
+            );
+            let saved: Snapshot =
+                serde_json::from_slice(&std::fs::read(v.store.path()).unwrap()).unwrap();
+            assert_eq!(saved.messages(id), std::slice::from_ref(expected));
+            assert!(
+                saved
+                    .saved_sessions
+                    .values()
+                    .any(|c| c.messages == vec![hidden.clone()])
+            );
+            assert!(v.dot_watch.is_none());
+        })
+        .unwrap();
+    }
+    cx.update_window(handle, |_, w, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.data.messages(id), original.messages(id));
+        assert_eq!(
+            serde_json::to_vec(&v.data.saved_sessions).unwrap(),
+            serde_json::to_vec(&original.saved_sessions).unwrap()
+        );
+        assert_eq!(v.data.account(id).unwrap(), original.account(id).unwrap());
+        // Verify the separate fresh profile empty-history state.
+        view.update(cx, |v, cx| {
+            v.profile_switch_fixture_response = Some((profile("c"), room("c")));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        crate::reveal_inspector_section(w, "dot-profile-c", cx);
+        assert_ne!(w.find("dot-profile-c").disabled(), Some(true));
+        w.click("dot-profile-c", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.profile_switch_fixture_attempts, 3);
+        assert!(v.data.messages(id).is_empty() && v.busy.is_empty() && v.dot_watch.is_none());
+        let selected = v.data.account(id).unwrap().clone();
+        assert_eq!(selected.remote_room.as_deref(), Some("room-c"));
+        assert_eq!(
+            v.dot_empty_history_label(&selected),
+            "Profile active; history not loaded."
+        );
+        assert!(w.find("dot-empty-history").visible());
+        assert!(w.find("dot-open-history-controls").visible());
+        let before = std::fs::read(v.store.path()).unwrap();
+        let stale = v.dot_empty_history_pin(id).unwrap();
+        view.update(cx, |v, cx| {
+            assert!(v.open_inspector_pane(id, DotPane::Chat, w, cx));
+            assert!(v.open_inspector_pane(id, DotPane::Profiles, w, cx));
+            assert!(!v.open_empty_dot_history(&stale, w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        // Real pointer opens existing local history controls only, no read.
+        w.click("dot-open-history-controls", cx);
+        assert!(view.read(cx).dot_pane == DotPane::Chat);
+        assert!(w.try_find("dot-verified-history").is_some());
+        assert!(view.read(cx).busy.is_empty());
+        assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), before);
+        // Synthetic accepted-read presentation state only. Actual network
+        // read callbacks are independently covered by strict core fixtures.
+        view.update(cx, |v, cx| {
+            v.record_verified_history_read(&selected);
+            assert_eq!(
+                v.dot_empty_history_label(&selected),
+                "Profile active; recent history read. No local messages retained."
+            );
+            v.credentials
+                .set(id, "synthetic-other-token".into())
+                .unwrap();
+            assert_eq!(
+                v.dot_empty_history_label(&selected),
+                "Profile active; history not loaded."
+            );
+            cx.notify();
+        });
+    })
+    .unwrap();
+}

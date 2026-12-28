@@ -502,6 +502,15 @@ struct DotChatConnectPin {
     route_generation: Id,
     settings_generation: Id,
 }
+/// A local-only shortcut into the existing explicit verified history controls.
+#[derive(Clone, PartialEq, Eq)]
+struct DotEmptyHistoryPin {
+    account: Account,
+    pane: DotPane,
+    credential_generation: Id,
+    route_generation: Id,
+    settings_generation: Id,
+}
 struct DotImageDraft {
     target: Account,
     image: Arc<conclave::attachment::PreparedImage>,
@@ -1651,8 +1660,13 @@ struct View {
     dots: BTreeMap<Id, Vec<RemoteDot>>,
     roomless_dots: BTreeMap<Id, RoomlessRosterObservation>,
     profile_switch_route_generation: Id,
+    // Session-only evidence of a completed verified read, not a claim of
+    // complete server history or a durable empty-room flag.
+    last_dot_history_read: Option<(Account, Id)>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     profile_switch_fixture_no_transport: bool,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    profile_switch_fixture_response: Option<(serde_json::Value, serde_json::Value)>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     profile_switch_fixture_attempts: usize,
     dot_primary_observed: Option<(Id, conclave::dot_primary::PrimaryObservation)>,
@@ -2304,8 +2318,11 @@ impl View {
             dots: BTreeMap::new(),
             roomless_dots: BTreeMap::new(),
             profile_switch_route_generation: Id::new_v4(),
+            last_dot_history_read: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             profile_switch_fixture_no_transport: false,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            profile_switch_fixture_response: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             profile_switch_fixture_attempts: 0,
             dot_primary_observed: None,
@@ -3421,20 +3438,32 @@ impl View {
         let plan = expected.plan.clone();
         let expected = expected.clone();
         #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
-        let fixture_no_transport = {
+        let (fixture_no_transport, fixture_response) = {
             self.profile_switch_fixture_attempts += 1;
-            self.profile_switch_fixture_no_transport
+            (
+                self.profile_switch_fixture_no_transport,
+                self.profile_switch_fixture_response.take(),
+            )
         };
-        let task = cx.background_executor().spawn(async move {
-            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
-            if fixture_no_transport {
-                return (pin, Err(Error::Cancelled));
-            }
-            let result = pin.adapter().and_then(|adapter| {
-                adapter.dot_verify_profile_switch(plan, Some(secret.as_str()), &cancel)
+        let task =
+            cx.background_executor().spawn(async move {
+                #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+                if fixture_no_transport {
+                    let result = match fixture_response {
+                    Some((profile,room)) if !cancel.load(Ordering::Acquire) => {
+                        conclave::dot_profile_switch::verified_profile_switch_for_desktop_fixture(
+                            plan, secret.as_str(), &profile, &room,
+                        )
+                    }
+                    _ => Err(Error::Cancelled),
+                };
+                    return (pin, result);
+                }
+                let result = pin.adapter().and_then(|adapter| {
+                    adapter.dot_verify_profile_switch(plan, Some(secret.as_str()), &cancel)
+                });
+                (pin, result)
             });
-            (pin, result)
-        });
         cx.spawn_in(w,async move|weak,cx|{
             let (pin,result)=task.await;
             let _=weak.update_in(cx,|this,w,cx|{
@@ -3449,6 +3478,9 @@ impl View {
                     let blocked=this.profile_switch_blocked_ids();
                     let p=this.store.save_verified_dot_profile_switch(&mut this.data,verified,secret.as_str(),&blocked)?;
                     this.roomless_dots.remove(&id);
+                    if this.last_dot_history_read.as_ref().is_some_and(|(a,_)| a.id==id) {
+                        this.last_dot_history_read=None;
+                    }
                     this.invalidate_profile_switch_route();
                     this.reconcile_local_drafts();
                     this.native.invalidate_accounts(&BTreeSet::from([id]));
@@ -5179,6 +5211,32 @@ impl View {
             self.refresh_dot_page(id, None, true, cx);
         }
     }
+    fn record_verified_history_read(&mut self, account: &Account) {
+        // Only called after an exact credential/route-verified merge.
+        if self
+            .data
+            .account(account.id)
+            .is_ok_and(|current| current == account)
+            && let Some(generation) = self.credentials.generation(account.id)
+        {
+            self.last_dot_history_read = Some((account.clone(), generation));
+        }
+    }
+    fn dot_empty_history_label(&self, account: &Account) -> &'static str {
+        if self
+            .last_dot_history_read
+            .as_ref()
+            .is_some_and(|(observed, generation)| {
+                observed == account && self.credentials.generation(account.id) == Some(*generation)
+            })
+        {
+            "Profile active; recent history read. No local messages retained."
+        } else if self.data.conversations.contains_key(&account.id) {
+            "Profile active; local history empty. History not loaded for this selection."
+        } else {
+            "Profile active; history not loaded."
+        }
+    }
     fn verified_dot_read_allowed(&self, id: Id) -> bool {
         self.selection == Selection::Account(id)
             && self.dot_pane == DotPane::Chat
@@ -5250,6 +5308,7 @@ impl View {
                     let mut next=this.data.clone();
                     let count=verified.merge_direct(&mut next,&this.credentials)?;
                     if count.added>0||count.updated>0{this.store.save(&next)?;this.data=next;}
+                    this.record_verified_history_read(pin.account());
                     Ok((count,more,skipped,subject))
                 })();
                 this.status=match merged{
@@ -5365,6 +5424,7 @@ impl View {
                         this.store.save(&next)?;
                         this.data = next;
                     }
+                    this.record_verified_history_read(&expected);
                     Ok((count, report))
                 })();
                 this.status = match merged {
@@ -12556,6 +12616,69 @@ impl View {
         cx.notify();
         true
     }
+    fn dot_empty_history_pin(&self, id: Id) -> Option<DotEmptyHistoryPin> {
+        if self.selection != Selection::Account(id)
+            || self.group_management
+            || self.dot_pane == DotPane::Native
+            || self.workbench_page != WorkbenchPage::Chat
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.vault_busy
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.direct_reader.is_some()
+            || self.busy.contains_key(&id)
+            || !self.data.messages(id).is_empty()
+        {
+            return None;
+        }
+        let account = self
+            .data
+            .active_account(id, conclave::active_route::RouteUse::Direct)
+            .ok()?
+            .account();
+        if account.provider != Provider::Dot
+            || account.remote_profile.is_none()
+            || account.remote_room.is_none()
+        {
+            return None;
+        }
+        Some(DotEmptyHistoryPin {
+            account: account.clone(),
+            pane: self.dot_pane,
+            credential_generation: self.credentials.generation(id)?,
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+        })
+    }
+    fn open_empty_dot_history(
+        &mut self,
+        expected: &DotEmptyHistoryPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::WindowExt as _;
+        let id = expected.account.id;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self.dot_empty_history_pin(id).as_ref() != Some(expected)
+        {
+            return false;
+        }
+        // Navigation only. The existing explicit Verify room & read recent
+        // history action remains the sole provider operation here.
+        if !self.open_inspector_pane(id, DotPane::Chat, w, cx) {
+            return false;
+        }
+        if !self.inspector {
+            self.invalidate_profile_switch_route();
+            self.inspector = true;
+        }
+        cx.notify();
+        true
+    }
     fn inspector_toggle_button(&self, cx: &mut Context<Self>) -> Button {
         use gpui_kit::assets::IconName;
         let title = if self.details_visible() {
@@ -12613,6 +12736,15 @@ impl View {
                     .account(id)
                     .is_ok_and(|a| a.remote_room.is_none() || a.remote_profile.is_none()));
         let connect_pin = dot_unready.then(|| self.dot_chat_connect_pin(id)).flatten();
+        let empty_history_account = (is_dot
+            && !dot_unready
+            && messages.is_empty()
+            && self.selection == Selection::Account(id)
+            && !self.group_management
+            && self.data.require_direct_owner(id).is_ok())
+        .then(|| self.data.account(id).ok())
+        .flatten();
+        let empty_history_pin = empty_history_account.and_then(|_| self.dot_empty_history_pin(id));
         let group_unready = room
             && self.data.rooms.iter().find(|r| r.id == id).is_none_or(|r| {
                 r.members.is_empty()
@@ -12750,6 +12882,17 @@ impl View {
                     )
                     .test_support(),
             )
+            .when_some(empty_history_account,|panel,account|panel.child(
+                h_flex().id("dot-empty-history").flex_shrink_0().flex_wrap().gap_2().items_center().justify_center().px_4().py_2()
+                    .child(div().text_sm().text_color(cx.theme().muted_foreground)
+                        .child(self.dot_empty_history_label(account).test_text(self.dot_empty_history_label(account))))
+                    .child(Button::new("dot-open-history-controls").small().outline().label("Open history controls")
+                        .disabled(empty_history_pin.is_none())
+                        .on_click(cx.listener(move|this,_,w,cx|{
+                            if let Some(pin)=empty_history_pin.as_ref(){this.open_empty_dot_history(pin,w,cx);}
+                        })))
+                    .test_support()
+            ))
             .when_some(self.data.rooms.iter().find(|r|room&&r.id==id),|panel,r|panel.child(
                 h_flex().id("group-member-summary").flex_shrink_0().gap(px(8.)).px(px(32.)).h(px(24.)).items_center()
                     .child(div().flex_shrink_0().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(format!("{} members · {} queued{}",r.members.len(),r.queue.len(),if r.paused.is_some(){" · paused"}else{""})))
