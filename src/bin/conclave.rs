@@ -10821,8 +10821,9 @@ impl View {
             }))).into_any_element()
     }
     fn dashboard_overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use conclave::workspace_status::{Target, summarize};
+        use conclave::workspace_status::{Target, summarize, upcoming_schedules};
         let summary = summarize(&self.data, self.busy.keys().copied());
+        let upcoming = upcoming_schedules(&self.data, conclave::now_ms());
         let mut finals: Vec<_> = self
             .data
             .rooms
@@ -11079,6 +11080,7 @@ impl View {
             .child(
                 div()
                     .id("workspace-overview-scroll")
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -11223,6 +11225,38 @@ impl View {
                                                 .child(div().text_sm().child(snippet))
                                         },
                                     )),
+                            )
+                            .child(
+                                v_flex()
+                                    .id("workspace-upcoming-schedules")
+                                    .test_support()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                v_flex().min_w_0().gap_1()
+                                                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Scheduled prompts"))
+                                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} local schedule{}",self.data.schedules.len(),if self.data.schedules.len()==1{""}else{"s"}))),
+                                            )
+                                            .child(Button::new("workspace-schedules-manage").small().label("Manage schedules")
+                                                .on_click(cx.listener(|this,_,w,cx|this.navigate(Selection::Schedules,w,cx)))),
+                                    )
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Recorded local next slots only — not a promise of delivery."))
+                                    .when(upcoming.is_empty(),|section|section.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No planned slots.".to_owned().test_text("No planned slots."))))
+                                    .children(upcoming.into_iter().map(|item|{
+                                        let label=format!("Recorded slot: {}",item.slot_label());
+                                        v_flex().id(SharedString::from(format!("workspace-schedule-{}",item.id))).test_support()
+                                            .min_w_0().gap_1().p_2().rounded_md().border_1().border_color(cx.theme().border)
+                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(item.name.to_owned()))
+                                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Pinned account: {}",item.target_name)))
+                                            .child(div().text_xs().child(label.clone().test_text(label)))
+                                            .when(item.requires_review,|row|row.child(div().text_xs().child("Route or timezone needs review.".to_owned().test_text("Route or timezone needs review."))))
+                                            .when(item.pending,|row|row.child(div().text_xs().child("Previous local result pending.".to_owned().test_text("Previous local result pending."))))
+                                            .when(item.due_or_elapsed,|row|row.child(div().text_xs().child("Due or elapsed recorded slot.".to_owned().test_text("Due or elapsed recorded slot."))))
+                                    })),
                             ),
                     ),
             )
