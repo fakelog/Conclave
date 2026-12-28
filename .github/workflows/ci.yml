@@ -136,6 +136,131 @@ jobs:
             XDG_RUNTIME_DIR="$smoke/runtime" \
             "$smoke/Conclave.AppDir/AppRun" --cli status > "$smoke/status.json"
           python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == {"accounts":0,"rooms":0,"messages":0}' "$smoke/status.json"
+      - name: Validate combined native AppDir and unavailable audio
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # Use the actual desktop job's linked GUI/CLI and independently build
+          # the production helper. Only the signed SDK is extracted; never
+          # install or start the PipeWire daemon, plugins or session manager.
+          sudo apt-get install -y --no-install-recommends libclang-dev
+          work="$(mktemp -d "$RUNNER_TEMP/conclave-combined-audio.XXXXXXXX")"
+          mkdir "$work/debs" "$work/root"
+          (
+            cd "$work/debs"
+            version="$(apt-cache policy libpipewire-0.3-dev | awk '/Candidate:/{print $2}')"
+            test -n "$version"
+            test "$version" != "(none)"
+            printf '%s\n' "$version" > "$work/sdk-version"
+            for package in libpipewire-0.3-dev libspa-0.2-dev libpipewire-0.3-0t64; do
+              apt-get download "$package=$version"
+            done
+            for archive in ./*.deb; do
+              dpkg-deb -f "$archive" Package Version
+              dpkg-deb -x "$archive" "$work/root"
+            done
+          )
+          sdk="$work/root"
+          libdir="$sdk/usr/lib/x86_64-linux-gnu"
+          test -f "$libdir/pkgconfig/libpipewire-0.3.pc"
+          (
+            unset PKG_CONFIG_PATH
+            export PKG_CONFIG_SYSROOT_DIR="$sdk"
+            export PKG_CONFIG_LIBDIR="$libdir/pkgconfig:$sdk/usr/share/pkgconfig"
+            export LIBRARY_PATH="$libdir"
+            export CARGO_TARGET_DIR="$work/target"
+            cd crates/audio-helper
+            cargo build --locked --no-default-features
+          )
+          helper="$work/target/debug/conclave-audio-helper"
+          appdir="$work/Conclave.AppDir"
+          python3 packaging/linux/build_appimage.py \
+            --gui target/debug/conclave --cli target/debug/conclavectl \
+            --audio-helper "$helper" --library-dir "$libdir" \
+            --arch x86_64 --appdir "$appdir"
+          cmp target/debug/conclave "$appdir/usr/bin/conclave"
+          cmp target/debug/conclavectl "$appdir/usr/bin/conclavectl"
+          cmp "$helper" "$appdir/usr/bin/conclave-audio-helper"
+          cmp crates/audio-helper/assets/conclave-audio.conf "$appdir/usr/bin/conclave-audio-config/conclave-audio.conf"
+          cmp crates/audio-helper/DEPENDENCY-LICENSES.txt "$appdir/usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt"
+          python3 - "$appdir" <<'PY'
+          import hashlib, json, pathlib, re, stat, sys
+          root = pathlib.Path(sys.argv[1])
+          report = json.loads((root / "usr/share/conclave/runtime-dependencies.json").read_text())
+          audio = report["optional_audio"]
+          assert report["architecture"] == "x86_64"
+          assert "libpipewire-0.3.so.0" in audio["host_dt_needed"]
+          assert not any(re.fullmatch(r"lib(?:pipewire(?:-.*)?|spa(?:-.*)?)\.so(?:\..*)?", name)
+                         for name in report["host_dt_needed"])
+          assert not report["bundled_sonames"] and not list((root / "usr/lib").iterdir())
+          assert tuple(map(int, report["minimum_detected_glibc"].split("."))) >= tuple(map(int, audio["minimum_detected_glibc"].split(".")))
+          for info, field, rel, mode in [
+              (report, "gui_sha256", "usr/bin/conclave", 0o755),
+              (report, "cli_sha256", "usr/bin/conclavectl", 0o755),
+              (audio, "helper_sha256", "usr/bin/conclave-audio-helper", 0o755),
+              (audio, "config_sha256", "usr/bin/conclave-audio-config/conclave-audio.conf", 0o644),
+              (audio, "licenses_sha256", "usr/share/licenses/conclave/Audio-helper-DEPENDENCY-LICENSES.txt", 0o644),
+          ]:
+              path = root / rel
+              assert not path.is_symlink() and path.is_file() and stat.S_IMODE(path.stat().st_mode) == mode
+              with path.open("rb") as stream:
+                  assert hashlib.file_digest(stream, "sha256").hexdigest() == info[field]
+          assert {p.name for p in (root / "usr/bin/conclave-audio-config").iterdir()} == {"conclave-audio.conf"}
+          PY
+          python3 packaging/linux/smoke_pdf_worker.py "$appdir/usr/bin/conclave"
+          mkdir -m 700 "$work/home" "$work/config" "$work/data" "$work/cache" "$work/state" "$work/runtime"
+          # The path must fit the Unix socket cap, even though no socket is
+          # created or contacted. Never use the runner's real session runtime.
+          runtime="$(mktemp -d /tmp/conclave-no-audio.XXXXXXXX)"
+          chmod 700 "$runtime"
+          trap 'rm -rf -- "$runtime"' EXIT
+          env -i PATH=/usr/bin:/bin HOME="$work/home" XDG_CONFIG_HOME="$work/config" \
+            XDG_DATA_HOME="$work/data" XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state" \
+            XDG_RUNTIME_DIR="$work/runtime" "$appdir/AppRun" --cli status > "$work/status.json"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == {"accounts":0,"rooms":0,"messages":0}' "$work/status.json"
+          # Execute the actual parent supervisor from the exact package
+          # sibling layout, not a mock. It must refuse the missing socket.
+          cargo test --locked --test audio_appdir_missing_daemon --no-run --message-format=json > "$work/probe-build.json"
+          probe="$(python3 - "$work/probe-build.json" <<'PY'
+          import json, pathlib, sys
+          rows = [json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+          paths = [row["executable"] for row in rows if row.get("reason") == "compiler-artifact"
+                   and row.get("target", {}).get("name") == "audio_appdir_missing_daemon"
+                   and row.get("profile", {}).get("test") is True and row.get("executable")]
+          assert len(paths) == 1 and pathlib.Path(paths[0]).is_file()
+          print(paths[0])
+          PY
+          )"
+          cp "$probe" "$appdir/usr/bin/audio-appdir-probe-fixture"
+          env -i LANG=C XDG_RUNTIME_DIR="$runtime" "$appdir/usr/bin/audio-appdir-probe-fixture" \
+            --ignored --exact packaged_parent_rejects_missing_daemon
+          rm "$appdir/usr/bin/audio-appdir-probe-fixture"
+          # A direct production-helper launch cannot use LD_LIBRARY_PATH:
+          # its protocol intentionally rejects it. If the exact signed SDK
+          # runtime is already a host package, verify ELF loading and the
+          # explicit unavailable error with three pipes and no daemon.
+          host="$(dpkg-query -W -f='${Status}\t${Architecture}\t${Version}' libpipewire-0.3-0t64 2>/dev/null || true)"
+          if [[ "$host" == $'install ok installed\tamd64\t'"$(cat "$work/sdk-version")" ]]; then
+            python3 - "$appdir" "$runtime" <<'PY'
+          import pathlib, subprocess, sys
+          appdir, runtime = map(pathlib.Path, sys.argv[1:])
+          assert runtime.is_dir() and not list(runtime.iterdir())
+          config = appdir / "usr/bin/conclave-audio-config"
+          helper = appdir / "usr/bin/conclave-audio-helper"
+          result = subprocess.run([str(helper), "--probe-v1"], input=b"", capture_output=True,
+                                  cwd="/", timeout=8, env={
+                                      "LANG": "C", "XDG_RUNTIME_DIR": str(runtime),
+                                      "PIPEWIRE_CONFIG_DIR": str(config),
+                                      "PIPEWIRE_CONFIG_NAME": "conclave-audio.conf",
+                                  })
+          assert result.returncode == 1 and result.stdout == b""
+          assert result.stderr == b"Local PipeWire unavailable\n", "Production helper did not reach the unavailable branch"
+          assert not list(runtime.iterdir())
+          print("Production audio helper loaded and rejected the private missing daemon")
+          PY
+          else
+            echo "Host PipeWire runtime is absent or differs from the signed SDK; direct helper load not tested. Packaged parent refusal and main startup verified."
+          fi
   audio:
     # Development-only standalone helper. Noble verifies the release ABI
     # independently; neither matrix leg opens a real desktop sound server.
