@@ -62,6 +62,8 @@ mod goal_editor;
 mod group_brief;
 #[path = "conclave/group_find.rs"]
 mod group_find;
+#[path = "conclave/group_goal_ui.rs"]
+mod group_goal_ui;
 #[path = "conclave/group_mention.rs"]
 mod group_mention;
 #[path = "conclave/group_reply.rs"]
@@ -1689,6 +1691,7 @@ struct View {
     direct_reader_compact: bool,
     group_find_query: Entity<InputState>,
     group_find: Option<group_find::GroupFind>,
+    group_goal_expanded: Option<Id>,
     group_find_scroll: ScrollHandle,
     virtual_direct: Option<virtual_direct::DirectTimeline>,
     virtual_direct_request: Option<virtual_direct::ScrollRequest>,
@@ -2523,6 +2526,7 @@ impl View {
             direct_reader_compact: false,
             group_find_query,
             group_find: None,
+            group_goal_expanded: None,
             group_find_scroll: ScrollHandle::new(),
             virtual_direct: None,
             virtual_direct_request: None,
@@ -9666,6 +9670,7 @@ impl View {
                 .update(cx, |input, cx| input.set_value("", w, cx));
             self.reset_direct_scroll();
             self.reset_group_find(w, cx);
+            self.group_goal_expanded = None;
             self.virtual_direct = None;
             self.virtual_direct_request = None;
 
@@ -12804,6 +12809,7 @@ impl View {
                     .test_support()
             ))
             .when(room, |p|p.when_some(self.group_find_panel(id,cx),|p,find|p.child(find)))
+            .when(room, |p|p.when_some(self.group_goal_strip(id,cx),|p,strip|p.child(strip)))
             .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone(),copy_action.clone()).into_any_element()}else{
                 let list = v_flex()
                     .id("messages")
@@ -12935,7 +12941,7 @@ impl View {
                                 .child(div().px(px(6.)).mt_1().min_h(px(20.)).text_size(px(11.)).line_height(px(16.)).text_color(cx.theme().muted_foreground).child(format!("{:?}",m.delivery)))).into_any_element()
                         },
                     ));
-                if room {list.into_any_element()} else { self.short_direct_jump_view(id,messages,list.test_support().into_any_element(),cx) }
+                if room {list.test_support().into_any_element()} else { self.short_direct_jump_view(id,messages,list.test_support().into_any_element(),cx) }
             })
             .when_some(self.group_forward.as_ref().filter(|review|room&&review.draft().room()==id),|p,review|{
                 let review_id=review.id();
