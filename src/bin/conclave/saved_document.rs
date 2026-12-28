@@ -52,9 +52,65 @@ struct SavedImageView {
     zoom: ImageZoom,
     scroll: ScrollHandle,
 }
+#[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+struct PdfPending {
+    nonce: Id,
+    cancel: Arc<AtomicBool>,
+}
+#[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+impl Drop for PdfPending {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+#[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+struct PdfRaster {
+    image: Arc<Image>,
+    dimensions: (u32, u32),
+    warnings: u16,
+}
+#[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+struct SavedPdfView {
+    page: u16,
+    page_count: Option<u16>,
+    pending: Option<PdfPending>,
+    raster: Option<PdfRaster>,
+    zoom: ImageZoom,
+    scroll: ScrollHandle,
+    status: String,
+}
+#[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+impl SavedPdfView {
+    fn new() -> Self {
+        Self {
+            page: 0,
+            page_count: None,
+            pending: None,
+            raster: None,
+            zoom: ImageZoom::Fit,
+            scroll: ScrollHandle::new(),
+            status: "Render the selected page when ready. The document has not been parsed.".into(),
+        }
+    }
+    fn accepts_completion(&self, nonce: Id, page: u16) -> bool {
+        self.page == page
+            && self.pending.as_ref().is_some_and(|pending| {
+                pending.nonce == nonce && !pending.cancel.load(Ordering::Acquire)
+            })
+    }
+    fn select_page(&mut self, page: u16) {
+        self.pending = None;
+        self.page = page;
+        self.raster = None;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.status = "Render the selected page when ready.".into();
+    }
+}
 enum SavedView {
     Markdown(Mode),
     Image(SavedImageView),
+    #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+    Pdf(SavedPdfView),
 }
 #[derive(Clone, Copy)]
 enum ZoomAction {
@@ -106,6 +162,20 @@ impl View {
                 Some(&saved.snapshot)
             }
             SavedPreview::Image(_) => Some(&saved.snapshot),
+            #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+            SavedPreview::Pdf(pdf)
+                if pdf.matches_current(
+                    &self.data,
+                    &self.credentials,
+                    match pin.pane {
+                        DotPane::Media => conclave::download_preview::SavedPdfPane::Media,
+                        DotPane::Library => conclave::download_preview::SavedPdfPane::Library,
+                        _ => return None,
+                    },
+                ) =>
+            {
+                Some(&saved.snapshot)
+            }
             _ => None,
         }
     }
@@ -152,6 +222,8 @@ impl View {
                 }),
                 "Saved image",
             ),
+            #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+            Some(SavedPreview::Pdf(_)) => (SavedView::Pdf(SavedPdfView::new()), "Saved PDF"),
             None => return,
         };
         let weak = cx.weak_entity();
@@ -195,6 +267,25 @@ impl View {
                                 .into_any_element(),
                             _ => div()
                                 .child("The saved image is no longer available.")
+                                .into_any_element(),
+                        },
+                        #[cfg(all(
+                            feature = "pdf-preview",
+                            target_os = "linux",
+                            target_arch = "x86_64"
+                        ))]
+                        Some((open, SavedPreview::Pdf(pdf))) => match &open.view {
+                            SavedView::Pdf(pdf_view) => view
+                                .saved_pdf_body(
+                                    open.handle,
+                                    pdf_view,
+                                    pdf,
+                                    window.viewport_size().height,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            _ => div()
+                                .child("The saved PDF is no longer available.")
                                 .into_any_element(),
                         },
                         None => div()
@@ -421,13 +512,336 @@ impl View {
     }
 }
 
+#[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+impl View {
+    fn pdf_document_current(&self, handle: DialogId) -> bool {
+        self.saved_document.as_ref().is_some_and(|open| {
+            open.handle == handle
+                && matches!(
+                    self.pinned_saved_preview(&open.pin),
+                    Some(SavedPreview::Pdf(_))
+                )
+        })
+    }
+
+    fn render_saved_pdf_page(&mut self, handle: DialogId, cx: &mut Context<Self>) {
+        use conclave::download_preview::SavedPdfPane;
+        use conclave::pdf_worker::RenderRequest;
+        let Some(open) = self
+            .saved_document
+            .as_ref()
+            .filter(|open| open.handle == handle)
+        else {
+            return;
+        };
+        let SavedView::Pdf(view) = &open.view else {
+            return;
+        };
+        if view.pending.is_some() || view.page_count.is_some_and(|count| view.page >= count) {
+            return;
+        }
+        let Some(SavedPreview::Pdf(pdf)) = self.pinned_saved_preview(&open.pin) else {
+            return;
+        };
+        let pane = match open.pin.pane {
+            DotPane::Media => SavedPdfPane::Media,
+            DotPane::Library => SavedPdfPane::Library,
+            _ => return,
+        };
+        let Ok(bytes) = pdf.worker_bytes(&self.data, &self.credentials, pane) else {
+            return;
+        };
+        let page = view.page;
+        let Ok(request) = RenderRequest::new(page, 2048, 2048) else {
+            return;
+        };
+        let snapshot_id = open.pin.snapshot_id;
+        let source_sha = open.pin.source_sha256.clone();
+        let nonce = Id::new_v4();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let Some(open) = self.saved_document.as_mut() else {
+            return;
+        };
+        let SavedView::Pdf(view) = &mut open.view else {
+            return;
+        };
+        view.pending = Some(PdfPending { nonce, cancel });
+        view.raster = None;
+        view.status = "Rendering selected page in an isolated local worker…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let rendered =
+                conclave::pdf_worker::render_saved_pdf(bytes.as_slice(), request, &worker_cancel)?;
+            if worker_cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            let (width, height) = rendered.dimensions();
+            let dimensions = (u32::from(width), u32::from(height));
+            if rendered.page_index() != page
+                || rendered.page_count() == 0
+                || rendered.page_count() > conclave::pdf_worker::MAX_PDF_PAGES
+                || page >= rendered.page_count()
+                || width == 0
+                || height == 0
+                || width > 2048
+                || height > 2048
+                || rendered.rgba().len() != usize::from(width) * usize::from(height) * 4
+            {
+                return Err(Error::Protocol);
+            }
+            // The worker returns bounded raw pixels, not compressed data or
+            // original resources. Encode our own inert local PNG off the UI.
+            let image =
+                image::RgbaImage::from_raw(dimensions.0, dimensions.1, rendered.rgba().to_vec())
+                    .ok_or(Error::Protocol)?;
+            let mut png = std::io::Cursor::new(Vec::new());
+            image
+                .write_to(&mut png, image::ImageFormat::Png)
+                .map_err(|_| Error::Local)?;
+            if worker_cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            Ok::<_, Error>((
+                rendered.page_count(),
+                dimensions,
+                rendered.warnings(),
+                png.into_inner(),
+            ))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.pdf_document_current(handle) {
+                    return;
+                }
+                let Some(open) = this.saved_document.as_mut().filter(|open| {
+                    open.pin.snapshot_id == snapshot_id && open.pin.source_sha256 == source_sha
+                }) else {
+                    return;
+                };
+                let SavedView::Pdf(view) = &mut open.view else {
+                    return;
+                };
+                if !view.accepts_completion(nonce, page) {
+                    return;
+                }
+                view.pending = None;
+                match result {
+                    Ok((count, dimensions, warnings, png))
+                        if view.page_count.is_none_or(|known| known == count) =>
+                    {
+                        view.page_count = Some(count);
+                        view.raster = Some(PdfRaster {
+                            image: Arc::new(Image::from_bytes(ImageFormat::Png, png)),
+                            dimensions,
+                            warnings,
+                        });
+                        view.status = "Selected page rendered locally.".into();
+                    }
+                    Ok(_) => view.status = "PDF preview inconsistent; no page displayed.".into(),
+                    Err(_) => {
+                        view.status =
+                            "PDF page could not be rendered safely. No page displayed.".into()
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_saved_pdf_page(&mut self, handle: DialogId, cx: &mut Context<Self>) {
+        if !self.pdf_document_current(handle) {
+            return;
+        }
+        if let Some(open) = self.saved_document.as_mut()
+            && let SavedView::Pdf(view) = &mut open.view
+            && view.pending.take().is_some()
+        {
+            view.status = "Page render cancelled. No page displayed.".into();
+            cx.notify();
+        }
+    }
+
+    fn select_saved_pdf_page(&mut self, handle: DialogId, next: bool, cx: &mut Context<Self>) {
+        if !self.pdf_document_current(handle) {
+            return;
+        }
+        if let Some(open) = self.saved_document.as_mut()
+            && let SavedView::Pdf(view) = &mut open.view
+        {
+            let page = if next {
+                view.page
+                    .checked_add(1)
+                    .filter(|page| view.page_count.is_some_and(|count| *page < count))
+            } else {
+                view.page.checked_sub(1)
+            };
+            if let Some(page) = page {
+                view.select_page(page);
+                cx.notify();
+            }
+        }
+    }
+
+    fn change_saved_pdf_zoom(
+        &mut self,
+        handle: DialogId,
+        action: ZoomAction,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pdf_document_current(handle) {
+            return;
+        }
+        if let Some(open) = self.saved_document.as_mut()
+            && let SavedView::Pdf(view) = &mut open.view
+            && view.raster.is_some()
+        {
+            view.zoom = match action {
+                ZoomAction::Fit => ImageZoom::Fit,
+                ZoomAction::Actual => ImageZoom::Percent(100),
+                ZoomAction::Decrease => view.zoom.decrease(),
+                ZoomAction::Increase => view.zoom.increase(),
+            };
+            view.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        }
+    }
+
+    fn saved_pdf_body(
+        &self,
+        handle: DialogId,
+        view: &SavedPdfView,
+        source: &conclave::download_preview::SavedPdfSource,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let filename = source
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "PDF".into());
+        let page_label = match view.page_count {
+            Some(count) => format!("Page {} of {count}", view.page + 1),
+            None => format!("Page {} · count unknown", view.page + 1),
+        };
+        let zoom = view.zoom;
+        let has_raster = view.raster.is_some();
+        let zoom_label = match zoom {
+            ImageZoom::Fit => "Fit".into(),
+            ImageZoom::Percent(n) => format!("{n}%"),
+        };
+        let pending = view.pending.is_some();
+        v_flex().id("dot-saved-pdf-document").min_w_0().gap_3()
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(filename))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} saved bytes · SHA-256 {}",source.source_bytes(),source.sha256())))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only saved bytes. No links, scripts, external resources or disk reread."))
+            .child(h_flex().gap_2().items_center()
+                .child(Button::new("dot-saved-pdf-prev").small().label("Previous").disabled(view.page==0)
+                    .on_click(cx.listener(move|this,_,_,cx|this.select_saved_pdf_page(handle,false,cx))))
+                .child(div().id("dot-saved-pdf-page").text_sm().child(page_label.clone().test_text(page_label)).test_support())
+                .child(Button::new("dot-saved-pdf-next").small().label("Next").disabled(view.page_count.is_none_or(|count|view.page+1>=count))
+                    .on_click(cx.listener(move|this,_,_,cx|this.select_saved_pdf_page(handle,true,cx)))))
+            .child(h_flex().gap_2().items_center()
+                .child(Button::new("dot-saved-pdf-render").small().primary().label(if pending{"Rendering…"}else{"Render page"}).disabled(pending)
+                    .on_click(cx.listener(move|this,_,_,cx|this.render_saved_pdf_page(handle,cx))))
+                .child(Button::new("dot-saved-pdf-cancel").small().label("Cancel").disabled(!pending)
+                    .on_click(cx.listener(move|this,_,_,cx|this.cancel_saved_pdf_page(handle,cx)))))
+            .child(div().id("dot-saved-pdf-status").text_sm().child(view.status.clone().test_text(view.status.clone())).test_support())
+            .when_some(view.raster.as_ref(), |panel,raster| {
+                let (width,image_height)=zoom.display_dimensions(raster.dimensions);
+                let pixels = if zoom==ImageZoom::Fit {
+                    div().w_full().h(height*0.46).flex().items_center().justify_center()
+                        .child(img(raster.image.clone()).w(width).h(image_height).max_w_full().max_h_full().object_fit(ObjectFit::Contain))
+                        .into_any_element()
+                } else {
+                    div().flex_shrink_0().w(width).h(image_height)
+                        .child(img(raster.image.clone()).size_full().object_fit(ObjectFit::Contain)).into_any_element()
+                };
+                panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{}×{} raster pixels · {} renderer warnings",raster.dimensions.0,raster.dimensions.1,raster.warnings)))
+                    .child(h_flex().gap_2().items_center()
+                        .child(Button::new("dot-saved-pdf-fit").small().label("Fit").selected(zoom==ImageZoom::Fit).aria_selected(zoom==ImageZoom::Fit).disabled(!has_raster)
+                            .on_click(cx.listener(move|this,_,_,cx|this.change_saved_pdf_zoom(handle,ZoomAction::Fit,cx))))
+                        .child(Button::new("dot-saved-pdf-actual").small().label("100%").selected(zoom==ImageZoom::Percent(100)).aria_selected(zoom==ImageZoom::Percent(100))
+                            .on_click(cx.listener(move|this,_,_,cx|this.change_saved_pdf_zoom(handle,ZoomAction::Actual,cx))))
+                        .child(div().flex_1())
+                        .child(Button::new("dot-saved-pdf-out").small().label("−").accessibility_label("Zoom out").disabled(matches!(zoom,ImageZoom::Fit|ImageZoom::Percent(ImageZoom::MIN)))
+                            .on_click(cx.listener(move|this,_,_,cx|this.change_saved_pdf_zoom(handle,ZoomAction::Decrease,cx))))
+                        .child(div().id("dot-saved-pdf-zoom").text_sm().child(zoom_label.clone().test_text(zoom_label)).test_support())
+                        .child(Button::new("dot-saved-pdf-in").small().label("+").accessibility_label("Zoom in").disabled(zoom==ImageZoom::Percent(ImageZoom::MAX))
+                            .on_click(cx.listener(move|this,_,_,cx|this.change_saved_pdf_zoom(handle,ZoomAction::Increase,cx)))))
+                    .child(div().id("dot-saved-pdf-raster").w_full().h(height*0.46).min_w_0().min_h_0().overflow_scroll().track_scroll(&view.scroll).child(pixels).test_support())
+            })
+            .test_support()
+    }
+}
+
 #[cfg(test)]
 impl SavedDocumentDialog {
+    #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn pdf_test_state(&self) -> Option<(bool, bool, Option<u16>)> {
+        match &self.view {
+            SavedView::Pdf(view) => Some((
+                view.pending.is_some(),
+                view.raster.is_some(),
+                view.page_count,
+            )),
+            _ => None,
+        }
+    }
     pub(super) fn normalized_image_bytes(&self) -> Option<&[u8]> {
         match &self.view {
             SavedView::Image(view) => Some(view.image.bytes()),
             _ => None,
         }
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "pdf-preview",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod pdf_lifecycle_tests {
+    use super::*;
+    #[test]
+    fn saved_pdf_request_nonce_page_and_drop_cancel_never_accept_stale_raster() {
+        let mut view = SavedPdfView::new();
+        assert!(view.page_count.is_none() && view.raster.is_none() && view.pending.is_none());
+        let nonce = Id::new_v4();
+        let flag = Arc::new(AtomicBool::new(false));
+        view.pending = Some(PdfPending {
+            nonce,
+            cancel: flag.clone(),
+        });
+        assert!(view.accepts_completion(nonce, 0));
+        assert!(!view.accepts_completion(Id::new_v4(), 0));
+        assert!(!view.accepts_completion(nonce, 1));
+        // Selecting another already reviewed page never implicitly parses it.
+        view.page_count = Some(2);
+        view.select_page(1);
+        assert!(flag.load(Ordering::Acquire));
+        assert!(view.pending.is_none() && view.raster.is_none());
+        assert!(!view.accepts_completion(nonce, 0));
+        let next = Id::new_v4();
+        let next_flag = Arc::new(AtomicBool::new(false));
+        view.pending = Some(PdfPending {
+            nonce: next,
+            cancel: next_flag.clone(),
+        });
+        assert!(view.accepts_completion(next, 1));
+        view.pending = None; // explicit Cancel
+        assert!(next_flag.load(Ordering::Acquire));
+        assert!(!view.accepts_completion(next, 1));
+        let closing_flag = Arc::new(AtomicBool::new(false));
+        view.pending = Some(PdfPending {
+            nonce: Id::new_v4(),
+            cancel: closing_flag.clone(),
+        });
+        drop(view); // actual dialog close/replacement takes ownership away
+        assert!(closing_flag.load(Ordering::Acquire));
     }
 }
 

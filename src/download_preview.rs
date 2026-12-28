@@ -13,6 +13,8 @@ const MAX_LINE_BYTES: usize = 4096;
 pub enum SavedPreview {
     Text(SavedTextPreview),
     Image(SavedImagePreview),
+    #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+    Pdf(SavedPdfSource),
 }
 impl SavedPreview {
     pub(crate) fn after_save(path: &Path, receipt: &DownloadReceipt, bytes: &[u8]) -> Option<Self> {
@@ -22,16 +24,27 @@ impl SavedPreview {
             SavedImagePreview::after_save(path, receipt, bytes).map(Self::Image)
         }
     }
+    pub fn is_pdf(&self) -> bool {
+        #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+        if matches!(self, Self::Pdf(_)) {
+            return true;
+        }
+        false
+    }
     pub fn path(&self) -> &Path {
         match self {
             Self::Text(p) => p.path(),
             Self::Image(p) => p.path(),
+            #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+            Self::Pdf(p) => p.path(),
         }
     }
     pub fn sha256(&self) -> &str {
         match self {
             Self::Text(p) => p.sha256(),
             Self::Image(p) => p.sha256(),
+            #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+            Self::Pdf(p) => p.sha256(),
         }
     }
 }
@@ -51,6 +64,149 @@ fn exact_saved_source(path: &Path, receipt: &DownloadReceipt, bytes: &[u8], limi
         .collect();
     sha256 == receipt.sha256
 }
+/// Inert PDF candidate only. There is deliberately no PDF parser, render,
+/// link/action support, file reread or automatic worker invocation here.
+pub const MAX_PDF_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedPdfPane {
+    Media,
+    Library,
+}
+
+/// Origin captured before download from its exact observed target. Not a
+/// reusable network authorization or a persisted setting.
+pub struct SavedPdfScope {
+    account: crate::Account,
+    generation: crate::Id,
+    credential_sha: ring::digest::Digest,
+    message: Option<String>,
+    library_node: Option<String>,
+    file: String,
+    pane: SavedPdfPane,
+}
+impl SavedPdfScope {
+    pub(crate) fn capture(
+        state: &crate::Snapshot,
+        credentials: &crate::Credentials,
+        account: &crate::Account,
+        message: Option<String>,
+        library_node: Option<String>,
+        file: String,
+    ) -> crate::Result<Self> {
+        let pane = match (&message, &library_node) {
+            (Some(message), None) if crate::dot::valid_id(message) => SavedPdfPane::Media,
+            (None, Some(node)) if crate::dot::valid_id(node) => SavedPdfPane::Library,
+            _ => return Err(crate::Error::Conflict),
+        };
+        if account.provider != crate::Provider::Dot || !crate::dot::valid_id(&file) {
+            return Err(crate::Error::Conflict);
+        }
+        let secret = credentials
+            .get(account.id)
+            .ok_or(crate::Error::MissingCredential)?;
+        let scope = Self {
+            account: account.clone(),
+            generation: credentials
+                .generation(account.id)
+                .ok_or(crate::Error::MissingCredential)?,
+            credential_sha: ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
+            message,
+            library_node,
+            file,
+            pane,
+        };
+        scope.check_current(state, credentials, pane)?;
+        Ok(scope)
+    }
+    pub(crate) fn matches_download(
+        &self,
+        account: &crate::Account,
+        credential_sha: &ring::digest::Digest,
+        receipt: &DownloadReceipt,
+    ) -> bool {
+        &self.account == account
+            && self.credential_sha.as_ref() == credential_sha.as_ref()
+            && self.message == receipt.message_id
+            && self.library_node == receipt.library_node_id
+            && self.file == receipt.file_id
+    }
+    fn check_current(
+        &self,
+        state: &crate::Snapshot,
+        credentials: &crate::Credentials,
+        pane: SavedPdfPane,
+    ) -> crate::Result<()> {
+        state.active_account_for(&self.account, crate::active_route::RouteUse::Direct)?;
+        if pane != self.pane || credentials.generation(self.account.id) != Some(self.generation) {
+            return Err(crate::Error::Conflict);
+        }
+        if let Some(message) = &self.message {
+            state.dot_download_target(self.account.id, message, &self.file)?;
+        }
+        Ok(())
+    }
+}
+
+/// Only produced after an exclusive, successful save of the exact source.
+/// Its immutable bounded bytes remain zeroizing and can only be copied into a
+/// worker input after rechecking the current scope. No PDF has been parsed.
+pub struct SavedPdfSource {
+    scope: SavedPdfScope,
+    path: PathBuf,
+    sha256: String,
+    bytes: std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>,
+}
+impl SavedPdfSource {
+    pub(crate) fn after_save(
+        scope: SavedPdfScope,
+        path: &Path,
+        receipt: &DownloadReceipt,
+        bytes: &[u8],
+    ) -> Option<Self> {
+        if receipt.mime_type.as_deref() != Some("application/pdf")
+            || !exact_saved_source(path, receipt, bytes, MAX_PDF_SOURCE_BYTES)
+            || !bytes.starts_with(b"%PDF-")
+        {
+            return None;
+        }
+        Some(Self {
+            scope,
+            path: path.to_path_buf(),
+            sha256: receipt.sha256.clone(),
+            bytes: std::sync::Arc::new(zeroize::Zeroizing::new(bytes.to_vec())),
+        })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    pub fn source_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+    pub fn matches_current(
+        &self,
+        state: &crate::Snapshot,
+        credentials: &crate::Credentials,
+        pane: SavedPdfPane,
+    ) -> bool {
+        self.scope.check_current(state, credentials, pane).is_ok()
+    }
+    /// Call only for an explicit viewer/page action and check again at callback.
+    /// No file path, URL, credential or source identity goes into the worker.
+    pub fn worker_bytes(
+        &self,
+        state: &crate::Snapshot,
+        credentials: &crate::Credentials,
+        pane: SavedPdfPane,
+    ) -> crate::Result<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>> {
+        self.scope.check_current(state, credentials, pane)?;
+        Ok(self.bytes.clone())
+    }
+}
+
 /// Source digest is of the exact successfully saved bytes. Display bytes are
 /// separately normalized PNG with source metadata removed, and never expose
 /// the original path as a decoder input or a reusable upload object.

@@ -976,6 +976,22 @@ pub struct DownloadTarget {
     library_node_id: Option<String>,
     file_id: String,
 }
+impl DownloadTarget {
+    pub fn capture_pdf_scope(
+        &self,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+    ) -> Result<crate::download_preview::SavedPdfScope> {
+        crate::download_preview::SavedPdfScope::capture(
+            state,
+            credentials,
+            &self.account,
+            self.message_id.clone(),
+            self.library_node_id.clone(),
+            self.file_id.clone(),
+        )
+    }
+}
 impl Snapshot {
     pub fn dot_download_target(&self, id: Id, message: &str, file: &str) -> Result<DownloadTarget> {
         self.require_direct_owner(id)?;
@@ -1165,6 +1181,9 @@ pub struct DownloadReceipt {
 pub struct Downloaded {
     receipt: DownloadReceipt,
     bytes: Vec<u8>,
+    // Transient origin of an actual authenticated download, never serialized.
+    // Synthetic generic preview fixtures need no authority to create a PDF.
+    source: Option<(Account, ring::digest::Digest)>,
 }
 /// Test-only synthetic saved-text bridge. It cannot contact a provider; the
 /// desktop smoke must still use the real exclusive pinned save operation.
@@ -1189,6 +1208,36 @@ pub fn downloaded_image_for_desktop_fixture(mime: &str, bytes: Vec<u8>) -> Resul
     }
     desktop_fixture_downloaded(mime, bytes)
 }
+/// Synthetic immutable source for native PDF dialog pointer tests only;
+/// no provider request and no PDF parse. Uses the actual pinned save API.
+#[cfg(all(
+    feature = "desktop-smoke",
+    feature = "pdf-preview",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[doc(hidden)]
+pub fn downloaded_pdf_for_desktop_fixture(
+    target: &DownloadTarget,
+    credentials: &crate::Credentials,
+    bytes: Vec<u8>,
+) -> Result<Downloaded> {
+    if bytes.len() > crate::download_preview::MAX_PDF_SOURCE_BYTES || !bytes.starts_with(b"%PDF-") {
+        return Err(Error::Invalid("desktop PDF source fixture"));
+    }
+    let secret = credentials
+        .get(target.account.id)
+        .ok_or(Error::MissingCredential)?;
+    let mut item = desktop_fixture_downloaded("application/pdf", bytes)?;
+    item.receipt.message_id = target.message_id.clone();
+    item.receipt.library_node_id = target.library_node_id.clone();
+    item.receipt.file_id = target.file_id.clone();
+    item.source = Some((
+        target.account.clone(),
+        ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
+    ));
+    Ok(item)
+}
 #[cfg(feature = "desktop-smoke")]
 fn desktop_fixture_downloaded(mime: &str, bytes: Vec<u8>) -> Result<Downloaded> {
     let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes)
@@ -1197,6 +1246,7 @@ fn desktop_fixture_downloaded(mime: &str, bytes: Vec<u8>) -> Result<Downloaded> 
         .map(|b| format!("{b:02x}"))
         .collect();
     Ok(Downloaded {
+        source: None,
         receipt: DownloadReceipt {
             message_id: Some("fixture-message".into()),
             library_node_id: None,
@@ -1247,6 +1297,25 @@ impl Downloaded {
     }
     pub fn save_pinned(&self, output: &crate::export::PinnedOutput) -> Result<()> {
         output.write(&self.bytes, MAX_DOWNLOAD as usize)
+    }
+    /// Exclusive write, then optional inert PDF candidate. The captured scope
+    /// must match the actual authenticated download; no parse or reread.
+    pub fn save_pinned_with_pdf_candidate(
+        &self,
+        output: &crate::export::PinnedOutput,
+        scope: crate::download_preview::SavedPdfScope,
+    ) -> Result<Option<crate::download_preview::SavedPdfSource>> {
+        let (account, credential_sha) = self.source.as_ref().ok_or(Error::Conflict)?;
+        if !scope.matches_download(account, credential_sha, &self.receipt) {
+            return Err(Error::Conflict);
+        }
+        self.save_pinned(output)?;
+        Ok(crate::download_preview::SavedPdfSource::after_save(
+            scope,
+            output.path(),
+            &self.receipt,
+            &self.bytes,
+        ))
     }
     pub fn save_pinned_with_preview(
         &self,
@@ -1341,7 +1410,16 @@ fn fetch_file(
         transport_mime_type,
         room_declared_mime_type: url.room_declared_mime,
     };
-    Ok(Downloaded { receipt, bytes })
+    Ok(Downloaded {
+        receipt,
+        bytes,
+        source: http.secret.map(|secret| {
+            (
+                target.account.clone(),
+                ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
+            )
+        }),
+    })
 }
 /// Live observation is not proof of turn completion. Message pages carry
 /// the same exact history scope; activity is ephemeral.
@@ -5352,6 +5430,8 @@ mod tests {
                     assert_eq!(p.text(), "plain **fixture**");
                     Some("text")
                 }
+                #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+                Some(SavedPreview::Pdf(_)) => panic!("ordinary save has no PDF scope"),
                 None => None,
             };
             assert_eq!(actual, preview, "preview case {n}");
@@ -5368,6 +5448,183 @@ mod tests {
         );
         assert!(resolve_download_metadata(&json!({"id":"wrong","mime_type":"image/png","download_url":"https://files.oaiusercontent.com/mime"}),"CalpicoFile_mime",Some("room-a")).is_err());
     }
+    #[test]
+    fn saved_pdf_candidate_binds_receipt_bytes_source_generation_and_pane() {
+        use crate::download_preview::{MAX_PDF_SOURCE_BYTES, SavedPdfPane};
+        let (mut state, id) = fixture();
+        let account = state.account(id).unwrap().clone();
+        let mut credentials = crate::Credentials::default();
+        credentials.set(id, "fixture-token".into()).unwrap();
+        let page = parse_page(&account, None, 32, &json!({"items":[{"id":"pdf-message","role":"assistant","content":{"attachments":[{"file_id":"pdf-file"}]}}]})).unwrap();
+        state.merge_dot_page(id, page).unwrap();
+        let target = state
+            .dot_download_target(id, "pdf-message", "pdf-file")
+            .unwrap();
+        let scope = || target.capture_pdf_scope(&state, &credentials).unwrap();
+        let bytes = b"%PDF-1.7
+This is a header-only fixture; do not parse.
+"
+        .to_vec();
+        let item = |data: Vec<u8>, mime: &str, file: &str, secret: &str, bad_digest: bool| {
+            let sha256 = if bad_digest {
+                "0".repeat(64)
+            } else {
+                ring::digest::digest(&ring::digest::SHA256, &data)
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            };
+            Downloaded {
+                source: Some((
+                    account.clone(),
+                    ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
+                )),
+                receipt: DownloadReceipt {
+                    message_id: Some("pdf-message".into()),
+                    library_node_id: None,
+                    file_id: file.into(),
+                    bytes: data.len(),
+                    sha256,
+                    mime_type: Some(mime.into()),
+                    transport_mime_type: Some(mime.into()),
+                    room_declared_mime_type: None,
+                },
+                bytes: data,
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exact-pdf");
+        let output = crate::export::PinnedOutput::prepare(&path).unwrap();
+        for wrong in [
+            item(
+                bytes.clone(),
+                "application/pdf",
+                "other-file",
+                "fixture-token",
+                false,
+            ),
+            item(
+                bytes.clone(),
+                "application/pdf",
+                "pdf-file",
+                "other-token",
+                false,
+            ),
+        ] {
+            assert!(
+                wrong
+                    .save_pinned_with_pdf_candidate(&output, scope())
+                    .is_err()
+            );
+            assert!(!path.exists());
+        }
+        let good = item(
+            bytes.clone(),
+            "application/pdf",
+            "pdf-file",
+            "fixture-token",
+            false,
+        );
+        let pdf = good
+            .save_pinned_with_pdf_candidate(&output, scope())
+            .unwrap()
+            .unwrap();
+        assert_eq!(pdf.path(), path);
+        assert_eq!(pdf.sha256(), good.receipt().sha256);
+        assert_eq!(pdf.source_bytes(), bytes.len());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::write(&path, b"replacement").unwrap();
+        let issued = pdf
+            .worker_bytes(&state, &credentials, SavedPdfPane::Media)
+            .unwrap();
+        assert_eq!(issued.as_slice(), bytes);
+        assert!(
+            pdf.worker_bytes(&state, &credentials, SavedPdfPane::Library)
+                .is_err()
+        );
+        assert!(
+            good.save_pinned_with_pdf_candidate(&output, scope())
+                .is_err()
+        );
+
+        for (index, invalid) in [
+            item(
+                bytes.clone(),
+                "application/octet-stream",
+                "pdf-file",
+                "fixture-token",
+                false,
+            ),
+            item(
+                b"not pdf".to_vec(),
+                "application/pdf",
+                "pdf-file",
+                "fixture-token",
+                false,
+            ),
+            item(
+                bytes.clone(),
+                "application/pdf",
+                "pdf-file",
+                "fixture-token",
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("inert-{index}"));
+            let output = crate::export::PinnedOutput::prepare(&path).unwrap();
+            assert!(
+                invalid
+                    .save_pinned_with_pdf_candidate(&output, scope())
+                    .unwrap()
+                    .is_none()
+            );
+            // The explicit save still succeeded, but no viewer candidate exists.
+            assert_eq!(std::fs::read(path).unwrap(), invalid.bytes);
+        }
+        // Candidate bounds are independent of any decoder. Existing save
+        // limit also rejects a larger object without a new output file.
+        let oversized = item(
+            vec![0; MAX_PDF_SOURCE_BYTES + 1],
+            "application/pdf",
+            "pdf-file",
+            "fixture-token",
+            false,
+        );
+        let path = dir.path().join("oversize");
+        let output = crate::export::PinnedOutput::prepare(&path).unwrap();
+        assert!(
+            oversized
+                .save_pinned_with_pdf_candidate(&output, scope())
+                .is_err()
+        );
+        assert!(!path.exists());
+
+        let mut changed = state.clone();
+        changed
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == id)
+            .unwrap()
+            .name = "Different".into();
+        assert!(!pdf.matches_current(&changed, &credentials, SavedPdfPane::Media));
+        let dead = parse_page(
+            &account,
+            None,
+            32,
+            &json!({"items":[{"id":"pdf-message","deleted_at":"2026-01-01T00:00:05Z"}]}),
+        )
+        .unwrap();
+        changed = state.clone();
+        changed.merge_dot_page(id, dead).unwrap();
+        assert!(!pdf.matches_current(&changed, &credentials, SavedPdfPane::Media));
+        credentials.set(id, "replacement-token".into()).unwrap();
+        assert!(!pdf.matches_current(&state, &credentials, SavedPdfPane::Media));
+    }
+
     #[test]
     fn downloaded_image_saves_exact_original_and_preview_is_not_a_reread() {
         use crate::download_preview::SavedPreview;
@@ -5387,6 +5644,7 @@ mod tests {
                 .map(|b| format!("{b:02x}"))
                 .collect();
             let item = Downloaded {
+                source: None,
                 receipt: DownloadReceipt {
                     message_id: Some("fixture-message".into()),
                     library_node_id: None,
@@ -5433,6 +5691,7 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         let item = Downloaded {
+            source: None,
             receipt: DownloadReceipt {
                 message_id: Some("fixture-message".into()),
                 library_node_id: None,
@@ -5460,6 +5719,7 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         let item = Downloaded {
+            source: None,
             receipt: DownloadReceipt {
                 message_id: Some("fixture".into()),
                 library_node_id: None,
