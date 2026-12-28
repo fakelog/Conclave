@@ -4196,9 +4196,18 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
             .is_none()
     );
     assert_eq!(state.schedules[0].history[1].outcome, Outcome::Missed);
+    assert_eq!(
+        state.schedules[0].history[1].decision_at_ms,
+        Some(second_slot + 120_000)
+    );
+    // Simulate a migrated pre-observation history row. Persisted None is
+    // omitted; its known planned/finish timestamps must not be reused as
+    // an invented local decision.
+    state.schedules[0].history[0].decision_at_ms = None;
     state.pause_schedule(sid).unwrap();
     store.save(&state).unwrap();
-    let original = state.schedules[0].clone();
+    let original = store.load().unwrap().schedules[0].clone();
+    assert_eq!(original.history[0].decision_at_ms, None);
     let baseline = std::fs::read(&path).unwrap();
     let cell = Rc::new(RefCell::new(None::<Entity<View>>));
     let capture = cell.clone();
@@ -4331,6 +4340,46 @@ fn exercise_schedule_prior_history_timing_review(width: f32, height: f32) {
                 .iter()
                 .any(|t| t.text().contains("Previous cadence: Daily 09:30 UTC"))
         );
+        // Both the newly observed UTC timestamp and honest legacy unknown
+        // must be actual visible text in their own history row, even in
+        // the compact viewport. Reveal via real vertical list scrolling.
+        assert_eq!(
+            expected.history[0].history_decision_label(),
+            "Local decision time not recorded"
+        );
+        assert!(
+            expected.history[1]
+                .history_decision_label()
+                .ends_with(" UTC")
+        );
+        for run in &expected.history {
+            let id = SharedString::from(format!("schedule-history-decision-{}", run.id));
+            let expected_text = run.history_decision_label();
+            let scope: gpui_kit::ElementId = id.clone().into();
+            let mut found = false;
+            for _ in 0..12 {
+                let pane = w.find("schedule-list").bounds();
+                let target = w.find(id.clone());
+                let center = target.bounds().center();
+                if target.visible()
+                    && center.y >= pane.origin.y + px(2.)
+                    && center.y <= pane.origin.y + pane.size.height - px(2.)
+                    && gpui_kit::base::test_support::texts(w).iter().any(|t| {
+                        t.visible() && t.path().contains(&scope) && t.text() == expected_text
+                    })
+                {
+                    found = true;
+                    break;
+                }
+                w.scroll(
+                    "schedule-list",
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.), pane.center().y - center.y)),
+                    cx,
+                );
+                w.render_frame(cx);
+            }
+            assert!(found, "actual local decision label not reachable: {id}");
+        }
         assert_eq!(std::fs::read(&path).unwrap(), after_confirm);
         click_schedule_list_control(w, toggle.clone(), cx);
         w.render_frame(cx);
