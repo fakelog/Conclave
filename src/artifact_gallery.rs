@@ -259,6 +259,121 @@ impl<'a> GroupAttachmentPaintIndex<'a> {
     }
 }
 
+/// Owned identity coordinates for a future lazy group layout. Contains no
+/// private messages, text, attachment values or credentials. The caller must
+/// issue a new frame UUID whenever its immutable paint snapshot is rebuilt;
+/// this is a display-only hint, not authority to perform an attachment action.
+pub struct GroupAttachmentFrameIndex {
+    frame: Id,
+    scope: GroupReplyScope,
+    public: RowCoordinates,
+    canonical: BTreeMap<Id, RowCoordinates>,
+}
+
+struct RowCoordinates {
+    count: usize,
+    rows: BTreeMap<Id, Option<usize>>,
+}
+impl RowCoordinates {
+    fn capture(messages: &[Message]) -> Self {
+        let mut rows = BTreeMap::new();
+        for (position, row) in messages.iter().enumerate() {
+            rows.entry(row.id)
+                .and_modify(|existing| *existing = None)
+                .or_insert(Some(position));
+        }
+        Self {
+            count: messages.len(),
+            rows,
+        }
+    }
+    fn resolve<'a>(&self, messages: &'a [Message], id: Id) -> Option<&'a Message> {
+        if messages.len() != self.count {
+            return None;
+        }
+        let position = self.rows.get(&id)?.as_ref()?;
+        messages.get(*position).filter(|row| row.id == id)
+    }
+}
+
+impl GroupAttachmentFrameIndex {
+    pub fn capture(data: &Snapshot, group: Id, frame: Id) -> Option<Self> {
+        if frame.is_nil() {
+            return None;
+        }
+        let room = data.rooms.iter().find(|r| r.id == group)?;
+        let members: std::collections::BTreeSet<_> = room
+            .messages
+            .iter()
+            .filter(|row| !row.dot_attachments.is_empty())
+            .filter_map(|row| {
+                let stamp = room.projection_provenance.get(&row.id)?;
+                (room.member_epochs.get(&stamp.member) == Some(&stamp.epoch))
+                    .then_some(stamp.member)
+            })
+            .collect();
+        if members.is_empty() {
+            return None;
+        }
+        let scope = GroupReplyScope::capture(data, group)?;
+        let public = RowCoordinates::capture(&room.messages);
+        let canonical = members
+            .into_iter()
+            .map(|member| (member, RowCoordinates::capture(data.messages(member))))
+            .collect();
+        Some(Self {
+            frame,
+            scope,
+            public,
+            canonical,
+        })
+    }
+
+    /// Resolve only during the same exact owner paint frame. The supplied
+    /// Snapshot is borrowed afresh, with coordinates, route, epoch, stamp,
+    /// source content and deletion checks. Duplicate local IDs in the captured
+    /// frame are ambiguous. A changed snapshot MUST get a new frame token;
+    /// coordinates alone do not prove the complete transcript unchanged.
+    /// Existing click/chooser/worker paths must independently revalidate.
+    pub fn resolve<'a>(
+        &self,
+        data: &'a Snapshot,
+        current_frame: Id,
+        group: Id,
+        public_row: Id,
+    ) -> Option<(GroupReplyPin, &'a Message, [u8; 32])> {
+        if self.frame != current_frame || self.scope != GroupReplyScope::capture(data, group)? {
+            return None;
+        }
+        let room = data.rooms.iter().find(|r| r.id == group)?;
+        let row = self.public.resolve(&room.messages, public_row)?;
+        if remote_deleted(data, Source::Group(group), row) {
+            return None;
+        }
+        let pin = self.scope.pin(row)?;
+        let stamp = room.projection_provenance.get(&public_row)?;
+        let account = data
+            .active_account(stamp.member, crate::active_route::RouteUse::Group(group))
+            .ok()?
+            .account();
+        if !stamp.matches(account, room.member_epoch(stamp.member).ok()?) {
+            return None;
+        }
+        let source = self
+            .canonical
+            .get(&stamp.member)?
+            .resolve(data.messages(stamp.member), stamp.source_id)?;
+        if !stamp.matches_source(source)
+            || source.text != row.text
+            || source.created_at_ms != row.created_at_ms
+            || source.dot_attachments != row.dot_attachments
+        {
+            return None;
+        }
+        Some((pin, row, source_revision(source)?))
+    }
+}
+
 fn accepted_group_reply(message: &Message) -> bool {
     message.role == Role::Assistant && message.delivery == crate::Delivery::Accepted
 }
@@ -816,6 +931,96 @@ mod followup_tests {
     }
 
     #[test]
+    fn group_attachment_coordinates_never_use_a_moved_row_or_ambiguous_id() {
+        let (mut state, _, author, _) = attachment_fixture();
+        let mut second = state.messages(author)[0].clone();
+        second.id = Id::new_v4();
+        second.remote_id = Some("coordinate-second".into());
+        let messages = &mut state.conversations.get_mut(&author).unwrap().messages;
+        messages.push(second);
+        let first = messages[0].id;
+        let second = messages[1].id;
+        let coordinates = RowCoordinates::capture(messages);
+        assert_eq!(coordinates.resolve(messages, first).unwrap().id, first);
+        assert_eq!(coordinates.resolve(messages, second).unwrap().id, second);
+        messages.swap(0, 1);
+        assert!(coordinates.resolve(messages, first).is_none());
+        assert!(coordinates.resolve(messages, second).is_none());
+        messages[1].id = second;
+        let ambiguous = RowCoordinates::capture(messages);
+        assert!(ambiguous.resolve(messages, second).is_none());
+    }
+
+    #[test]
+    fn group_attachment_frame_coordinates_exact_same_frame_and_stale_source() {
+        let (state, group, author, row) = attachment_fixture();
+        let frame = Id::new_v4();
+        let index = GroupAttachmentFrameIndex::capture(&state, group, frame).unwrap();
+        let borrowed = GroupAttachmentPaintIndex::capture(&state, group).unwrap();
+        let (pin, public, revision) = index.resolve(&state, frame, group, row).unwrap();
+        let (old_pin, old_public, old_revision) = borrowed.resolve(group, row).unwrap();
+        assert!(pin == old_pin && std::ptr::eq(public, old_public));
+        assert_eq!(revision, old_revision);
+        assert_eq!(index.public.count, 1);
+        assert_eq!(index.canonical[&author].count, 1);
+        assert!(index.resolve(&state, Id::new_v4(), group, row).is_none());
+        assert!(index.resolve(&state, frame, Id::new_v4(), row).is_none());
+        let private_id = state.messages(author)[0].id;
+        assert!(index.resolve(&state, frame, group, private_id).is_none());
+        assert!(GroupAttachmentFrameIndex::capture(&state, group, Id::nil()).is_none());
+
+        let mut changed = state.clone();
+        changed.conversations.get_mut(&author).unwrap().messages[0].text =
+            "Changed only canonical source".into();
+        assert!(index.resolve(&changed, frame, group, row).is_none());
+        let mut changed = state.clone();
+        let duplicate = changed.rooms[0].messages[0].clone();
+        changed.rooms[0].messages.push(duplicate);
+        assert!(index.resolve(&changed, frame, group, row).is_none());
+        let fresh = Id::new_v4();
+        assert!(
+            GroupAttachmentFrameIndex::capture(&changed, group, fresh)
+                .unwrap()
+                .resolve(&changed, fresh, group, row)
+                .is_none()
+        );
+        let mut changed = state.clone();
+        let duplicate = changed.messages(author)[0].clone();
+        changed
+            .conversations
+            .get_mut(&author)
+            .unwrap()
+            .messages
+            .push(duplicate);
+        assert!(index.resolve(&changed, frame, group, row).is_none());
+        assert!(
+            GroupAttachmentFrameIndex::capture(&changed, group, fresh)
+                .unwrap()
+                .resolve(&changed, fresh, group, row)
+                .is_none()
+        );
+
+        let mut changed = state.clone();
+        let account = changed.account(author).unwrap().clone();
+        let marker = crate::dot_tombstone::RemoteTombstone::from_wire(&account,
+            &serde_json::json!({"id":"observed-reply","room_id":"followup-room","deleted_at":"2026-01-01T00:00:00Z"}))
+            .unwrap().unwrap();
+        changed.dot_tombstones.insert(&account, marker).unwrap();
+        assert!(index.resolve(&changed, frame, group, row).is_none());
+        let mut changed = state.clone();
+        changed.rooms[0].member_epochs.get_mut(&author).unwrap().id = Id::new_v4();
+        assert!(index.resolve(&changed, frame, group, row).is_none());
+        let mut changed = state.clone();
+        changed
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == author)
+            .unwrap()
+            .remote_room = Some("different-room".into());
+        assert!(index.resolve(&changed, frame, group, row).is_none());
+    }
+
+    #[test]
     fn group_attachment_index_10k_exact_rows_and_lookup_counts() {
         let (mut state, group, author, _) = attachment_fixture();
         let account = state.account(author).unwrap().clone();
@@ -843,6 +1048,10 @@ mod followup_tests {
         }
         state.validate().unwrap();
         let index = GroupAttachmentPaintIndex::capture(&state, group).unwrap();
+        let frame = Id::new_v4();
+        let frame_index = GroupAttachmentFrameIndex::capture(&state, group, frame).unwrap();
+        assert_eq!(frame_index.public.rows.len(), 10_000);
+        assert_eq!(frame_index.canonical[&author].rows.len(), 10_000);
         assert_eq!(index.public.len(), 10_000);
         assert_eq!(index.canonical.len(), 1);
         assert_eq!(index.canonical[&author].len(), 10_000);
@@ -864,6 +1073,12 @@ mod followup_tests {
             legacy_uuid_checks += (i + 1) + n + (i + 1);
             indexed_uuid_lookups += 2;
             if i == 0 || i == n / 2 || i == n - 1 {
+                let (frame_pin, frame_row, frame_revision) =
+                    frame_index.resolve(&state, frame, group, row.id).unwrap();
+                assert!(frame_pin == pin && std::ptr::eq(frame_row, public));
+                assert_eq!(frame_revision, revision);
+                assert_eq!(frame_index.public.rows[&row.id], Some(i));
+                assert_eq!(frame_index.canonical[&author].rows[&source.id], Some(i));
                 assert!(
                     pin == GroupReplyScope::capture(&state, group)
                         .unwrap()
