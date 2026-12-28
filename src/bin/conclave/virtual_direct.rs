@@ -671,7 +671,22 @@ pub(super) fn render_row(
                                 ))
                         }))
                         .when_some(m.dot_file_upload.as_ref(), |p, journal| {
-                            p.when(m.text.is_empty(), |p| {
+                            p.when(journal.reply_intent.is_some(), |p| {
+                                let label = if m.delivery == Delivery::Unknown {
+                                    "Reviewed reply with generic files · Delivery unconfirmed; no automatic retry"
+                                } else {
+                                    "Reviewed reply with generic files"
+                                };
+                                p.child(
+                                    div()
+                                        .id(SharedString::from(format!("reply-files-record-{}", m.id)))
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child(label.to_owned().test_text(label.to_owned()))
+                                        .test_support(),
+                                )
+                            })
+                            .when(m.text.is_empty(), |p| {
                                 p.child(
                                     div()
                                         .text_xs()

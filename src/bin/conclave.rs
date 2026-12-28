@@ -12929,14 +12929,19 @@ impl View {
             let message=row.id;
             let unknown=row.state==conclave::dot_outbox::OutboxState::Unknown;
             let reviewed=self.dot_outbox_review.as_ref().is_some_and(|(a,mid)|*mid==message&&self.data.account(id).ok()==Some(a));
-            let snippet:String=if row.text.is_empty()&&row.image.is_some() {"Image only (no caption)".into()} else {row.text.chars().take(180).collect()};
+            let snippet:String=if row.text.is_empty()&&row.image.is_some() {"Image only (no caption)".into()} else if row.text.is_empty()&&row.files.is_some() {"Files only (no caption)".into()} else {row.text.chars().take(180).collect()};
             v_flex().gap_1().border_1().border_color(cx.theme().border).rounded_md().p_2()
                 .child(div().id(SharedString::from(format!("outbox-state-{message}-{:?}",row.state))).text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{:?}",row.state)).test_support())
                 .child(div().text_xs().child(snippet))
                 .when_some(row.existing_reply_history,|p,observed|p.child(div().id(SharedString::from(format!("outbox-reply-history-{message}"))).text_xs().child(observed.label()).test_support()))
                 .when_some(row.remote_id.as_ref(),|p,remote|p.child(div().text_xs().child(format!("Observed remote user ID: {remote}"))))
                 .when_some(row.image.as_ref(),|p,image|p.child(div().text_xs().child(format!("Image receipt: {} bytes • {}",image.bytes,image.sha256))))
-                .when_some(row.files.as_ref(),|p,files|p.children(files.files.iter().map(|f|div().text_xs().child(format!("{} · {} bytes · {}",f.name,f.bytes,f.sha256))))
+                .when_some(row.files.as_ref(),|p,files|p.when(files.reply_intent.is_some(), |p|{
+                    let label=if matches!(row.state,conclave::dot_outbox::OutboxState::Unknown|conclave::dot_outbox::OutboxState::ArchivedUnknown) {
+                        "Reviewed reply with generic files · Delivery unconfirmed; no automatic retry"
+                    } else {"Reviewed reply with generic files"};
+                    p.child(div().id(SharedString::from(format!("outbox-reply-files-{message}"))).text_xs().child(label.to_owned().test_text(label.to_owned())).test_support())
+                }).children(files.files.iter().map(|f|div().text_xs().child(format!("{} · {} bytes · {}",f.name,f.bytes,f.sha256))))
                     .when_some(files.last_failure.as_ref(), |panel,d|panel.child(div().id(SharedString::from(format!("outbox-file-failure-{message}"))).text_xs().child(format!("Last local attempt: {}",d.label())).test_support())))
                 .when(unknown&&!reviewed,|p|p.child(Button::new(SharedString::from(format!("review-outbox-{message}"))).small().label("Review Unknown locally").on_click(cx.listener(move|this,_,_,cx|{if let Ok(a)=this.data.account(id).cloned(){this.dot_outbox_review=Some((a,message));cx.notify();}}))))
                 .when(unknown&&reviewed,|p|p.child(div().text_xs().child("Keep original Unknown; hide it only from the local unreviewed list.")).child(Button::new(SharedString::from(format!("confirm-outbox-{message}"))).small().label("Confirm local review only").on_click(cx.listener(move|this,_,_,cx|this.confirm_outbox_review(id,cx)))))

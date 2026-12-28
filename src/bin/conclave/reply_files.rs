@@ -813,7 +813,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        cx.update(|app| {
+        let sent = cx.update(|app| {
             let v = view.read(app);
             let rows = v.data.messages(id);
             assert_eq!(rows.len(), 2);
@@ -829,6 +829,24 @@ mod tests {
             let persisted: Snapshot =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(persisted.messages(id).last().unwrap(), result);
+            result.id
         });
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert!(
+                w.try_find(SharedString::from(format!("reply-files-record-{sent}")))
+                    .is_some()
+            );
+            w.click("dot-outbox-toggle", app);
+            assert!(view.read(app).dot_outbox_open);
+            w.render_frame(app);
+            assert!(
+                w.try_find(SharedString::from(format!("outbox-reply-files-{sent}")))
+                    .is_some()
+            );
+        })
+        .unwrap();
     }
 }
