@@ -3,7 +3,11 @@
 //! into another conversation. No transport or hidden group context.
 use super::*;
 use conclave::{active_route::RouteUse, workspace::LineRange};
-use gpui_kit::component::{WindowExt as _, dialog::DialogId};
+use gpui_kit::component::{
+    WindowExt as _,
+    dialog::DialogId,
+    tab::{Tab, TabBar},
+};
 use std::path::{Path, PathBuf};
 
 #[derive(PartialEq, Eq)]
@@ -22,6 +26,11 @@ enum Owner {
         generations: Vec<(Id, Option<Id>)>,
     },
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContextMode {
+    File,
+    Directory,
+}
 #[derive(PartialEq, Eq)]
 struct ReadPin {
     owner: Owner,
@@ -31,6 +40,7 @@ struct ReadPin {
     root: PathBuf,
     file: PathBuf,
     caption: String,
+    mode: ContextMode,
     range_input: String,
     range: Option<LineRange>,
 }
@@ -130,12 +140,20 @@ impl View {
         // Pure field inspection only. Canonicalization, file handles and I/O
         // are forbidden until the exact painted action passes at click time.
         let root = PathBuf::from(self.workspace_root.read(cx).value().to_string());
-        let file = PathBuf::from(self.workspace_file.read(cx).value().to_string());
+        let mode = self.workspace_context_mode;
+        let path_input = match mode {
+            ContextMode::File => &self.workspace_file,
+            ContextMode::Directory => &self.workspace_directory,
+        };
+        let file = PathBuf::from(path_input.read(cx).value().to_string());
         let caption = self.composer.read(cx).value().to_string();
         if !root.is_absolute() || !file.is_absolute() || caption.len() > conclave::MAX_TEXT {
             return None;
         }
-        let range_input = self.workspace_line_range.read(cx).value().to_string();
+        let range_input = match mode {
+            ContextMode::File => self.workspace_line_range.read(cx).value().to_string(),
+            ContextMode::Directory => String::new(),
+        };
         let range = LineRange::parse(&range_input).ok()?;
         Some(ReadPin {
             owner,
@@ -145,11 +163,102 @@ impl View {
             root,
             file,
             caption,
+            mode,
             range_input,
             range,
         })
     }
-    pub(super) fn context_line_range_feedback(&self, cx: &App) -> impl IntoElement {
+    pub(super) fn context_mode_tabs(&self, cx: &mut Context<Self>) -> TabBar {
+        let scope = (
+            self.selection,
+            self.profile_switch_route_generation,
+            self.app_settings_scope_generation,
+            self.workspace_context_generation,
+            self.workbench_tool,
+            self.workspace_context_mode,
+        );
+        TabBar::new("workspace-context-tabs")
+            .segmented()
+            .small()
+            .w_full()
+            .selected_index(usize::from(
+                self.workspace_context_mode == ContextMode::Directory,
+            ))
+            .children(
+                [
+                    ("context-file-tab", "File"),
+                    ("context-directory-tab", "Folder"),
+                ]
+                .into_iter()
+                .map(|(id, label)| {
+                    Tab::new()
+                        .aria_label(label)
+                        .flex_1()
+                        .child(div().id(id).child(label).test_support())
+                }),
+            )
+            .on_click(cx.listener(move |v, index: &usize, w, cx| {
+                if scope
+                    != (
+                        v.selection,
+                        v.profile_switch_route_generation,
+                        v.app_settings_scope_generation,
+                        v.workspace_context_generation,
+                        v.workbench_tool,
+                        v.workspace_context_mode,
+                    )
+                    || v.app_settings_open
+                    || v.group_management
+                    || w.has_active_sheet(cx)
+                    || match v.selection {
+                        Selection::Account(_) => {
+                            v.workbench_tool.is_none() || !w.has_active_dialog(cx)
+                        }
+                        Selection::Room(_) => {
+                            w.has_active_dialog(cx)
+                                || !v.details_visible()
+                                || v.workbench_page != WorkbenchPage::Context
+                                || v.workbench_section_closed
+                                    == Some((v.selection, v.dot_pane, WorkbenchPage::Context))
+                        }
+                        _ => true,
+                    }
+                {
+                    return;
+                }
+                let mode = match index {
+                    0 => ContextMode::File,
+                    1 => ContextMode::Directory,
+                    _ => return,
+                };
+                if v.workspace_context_mode != mode {
+                    v.workspace_context_mode = mode;
+                    v.workspace_context_generation = Id::new_v4();
+                    cx.notify();
+                }
+            }))
+    }
+
+    pub(super) fn context_mode_fields(&self, cx: &App) -> impl IntoElement {
+        let fields = v_flex().gap_1();
+        match self.workspace_context_mode {
+            ContextMode::File => fields
+                .child(Input::new(&self.workspace_file).aria_label("Absolute UTF-8 text file"))
+                .child(div().text_xs().child("Line range (optional)"))
+                .child(Input::new(&self.workspace_line_range)
+                    .accessibility_id("conclave.workspace.context.line-range")
+                    .aria_label("Line range, one-based inclusive"))
+                .child(self.context_line_range_feedback(cx)),
+            ContextMode::Directory => fields
+                .child(Input::new(&self.workspace_directory)
+                    .accessibility_id("conclave.workspace.context.directory")
+                    .aria_label("Absolute directory"))
+                .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                    .child("One level, up to 200 entries. No file contents or symlink targets read.")),
+        }
+    }
+
+    fn context_line_range_feedback(&self, cx: &App) -> impl IntoElement {
         let input = self.workspace_line_range.read(cx).value();
         let invalid = LineRange::parse(input.as_ref()).is_err();
         div().when(invalid, |d| {
@@ -160,15 +269,35 @@ impl View {
     }
     pub(super) fn context_read_button(&self, cx: &mut Context<Self>) -> Button {
         let pin = self.context_read_pin(cx);
-        Button::new("read-context")
-            .label("Read into composer (no send)")
-            .tooltip("Read an exact line range, or the whole bounded UTF-8 file if blank; review the resulting draft before sending")
+        let (id, label, tooltip) = match self.workspace_context_mode {
+            ContextMode::File => (
+                "read-context",
+                "Read into composer (no send)",
+                "Read an exact line range, or the whole bounded UTF-8 file if blank; review the resulting draft before sending",
+            ),
+            ContextMode::Directory => (
+                "list-context",
+                "Insert folder listing (no send)",
+                "List only immediate entries of the exact selected folder; review the resulting draft before sending",
+            ),
+        };
+        Button::new(id)
+            .label(label)
+            .tooltip(tooltip)
             .disabled(pin.is_none())
-            .on_click(cx.listener(move|v,_,w,cx|if let Some(pin)=pin.as_ref(){v.read_context(pin,w,cx)}))
+            .on_click(cx.listener(move |v, _, w, cx| {
+                if let Some(pin) = pin.as_ref() {
+                    v.read_context(pin, w, cx)
+                }
+            }))
     }
     fn read_context(&mut self, pin: &ReadPin, w: &mut Window, cx: &mut Context<Self>) {
         self.read_context_with(pin, w, cx, |root, file| {
-            conclave::workspace::Scope::new(&[root.to_owned()])?.read_approved(file, true)
+            let scope = conclave::workspace::Scope::new(&[root.to_owned()])?;
+            match pin.mode {
+                ContextMode::File => scope.read_approved(file, true),
+                ContextMode::Directory => scope.list_directory_approved(file, true),
+            }
         });
     }
     /// Reader is invoked only after all local scope checks. The synthetic
@@ -205,7 +334,12 @@ impl View {
                 Some(range) => format!("{name}:{}", range.label()),
                 None => name.to_owned(),
             };
-            let block = format!("\n\n[Local file: {name}]\n{text}\n[End local file]");
+            let block = match pin.mode {
+                ContextMode::File => format!("\n\n[Local file: {name}]\n{text}\n[End local file]"),
+                ContextMode::Directory => {
+                    format!("\n\n[Local directory: {name}]\n{text}\n[End local directory]")
+                }
+            };
             // Group routing parses the caption. Do not turn standalone
             // mentions in a local file/name into new recipient authority.
             // The separate reviewed text-reference flow retains such text
@@ -213,9 +347,14 @@ impl View {
             if matches!(&pin.owner, Owner::Group { .. })
                 && group_text_has_explicit_recipient(&block)
             {
-                return Err(Error::Invalid(
-                    "use reviewed group text references for files containing @mentions",
-                ));
+                return Err(Error::Invalid(match pin.mode {
+                    ContextMode::File => {
+                        "use reviewed group text references for files containing @mentions"
+                    }
+                    ContextMode::Directory => {
+                        "folder listing contains @mentions; review a separate group text reference instead"
+                    }
+                }));
             }
             let len = pin
                 .caption
@@ -231,7 +370,14 @@ impl View {
             Ok(content) => {
                 self.composer
                     .update(cx, |i, cx| i.set_value(content, w, cx));
-                "File text loaded into composer. Review before sending.".into()
+                match pin.mode {
+                    ContextMode::File => {
+                        "File text loaded into composer. Review before sending.".into()
+                    }
+                    ContextMode::Directory => {
+                        "Folder listing loaded into composer. Review before sending.".into()
+                    }
+                }
             }
             Err(e) => format!("Workspace context unchanged: {e}"),
         };
@@ -262,6 +408,14 @@ mod tests {
         let file = root.join("reviewed.txt");
         let other = root.join("other.txt");
         let mention = root.join("mention.txt");
+        let folder = root.join("folder");
+        let mention_folder = root.join("mention-folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(folder.join("child")).unwrap();
+        std::fs::write(folder.join("child/deep"), "never read").unwrap();
+        std::fs::write(folder.join("leaf.txt"), "never read").unwrap();
+        std::fs::create_dir(&mention_folder).unwrap();
+        std::fs::write(mention_folder.join("name @Group_Beta suffix"), "never read").unwrap();
         std::fs::write(&file, "Exact local context").unwrap();
         std::fs::write(
             &other,
@@ -366,6 +520,26 @@ mod tests {
             w.render_frame(cx);w.click("read-context",cx);
             assert_eq!(view.read(cx).composer.read(cx).value().as_ref(),"Range draft\n\n[Local file: other.txt:2-3]\nSelected βeta\nSelected third\n[End local file]");
             view.update(cx,|v,cx|v.workspace_line_range.update(cx,|i,cx|i.set_value("",w,cx)));
+            view.update(cx,|v,cx|{
+                v.composer.update(cx,|i,cx|i.set_value("Folder draft",w,cx));
+                v.workspace_directory.update(cx,|i,cx|i.set_value(folder.display().to_string(),w,cx));
+            });w.render_frame(cx);
+            let old_file=view.read(cx).context_read_pin(cx).unwrap();
+            w.click("context-directory-tab",cx);w.render_frame(cx);
+            assert!(w.try_find("read-context").is_none());
+            assert_ne!(w.find("list-context").disabled(),Some(true));
+            let old_dir=view.read(cx).context_read_pin(cx).unwrap();
+            view.update(cx,|v,cx|{
+                v.read_context_with(&old_file,w,cx,stale_reader);
+                v.workspace_directory.update(cx,|i,cx|i.set_value(mention_folder.display().to_string(),w,cx));
+                v.read_context_with(&old_dir,w,cx,stale_reader);
+                assert_eq!(v.composer.read(cx).value().as_ref(),"Folder draft");
+                v.workspace_directory.update(cx,|i,cx|i.set_value(folder.display().to_string(),w,cx));
+            });w.render_frame(cx);w.click("list-context",cx);
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(),"Folder draft\n\n[Local directory: folder]\n\"child\"/\n\"leaf.txt\"\n[End local directory]");
+            w.click("context-file-tab",cx);w.render_frame(cx);
+            view.update(cx,|v,cx|v.read_context_with(&old_dir,w,cx,stale_reader));
+            assert!(w.try_find("list-context").is_none());
             w.click("workbench-tool-close",cx);assert!(view.read(cx).workbench_tool.is_none());old
         }).unwrap();
         app.advance_clock(Duration::from_secs(1));
@@ -407,6 +581,17 @@ mod tests {
             assert_eq!(view.read(cx).composer.read(cx).value().as_ref(),"@Group_Alpha reviewed caption");
             w.click("read-context",cx);
             let v=view.read(cx);let text=v.composer.read(cx).value();assert_eq!(text.as_ref(),"@Group_Alpha reviewed caption\n\n[Local file: reviewed.txt]\nExact local context\n[End local file]");
+            view.update(cx,|v,cx|{
+                v.composer.update(cx,|i,cx|i.set_value("@Group_Alpha reviewed caption",w,cx));
+                v.workspace_directory.update(cx,|i,cx|i.set_value(mention_folder.display().to_string(),w,cx));
+            });w.render_frame(cx);crate::reveal_inspector_section(w,"context-directory-tab",cx);
+            w.click("context-directory-tab",cx);w.render_frame(cx);crate::reveal_inspector_section(w,"list-context",cx);
+            w.click("list-context",cx);
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(),"@Group_Alpha reviewed caption");
+            assert!(view.read(cx).status.contains("folder listing contains @mentions"));
+            view.update(cx,|v,cx|v.workspace_directory.update(cx,|i,cx|i.set_value(folder.display().to_string(),w,cx)));
+            w.render_frame(cx);w.click("list-context",cx);
+            let v=view.read(cx);let text=v.composer.read(cx).value();assert_eq!(text.as_ref(),"@Group_Alpha reviewed caption\n\n[Local directory: folder]\n\"child\"/\n\"leaf.txt\"\n[End local directory]");
             assert_eq!(composer_group_targets(&v.data,group,&text,v.group_recipients.as_ref()).unwrap(),vec![alpha]);
             assert!(v.data.rooms[0].messages.is_empty()&&v.data.rooms[0].queue.is_empty());assert!(v.busy.is_empty()&&v.credentials.is_empty());assert_eq!(std::fs::read(v.store.path()).unwrap(),baseline);
         }).unwrap();

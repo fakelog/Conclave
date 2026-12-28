@@ -1705,6 +1705,8 @@ struct View {
     workspace_file: Entity<InputState>,
     workspace_context_generation: Id,
     workspace_line_range: Entity<InputState>,
+    workspace_directory: Entity<InputState>,
+    workspace_context_mode: workspace_context::ContextMode,
     dot_files_input: Entity<TextareaState>,
     dot_workspace_id: Entity<InputState>,
     dot_download_path: Entity<InputState>,
@@ -2276,6 +2278,10 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("1-80 (optional)"));
         cx.observe(&workspace_line_range, |_, _, cx| cx.notify())
             .detach();
+        let workspace_directory =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Absolute directory"));
+        cx.observe(&workspace_directory, |_, _, cx| cx.notify())
+            .detach();
         let dot_files_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("/absolute/file | report.pdf | application/pdf")
@@ -2526,6 +2532,8 @@ impl View {
             workspace_file,
             workspace_context_generation: Id::new_v4(),
             workspace_line_range,
+            workspace_directory,
+            workspace_context_mode: workspace_context::ContextMode::File,
             dot_files_input,
             dot_workspace_id,
             dot_download_path,
@@ -14020,14 +14028,8 @@ impl View {
                         .child("WORKSPACE CONTEXT"),
                 )
                 .child(Input::new(&self.workspace_root))
-                .child(Input::new(&self.workspace_file))
-                .child(div().text_xs().child("Line range (optional)"))
-                .child(
-                    Input::new(&self.workspace_line_range)
-                        .accessibility_id("conclave.workspace.context.line-range")
-                        .aria_label("Line range, one-based inclusive"),
-                )
-                .child(self.context_line_range_feedback(cx))
+                .child(self.context_mode_tabs(cx))
+                .child(self.context_mode_fields(cx))
                 .child(self.context_read_button(cx));
         }
         if page == WorkbenchPage::Export {
