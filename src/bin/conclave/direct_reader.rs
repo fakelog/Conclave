@@ -1,0 +1,646 @@
+//! Local inline article reader. Same exact direct assistant row as Copy,
+//! no document path, HTML engine, remote resource, file write or provider.
+use super::direct_copy::DirectCopyPin;
+use super::*;
+use gpui_kit::component::{
+    ActiveTheme as _, WindowExt as _,
+    tab::{Tab, TabBar},
+};
+
+gpui_kit::actions!(conclave_reader, [CloseDirectReader]);
+pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        CloseDirectReader,
+        Some("ConclaveDirectReader"),
+    )]);
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReaderMode {
+    Layout,
+    Source,
+}
+pub(super) struct DirectReader {
+    id: Id,
+    pin: DirectCopyPin,
+    mode: ReaderMode,
+    focus: FocusHandle,
+    return_focus: Option<FocusHandle>,
+    scroll: ScrollHandle,
+}
+fn title(text: &str) -> String {
+    text.lines()
+        .find_map(|line| {
+            let line = line.trim_start();
+            let hashes = line.bytes().take_while(|b| *b == b'#').count();
+            if !(1..=6).contains(&hashes)
+                || !line
+                    .as_bytes()
+                    .get(hashes)
+                    .is_some_and(u8::is_ascii_whitespace)
+            {
+                return None;
+            }
+            let text = line[hashes..]
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control() && !matches!(c, '*' | '\x60'))
+                .take(160)
+                .collect::<String>();
+            (!text.is_empty()).then_some(text)
+        })
+        .unwrap_or_else(|| "Article / Markdown".into())
+}
+impl View {
+    /// This is actual details presentation; the saved/user-selected inspector
+    /// preference is not changed by opening or closing the compact reader.
+    pub(super) fn details_visible(&self) -> bool {
+        self.inspector && !(self.direct_reader_compact && self.direct_reader.is_some())
+    }
+    fn compact_reader_allowed(&self, cx: &App) -> bool {
+        // Never hide a live, unsubmitted masked credential or memory edit.
+        // Resizing to compact closes the reader rather than discarding these.
+        self.secret.read(cx).value().is_empty()
+            && !self.other_profile_runtime_in_flight
+            && self.dot_memory_source_review.is_none()
+            && self.dot_memory_draft_origin.is_none()
+            && self.dot_memory_save_review.is_none()
+            && self.dot_memory_source_path.read(cx).value().is_empty()
+            && self.dot_memory_edit_text.read(cx).value().is_empty()
+            && self.dot_memory_draft_path.read(cx).value().is_empty()
+    }
+    pub(super) fn open_direct_reader(
+        &mut self,
+        pin: &DirectCopyPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self.resolve_current_direct_row(pin, cx).is_none()
+        {
+            return false;
+        }
+        let compact = w.viewport_size().width < px(1200.);
+        if compact && self.inspector && !self.compact_reader_allowed(cx) {
+            self.status = "Finish the current details draft before opening the reader.".into();
+            cx.notify();
+            return false;
+        }
+        let return_focus = self
+            .direct_reader
+            .as_ref()
+            .and_then(|r| r.return_focus.clone())
+            .or_else(|| w.focused(cx));
+        let id = Id::new_v4();
+        let focus = cx.focus_handle();
+        self.direct_reader_compact = compact;
+        self.direct_reader = Some(DirectReader {
+            id,
+            pin: pin.clone(),
+            mode: ReaderMode::Layout,
+            focus: focus.clone(),
+            return_focus,
+            scroll: ScrollHandle::new(),
+        });
+        let weak = cx.weak_entity();
+        w.defer(cx, move |w, cx| {
+            if weak.upgrade().is_some_and(|e| {
+                e.read(cx)
+                    .direct_reader
+                    .as_ref()
+                    .is_some_and(|r| r.id == id)
+            }) && !w.has_active_dialog(cx)
+                && !w.has_active_sheet(cx)
+            {
+                focus.focus(w, cx);
+            }
+        });
+        cx.notify();
+        true
+    }
+    pub(super) fn invalidate_direct_reader(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.direct_reader.as_ref().is_some_and(|r| {
+            self.resolve_current_direct_row(&r.pin, cx).is_none()
+                || (self.direct_reader_compact
+                    && self.inspector
+                    && !self.compact_reader_allowed(cx))
+                || w.has_active_dialog(cx)
+                || w.has_active_sheet(cx)
+        }) {
+            self.direct_reader = None;
+        }
+    }
+    pub(super) fn close_current_direct_reader(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.direct_reader.as_ref().map(|r| r.id) {
+            self.close_direct_reader(id, w, cx);
+        }
+    }
+    fn close_direct_reader(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if self.direct_reader.as_ref().is_none_or(|r| r.id != id) {
+            return;
+        }
+        let Some(reader) = self.direct_reader.take() else {
+            return;
+        };
+        if reader.focus.contains_focused(w, cx) {
+            let fallback = self.shortcut_focus.clone();
+            let prior = reader.return_focus;
+            w.defer(cx, move |w, cx| {
+                if !w.has_active_dialog(cx) && !w.has_active_sheet(cx) {
+                    prior
+                        .filter(|focus| focus.is_rendered(w))
+                        .unwrap_or(fallback)
+                        .focus(w, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+    fn set_direct_reader_mode(
+        &mut self,
+        id: Id,
+        mode: ReaderMode,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if w.has_active_dialog(cx) || w.has_active_sheet(cx) {
+            return;
+        }
+        if self
+            .direct_reader
+            .as_ref()
+            .is_none_or(|r| r.id != id || self.resolve_current_direct_row(&r.pin, cx).is_none())
+        {
+            return;
+        }
+        if let Some(reader) = self.direct_reader.as_mut() {
+            reader.mode = mode;
+            reader.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        }
+    }
+    fn copy_direct_reader(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pin) = self
+            .direct_reader
+            .as_ref()
+            .filter(|r| r.id == id)
+            .map(|r| r.pin.clone())
+        {
+            self.copy_direct_message(&pin, w, cx);
+        }
+    }
+    pub(super) fn direct_reader_panel(
+        &self,
+        reader: &DirectReader,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = reader.id;
+        let message = self.resolve_current_direct_row(&reader.pin, cx);
+        let name = message.map_or_else(|| "Article / Markdown".into(), |m| title(&m.text));
+        let source = message.map(|m| m.text.as_str());
+        let mode = reader.mode;
+        let tokens = cx.theme().color_tokens();
+        let body = source.map(|text| match mode {
+            ReaderMode::Layout => div()
+                .id("direct-reader-layout-body")
+                .min_w_0()
+                .child(conclave_markdown::render(text, tokens, tokens.foreground))
+                .test_support()
+                .into_any_element(),
+            ReaderMode::Source => div()
+                .id("direct-reader-source-body")
+                .min_w_0()
+                .font_family("monospace")
+                .text_sm()
+                .whitespace_normal()
+                .child(text.to_owned().test_text(text.to_owned()))
+                .test_support()
+                .into_any_element(),
+        });
+        v_flex()
+            .id("direct-reader-panel")
+            .role(gpui_kit::Role::Pane)
+            .aria_label("Message reader")
+            .track_focus(&reader.focus)
+            .key_context("ConclaveDirectReader")
+            .on_action(
+                cx.listener(move |v, _: &CloseDirectReader, w, cx| {
+                    v.close_direct_reader(id, w, cx)
+                }),
+            )
+            .w(relative(0.46))
+            .min_w(rems(17.))
+            .max_w(rems(40.))
+            .h_full()
+            .min_h_0()
+            .flex_shrink_0()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .id("direct-reader-header")
+                    .min_h(rems(3.25))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Article / Markdown"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                TabBar::new("direct-reader-mode")
+                                    .segmented()
+                                    .small()
+                                    .last_empty_space(div())
+                                    .selected_index(usize::from(mode == ReaderMode::Source))
+                                    .child(
+                                        Tab::new().aria_label("Layout").child(
+                                            div()
+                                                .id("direct-reader-layout")
+                                                .child("Layout")
+                                                .test_support(),
+                                        ),
+                                    )
+                                    .child(
+                                        Tab::new().aria_label("Source").child(
+                                            div()
+                                                .id("direct-reader-source")
+                                                .child("Source")
+                                                .test_support(),
+                                        ),
+                                    )
+                                    .on_click(cx.listener(move |v, index: &usize, w, cx| {
+                                        match *index {
+                                            0 => v.set_direct_reader_mode(
+                                                id,
+                                                ReaderMode::Layout,
+                                                w,
+                                                cx,
+                                            ),
+                                            1 => v.set_direct_reader_mode(
+                                                id,
+                                                ReaderMode::Source,
+                                                w,
+                                                cx,
+                                            ),
+                                            _ => {}
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("direct-reader-copy")
+                                    .small()
+                                    .ghost()
+                                    .icon(gpui_kit::assets::IconName::Copy)
+                                    .tooltip("Copy exact message")
+                                    .accessibility_label("Copy exact message")
+                                    .disabled(message.is_none())
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.copy_direct_reader(id, w, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("direct-reader-close")
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .label("×")
+                                    .tooltip("Close reader")
+                                    .accessibility_label("Close reader")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.close_direct_reader(id, w, cx)
+                                    })),
+                            ),
+                    )
+                    .test_support(),
+            )
+            .child(
+                div()
+                    .id("direct-reader-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&reader.scroll)
+                    .p_3()
+                    .when_some(body, |p, body| p.child(body))
+                    .test_support(),
+            )
+            .test_support()
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui_kit::{
+        base::test_support::texts,
+        component::{Theme, ThemeMode},
+        test::TestWindowExt,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn native_direct_reader_sibling_layout_exact_scope_short_and_retained() {
+        for (width, height, retained) in [(1440., 900., false), (1024., 768., true)] {
+            std::thread::Builder::new()
+                .name(format!("direct-reader-{width}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(width, height, retained))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise(width: f32, height: f32, retained: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut state = Snapshot::default();
+        let mut a = Account::new(
+            "Reader fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.remote_profile = Some("reader-profile".into());
+        a.remote_room = Some("reader-room".into());
+        let account = a.id;
+        state.add_account(a).unwrap();
+        let user = state
+            .append(
+                account,
+                Message::new(Role::User, "User-only row".into(), None, Delivery::Accepted).unwrap(),
+            )
+            .unwrap();
+        let text = format!(
+            "# Exact reader report\n\n**Literal content** [not fetched](https://example.invalid/no-request)\n\n{}",
+            "Local line with text and @mention.\n".repeat(90)
+        );
+        let message = state
+            .append(
+                account,
+                Message::new(Role::Assistant, text.clone(), None, Delivery::Accepted).unwrap(),
+            )
+            .unwrap();
+        let other = state
+            .append(
+                account,
+                Message::new(
+                    Role::Assistant,
+                    "Unknown row".into(),
+                    None,
+                    Delivery::Unknown,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        if retained {
+            for i in 0..=virtual_direct::VIRTUAL_THRESHOLD {
+                state
+                    .append(
+                        account,
+                        Message::new(
+                            Role::Assistant,
+                            format!("Earlier {i}"),
+                            None,
+                            Delivery::Accepted,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        store.save(&state).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            Theme::change(ThemeMode::Light, None, cx);
+            bind_navigation_keys(cx);
+        });
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, state, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        let read = SharedString::from(format!("direct-read-message-{message}"));
+        let pin = cx
+            .update_window(handle, |_, w, cx| {
+                w.set_view_retention(false);
+                w.render_frame(cx);
+                w.click(SharedString::from(format!("account-{account}")), cx);
+                w.render_frame(cx);
+                assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+                assert!(w.find("workbench-container").visible());
+                for id in [user, other] {
+                    assert!(
+                        w.try_find(SharedString::from(format!("direct-read-message-{id}")))
+                            .is_none()
+                    );
+                }
+                let pin = view.update(cx, |v, cx| {
+                    v.direct_copy_action(account, cx)
+                        .unwrap()
+                        .pin(
+                            v.data
+                                .messages(account)
+                                .iter()
+                                .find(|m| m.id == message)
+                                .unwrap(),
+                        )
+                        .unwrap()
+                });
+                // The retained timeline follows the tail; if the long row has
+                // expanded beyond it, actual scroll reaches the footer.
+                for _ in 0..12 {
+                    if w.try_find(read.clone()).is_some_and(|row| row.visible()) {
+                        break;
+                    }
+                    w.scroll(
+                        "messages",
+                        ScrollDelta::Pixels(point(px(0.), px(-400.))),
+                        cx,
+                    );
+                }
+                assert!(w.find(read.clone()).visible());
+                assert_eq!(w.find(read.clone()).label(), Some("Read in side panel"));
+                w.click(read.clone(), cx);
+                pin
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let reader_id = cx
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find("direct-reader-panel").visible());
+                assert!(w.find("direct-reader-layout-body").visible());
+                assert!(w.find("direct-reader-close").visible());
+                let reader = w.find("direct-reader-panel").bounds();
+                let chat = w.find("conversation-main-chat").bounds();
+                assert!(chat.origin.x + chat.size.width <= reader.origin.x + px(1.));
+                assert!(chat.size.width > px(220.));
+                assert!(w.find("conversation-composer").visible());
+                assert!(view.read(cx).inspector);
+                if width >= 1200. {
+                    let details = w.find("workbench-container").bounds();
+                    assert!(reader.origin.x + reader.size.width <= details.origin.x + px(1.));
+                } else {
+                    assert!(w.try_find("workbench-container").is_none());
+                }
+                w.scroll(
+                    "direct-reader-scroll",
+                    ScrollDelta::Pixels(point(px(0.), px(-550.))),
+                    cx,
+                );
+                assert!(
+                    view.read(cx)
+                        .direct_reader
+                        .as_ref()
+                        .unwrap()
+                        .scroll
+                        .offset()
+                        .y
+                        < px(0.)
+                );
+                w.click("direct-reader-source", cx);
+                w.render_frame(cx);
+                assert!(w.find("direct-reader-source-body").visible());
+                assert!(texts(w).iter().any(|t| t.text() == text.as_str()));
+                let id = view.read(cx).direct_reader.as_ref().unwrap().id;
+                assert_eq!(
+                    view.read(cx)
+                        .direct_reader
+                        .as_ref()
+                        .unwrap()
+                        .scroll
+                        .offset()
+                        .y,
+                    px(0.)
+                );
+                w.click("direct-reader-copy", cx);
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some(text.as_str())
+                );
+                id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.click("direct-reader-close", cx);
+            w.render_frame(cx);
+            assert!(
+                w.try_find("direct-reader-panel").is_none()
+                    && w.find("workbench-container").visible()
+            );
+            assert!(view.read(cx).inspector);
+            view.update(cx, |v, cx| assert!(v.open_direct_reader(&pin, w, cx)));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.press("escape", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).direct_reader.is_none());
+            assert!(w.find("workbench-container").visible());
+            view.update(cx, |v, cx| {
+                assert!(v.open_direct_reader(&pin, w, cx));
+                assert_ne!(v.direct_reader.as_ref().unwrap().id, reader_id);
+                v.close_direct_reader(reader_id, w, cx);
+                assert!(v.direct_reader.is_some());
+                // Same UUID content mutation invalidates the private reader
+                // before the next paint and rejects the old Read callback.
+                v.data
+                    .conversations
+                    .get_mut(&account)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == message)
+                    .unwrap()
+                    .text = "Changed exact row".into();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).direct_reader.is_none());
+            assert!(w.try_find("direct-reader-panel").is_none());
+            view.update(cx, |v, cx| {
+                assert!(!v.open_direct_reader(&pin, w, cx));
+                let fresh = v
+                    .direct_copy_action(account, cx)
+                    .unwrap()
+                    .pin(
+                        v.data
+                            .messages(account)
+                            .iter()
+                            .find(|m| m.id == message)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                assert!(v.open_direct_reader(&fresh, w, cx));
+                v.navigate(Selection::Workspace, w, cx);
+                assert!(v.direct_reader.is_none());
+                v.navigate(Selection::Account(account), w, cx);
+                assert!(!v.open_direct_reader(&fresh, w, cx));
+                assert!(v.direct_reader.is_none());
+            });
+            assert!(view.read(cx).credentials.is_empty() && view.read(cx).busy.is_empty());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+}

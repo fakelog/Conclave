@@ -682,7 +682,7 @@ pub(super) fn render_row(
                             .text_color(colors.muted_foreground)
                             .child(div().child(format!("{:?}", m.delivery)))
                             .when_some(
-                                copy_action.and_then(|action| action.button(m)),
+                                copy_action.and_then(|action| action.buttons(m)),
                                 |footer, button| footer.child(button),
                             ),
                     )

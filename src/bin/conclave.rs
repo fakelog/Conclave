@@ -48,6 +48,8 @@ mod conclave_markdown;
 mod conclave_native;
 #[path = "conclave/direct_copy.rs"]
 mod direct_copy;
+#[path = "conclave/direct_reader.rs"]
+mod direct_reader;
 #[path = "conclave/older_history.rs"]
 mod older_history;
 #[path = "conclave/prompt_actions.rs"]
@@ -1476,6 +1478,8 @@ struct View {
     direct_search: Option<DirectTranscriptSearch>,
     direct_search_scroll: ScrollHandle,
     direct_scroll_generation: Id,
+    direct_reader: Option<direct_reader::DirectReader>,
+    direct_reader_compact: bool,
     group_find_query: Entity<InputState>,
     group_find: Option<group_find::GroupFind>,
     group_find_scroll: ScrollHandle,
@@ -2082,6 +2086,8 @@ impl View {
             direct_search: None,
             direct_search_scroll: ScrollHandle::new(),
             direct_scroll_generation: Id::new_v4(),
+            direct_reader: None,
+            direct_reader_compact: false,
             group_find_query,
             group_find: None,
             group_find_scroll: ScrollHandle::new(),
@@ -3405,7 +3411,7 @@ impl View {
     fn dot_memory_edit_route(&self, id: Id) -> bool {
         self.selection == Selection::Account(id)
             && self.dot_pane == DotPane::Goals
-            && self.inspector
+            && self.details_visible()
             && !self.group_management
             && !self.app_settings_open
             && !self.adding
@@ -3888,7 +3894,7 @@ impl View {
     fn other_profile_runtime_route(&self, id: Id) -> bool {
         self.selection == Selection::Account(id)
             && self.dot_pane == DotPane::Profiles
-            && self.inspector
+            && self.details_visible()
             && !self.group_management
             && !self.app_settings_open
             && !self.adding
@@ -4896,7 +4902,7 @@ impl View {
     fn verified_dot_read_allowed(&self, id: Id) -> bool {
         self.selection == Selection::Account(id)
             && self.dot_pane == DotPane::Chat
-            && self.inspector
+            && self.details_visible()
             && !self.group_management
             && !self.app_settings_open
             && !self.adding
@@ -9599,6 +9605,7 @@ impl View {
         self.close_room_notes(w, cx);
         self.close_empty_room_removal(w, cx);
         self.close_current_group_text_reference(w, cx);
+        self.direct_reader = None;
         let changed = self.selection != selection || self.group_management != management;
         self.leave_app_settings(w, cx);
         self.selection = selection;
@@ -11989,6 +11996,12 @@ impl View {
         {
             return;
         }
+        if self.direct_reader.is_some() && w.viewport_size().width < px(1200.) {
+            self.close_current_direct_reader(w, cx);
+            self.inspector = true;
+            cx.notify();
+            return;
+        }
         if self.inspector {
             self.close_empty_room_removal(w, cx);
             self.discard_dot_credential_draft(w, cx);
@@ -11998,13 +12011,13 @@ impl View {
     }
     fn inspector_toggle_button(&self, cx: &mut Context<Self>) -> Button {
         use gpui_kit::assets::IconName;
-        let title = if self.inspector {
+        let title = if self.details_visible() {
             "Hide conversation details"
         } else {
             "Show conversation details"
         };
         Button::new("toggle-inspector")
-            .icon(if self.inspector {
+            .icon(if self.details_visible() {
                 IconName::PanelRightClose
             } else {
                 IconName::PanelRightOpen
@@ -12016,7 +12029,7 @@ impl View {
             .h(rems(2.))
             .tooltip(title)
             .accessibility_label(title)
-            .aria_expanded(self.inspector)
+            .aria_expanded(self.details_visible())
             .on_click(cx.listener(|this, _, w, cx| this.toggle_conversation_details(w, cx)))
     }
     fn chat(
@@ -12133,9 +12146,9 @@ impl View {
                     .child(
                         Button::new("conversation-identity-pill")
                             .outline().rounded_full().h(rems(2.5)).max_w(relative(0.5)).min_w_0().shadow_sm()
-                            .accessibility_label(format!("{}: {} conversation details",title,if self.inspector{"Hide"}else{"Show"}))
-                            .aria_expanded(self.inspector)
-                            .tooltip(if self.inspector{"Hide conversation details"}else{"Show conversation details"})
+                            .accessibility_label(format!("{}: {} conversation details",title,if self.details_visible(){"Hide"}else{"Show"}))
+                            .aria_expanded(self.details_visible())
+                            .tooltip(if self.details_visible(){"Hide conversation details"}else{"Show conversation details"})
                             .child(h_flex().min_w_0().gap_2().items_center()
                                 .when(!room,|pill|pill.child(gpui_kit::component::avatar::Avatar::new().name(title.clone()).small()))
                                 .when(room,|pill|pill.child(gpui_kit::component::avatar::AvatarGroup::new().small().limit(3).ellipsis()
@@ -14517,7 +14530,7 @@ impl View {
                 self.inspector_contextual_panel(self.inspector_card("workbench-section", cx), cx),
             );
         }
-        panel.child(scroll.test_support())
+        panel.child(scroll.test_support()).test_support()
     }
     fn room_dispatch_panel(
         &self,
@@ -15857,6 +15870,8 @@ impl Render for View {
             self.schedule_calendar = None;
         }
         let workbench_narrow = window.viewport_size().width < px(1200.);
+        self.direct_reader_compact = workbench_narrow;
+        self.invalidate_direct_reader(window, cx);
         // The memory editor is intentionally ephemeral. Clear it whenever
         // the exact direct owner/pane is gone, including alternate navigation.
         let memory_edit_has_state = self.dot_memory_edit_feedback.is_some()
@@ -15921,6 +15936,7 @@ impl Render for View {
             self.search_open = None;
         }
         self.sync_virtual_direct(cx);
+        self.invalidate_direct_reader(window, cx);
         if self
             .prompt_fill
             .as_ref()
@@ -15994,65 +16010,77 @@ impl Render for View {
                     .min_h_0()
                     .child(self.sidebar(cx))
                     .child(
-                        v_flex()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(div().flex_1().min_h_0().min_w_0().child(center))
-                            .when(show_feedback, |lane| {
-                                lane.child(
-                                    h_flex()
-                                        .id("inline-status")
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap_2()
-                                        .px_4()
-                                        .py_2()
-                                        .border_t_1()
-                                        .border_color(cx.theme().status_bar_border)
-                                        .bg(cx.theme().status_bar)
-                                        .child(
-                                            div()
-                                                .id("inline-status-text")
-                                                .role(gpui_kit::Role::Status)
-                                                .aria_label(self.status.clone())
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_color(cx.theme().foreground)
+                            .child(
+                                v_flex()
+                                    .id("conversation-main-chat")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(div().flex_1().min_h_0().min_w_0().child(center))
+                                    .when(show_feedback, |lane| {
+                                        lane.child(
+                                            h_flex()
+                                                .id("inline-status")
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap_2()
+                                                .px_4()
+                                                .py_2()
+                                                .border_t_1()
+                                                .border_color(cx.theme().status_bar_border)
+                                                .bg(cx.theme().status_bar)
                                                 .child(
-                                                    self.status
-                                                        .clone()
-                                                        .test_text(self.status.clone()),
+                                                    div()
+                                                        .id("inline-status-text")
+                                                        .role(gpui_kit::Role::Status)
+                                                        .aria_label(self.status.clone())
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child(
+                                                            self.status
+                                                                .clone()
+                                                                .test_text(self.status.clone()),
+                                                        )
+                                                        .test_support(),
+                                                )
+                                                .child(
+                                                    Button::new("dismiss-inline-status")
+                                                        .ghost()
+                                                        .small()
+                                                        .compact()
+                                                        .label("×")
+                                                        .accessibility_label("Dismiss status")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.status.clear();
+                                                            cx.notify();
+                                                        })),
                                                 )
                                                 .test_support(),
                                         )
-                                        .child(
-                                            Button::new("dismiss-inline-status")
-                                                .ghost()
-                                                .small()
-                                                .compact()
-                                                .label("×")
-                                                .accessibility_label("Dismiss status")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.status.clear();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .test_support(),
-                                )
+                                    })
+                                    .test_support(),
+                            )
+                            .when_some(self.direct_reader.as_ref(), |main, reader| {
+                                main.child(self.direct_reader_panel(reader, cx))
                             }),
                     )
                     .when(
                         !self.app_settings_open
                             && !self.room_creating
-                            && (self.inspector || self.group_management),
+                            && (self.details_visible() || self.group_management),
                         |d| d.child(self.inspector_panel(workbench_narrow, cx)),
                     ),
             )
     }
 }
 fn bind_navigation_keys(cx: &mut App) {
+    direct_reader::bind_keys(cx);
     let mac = cx.platform_info().is_mac();
     cx.bind_keys([
         KeyBinding::new(

@@ -180,7 +180,7 @@ impl View {
             || self.app_settings_open
             || self.adding
             || self.room_creating
-            || !self.inspector
+            || !self.details_visible()
             || self.vault_busy
             || self.dot_pane != pin.pane
             || !matches!(pin.pane, DotPane::Media | DotPane::Library)

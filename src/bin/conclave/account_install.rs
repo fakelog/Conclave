@@ -31,7 +31,7 @@ impl View {
     pub(super) fn install_account_route_idle(&self, id: Id, cx: &Context<Self>) -> bool {
         self.selection == Selection::Account(id)
             && self.dot_pane == DotPane::Settings
-            && self.inspector
+            && self.details_visible()
             && self.workbench_page == WorkbenchPage::Chat
             && self.workbench_section_closed
                 != Some((self.selection, self.dot_pane, WorkbenchPage::Chat))

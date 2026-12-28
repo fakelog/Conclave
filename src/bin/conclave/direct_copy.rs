@@ -1,11 +1,11 @@
-//! One explicit, local-only assistant-message Copy action. The same exact
-//! current-row pin is used by short and retained direct transcript renderers.
+//! Exact current assistant row pin shared by local Copy and Read actions.
+//! The same pin is used by short and retained direct transcript renderers.
 use super::*;
 use gpui_kit::component::WindowExt as _;
 use ring::digest::{Context as DigestContext, SHA256};
 use std::{io::Write, rc::Rc};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Scope {
     account: Account,
     scroll_generation: Id,
@@ -13,7 +13,7 @@ struct Scope {
 }
 
 /// Retain a digest, not a second copy of the private message in the callback.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct DirectCopyPin {
     scope: Rc<Scope>,
     message: Id,
@@ -61,24 +61,46 @@ impl CopyRowAction {
         })
     }
 
-    pub(super) fn button(&self, message: &Message) -> Option<Button> {
+    pub(super) fn buttons(&self, message: &Message) -> Option<impl IntoElement> {
         let pin = self.pin(message)?;
+        let copy_pin = pin.clone();
         let owner = self.owner.clone();
+        let read_owner = self.owner.clone();
         Some(
-            Button::new(SharedString::from(format!(
-                "direct-copy-message-{}",
-                pin.message
-            )))
-            .small()
-            .ghost()
-            .icon(gpui_kit::assets::IconName::Copy)
-            .tooltip("Copy message")
-            .accessibility_label("Copy message")
-            .on_click(move |_, w, app| {
-                let _ = owner.update(app, |view, cx| {
-                    view.copy_direct_message(&pin, w, cx);
-                });
-            }),
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "direct-copy-message-{}",
+                        pin.message
+                    )))
+                    .small()
+                    .ghost()
+                    .icon(gpui_kit::assets::IconName::Copy)
+                    .tooltip("Copy message")
+                    .accessibility_label("Copy message")
+                    .on_click(move |_, w, app| {
+                        let _ = owner
+                            .update(app, |view, cx| view.copy_direct_message(&copy_pin, w, cx));
+                    }),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "direct-read-message-{}",
+                        pin.message
+                    )))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .label("Read")
+                    .tooltip("Read in side panel")
+                    .accessibility_label("Read in side panel")
+                    .on_click(move |_, w, app| {
+                        let _ =
+                            read_owner.update(app, |view, cx| view.open_direct_reader(&pin, w, cx));
+                    }),
+                ),
         )
     }
 }
@@ -135,27 +157,13 @@ impl View {
         })
     }
 
-    pub(super) fn copy_direct_message(
-        &mut self,
-        pin: &DirectCopyPin,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.direct_copy_route(pin.scope.account.id) != Some(&pin.scope.account)
-            || self.direct_scroll_generation != pin.scope.scroll_generation
-            || self.app_settings_scope_generation != pin.scope.settings_generation
-            || w.has_active_dialog(cx)
-            || w.has_active_sheet(cx)
-        {
-            return false;
-        }
-        let Some(message) = pin.resolve(&self.data) else {
-            self.status = "Message changed; select it again. Nothing copied.".into();
-            cx.notify();
-            return false;
-        };
-        // A retained callback is not authority to copy a row which a newer
-        // Matches-only projection hides. Recheck the exact current local query.
+    fn direct_row_scope_current(&self, pin: &DirectCopyPin) -> bool {
+        self.direct_copy_route(pin.scope.account.id) == Some(&pin.scope.account)
+            && self.direct_scroll_generation == pin.scope.scroll_generation
+            && self.app_settings_scope_generation == pin.scope.settings_generation
+    }
+    fn direct_row_visible(&self, pin: &DirectCopyPin, message: &Message, cx: &App) -> bool {
+        // A retained action cannot reveal a row hidden by Matches-only.
         if self
             .direct_search
             .as_ref()
@@ -168,8 +176,38 @@ impl View {
                 return false;
             }
         }
-        // Exactly the original selected message text (including whitespace),
-        // not a transcript, quote, rendered Markdown, or attachment metadata.
+        true
+    }
+    pub(super) fn resolve_current_direct_row<'a>(
+        &'a self,
+        pin: &DirectCopyPin,
+        cx: &App,
+    ) -> Option<&'a Message> {
+        if !self.direct_row_scope_current(pin) {
+            return None;
+        }
+        let message = pin.resolve(&self.data)?;
+        self.direct_row_visible(pin, message, cx).then_some(message)
+    }
+    pub(super) fn copy_direct_message(
+        &mut self,
+        pin: &DirectCopyPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.direct_row_scope_current(pin) || w.has_active_dialog(cx) || w.has_active_sheet(cx)
+        {
+            return false;
+        }
+        let Some(message) = pin.resolve(&self.data) else {
+            self.status = "Message changed; select it again. Nothing copied.".into();
+            cx.notify();
+            return false;
+        };
+        if !self.direct_row_visible(pin, message, cx) {
+            return false;
+        }
+        // Exact original text, never rendered Markdown or attachment metadata.
         cx.write_to_clipboard(ClipboardItem::new_string(message.text.clone()));
         self.status = "Message copied locally".into();
         cx.notify();
