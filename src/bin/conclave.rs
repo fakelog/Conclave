@@ -9324,21 +9324,21 @@ impl View {
                     .child(Button::new("confirm-schedule-timing").label("Confirm timing & enable").primary().disabled(!current||token.is_none()).on_click(cx.listener(move|this,_,w,cx|if let Some(token)=token{this.confirm_schedule_timing_edit(token,w,cx)}))))
             })
             .when(self.schedule_edit.is_some(), |v| v.child(self.schedule_name_edit_controls(cx)))
-            .child(div().id("schedule-list").test_support().flex_1().min_h_0().overflow_y_scroll().child(v_flex().gap_2().children(self.data.schedules.iter().map(|s|{
+            .child(div().id("schedule-list").test_support().w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().child(v_flex().w_full().min_w_0().gap_2().children(self.data.schedules.iter().map(|s|{
                 let id=s.id;
                 let enabled=s.next_at_ms.is_some();
                 let expanded=self.schedule_history_expanded.contains(&id);
                 let toggle_pin=self.schedule_toggle_pin(s);
                 let rearm_pin=self.schedule_rearm_pin(s,cx);
                 let manual_pin=self.schedule_manual_pin(s);
-                v_flex().gap_1().p_3().border_1().border_color(cx.theme().border)
+                v_flex().w_full().min_w_0().gap_1().p_3().border_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} → {}",s.name,s.target.name)))
                     .child(div().text_xs().child(format!("{} • {}",s.recurrence_label(),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
                     .when(!s.calendar_available(),|v|v.child(div().text_xs().child("Timezone database changed. Schedule cannot run or resume; create a new reviewed schedule. History retained.")))
                     .when(s.absolute_once.is_some()&&!enabled&&!s.can_resume_absolute(now),|v|v.child(div().text_xs().child("Absolute instant elapsed or consumed; cannot resume or replay. Only unused paused schedules may be explicitly retimed.")))
                     .child(div().text_sm().child(s.prompt.clone()))
                     .child(div().text_xs().child(s.history.last().map_or("No runs yet".into(),|r|format!("Last: {}",r.history_slot_label()))))
-                    .child(h_flex().gap_1()
+                    .child(h_flex().w_full().min_w_0().flex_wrap().gap_1()
                         .child(self.schedule_name_edit_button(s,cx))
                         .child(Button::new(SharedString::from(format!("timing-local-schedule-{id}"))).label("Change timing").disabled(self.schedule_edit.is_some()||self.schedule_timing_edit.is_some()||!s.timing_edit_eligible()||self.vault_busy||self.schedule_calendar.is_some()||self.data.active_account_for(&s.target,conclave::active_route::RouteUse::Direct).is_err()).on_click(cx.listener(move |this,_,w,cx|this.begin_schedule_timing_edit(id,w,cx))))
                         .child(Button::new(SharedString::from(format!("delete-local-schedule-{id}"))).label("Delete local schedule & history").disabled(self.schedule_delete_dialog.is_some()||!self.schedule_delete_scope_idle()||enabled||s.pending()).on_click(cx.listener(move |this,_,w,cx|this.open_schedule_delete(id,w,cx))))

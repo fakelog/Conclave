@@ -3186,7 +3186,13 @@ fn click_schedule_list_control(w: &mut gpui_kit::Window, id: SharedString, cx: &
     for _ in 0..12 {
         let scroll = w.find("schedule-list").bounds();
         let target = w.find(id.clone());
-        let center = target.bounds().center();
+        let bounds = target.bounds();
+        let center = bounds.center();
+        assert!(
+            bounds.origin.x >= scroll.origin.x
+                && bounds.origin.x + bounds.size.width <= scroll.origin.x + scroll.size.width,
+            "schedule control {id} must wrap within its scrolling viewport: {bounds:?}, list {scroll:?}"
+        );
         if target.visible()
             && center.y >= scroll.origin.y + px(2.)
             && center.y <= scroll.origin.y + scroll.size.height - px(2.)
