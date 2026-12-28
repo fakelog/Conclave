@@ -761,6 +761,10 @@ impl Schedule {
             manual: false,
             archived_rule: None,
         };
+        self.push_run(run.clone())?;
+        Ok(run)
+    }
+    fn push_run(&mut self, run: Run) -> Result<()> {
         if self.history.len() == HISTORY_LIMIT {
             let i = self
                 .history
@@ -769,8 +773,8 @@ impl Schedule {
                 .ok_or(Error::Conflict)?;
             self.history.remove(i);
         }
-        self.history.push(run.clone());
-        Ok(run)
+        self.history.push(run);
+        Ok(())
     }
     pub fn finish(&mut self, run: Id, outcome: Outcome, now: u64) -> Result<()> {
         if !matches!(
@@ -1236,6 +1240,97 @@ impl Store {
     }
 }
 
+/// Session-only consent to a *single manual run* of an exact paused
+/// recurring schedule. Captures the entire original history, route and
+/// credential generation. It never arms a timed slot or retries a run.
+pub struct PausedScheduleRunReview {
+    id: Id,
+    original: Schedule,
+    credential_generation: Option<Id>,
+    reviewed_at_ms: u64,
+}
+impl PausedScheduleRunReview {
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &Credentials,
+        schedule: Id,
+        now: u64,
+        route_busy: bool,
+    ) -> Result<Self> {
+        let original = state
+            .schedules
+            .iter()
+            .find(|s| s.id == schedule)
+            .ok_or(Error::NotFound)?;
+        require_paused_manual_scope(state, original, now, route_busy)?;
+        let credential_generation = credentials.generation(original.target.id);
+        if credential_generation.is_none() && !local_schedule_hermes(&original.target) {
+            return Err(Error::MissingCredential);
+        }
+        Ok(Self {
+            id: Uuid::new_v4(),
+            original: original.clone(),
+            credential_generation,
+            reviewed_at_ms: now,
+        })
+    }
+    pub fn id(&self) -> Id {
+        self.id
+    }
+    pub fn original(&self) -> &Schedule {
+        &self.original
+    }
+    pub fn current(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        now: u64,
+        route_busy: bool,
+    ) -> bool {
+        now >= self.reviewed_at_ms
+            && credentials.generation(self.original.target.id) == self.credential_generation
+            && state
+                .schedules
+                .iter()
+                .filter(|s| s.id == self.original.id)
+                .eq(std::iter::once(&self.original))
+            && require_paused_manual_scope(state, &self.original, now, route_busy).is_ok()
+    }
+}
+/// Explicit admission inputs from the UI/session (including its live
+/// observer/vault/proxy busy state, not only the worker-lease map).
+pub struct PausedScheduleRunConfirm {
+    pub now_ms: u64,
+    pub route_busy: bool,
+    pub explicit_confirm: bool,
+}
+fn local_schedule_hermes(account: &Account) -> bool {
+    account.provider == Provider::Hermes && account.base_url.starts_with("http://127.0.0.1:")
+}
+fn require_paused_manual_scope(
+    state: &Snapshot,
+    schedule: &Schedule,
+    now: u64,
+    route_busy: bool,
+) -> Result<()> {
+    state.active_account_for(&schedule.target, RouteUse::Direct)?;
+    if route_busy
+        || schedule.next_at_ms.is_some()
+        || !schedule.is_recurring()
+        || schedule.absolute_once.is_some()
+        || !schedule.calendar_available()
+        || schedule.pending()
+        || schedule_route_pending(state, &schedule.target, None)
+        || schedule
+            .history
+            .last()
+            .is_some_and(|r| r.slot_ms >= now || r.finished_ms.is_some_and(|t| t > now))
+    {
+        return Err(Error::Conflict);
+    }
+    schedule.validate()
+}
+
 #[derive(Debug)]
 pub struct Dispatch {
     pub schedule: Id,
@@ -1350,6 +1445,60 @@ impl ScheduleWorker {
     }
 }
 impl Store {
+    /// Explicitly confirm one exact paused recurring run. Persist the manual
+    /// Sending claim before any worker is returned. Admission happens in
+    /// the same borrow of state and credentials, so no later generation
+    /// can be substituted between the review and worker registration.
+    pub fn confirm_paused_schedule_run(
+        &self,
+        state: &mut Snapshot,
+        credentials: &Credentials,
+        leases: &mut BTreeMap<Id, Arc<AtomicBool>>,
+        review: PausedScheduleRunReview,
+        confirm: PausedScheduleRunConfirm,
+    ) -> Result<Option<ScheduleWorker>> {
+        if !confirm.explicit_confirm
+            || !review.current(state, credentials, confirm.now_ms, confirm.route_busy)
+            || state.accounts.iter().any(|other| {
+                same_schedule_route(&review.original.target, other)
+                    && leases.contains_key(&other.id)
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        let mut next = state.clone();
+        let index = next
+            .schedules
+            .iter()
+            .position(|s| s.id == review.original.id)
+            .ok_or(Error::Conflict)?;
+        let schedule = &mut next.schedules[index];
+        // No temporary next_at_ms even in the scratch snapshot. The run
+        // is manual provenance, not a synthetic scheduled civil slot.
+        let run = Run {
+            id: Uuid::new_v4(),
+            slot_ms: confirm.now_ms,
+            finished_ms: None,
+            outcome: Outcome::Claimed,
+            manual: true,
+            archived_rule: None,
+        };
+        let mut message =
+            Message::new(Role::User, schedule.prompt.clone(), None, Delivery::Sending)?;
+        message.id = run.id;
+        let dispatch = Dispatch {
+            schedule: schedule.id,
+            run: run.id,
+            account: schedule.target.clone(),
+            message,
+        };
+        schedule.push_run(run)?;
+        next.append(dispatch.account.id, dispatch.message.clone())?;
+        next.validate()?;
+        self.save(&next)?;
+        *state = next;
+        self.admit_schedule_worker(state, credentials, leases, dispatch, confirm.now_ms)
+    }
     /// Register one GUI worker only after Store::claim_due/claim_manual
     /// persisted the exact Dispatch. No network or secret read occurs until
     /// the active-route gate and nonconflicting session lease have passed.
@@ -1381,9 +1530,7 @@ impl Store {
             state.active_account_for(&dispatch.account, RouteUse::Direct)?;
             let pin = WorkerRoutePin::capture(state, credentials, id, RouteUse::Direct)?;
             let secret = pin.credential(state, credentials)?;
-            let local_hermes = dispatch.account.provider == Provider::Hermes
-                && dispatch.account.base_url.starts_with("http://127.0.0.1:");
-            if secret.is_none() && !local_hermes {
+            if secret.is_none() && !local_schedule_hermes(&dispatch.account) {
                 return Err(Error::MissingCredential);
             }
             Ok((pin, secret))
@@ -1815,6 +1962,247 @@ mod tests {
             pin,
             result,
         }
+    }
+
+    fn confirm_paused(now_ms: u64) -> PausedScheduleRunConfirm {
+        PausedScheduleRunConfirm {
+            now_ms,
+            route_busy: false,
+            explicit_confirm: true,
+        }
+    }
+
+    #[test]
+    fn paused_manual_review_claim_completion_and_restart_never_arm_slot() {
+        for scenario in 0..4 {
+            let (_dir, store, mut s, mut credentials, sid, aid) = worker_fixture();
+            s.pause_schedule(sid).unwrap();
+            store.save(&s).unwrap();
+            let original = s.schedules[0].clone();
+            let baseline = std::fs::read(store.path()).unwrap();
+            let review =
+                PausedScheduleRunReview::prepare(&s, &credentials, sid, MINUTE, false).unwrap();
+            assert_eq!(review.original(), &original);
+            assert_eq!(std::fs::read(store.path()).unwrap(), baseline);
+            let mut leases = BTreeMap::new();
+            let worker = store
+                .confirm_paused_schedule_run(
+                    &mut s,
+                    &credentials,
+                    &mut leases,
+                    review,
+                    confirm_paused(MINUTE + 1),
+                )
+                .unwrap()
+                .unwrap();
+            let run = worker.dispatch.run;
+            assert_eq!(s.schedules[0].next_at_ms, None);
+            assert_eq!(s.schedules[0].repeat_minutes, original.repeat_minutes);
+            assert!(s.schedules[0].pending());
+            assert!(s.schedules[0].history[0].manual);
+            assert_eq!(s.messages(aid)[0].delivery, Delivery::Sending);
+            let durable: Snapshot =
+                serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+            assert_eq!(durable.schedules[0], s.schedules[0]);
+            assert_eq!(durable.messages(aid), s.messages(aid));
+            assert!(s.resume_schedule(sid, MINUTE + 2).is_err());
+            assert!(
+                PausedScheduleRunReview::prepare(&s, &credentials, sid, MINUTE + 2, false).is_err()
+            );
+            if scenario == 3 {
+                // Simulate restart without ever invoking transport.
+                drop(worker);
+                let recovered = store.load().unwrap();
+                assert_eq!(recovered.schedules[0].history[0].outcome, Outcome::Unknown);
+                assert_eq!(recovered.messages(aid)[0].delivery, Delivery::Unknown);
+                assert_eq!(recovered.schedules[0].next_at_ms, None);
+                assert!(!recovered.schedules[0].due(u64::MAX));
+                continue;
+            }
+            if scenario == 2 {
+                credentials.set(aid, "replacement".into()).unwrap();
+            }
+            let result = if scenario == 1 {
+                Err(Error::Transport)
+            } else {
+                Ok(SendOutcome::Reply("synthetic reply".into()))
+            };
+            let completion = synthetic_completion(worker, result);
+            let expected = if scenario == 0 {
+                Outcome::Accepted
+            } else {
+                Outcome::Unknown
+            };
+            assert_eq!(
+                store
+                    .complete_schedule_worker(
+                        &mut s,
+                        &credentials,
+                        &mut leases,
+                        completion,
+                        MINUTE + 2
+                    )
+                    .unwrap(),
+                expected
+            );
+            assert!(leases.is_empty());
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded.schedules[0].next_at_ms, None);
+            assert!(!loaded.schedules[0].due(u64::MAX));
+            assert_eq!(loaded.schedules[0].history[0].id, run);
+            assert_eq!(loaded.schedules[0].history[0].outcome, expected);
+            assert_eq!(loaded.schedules[0].repeat_minutes, original.repeat_minutes);
+            assert_eq!(
+                loaded.messages(aid).len(),
+                if scenario == 0 { 2 } else { 1 }
+            );
+        }
+    }
+
+    #[test]
+    fn paused_manual_review_all_calendar_modes_keep_exact_rule_and_manual_provenance() {
+        for rule in [
+            "daily@09:00Z",
+            "weekly@mon@09:00[Europe/Berlin]",
+            "cron@0 9 * * *[UTC]",
+        ] {
+            let (_dir, store, mut s, credentials, _, aid) = worker_fixture();
+            let account = s.account(aid).unwrap().clone();
+            let mut schedule = ScheduleMode::parse("unused", rule)
+                .unwrap()
+                .candidate(account, "calendar", "exact prompt", MINUTE)
+                .unwrap();
+            schedule.pause();
+            let sid = schedule.id;
+            s.schedules.clear();
+            s.add_schedule(schedule.clone()).unwrap();
+            store.save(&s).unwrap();
+            let review =
+                PausedScheduleRunReview::prepare(&s, &credentials, sid, MINUTE, false).unwrap();
+            let mut leases = BTreeMap::new();
+            let worker = store
+                .confirm_paused_schedule_run(
+                    &mut s,
+                    &credentials,
+                    &mut leases,
+                    review,
+                    confirm_paused(MINUTE + 1),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(s.schedules[0].next_at_ms, None);
+            assert!(s.schedules[0].history[0].manual);
+            let completion =
+                synthetic_completion(worker, Ok(SendOutcome::Accepted { remote_id: None }));
+            store
+                .complete_schedule_worker(&mut s, &credentials, &mut leases, completion, MINUTE + 2)
+                .unwrap();
+            let mut reloaded = store.load().unwrap().schedules.remove(0);
+            assert_eq!(reloaded.history[0].slot_ms, MINUTE + 1);
+            assert_eq!(reloaded.history[0].outcome, Outcome::Accepted);
+            reloaded.history.clear();
+            assert_eq!(reloaded, schedule);
+        }
+    }
+
+    #[test]
+    fn paused_manual_review_rejects_stale_inputs_busy_clock_and_no_confirmation() {
+        for scenario in 0..10 {
+            let (_dir, store, mut s, mut credentials, sid, aid) = worker_fixture();
+            s.pause_schedule(sid).unwrap();
+            store.save(&s).unwrap();
+            let review =
+                PausedScheduleRunReview::prepare(&s, &credentials, sid, MINUTE, false).unwrap();
+            let mut confirm = confirm_paused(MINUTE + 1);
+            let mut leases = BTreeMap::new();
+            match scenario {
+                0 => confirm.explicit_confirm = false,
+                1 => confirm.route_busy = true,
+                2 => confirm.now_ms = MINUTE - 1,
+                3 => {
+                    s.resume_schedule(sid, MINUTE).unwrap();
+                }
+                4 => {
+                    s.schedules[0].prompt = "edited".into();
+                }
+                5 => {
+                    s.account_mut(aid).unwrap().model = "new model".into();
+                }
+                6 => {
+                    credentials.set(aid, "other".into()).unwrap();
+                    credentials
+                        .set(aid, "synthetic-worker-token".into())
+                        .unwrap();
+                }
+                7 => {
+                    s.create_owned_room("group", vec![aid], crate::RoomMode::Manual)
+                        .unwrap();
+                }
+                8 => {
+                    leases.insert(aid, Arc::new(AtomicBool::new(false)));
+                }
+                _ => {
+                    // Another explicit manual run changed exact history even
+                    // though the original schedule remains paused.
+                    let current =
+                        PausedScheduleRunReview::prepare(&s, &credentials, sid, MINUTE, false)
+                            .unwrap();
+                    let worker = store
+                        .confirm_paused_schedule_run(
+                            &mut s,
+                            &credentials,
+                            &mut leases,
+                            current,
+                            confirm_paused(MINUTE + 1),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let completion = synthetic_completion(worker, Err(Error::Transport));
+                    store
+                        .complete_schedule_worker(
+                            &mut s,
+                            &credentials,
+                            &mut leases,
+                            completion,
+                            MINUTE + 2,
+                        )
+                        .unwrap();
+                    confirm.now_ms = MINUTE + 3;
+                }
+            }
+            store.save(&s).unwrap();
+            let before = std::fs::read(store.path()).unwrap();
+            let prior = s.schedules[0].clone();
+            assert!(matches!(
+                store.confirm_paused_schedule_run(
+                    &mut s,
+                    &credentials,
+                    &mut leases,
+                    review,
+                    confirm
+                ),
+                Err(Error::Conflict)
+            ));
+            assert_eq!(s.schedules[0], prior);
+            assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        }
+        // Once, enabled recurrence, absent credentials and stale clock
+        // cannot even produce a review.
+        let (_dir, _store, mut s, mut credentials, sid, aid) = worker_fixture();
+        assert!(PausedScheduleRunReview::prepare(&s, &credentials, sid, MINUTE, false).is_err());
+        s.pause_schedule(sid).unwrap();
+        s.schedules[0].repeat_minutes = None;
+        assert!(PausedScheduleRunReview::prepare(&s, &credentials, sid, MINUTE, false).is_err());
+        s.schedules[0].absolute_once =
+            Some(AbsoluteOnce::parse("once@2027-01-04T09:30:00Z").unwrap());
+        assert!(PausedScheduleRunReview::prepare(&s, &credentials, sid, MINUTE, false).is_err());
+        s.schedules[0].absolute_once = None;
+        s.schedules[0].repeat_minutes = Some(10);
+        credentials.remove(aid);
+        assert!(matches!(
+            PausedScheduleRunReview::prepare(&s, &credentials, sid, MINUTE, false),
+            Err(Error::MissingCredential)
+        ));
     }
 
     #[test]

@@ -257,3 +257,43 @@ fn direct_pending_message_under_alias_blocks_schedule_even_without_live_lease() 
     assert_eq!(f.state.messages(f.b), &[exact]);
     assert!(f.state.messages(f.a).is_empty());
 }
+
+#[test]
+fn paused_manual_review_rechecks_remote_alias_lease_and_durable_claim_at_confirmation() {
+    for alias_profile in [true, false] {
+        for durable in [true, false] {
+            let mut f = fixture(alias_profile);
+            f.state.pause_schedule(f.alias).unwrap();
+            f.store.save(&f.state).unwrap();
+            let review =
+                PausedScheduleRunReview::prepare(&f.state, &f.credentials, f.alias, SLOT, false)
+                    .unwrap();
+            let mut leases = BTreeMap::new();
+            if durable {
+                f.store
+                    .claim_due(&mut f.state, f.first, SLOT, false, true)
+                    .unwrap()
+                    .unwrap();
+            } else {
+                leases.insert(f.a, Arc::new(AtomicBool::new(false)));
+            }
+            let baseline = std::fs::read(f.store.path()).unwrap();
+            assert!(matches!(
+                f.store.confirm_paused_schedule_run(
+                    &mut f.state,
+                    &f.credentials,
+                    &mut leases,
+                    review,
+                    PausedScheduleRunConfirm {
+                        now_ms: SLOT + 1,
+                        route_busy: false,
+                        explicit_confirm: true
+                    }
+                ),
+                Err(Error::Conflict)
+            ));
+            assert!(f.state.messages(f.b).is_empty());
+            assert_eq!(std::fs::read(f.store.path()).unwrap(), baseline);
+        }
+    }
+}
