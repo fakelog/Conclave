@@ -12,6 +12,8 @@ mod app_settings;
 mod dot_batch_dialog;
 #[path = "conclave/live_notices.rs"]
 mod live_notices;
+#[path = "conclave/quick_brief.rs"]
+mod quick_brief;
 #[path = "conclave/workspace_metadata_dialog.rs"]
 mod workspace_metadata_dialog;
 #[path = "conclave/workspace_rooms.rs"]
@@ -1522,6 +1524,7 @@ struct View {
     api_system: Entity<TextareaState>,
     search_query: Entity<InputState>,
     workspace_artifacts: bool,
+    quick_brief: quick_brief::QuickBriefState,
     artifact_query: Entity<InputState>,
     artifact_kind: Option<conclave::artifact_gallery::Kind>,
     artifact_open: Option<conclave::artifact_gallery::Key>,
@@ -2199,6 +2202,7 @@ impl View {
             api_system,
             search_query,
             workspace_artifacts: false,
+            quick_brief: quick_brief::QuickBriefState::new(window, cx),
             artifact_query,
             artifact_kind: None,
             artifact_open: None,
@@ -12087,6 +12091,7 @@ impl View {
                     .child(
                         v_flex()
                             .gap_3()
+                            .child(self.quick_brief_card(cx))
                             .child(self.workspace_rooms_card(&summary, cx))
                             .child(
                                 v_flex()
@@ -16583,6 +16588,7 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_group_find(cx);
+        self.sync_quick_brief(window, cx);
         self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_path(cx);
         self.invalidate_native_completion_watch(cx);

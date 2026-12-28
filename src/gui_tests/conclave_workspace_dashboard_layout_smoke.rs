@@ -1155,11 +1155,16 @@ fn exercise_workspace_group_rooms(width: f32, height: f32) {
         for id in [idle, archived, active, deleted] {
             assert_eq!(w.find_all(card_id(id)).len(), 1);
         }
-        let labels: Vec<_> = gpui_kit::base::test_support::texts(w)
-            .into_iter()
-            .filter(|t| t.path().contains(&"workspace-rooms".into()))
-            .map(|t| t.text().to_string())
-            .collect();
+        let mut labels = Vec::new();
+        for group in [idle, archived, active, deleted] {
+            reveal_workspace_button(w, card_id(group), cx);
+            labels.extend(
+                gpui_kit::base::test_support::texts(w)
+                    .into_iter()
+                    .filter(|t| t.path().contains(&"workspace-rooms".into()))
+                    .map(|t| t.text().to_string()),
+            );
+        }
         for expected in [
             "1 member · Idle · Final deliverable",
             "0 members · Archived",
