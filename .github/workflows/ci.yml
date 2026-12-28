@@ -79,6 +79,9 @@ jobs:
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxcb-xkb-dev libudev-dev libgl-dev libegl-dev \
             libvulkan1 mesa-vulkan-drivers
+      - name: Validate Bundle manifest and EROFS verification helpers
+        if: runner.os == 'Linux'
+        run: python3 packaging/linux/test_build_bundle.py -v
       - name: Lint Linux desktop including native smoke fixtures
         if: runner.os == 'Linux'
         run: cargo clippy --locked --features desktop-smoke --all-targets -- -D warnings
