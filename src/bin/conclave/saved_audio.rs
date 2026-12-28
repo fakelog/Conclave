@@ -70,6 +70,9 @@ struct Reviewed {
 }
 pub(super) struct SavedAudioView {
     pending: Option<Pending>,
+    // Stop discards the authority to publish results immediately, but the
+    // exact nonce/kind remains until the real worker-return callback.
+    cancelled_job: Option<(Id, JobKind)>,
     roster: Option<Roster>,
     selected: Option<usize>,
     review: Option<Reviewed>,
@@ -79,6 +82,7 @@ impl SavedAudioView {
     pub(super) fn new() -> Self {
         Self {
             pending: None,
+            cancelled_job: None,
             roster: None,
             selected: None,
             review: None,
@@ -124,6 +128,27 @@ impl SavedAudioView {
     fn pending_nonce(&self) -> Option<Id> {
         self.pending.as_ref().map(|p| p.nonce)
     }
+    fn cancel_pending(&mut self, nonce: Id) -> bool {
+        if self.pending_nonce() != Some(nonce) {
+            return false;
+        }
+        let Some(pending) = self.pending.take() else {
+            return false;
+        };
+        self.cancelled_job = Some((pending.nonce, pending.kind));
+        drop(pending); // signal cancellation, not a worker-reap claim
+        self.clear_review();
+        self.status = "Stopping local audio operation. No automatic retry.".into();
+        true
+    }
+    fn finish_cancelled(&mut self, nonce: Id, kind: JobKind) -> bool {
+        if self.pending.is_some() || self.cancelled_job != Some((nonce, kind)) {
+            return false;
+        }
+        self.cancelled_job = None;
+        self.status = "Local audio operation ended after Stop. No automatic retry.".into();
+        true
+    }
 }
 fn pane(pin: &Pin) -> Option<SavedMediaPane> {
     match pin.pane {
@@ -163,6 +188,7 @@ impl View {
             return;
         }
         audio.clear_review();
+        audio.cancelled_job = None;
         audio.pending = Some(Pending {
             nonce,
             kind: JobKind::Probe,
@@ -312,6 +338,7 @@ impl View {
             self.audio_worker_lease.finish(nonce);
             return;
         };
+        audio.cancelled_job = None;
         audio.pending = Some(Pending {
             nonce,
             kind: JobKind::Play,
@@ -364,6 +391,13 @@ impl View {
         let SavedView::Audio(audio) = &mut open.view else {
             return;
         };
+        // Exact cancelled job completion is status-only. Its probe or
+        // playback result must never restore a roster/review or imply
+        // successful playback after Stop.
+        if audio.finish_cancelled(nonce, kind) {
+            cx.notify();
+            return;
+        }
         if !audio.accepts_completion(nonce, kind) {
             return;
         }
@@ -402,11 +436,8 @@ impl View {
         }
         if let Some(open) = self.saved_document.as_mut()
             && let SavedView::Audio(audio) = &mut open.view
-            && audio.pending_nonce() == Some(nonce)
-            && audio.pending.take().is_some()
+            && audio.cancel_pending(nonce)
         {
-            audio.clear_review();
-            audio.status = "Stopping local audio operation. No automatic retry.".into();
             cx.notify();
         }
     }
@@ -497,6 +528,51 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+    #[test]
+    fn saved_audio_stop_status_changes_only_after_exact_cancelled_worker_returns() {
+        let mut lease = AudioWorkerLease::default();
+        let mut view = SavedAudioView::new();
+        let old = Id::new_v4();
+        let new = Id::new_v4();
+        let flag = Arc::new(AtomicBool::new(false));
+        assert!(lease.reserve(old));
+        view.pending = Some(Pending {
+            nonce: old,
+            kind: JobKind::Play,
+            cancel: flag.clone(),
+        });
+        assert!(!view.cancel_pending(new));
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(view.cancel_pending(old));
+        assert!(flag.load(Ordering::Acquire));
+        assert!(view.status.starts_with("Stopping"));
+        assert!(!view.accepts_completion(old, JobKind::Play));
+        assert!(view.roster.is_none() && view.review.is_none());
+        assert!(!lease.reserve(new));
+        assert!(!lease.finish(new));
+        assert!(!view.finish_cancelled(new, JobKind::Play));
+        assert!(!view.finish_cancelled(old, JobKind::Probe));
+        assert!(view.status.starts_with("Stopping"));
+        // Worker callback releases the exact lease before updating status.
+        assert!(lease.finish(old));
+        assert!(view.finish_cancelled(old, JobKind::Play));
+        assert!(
+            view.status
+                .starts_with("Local audio operation ended after Stop")
+        );
+        assert!(!view.finish_cancelled(old, JobKind::Play));
+        assert!(lease.reserve(new));
+        view.pending = Some(Pending {
+            nonce: new,
+            kind: JobKind::Probe,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(!lease.finish(old));
+        assert!(!view.finish_cancelled(old, JobKind::Play));
+        assert!(view.accepts_completion(new, JobKind::Probe));
+        assert!(!view.cancel_pending(old));
+    }
+
     #[test]
     fn saved_audio_initial_review_absent_and_cancelled_lease_drains_exactly() {
         let mut lease = AudioWorkerLease::default();
