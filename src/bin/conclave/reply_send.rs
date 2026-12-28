@@ -1,5 +1,5 @@
-//! Explicit text-only reply selection/commit. Ordinary composer, uploads
-//! and queue are fenced while this local intent is present.
+//! Explicit reply selection and text-only commit. Ordinary composer, uploads
+//! and queue are fenced; combined generic files use the separate reviewed path.
 use super::direct_copy::DirectCopyPin;
 use super::*;
 use conclave::dot_reply_send::ReplyDraft;
@@ -88,6 +88,7 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         if !self.reply_intent_pending()
+            || self.reply_files_local_active()
             || self.dot_reply_review != review
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
@@ -108,6 +109,7 @@ impl View {
         cx: &App,
     ) -> bool {
         review.is_some()
+            && !self.reply_files_local_active()
             && self.dot_reply_review == review
             && reply_caption_digest(&self.composer.read(cx).value()) == caption
             && !self.composer.read(cx).value().trim().is_empty()
@@ -217,18 +219,19 @@ impl View {
         let review = self.dot_reply_review;
         let caption = reply_caption_digest(&self.composer.read(cx).value());
         v_flex().id("dot-reply-composer").w_full().min_w_0().gap_1().p_2().border_1().border_color(cx.theme().color_tokens().border).rounded_md()
-            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Reply to a message (text-only extension)"))
-            .child(div().text_xs().child("Uses the selected Dot room and exact message reference. No attachment, queue or ordinary-text fallback."))
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Reply to a message"))
+            .child(div().text_xs().child("Uses the selected Dot room and exact message reference. Generic files require a separate explicit review. No queue or ordinary-text fallback."))
             .when_some(current,|p,draft|{
                 let quote=draft.preview();
                 p.child(div().id("dot-reply-preview").text_sm().child(quote.clone().test_text(quote)).test_support())
             })
             .when(current.is_none(),|p|p.child(div().text_xs().child("Reply selection changed or claim was blocked. Cancel and select again.")))
             .child(h_flex().gap_2().flex_wrap()
-                .child(Button::new("dot-reply-cancel").small().label("Cancel reply").on_click(cx.listener(move|this,_,w,cx|this.cancel_dot_reply(review,w,cx))))
+                .child(Button::new("dot-reply-cancel").small().label("Cancel reply").disabled(self.reply_files_local_active()).on_click(cx.listener(move|this,_,w,cx|this.cancel_dot_reply(review,w,cx))))
                 .child(Button::new("dot-reply-send").small().primary().label("Send reply")
-                    .disabled(current.is_none()||!self.reply_route_idle(id,cx)||self.composer.read(cx).value().trim().is_empty())
-                    .on_click(cx.listener(move|this,_,w,cx|this.send_dot_reply(id,review,caption,w,cx)))))
+                    .disabled(current.is_none()||self.reply_files_local_active()||!self.reply_route_idle(id,cx)||self.composer.read(cx).value().trim().is_empty())
+                    .on_click(cx.listener(move|this,_,w,cx|this.send_dot_reply(id,review,caption,w,cx))))
+                .child(self.reply_files_button(id,cx)))
             .test_support()
     }
 }

@@ -92,6 +92,8 @@ mod prompt_variables;
 mod quarantine;
 #[path = "conclave/remote_preview.rs"]
 mod remote_preview;
+#[path = "conclave/reply_files.rs"]
+mod reply_files;
 #[path = "conclave/reply_send.rs"]
 mod reply_send;
 #[path = "conclave/room_caps.rs"]
@@ -1723,6 +1725,11 @@ struct View {
     dot_reply_draft: Option<conclave::dot_reply_send::ReplyDraft>,
     dot_reply_blocked: bool,
     dot_reply_review: Option<Id>,
+    reply_files_dialog: Option<reply_files::ReplyFilesDialog>,
+    reply_files_read: Option<reply_files::ReplyFilesRead>,
+    reply_files_lease: Option<reply_files::ReplyFilesLease>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    reply_files_fixture_cancel_send: bool,
     #[cfg(test)]
     reply_test_forbid_dispatch: bool,
     dot_files: Option<DotFilesDraft>,
@@ -2114,6 +2121,7 @@ impl View {
         let composer = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a message…"));
         cx.observe(&composer, |this, _, cx| {
             this.invalidate_room_note_prompt_draft(cx);
+            this.invalidate_reply_files_caption(cx);
             if this.composer.read(cx).value().is_empty() {
                 this.restored_draft = None;
             }
@@ -2462,6 +2470,11 @@ impl View {
             dot_reply_draft: None,
             dot_reply_blocked: false,
             dot_reply_review: None,
+            reply_files_dialog: None,
+            reply_files_read: None,
+            reply_files_lease: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            reply_files_fixture_cancel_send: false,
             #[cfg(test)]
             reply_test_forbid_dispatch: false,
             dot_files: None,
@@ -6272,7 +6285,8 @@ impl View {
         cx.notify();
     }
     fn choose_dot_files(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.selection != Selection::Account(id)
+        if self.reply_files_local_active()
+            || self.selection != Selection::Account(id)
             || self.group_management
             || self.app_settings_open
             || self.install_account_dialog.is_some()
@@ -6355,7 +6369,7 @@ impl View {
         }).detach();
     }
     fn prepare_dot_files(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.mixed_attachment_active() {
+        if self.reply_files_local_active() || self.mixed_attachment_active() {
             return;
         }
         if self.picked_image().is_some() {
@@ -16468,6 +16482,7 @@ impl Render for View {
         self.invalidate_account_file_scope(window, cx);
         self.invalidate_group_text_reference(window, cx);
         self.invalidate_mixed_attachment(window, cx);
+        self.invalidate_reply_files(window, cx);
         if self.group_forward.as_ref().is_some_and(|review| {
             self.data
                 .dot_group_message_deleted_at(review.draft().room(), review.draft().source().id)

@@ -808,6 +808,13 @@ impl ReplyFileWorker {
             report,
         }
     }
+    /// Native fixture only: same durable claim, deterministic preflight
+    /// cancellation, no Adapter creation or provider traffic.
+    #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn cancelled_before_transport_fixture(self) -> ReplyFileCompletion {
+        self.claim.fail(Error::Cancelled)
+    }
     #[cfg(test)]
     fn send_fixture(self, cancel: &AtomicBool, root: Url) -> ReplyFileCompletion {
         let Self { claim, secret } = self;
@@ -843,6 +850,14 @@ impl ReplyFileCompletion {
     }
     pub fn diagnostic(&self) -> Option<&FileSendDiagnostic> {
         self.report.diagnostic()
+    }
+    /// A stale/cancelled owner may only downgrade the exact completion.
+    /// Never fabricate an ACK or convert an existing failure into success.
+    pub fn invalidate_route(mut self) -> Self {
+        if self.report.result.is_ok() {
+            self.report.result = Err(Error::Conflict);
+        }
+        self
     }
 }
 impl Store {
