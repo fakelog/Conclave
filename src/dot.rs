@@ -1135,6 +1135,23 @@ pub fn account_file_id(id: &str) -> bool {
             })
 }
 
+/// Specific result of the separately reviewed account-file route. A
+/// missing target in an otherwise valid verified latest page is not a
+/// metadata 404, local missing record, deletion, or generic route failure.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountFileDownloadError {
+    #[error("message not verified in the latest Dot history page")]
+    LatestPageMiss,
+    #[error(transparent)]
+    Other(#[from] Error),
+}
+pub type AccountFileDownloadResult<T> = std::result::Result<T, AccountFileDownloadError>;
+
+enum AccountFileHistoryObservation {
+    ExactScope(Option<String>),
+    LatestPageMiss,
+}
+
 /// Explicit alternative to the normal room attachment route. The exact
 /// local source and session credential are pinned; no filename or arbitrary
 /// URL may mint this capability. A fresh verified DM observation is required.
@@ -1274,7 +1291,7 @@ fn verify_account_file_history(
     proof: &crate::dot_room_proof::DotRoomProof,
     page: &HistoryPage,
     wire: &Value,
-) -> Result<Option<String>> {
+) -> Result<AccountFileHistoryObservation> {
     let rows = match (wire.get("items"), wire.get("data")) {
         (Some(rows), None) | (None, Some(rows)) => rows.as_array().ok_or(Error::Protocol)?,
         _ => return Err(Error::Protocol),
@@ -1285,21 +1302,6 @@ fn verify_account_file_history(
             .iter()
             .any(|t| t.remote_id() == plan.message_id())
     {
-        return Err(Error::Conflict);
-    }
-    let mut local = page
-        .messages()
-        .iter()
-        .filter(|m| m.remote_id.as_deref() == Some(plan.message_id()));
-    let observed = local.next().ok_or(Error::NotFound)?;
-    if local.next().is_some() || observed.role != plan.role {
-        return Err(Error::Conflict);
-    }
-    let mut attachments = observed
-        .dot_attachments
-        .iter()
-        .filter(|a| a.file_id.as_deref() == Some(plan.file_id()));
-    if attachments.next() != Some(&plan.attachment) || attachments.next().is_some() {
         return Err(Error::Conflict);
     }
     // Match either native alias independently before counting rows. This
@@ -1331,7 +1333,36 @@ fn verify_account_file_history(
             return Err(Error::Conflict);
         }
     }
-    let row = exact_row.ok_or(Error::NotFound)?;
+    let mut local = page
+        .messages()
+        .iter()
+        .filter(|m| m.remote_id.as_deref() == Some(plan.message_id()));
+    let row = match (exact_row, local.next()) {
+        (None, None) => {
+            // Do not disguise foreign/malformed scope as "older message".
+            // The underlying verified parser has already checked actor,
+            // room, cursor, aliases and row limits for the whole page.
+            account_file_scope(plan.account(), &[wire])?;
+            for row in rows {
+                account_file_scope(plan.account(), &[row])?;
+            }
+            return Ok(AccountFileHistoryObservation::LatestPageMiss);
+        }
+        (Some(raw), Some(observed)) => {
+            if local.next().is_some() || observed.role != plan.role {
+                return Err(Error::Conflict);
+            }
+            let mut attachments = observed
+                .dot_attachments
+                .iter()
+                .filter(|a| a.file_id.as_deref() == Some(plan.file_id()));
+            if attachments.next() != Some(&plan.attachment) || attachments.next().is_some() {
+                return Err(Error::Conflict);
+            }
+            raw
+        }
+        _ => return Err(Error::Conflict),
+    };
     if has_deletion_marker(row) || proof.role_for_message(row)? != plan.role {
         return Err(Error::Conflict);
     }
@@ -1382,7 +1413,9 @@ fn verify_account_file_history(
         }
         scope_documents.push(file);
     }
-    Ok(account_file_scope(plan.account(), &scope_documents)?.map(str::to_owned))
+    Ok(AccountFileHistoryObservation::ExactScope(
+        account_file_scope(plan.account(), &scope_documents)?.map(str::to_owned),
+    ))
 }
 fn resolve_account_file_metadata(
     plan: &AccountFileDownloadPlan,
@@ -3355,21 +3388,28 @@ impl<'a> DotHttp<'a> {
         &self,
         plan: &AccountFileDownloadPlan,
         cancel: &AtomicBool,
-    ) -> Result<DownloadUrl> {
+    ) -> AccountFileDownloadResult<DownloadUrl> {
         let secret = Adapter::cred(self.account, self.secret)?;
         if !plan.matches_transport(self.account, secret) {
-            return Err(Error::Conflict);
+            return Err(Error::Conflict.into());
         }
         if cancel.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
+            return Err(Error::Cancelled.into());
         }
         // Explicit BotArk account-file route. A single fresh verified latest
         // DM page must prove exact current source; no fallback or auto retry.
         let (verified, wire) = self.verified_history_page_with_wire(None, MAX_PAGE, cancel)?;
-        let scope = verify_account_file_history(plan, verified.proof(), verified.page(), &wire)?;
+        let observation =
+            verify_account_file_history(plan, verified.proof(), verified.page(), &wire)?;
         if cancel.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
+            return Err(Error::Cancelled.into());
         }
+        let scope = match observation {
+            AccountFileHistoryObservation::ExactScope(scope) => scope,
+            AccountFileHistoryObservation::LatestPageMiss => {
+                return Err(AccountFileDownloadError::LatestPageMiss);
+            }
+        };
         let url = path(&self.root, &["files", "download", plan.file_id()])?;
         let metadata = Adapter::json(self.adapter.request(
             self.account,
@@ -3379,17 +3419,21 @@ impl<'a> DotHttp<'a> {
             None,
         )?)?;
         if cancel.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
+            return Err(Error::Cancelled.into());
         }
-        resolve_account_file_metadata(plan, scope.as_deref(), &metadata)
+        Ok(resolve_account_file_metadata(
+            plan,
+            scope.as_deref(),
+            &metadata,
+        )?)
     }
     fn download_account_file(
         &self,
         plan: &AccountFileDownloadPlan,
         cancel: &AtomicBool,
-    ) -> Result<Downloaded> {
+    ) -> AccountFileDownloadResult<Downloaded> {
         let resolved = self.resolve_account_file(plan, cancel)?;
-        fetch_file(self, &plan.target, resolved, cancel)
+        Ok(fetch_file(self, &plan.target, resolved, cancel)?)
     }
     fn account_memories(&self, cancel: &AtomicBool) -> Result<AccountMemoryObservation> {
         if cancel.load(Ordering::Acquire) {
@@ -4171,7 +4215,7 @@ impl Adapter {
         secret: Option<&str>,
         plan: &AccountFileDownloadPlan,
         cancel: &AtomicBool,
-    ) -> Result<Downloaded> {
+    ) -> AccountFileDownloadResult<Downloaded> {
         DotHttp::new(self, a, secret)?.download_account_file(plan, cancel)
     }
     /// Explicit read only; no profile or room request, no automatic persistence.
@@ -8312,6 +8356,13 @@ mod verified_history_tests {
         steps: Vec<(&'static str, Value)>,
         workspace: Option<&'static str>,
     ) -> (url::Url, thread::JoinHandle<()>) {
+        server_with_workspace_final_status(steps, workspace, "200 OK")
+    }
+    fn server_with_workspace_final_status(
+        steps: Vec<(&'static str, Value)>,
+        workspace: Option<&'static str>,
+        final_status: &'static str,
+    ) -> (url::Url, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = url::Url::parse(&format!(
@@ -8320,7 +8371,8 @@ mod verified_history_tests {
         ))
         .unwrap();
         let h = thread::spawn(move || {
-            for (path, doc) in steps {
+            let count = steps.len();
+            for (index, (path, doc)) in steps.into_iter().enumerate() {
                 let start = Instant::now();
                 let mut tcp = loop {
                     match listener.accept() {
@@ -8367,7 +8419,12 @@ mod verified_history_tests {
                 } else {
                     (doc.to_string(), "application/json")
                 };
-                write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+                let status = if index + 1 == count {
+                    final_status
+                } else {
+                    "200 OK"
+                };
+                write!(tcp,"HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
             }
             assert!(listener.accept().is_err(), "unexpected retry or write");
         });
@@ -9774,6 +9831,135 @@ mod verified_history_tests {
         storage.join().unwrap();
         assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
     }
+    #[test]
+    fn account_file_alternative_latest_page_miss_is_not_metadata_not_found_or_conflict() {
+        let (state, credentials, a, p, r, history) = account_file_fixture();
+        let plan = account_file_plan(&state, &credentials, &a);
+        let adapter = Adapter::for_account(&a).unwrap();
+        let baseline = serde_json::to_vec(&state).unwrap();
+        assert!(
+            state
+                .dot_download_target(a.id, plan.message_id(), plan.file_id())
+                .is_ok()
+        );
+        let rows = (0..MAX_PAGE)
+            .map(|n| {
+                json!({
+                    "id":format!("newer-message-{n}"),
+                    "room_id":"fixture-room","account_user_id":"opaque-dot-member",
+                    "created_at":"2026-01-02T00:00:00Z","content":{"text":"newer message"}
+                })
+            })
+            .collect::<Vec<_>>();
+        let latest = json!({"account_id":ACCOUNT_FILE_WS,"items":rows,"has_more":true});
+        let (root, worker) = server_with_workspace(
+            vec![
+                (PROFILE, p.clone()),
+                (ROOM, r.clone()),
+                (HISTORY, latest.clone()),
+            ],
+            Some(ACCOUNT_FILE_WS),
+        );
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        let cancel = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old-report.txt");
+        let destination = crate::export::PinnedOutput::prepare(&path).unwrap();
+        // Locally retained older row is still visible, but this newly
+        // verified bounded page does not contain it. The fixture allows
+        // absolutely no metadata/body request after the page.
+        let result = http.download_account_file(&plan, &cancel);
+        assert!(matches!(
+            result,
+            Err(AccountFileDownloadError::LatestPageMiss)
+        ));
+        worker.join().unwrap();
+        assert!(!destination.path().exists());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+        assert!(plan.current(&state, &credentials));
+        // A present message with a changed/missing attachment, tombstone,
+        // foreign scope, malformed/skipped row are not a latest-page miss.
+        let mut changed = history.clone();
+        changed["items"][0]["content"]["attachments"] = json!([]);
+        let mut foreign = latest.clone();
+        foreign["account_id"] = json!("foreign-workspace");
+        let mut foreign_row = latest.clone();
+        foreign_row["items"][0]["account_id"] = json!("foreign-workspace");
+        let mut skipped = latest.clone();
+        skipped["items"][0]["content"]["text"] = json!("");
+        let dead = json!({"items":[{"id":"generic-msg","room_id":"fixture-room","deleted_at":"2026-01-02T00:00:00Z"}]});
+        for bad in [changed, foreign, foreign_row, skipped, dead] {
+            let (root, worker) = server_with_workspace(
+                vec![(PROFILE, p.clone()), (ROOM, r.clone()), (HISTORY, bad)],
+                Some(ACCOUNT_FILE_WS),
+            );
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(ACCOUNT_FILE_TOKEN),
+                root,
+            };
+            assert!(matches!(
+                http.resolve_account_file(&plan, &cancel),
+                Err(AccountFileDownloadError::Other(_))
+            ));
+            worker.join().unwrap();
+        }
+        // In-page target reaches the fixed metadata route: its real 404 is
+        // an ordinary HTTP error, not a missing history observation.
+        let (root, worker) = server_with_workspace_final_status(
+            vec![
+                (PROFILE, p.clone()),
+                (ROOM, r.clone()),
+                (HISTORY, history.clone()),
+                (ACCOUNT_FILE_META, json!({})),
+            ],
+            Some(ACCOUNT_FILE_WS),
+            "404 Not Found",
+        );
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        assert!(matches!(
+            http.download_account_file(&plan, &cancel),
+            Err(AccountFileDownloadError::Other(Error::Http(404)))
+        ));
+        worker.join().unwrap();
+        // Same in-page target with valid metadata still resolves; the
+        // independent existing positive full-body fixture proves actual save.
+        let (root, worker) = server_with_workspace(
+            vec![
+                (PROFILE, p),
+                (ROOM, r),
+                (HISTORY, history),
+                (ACCOUNT_FILE_META, account_file_metadata()),
+            ],
+            Some(ACCOUNT_FILE_WS),
+        );
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(ACCOUNT_FILE_TOKEN),
+            root,
+        };
+        assert!(
+            !http
+                .resolve_account_file(&plan, &cancel)
+                .unwrap()
+                .send_bearer
+        );
+        worker.join().unwrap();
+        assert!(!path.exists());
+    }
+
     #[test]
     fn account_file_alternative_refuses_missing_foreign_duplicate_tombstone_or_changed_scope_before_metadata()
      {

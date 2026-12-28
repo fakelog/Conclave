@@ -3,7 +3,10 @@
 use super::*;
 use conclave::{
     active_route::{RouteUse, WorkerRoutePin},
-    dot::{AccountFileDownloadPlan, Downloaded, RemoteAttachment},
+    dot::{
+        AccountFileDownloadError, AccountFileDownloadPlan, AccountFileDownloadResult, Downloaded,
+        RemoteAttachment,
+    },
     export::PinnedOutput,
 };
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
@@ -43,7 +46,7 @@ struct AccountFileTransfer {
 pub(super) struct AccountFileTestCompletion {
     pin: WorkerRoutePin,
     transfer: AccountFileTransfer,
-    result: conclave::Result<Downloaded>,
+    result: AccountFileDownloadResult<Downloaded>,
 }
 impl View {
     fn account_file_route(&self, id: Id) -> bool {
@@ -227,7 +230,7 @@ impl View {
                     .child(div().text_xs().child(format!("Exact message: {message} • File: {file}")))
                     .child(div().text_sm().child("New output file"))
                     .child(div().id("account-file-save-path-scroll").max_h(rems(6.)).overflow_y_scroll().child(div().text_xs().whitespace_normal().child(path.clone().test_text(path))))
-                    .child(div().text_sm().child("Verify the exact DM and one latest page (up to 32 messages), then use the account-file metadata route once. If this message or attachment is not in that fresh page, nothing is downloaded. Credential default is allowed only when both responses omit workspace scope; otherwise configure an explicit workspace. Save only; no fallback to the room-file route, automatic preview, or overwrite."))
+                    .child(div().text_sm().child("Verify the exact DM and one latest page (up to 32 messages), then use the account-file metadata route once. If this message or attachment is not in that fresh page, nothing is downloaded. Loading older local history does not expand this proof. Credential default is allowed only when both responses omit workspace scope; otherwise configure an explicit workspace. Save only; no fallback to the room-file route, automatic preview, or overwrite."))
                     .when(!current,|p|p.child(div().text_sm().child("Review changed or unavailable. Cancel and re-open; nothing saved."))))
                 .footer(h_flex().gap_2().flex_wrap()
                     .child(Button::new("account-file-save-cancel").label("Cancel").on_click(move|_,w,app|{let _=cancel.update(app,|v,cx|v.close_account_file_review(handle,review_id,w,cx));}))
@@ -362,7 +365,8 @@ impl View {
                 &transfer.plan,
                 secret.as_str(),
                 bytes.clone(),
-            );
+            )
+            .map_err(AccountFileDownloadError::from);
             self.account_file_test_pending = Some(AccountFileTestCompletion {
                 pin,
                 transfer,
@@ -371,14 +375,17 @@ impl View {
             return;
         }
         let task = cx.background_executor().spawn(async move {
-            let result = pin.adapter().and_then(|adapter| {
-                adapter.dot_download_account_file(
-                    pin.account(),
-                    Some(secret.as_str()),
-                    &transfer.plan,
-                    &pin.cancellation(),
-                )
-            });
+            let result = pin
+                .adapter()
+                .map_err(AccountFileDownloadError::from)
+                .and_then(|adapter| {
+                    adapter.dot_download_account_file(
+                        pin.account(),
+                        Some(secret.as_str()),
+                        &transfer.plan,
+                        &pin.cancellation(),
+                    )
+                });
             (pin, transfer, result)
         });
         cx.spawn(async move |weak, cx| {
@@ -393,7 +400,7 @@ impl View {
         &mut self,
         pin: WorkerRoutePin,
         transfer: AccountFileTransfer,
-        result: conclave::Result<Downloaded>,
+        result: AccountFileDownloadResult<Downloaded>,
         cx: &mut Context<Self>,
     ) {
         let AccountFileTransfer {
@@ -447,7 +454,18 @@ impl View {
                     }
                 }
                 Ok(_) => "Account-file identity changed. Nothing saved.".into(),
-                Err(e) => format!(
+                Err(AccountFileDownloadError::LatestPageMiss) => {
+                    let mut notice = "Account-file save stopped: the message was not verified in the latest page (up to 32 messages). No file downloaded or written. Loading older local history does not expand this proof.".to_owned();
+                    if self
+                        .data
+                        .dot_download_target(id, &scope.remote, &scope.file)
+                        .is_ok()
+                    {
+                        notice.push_str(" The ordinary room-file Save action remains a separate option; it has not been tried.");
+                    }
+                    notice
+                }
+                Err(AccountFileDownloadError::Other(e)) => format!(
                     "Account-file download not confirmed: {e}. Exact recent message required; no fallback."
                 ),
             }
@@ -651,6 +669,26 @@ mod tests {
             });
         })
         .unwrap();
+        assert!(!path.exists() && !other.exists());
+        // A typed latest-page miss on the current exact review reaches the
+        // real UI callback; no automatic alternate route or local write.
+        open_review(&mut cx);
+        cx.update_window(window, |_,w,app|{
+            w.render_frame(app);
+            w.click("account-file-save-confirm",app);
+            view.update(app,|v,cx|{
+                let pending=v.account_file_test_pending.take().unwrap();
+                v.finish_account_file_save(pending.pin,pending.transfer,Err(AccountFileDownloadError::LatestPageMiss),cx);
+                assert!(v.status.contains("message was not verified in the latest page"));
+                assert!(v.status.contains("No file downloaded or written"));
+                assert!(v.status.contains("Loading older local history does not expand this proof"));
+                assert!(v.status.contains("ordinary room-file Save action remains a separate option; it has not been tried"));
+                assert!(v.busy.is_empty()&&v.account_file_worker.is_none());
+                assert_eq!(std::fs::read(v.store.path()).unwrap(),baseline);
+            });
+        }).unwrap();
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
         assert!(!path.exists() && !other.exists());
         open_review(&mut cx);
         cx.update_window(window, |_, w, app| {
