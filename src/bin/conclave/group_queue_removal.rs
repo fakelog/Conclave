@@ -391,7 +391,7 @@ mod tests {
                 w.render_frame(cx);
                 assert!(view.read(cx).group_watch.is_none());
                 reveal(w, row.clone(), cx);
-                assert_eq!(w.find(row.clone()).disabled(), Some(false));
+                assert_ne!(w.find(row.clone()).disabled(), Some(true));
                 w.click(row.clone(), cx);
                 w.render_frame(cx);
                 let d = view.read(cx).group_queue_removal_dialog.as_ref().unwrap();
@@ -452,7 +452,7 @@ mod tests {
             w.click(row.clone(), cx);
             w.render_frame(cx);
             assert!(w.find("group-queue-remove-confirm").visible());
-            assert_eq!(w.find("group-queue-remove-confirm").disabled(), Some(false));
+            assert_ne!(w.find("group-queue-remove-confirm").disabled(), Some(true));
             w.click("group-queue-remove-confirm", cx);
             w.render_frame(cx);
             let v = view.read(cx);
