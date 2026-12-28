@@ -1806,6 +1806,7 @@ struct View {
     older_history_progress: Option<conclave::dot_history_older::OlderHistoryProgress>,
     dot_watch_leases: BTreeMap<Id, Arc<AtomicBool>>,
     group_watch: Option<(Id, u64, usize, Id)>,
+    group_observed_unread: conclave::group_observed_unread::GroupObservedUnread,
     group_observation_leases: BTreeMap<Id, GroupObservationLease>,
     group_overlap: BTreeSet<Id>,
     group_history_gaps: BTreeMap<Id, String>,
@@ -2628,6 +2629,7 @@ impl View {
             older_history_progress: None,
             dot_watch_leases: BTreeMap::new(),
             group_watch: None,
+            group_observed_unread: Default::default(),
             group_observation_leases: BTreeMap::new(),
             group_overlap: BTreeSet::new(),
             group_history_gaps: BTreeMap::new(),
@@ -7222,6 +7224,8 @@ impl View {
     }
     fn set_group_watch(&mut self, next: Option<(Id, u64, usize, Id)>) {
         cancel_superseded_group_observations(&self.group_observation_leases, next);
+        self.group_observed_unread
+            .set_watch(next.map(|(room, _, _, generation)| (room, generation)));
         self.group_watch = next;
     }
     /// Only the selected owning group is observed; no separate DM route.
@@ -7314,6 +7318,8 @@ impl View {
         ) {
             Ok(scope) => scope,
             Err(e) => {
+                self.group_observed_unread
+                    .discard_member_baseline(room, member, generation);
                 self.group_history_gaps
                     .insert(member, format!("Group observation blocked: {e}"));
                 cx.notify();
@@ -7323,6 +7329,23 @@ impl View {
         self.group_overlap.remove(&member);
         let a = scope.account().clone();
         let after = scope.after().map(str::to_owned);
+        let unread_scan = conclave::group_observed_unread::ScanPin::capture(
+            &self.data,
+            &self.credentials,
+            room,
+            member,
+            generation,
+            &conclave::group_observed_unread::ScanBoundary {
+                anchor: scope.after(),
+                started_ms: conclave::now_ms(),
+                normal: prefer_anchor,
+            },
+        )
+        .ok();
+        if unread_scan.is_none() {
+            self.group_observed_unread
+                .discard_member_baseline(room, member, generation);
+        }
         let flag = Arc::new(AtomicBool::new(false));
         self.busy.insert(member, flag.clone());
         self.group_observation_leases.insert(
@@ -7349,15 +7372,26 @@ impl View {
                 this.group_observation_leases.remove(&member);
                 if !this.busy.get(&member).is_some_and(|current|Arc::ptr_eq(current,&flag)){return;}
                 this.busy.remove(&member);
-                if flag.load(Ordering::Acquire) || this.selection!=Selection::Room(room) || !this.group_watch.is_some_and(|(id,_,_,g)|id==room&&g==generation) {cx.notify();return;}
+                if flag.load(Ordering::Acquire) || this.selection!=Selection::Room(room) || !this.group_watch.is_some_and(|(id,_,_,g)|id==room&&g==generation) {this.group_observed_unread.discard_member_baseline(room,member,generation);cx.notify();return;}
                 let merged=(||->conclave::Result<_>{
                     let mut next=this.data.clone();
                     let scan=result?;
                     let report=scan.report().clone();
-                    let batch=scan.merge_group(&mut next,&this.credentials,&scope,conclave::now_ms())?;
+                    let observed_ids=scan.observed_ids().clone();
+                    let sampled_ms=conclave::now_ms();
+                    let batch=scan.merge_group(&mut next,&this.credentials,&scope,sampled_ms)?;
                     let pending=batch.pending;
                     let changed=pending.merged;
-                    if changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0||pending.newly_pending>0||pending.promoted>0||pending.retired>0{this.store.save(&next)?;this.data=next;}
+                    let changed_state=changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0||pending.newly_pending>0||pending.promoted>0||pending.retired>0;
+                    if changed_state{this.store.save(&next)?;}
+                    let completed_ms=conclave::now_ms();
+                    if let Some(pin)=unread_scan.as_ref(){
+                        this.group_observed_unread.complete_scan(&this.data,&next,&this.credentials,
+                            conclave::group_observed_unread::CompletedScan{
+                                pin,report:&report,observed_ids:&observed_ids,sampled_ms,completed_ms,window_inactive:cx.active_window().is_none(),
+                            });
+                    }
+                    if changed_state{this.data=next;}
                     Ok((batch,report))
                 })();
                 match merged{
@@ -9190,6 +9224,8 @@ impl View {
     // changes, including transitions that may later return to the old value.
     fn reconcile_local_drafts(&mut self) {
         self.observed_unread
+            .reconcile(&self.data, &self.credentials);
+        self.group_observed_unread
             .reconcile(&self.data, &self.credentials);
         self.account_fact_scope_generation = Id::new_v4();
         self.reconcile_sealed_memory_scope();

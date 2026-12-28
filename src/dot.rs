@@ -932,6 +932,15 @@ impl VerifiedHistoryPage {
 fn parse_page(a: &Account, after: Option<&str>, limit: usize, v: &Value) -> Result<HistoryPage> {
     parse_page_with_proof(a, after, limit, v, None)
 }
+#[cfg(test)]
+pub(crate) fn verified_group_unread_page_fixture(
+    account: &Account,
+    after: Option<&str>,
+    raw: &Value,
+) -> Result<HistoryPage> {
+    let proof = crate::dot_room_proof::live_fixture(account);
+    parse_page_with_proof(account, after, MAX_PAGE, raw, Some(&proof))
+}
 fn parse_page_with_proof(
     a: &Account,
     after: Option<&str>,

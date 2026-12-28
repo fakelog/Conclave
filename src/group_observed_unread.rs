@@ -1,0 +1,945 @@
+//! Conservative session-local new group observations from existing polling.
+//! A first complete scan is a baseline, not unread history or a reply.
+use crate::{
+    Account, Credentials, Delivery, Error, Id, MemberEpoch, Message, Provider, Result, Role, Room,
+    Snapshot, active_route::RouteUse, dot_history_cursor::CatchUpReport, observed_unread::Summary,
+    room_projected_provenance::ProjectionProvenance,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_ROUTES: usize = 512;
+const MAX_ROWS_PER_ROOM: usize = 256;
+
+fn room(state: &Snapshot, id: Id) -> Option<&Room> {
+    let mut rooms = state.rooms.iter().filter(|r| r.id == id);
+    let room = rooms.next()?;
+    rooms.next().is_none().then_some(room)
+}
+
+/// Exact ordered current roster, including account configuration and random
+/// ephemeral credential generations (never credential bytes or text output).
+/// A digest keeps many per-member scan baselines bounded.
+fn roster_digest(state: &Snapshot, credentials: &Credentials, room_id: Id) -> Result<[u8; 32]> {
+    let room = room(state, room_id).ok_or(Error::Conflict)?;
+    if room.members.is_empty() || room.members.len() > MAX_ROUTES {
+        return Err(Error::Conflict);
+    }
+    let mut seen = BTreeSet::new();
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(b"conclave.group-observed-unread-roster.v1\0");
+    digest.update(room_id.as_bytes());
+    for member in &room.members {
+        if !seen.insert(*member) {
+            return Err(Error::Conflict);
+        }
+        let active = state.active_account(*member, RouteUse::Group(room_id))?;
+        let bytes = serde_json::to_vec(&(
+            active.account(),
+            room.member_epoch(*member)?,
+            credentials.generation(*member),
+        ))
+        .map_err(|_| Error::Local)?;
+        digest.update(&(bytes.len() as u64).to_be_bytes());
+        digest.update(&bytes);
+    }
+    Ok(digest.finish().as_ref().try_into().expect("SHA256"))
+}
+
+/// Same exact accepted current-epoch user-delivery boundary as the existing
+/// GroupHistoryScope. This is only a scan anchor, not reply correlation.
+fn current_anchor(
+    state: &Snapshot,
+    group: &Room,
+    member: Id,
+    epoch: MemberEpoch,
+) -> Option<String> {
+    let delivery = group.member_deliveries.get(&member)?;
+    if delivery.epoch != epoch.id
+        || state
+            .dot_message_deleted_at(member, &delivery.remote_id)
+            .is_some()
+    {
+        return None;
+    }
+    let mut rows = state
+        .messages(member)
+        .iter()
+        .filter(|m| m.remote_id.as_deref() == Some(delivery.remote_id.as_str()));
+    let row = rows.next()?;
+    (rows.next().is_none()
+        && row.id == delivery.turn
+        && row.role == Role::User
+        && row.member == Some(member)
+        && row.delivery == Delivery::Accepted)
+        .then(|| delivery.remote_id.clone())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Key {
+    room: Id,
+    account: Account,
+    epoch: MemberEpoch,
+    credential: Id,
+    watch: Id,
+    roster: [u8; 32],
+    anchor: Option<String>,
+}
+impl Key {
+    fn current(&self, state: &Snapshot, credentials: &Credentials) -> bool {
+        self.current_with_roster(
+            state,
+            credentials,
+            roster_digest(state, credentials, self.room).ok(),
+        )
+    }
+    fn current_with_roster(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        roster: Option<[u8; 32]>,
+    ) -> bool {
+        state
+            .active_account_for(&self.account, RouteUse::Group(self.room))
+            .is_ok()
+            && credentials.generation(self.account.id) == Some(self.credential)
+            && roster == Some(self.roster)
+            && room(state, self.room).is_some_and(|r| {
+                r.member_epoch(self.account.id).ok() == Some(self.epoch)
+                    && current_anchor(state, r, self.account.id, self.epoch) == self.anchor
+            })
+    }
+}
+/// Captured at start of the already-authorized selected-group poll.
+pub struct ScanPin {
+    key: Key,
+    started_ms: u64,
+    normal: bool,
+}
+impl ScanPin {
+    pub fn capture(
+        state: &Snapshot,
+        credentials: &Credentials,
+        group: Id,
+        member: Id,
+        watch: Id,
+        boundary: &ScanBoundary<'_>,
+    ) -> Result<Self> {
+        let account = state
+            .active_account(member, RouteUse::Group(group))?
+            .account();
+        let epoch = room(state, group)
+            .ok_or(Error::Conflict)?
+            .member_epoch(member)?;
+        if account.provider != Provider::Dot
+            || account.remote_room.is_none()
+            || account.remote_profile.is_none()
+            || watch.is_nil()
+            || boundary.started_ms < epoch.joined_at_ms
+        {
+            return Err(Error::Conflict);
+        }
+        let key = Key {
+            room: group,
+            account: account.clone(),
+            epoch,
+            credential: credentials
+                .generation(member)
+                .ok_or(Error::MissingCredential)?,
+            watch,
+            roster: roster_digest(state, credentials, group)?,
+            anchor: boundary.anchor.map(str::to_owned),
+        };
+        if boundary.normal && !key.current(state, credentials) {
+            return Err(Error::Conflict);
+        }
+        Ok(Self {
+            key,
+            started_ms: boundary.started_ms,
+            normal: boundary.normal,
+        })
+    }
+}
+pub struct ScanBoundary<'a> {
+    pub anchor: Option<&'a str>,
+    pub started_ms: u64,
+    /// False for forced overlap/recovery scans.
+    pub normal: bool,
+}
+pub struct CompletedScan<'a> {
+    pub pin: &'a ScanPin,
+    pub report: &'a CatchUpReport,
+    /// Actual remote IDs from this bounded scan before it was consumed.
+    pub observed_ids: &'a BTreeSet<String>,
+    /// Capture before merging/saving, to reject future provider dates.
+    pub sampled_ms: u64,
+    /// Actual successful commit/no-change completion, used as next baseline.
+    pub completed_ms: u64,
+    pub window_inactive: bool,
+}
+struct Baseline {
+    key: Key,
+    completed_ms: u64,
+}
+
+#[derive(Default)]
+pub struct GroupObservedUnread {
+    watch: Option<(Id, Id)>,
+    baselines: BTreeMap<Id, Baseline>,
+    markers: BTreeMap<Id, RoomMarkers>,
+}
+struct RoomMarkers {
+    roster: [u8; 32],
+    revision: Id,
+    rows: BTreeMap<Id, ProjectionProvenance>,
+    limit_reached: bool,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct GroupReadPin {
+    room: Id,
+    roster: [u8; 32],
+    revision: Id,
+    rows: BTreeMap<Id, ProjectionProvenance>,
+    limit_reached: bool,
+}
+impl GroupReadPin {
+    pub fn room(&self) -> Id {
+        self.room
+    }
+    pub fn summary(&self) -> Summary {
+        Summary {
+            count: self.rows.len(),
+            limit_reached: self.limit_reached,
+        }
+    }
+}
+
+/// Resolve only a current stamped public group row against its exact
+/// canonical source. Historical/frozen rows cannot become unread markers.
+fn current_source<'a>(
+    state: &'a Snapshot,
+    group: &Room,
+    row: &Message,
+    stamp: &ProjectionProvenance,
+) -> Option<&'a Message> {
+    let account = state
+        .active_account(stamp.member, RouteUse::Group(group.id))
+        .ok()?
+        .account();
+    let epoch = group.member_epoch(stamp.member).ok()?;
+    if !stamp.matches(account, epoch)
+        || row.role != Role::Assistant
+        || row.delivery != Delivery::Accepted
+        || row.member != Some(stamp.member)
+        || row.remote_id.as_deref() != Some(stamp.remote_id.as_str())
+        || state
+            .dot_group_message_deleted_at(group.id, row.id)
+            .is_some()
+        || state
+            .dot_message_deleted_at(stamp.member, &stamp.remote_id)
+            .is_some()
+    {
+        return None;
+    }
+    let mut sources = state
+        .messages(stamp.member)
+        .iter()
+        .filter(|m| m.remote_id.as_deref() == Some(stamp.remote_id.as_str()));
+    let source = sources.next()?;
+    if sources.next().is_some()
+        || !stamp.matches_source(source)
+        || row.text != source.text
+        || row.created_at_ms != source.created_at_ms
+        || row.dot_attachments != source.dot_attachments
+        || source
+            .dot_observation
+            .as_ref()
+            .is_some_and(|o| o.elicitation.is_some())
+    {
+        return None;
+    }
+    crate::dot_observation::verified_created_at_ns(source, account.remote_room.as_deref()?)?;
+    Some(source)
+}
+
+fn fresh_group_rows(
+    before: &Snapshot,
+    after: &Snapshot,
+    completed: &CompletedScan<'_>,
+    lower: u64,
+) -> BTreeMap<Id, ProjectionProvenance> {
+    let key = &completed.pin.key;
+    let Some(group) = room(after, key.room) else {
+        return BTreeMap::new();
+    };
+    let Some(previous) = room(before, key.room) else {
+        return BTreeMap::new();
+    };
+    let member = key.account.id;
+    let known_rows: BTreeSet<_> = previous.messages.iter().map(|m| m.id).collect();
+    let known_sources: BTreeSet<_> = before.messages(member).iter().map(|m| m.id).collect();
+    let known_remote: BTreeSet<_> = before
+        .messages(member)
+        .iter()
+        .filter_map(|m| m.remote_id.as_deref())
+        .collect();
+    // Legacy/saved private routes are never considered a new public source.
+    let saved_key = format!(
+        "{member}:remote:{}",
+        key.account.remote_room.as_deref().unwrap_or_default()
+    );
+    let saved = before.saved_sessions.get(&saved_key);
+    let historical: BTreeSet<_> = before
+        .rooms
+        .iter()
+        .flat_map(|r| r.projection_provenance.values())
+        .filter(|stamp| {
+            stamp.member == member
+                && key.account.remote_profile.as_deref() == Some(stamp.profile.as_str())
+                && key.account.remote_room.as_deref() == Some(stamp.remote_room.as_str())
+                && key.account.dot_account_id == stamp.workspace
+        })
+        .map(|stamp| stamp.remote_id.as_str())
+        .collect();
+    group
+        .messages
+        .iter()
+        .filter_map(|row| {
+            let stamp = group.projection_provenance.get(&row.id)?;
+            if stamp.member != member
+                || stamp.epoch != key.epoch
+                || known_rows.contains(&row.id)
+                || known_sources.contains(&stamp.source_id)
+                || known_remote.contains(stamp.remote_id.as_str())
+                || historical.contains(stamp.remote_id.as_str())
+                || saved.is_some_and(|c| {
+                    c.messages.iter().any(|m| {
+                        m.id == stamp.source_id
+                            || m.remote_id.as_deref() == Some(stamp.remote_id.as_str())
+                    })
+                })
+                || !completed.observed_ids.contains(&stamp.remote_id)
+                || before
+                    .dot_message_deleted_at(member, &stamp.remote_id)
+                    .is_some()
+            {
+                return None;
+            }
+            let source = current_source(after, group, row, stamp)?;
+            let stamp_ms = source.created_at_ms;
+            (stamp_ms > lower
+                && stamp_ms > key.epoch.joined_at_ms
+                && stamp_ms <= completed.sampled_ms
+                && completed.completed_ms.saturating_sub(stamp_ms) <= 60_000)
+                .then(|| (row.id, stamp.clone()))
+        })
+        .collect()
+}
+
+impl RoomMarkers {
+    fn visible(&self, state: &Snapshot, id: Id) -> BTreeMap<Id, ProjectionProvenance> {
+        let Some(group) = room(state, id) else {
+            return BTreeMap::new();
+        };
+        group
+            .messages
+            .iter()
+            .filter_map(|row| {
+                let stamp = self.rows.get(&row.id)?;
+                if group.projection_provenance.get(&row.id) != Some(stamp) {
+                    return None;
+                }
+                current_source(state, group, row, stamp)?;
+                Some((row.id, stamp.clone()))
+            })
+            .collect()
+    }
+}
+impl GroupObservedUnread {
+    /// Watch restart/navigation stops baselines, not current valid group
+    /// markers already observed during this session.
+    pub fn set_watch(&mut self, current: Option<(Id, Id)>) {
+        if self.watch != current {
+            self.watch = current;
+            self.baselines.clear();
+        }
+    }
+    pub fn discard_member_baseline(&mut self, room: Id, member: Id, watch: Id) {
+        if self
+            .baselines
+            .get(&member)
+            .is_some_and(|b| b.key.room == room && b.key.watch == watch)
+        {
+            self.baselines.remove(&member);
+        }
+    }
+    pub fn reconcile(&mut self, state: &Snapshot, credentials: &Credentials) {
+        let mut rosters = BTreeMap::new();
+        self.baselines.retain(|_, b| {
+            let roster = *rosters
+                .entry(b.key.room)
+                .or_insert_with(|| roster_digest(state, credentials, b.key.room).ok());
+            b.key.current_with_roster(state, credentials, roster)
+        });
+        self.markers.retain(|id, m| {
+            let roster = *rosters
+                .entry(*id)
+                .or_insert_with(|| roster_digest(state, credentials, *id).ok());
+            if roster != Some(m.roster) {
+                return false;
+            }
+            let visible = m.visible(state, *id);
+            if visible != m.rows {
+                m.rows = visible;
+                m.revision = Id::new_v4();
+            }
+            !m.rows.is_empty() || m.limit_reached
+        });
+    }
+    /// Called only after the scoped polling merge has successfully committed,
+    /// or proved no change to the already committed state. No transport.
+    pub fn complete_scan(
+        &mut self,
+        before: &Snapshot,
+        after: &Snapshot,
+        credentials: &Credentials,
+        completed: CompletedScan<'_>,
+    ) {
+        let key = &completed.pin.key;
+        if self.watch != Some((key.room, key.watch)) {
+            return;
+        }
+        self.reconcile(after, credentials);
+        let complete = completed.report.pages > 0
+            && !completed.report.has_more
+            && completed.report.gaps.is_empty()
+            && completed.report.skipped == 0
+            && completed.report.duplicate_ids == 0;
+        if !completed.pin.normal
+            || !complete
+            || completed.sampled_ms < completed.pin.started_ms
+            || completed.completed_ms < completed.sampled_ms
+            || !key.current(before, credentials)
+            || !key.current(after, credentials)
+        {
+            self.discard_member_baseline(key.room, key.account.id, key.watch);
+            return;
+        }
+        let previous = self.baselines.remove(&key.account.id);
+        if previous
+            .as_ref()
+            .is_some_and(|b| b.key == *key && completed.pin.started_ms < b.completed_ms)
+        {
+            return; // backward clock; next clean scan is baseline only
+        }
+        if self.baselines.len() >= MAX_ROUTES {
+            return;
+        }
+        self.baselines.insert(
+            key.account.id,
+            Baseline {
+                key: key.clone(),
+                completed_ms: completed.completed_ms,
+            },
+        );
+        let Some(previous) = previous.filter(|b| b.key == *key) else {
+            return;
+        };
+        if !completed.window_inactive {
+            return;
+        }
+        let fresh = fresh_group_rows(before, after, &completed, previous.completed_ms);
+        if fresh.is_empty()
+            || (!self.markers.contains_key(&key.room) && self.markers.len() >= MAX_ROUTES)
+        {
+            return;
+        }
+        let markers = self.markers.entry(key.room).or_insert_with(|| RoomMarkers {
+            roster: key.roster,
+            revision: Id::new_v4(),
+            rows: BTreeMap::new(),
+            limit_reached: false,
+        });
+        let mut changed = false;
+        for (id, stamp) in fresh {
+            if markers.rows.contains_key(&id) {
+                continue;
+            }
+            changed = true;
+            if markers.rows.len() >= MAX_ROWS_PER_ROOM {
+                markers.limit_reached = true;
+            } else {
+                markers.rows.insert(id, stamp);
+            }
+        }
+        if changed {
+            markers.revision = Id::new_v4();
+        }
+    }
+    pub fn read_pin(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        id: Id,
+    ) -> Option<GroupReadPin> {
+        let markers = self.markers.get(&id)?;
+        if roster_digest(state, credentials, id).ok() != Some(markers.roster) {
+            return None;
+        }
+        let rows = markers.visible(state, id);
+        if rows.is_empty() && !markers.limit_reached {
+            return None;
+        }
+        Some(GroupReadPin {
+            room: id,
+            roster: markers.roster,
+            revision: markers.revision,
+            rows,
+            limit_reached: markers.limit_reached,
+        })
+    }
+    pub fn summary(&self, state: &Snapshot, credentials: &Credentials, id: Id) -> Option<Summary> {
+        self.read_pin(state, credentials, id).map(|p| p.summary())
+    }
+    pub fn mark_read(
+        &mut self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        pin: &GroupReadPin,
+    ) -> bool {
+        if self.read_pin(state, credentials, pin.room).as_ref() != Some(pin) {
+            return false;
+        }
+        self.markers.remove(&pin.room);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        RoomMode,
+        dot_history_cursor::{ForwardScan, GroupHistoryScope, HistoryGap},
+    };
+    use serde_json::json;
+    fn setup() -> (Snapshot, Credentials, Account, Id, Id) {
+        let mut s = Snapshot::default();
+        let mut a =
+            Account::new("synthetic", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some("fixture-profile".into());
+        a.remote_room = Some("fixture-room".into());
+        s.add_account(a.clone()).unwrap();
+        let group = s
+            .create_owned_room("group", vec![a.id], RoomMode::Manual)
+            .unwrap();
+        s.rooms[0]
+            .member_epochs
+            .get_mut(&a.id)
+            .unwrap()
+            .joined_at_ms = 100_000;
+        let mut credentials = Credentials::default();
+        credentials.set(a.id, "synthetic-only".into()).unwrap();
+        (s, credentials, a, group, Id::new_v4())
+    }
+    fn wire(id: &str, ms: u64) -> serde_json::Value {
+        let stamp = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+            .unwrap()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        json!({"id":id,"room_id":"fixture-room","account_user_id":"fixture-dot-member","created_at":stamp,"content":{"text":"local fixture"}})
+    }
+    struct Run<'a> {
+        room: Id,
+        watch: Id,
+        started: u64,
+        completed: u64,
+        rows: Vec<serde_json::Value>,
+        normal: bool,
+        inactive: bool,
+        force_gap: bool,
+        credentials: &'a Credentials,
+        account: &'a Account,
+    }
+    fn poll(s: &mut Snapshot, markers: &mut GroupObservedUnread, run: Run<'_>) {
+        let (scope, _) =
+            GroupHistoryScope::capture(s, run.credentials, run.room, run.account.id, run.normal)
+                .unwrap();
+        let pin = ScanPin::capture(
+            s,
+            run.credentials,
+            run.room,
+            run.account.id,
+            run.watch,
+            &ScanBoundary {
+                anchor: scope.after(),
+                started_ms: run.started,
+                normal: run.normal,
+            },
+        )
+        .unwrap();
+        let page = crate::dot::verified_group_unread_page_fixture(
+            run.account,
+            scope.after(),
+            &json!({"items":run.rows,"has_more":run.force_gap}),
+        )
+        .unwrap();
+        let mut scan = ForwardScan::new(
+            run.account,
+            run.credentials.generation(run.account.id).unwrap(),
+            scope.after(),
+        )
+        .unwrap();
+        assert!(scan.accept(page).unwrap().is_none());
+        let scan = scan.finish().unwrap();
+        let report = scan.report().clone();
+        if run.force_gap {
+            assert!(report.gaps.contains(&HistoryGap::MissingForwardCursor));
+        }
+        let ids = scan.observed_ids().clone();
+        let before = s.clone();
+        scan.merge_group(s, run.credentials, &scope, run.completed)
+            .unwrap();
+        markers.complete_scan(
+            &before,
+            s,
+            run.credentials,
+            CompletedScan {
+                pin: &pin,
+                report: &report,
+                observed_ids: &ids,
+                sampled_ms: run.completed,
+                completed_ms: run.completed,
+                window_inactive: run.inactive,
+            },
+        );
+    }
+    #[test]
+    fn baseline_new_exact_rows_only_and_no_stale_mark_read() {
+        let (mut s, c, a, g, watch) = setup();
+        let mut m = GroupObservedUnread::default();
+        m.set_watch(Some((g, watch)));
+        let run = |started, completed, rows| Run {
+            room: g,
+            watch,
+            started,
+            completed,
+            rows,
+            normal: true,
+            inactive: true,
+            force_gap: false,
+            credentials: &c,
+            account: &a,
+        };
+        poll(
+            &mut s,
+            &mut m,
+            run(100_010, 100_020, vec![wire("initial", 100_015)]),
+        );
+        assert!(m.summary(&s, &c, g).is_none());
+        assert_eq!(s.rooms[0].messages.len(), 1);
+        poll(
+            &mut s,
+            &mut m,
+            run(
+                100_030,
+                100_040,
+                vec![
+                    wire("new", 100_035),
+                    wire("old", 100_019),
+                    wire("initial", 100_015),
+                ],
+            ),
+        );
+        let old = m.read_pin(&s, &c, g).unwrap();
+        assert_eq!(old.summary().count, 1);
+        poll(
+            &mut s,
+            &mut m,
+            run(100_050, 100_060, vec![wire("later", 100_055)]),
+        );
+        assert!(!m.mark_read(&s, &c, &old));
+        let current = m.read_pin(&s, &c, g).unwrap();
+        assert_eq!(current.summary().count, 2);
+        assert!(m.mark_read(&s, &c, &current));
+        assert!(m.summary(&s, &c, g).is_none());
+    }
+    #[test]
+    fn gaps_overlap_restart_and_active_polls_reset_or_do_not_count() {
+        let (mut s, c, a, g, watch) = setup();
+        let mut m = GroupObservedUnread::default();
+        m.set_watch(Some((g, watch)));
+        let run = |started, completed, rows| Run {
+            room: g,
+            watch,
+            started,
+            completed,
+            rows,
+            normal: true,
+            inactive: true,
+            force_gap: false,
+            credentials: &c,
+            account: &a,
+        };
+        poll(&mut s, &mut m, run(100_010, 100_020, vec![]));
+        poll(
+            &mut s,
+            &mut m,
+            Run {
+                force_gap: true,
+                ..run(100_030, 100_040, vec![wire("gap", 100_035)])
+            },
+        );
+        poll(
+            &mut s,
+            &mut m,
+            run(100_050, 100_060, vec![wire("first-after-gap", 100_055)]),
+        );
+        poll(
+            &mut s,
+            &mut m,
+            Run {
+                normal: false,
+                ..run(100_070, 100_080, vec![wire("overlap", 100_075)])
+            },
+        );
+        poll(
+            &mut s,
+            &mut m,
+            run(100_090, 100_100, vec![wire("baseline-again", 100_095)]),
+        );
+        poll(
+            &mut s,
+            &mut m,
+            Run {
+                inactive: false,
+                ..run(100_110, 100_120, vec![wire("visible", 100_115)])
+            },
+        );
+        assert!(m.summary(&s, &c, g).is_none());
+        let other = Id::new_v4();
+        m.set_watch(Some((g, other)));
+        poll(
+            &mut s,
+            &mut m,
+            Run {
+                watch: other,
+                ..run(100_130, 100_140, vec![wire("new-watch-first", 100_135)])
+            },
+        );
+        assert!(m.summary(&s, &c, g).is_none());
+        poll(
+            &mut s,
+            &mut m,
+            Run {
+                watch: other,
+                ..run(100_150, 100_160, vec![wire("new-watch-next", 100_155)])
+            },
+        );
+        assert_eq!(m.summary(&s, &c, g).unwrap().count, 1);
+        m.set_watch(None);
+        assert_eq!(m.summary(&s, &c, g).unwrap().count, 1);
+    }
+    #[test]
+    fn anchor_change_clock_reversal_and_credential_rotation_reset_baseline() {
+        let (mut s, mut c, a, g, watch) = setup();
+        let mut m = GroupObservedUnread::default();
+        m.set_watch(Some((g, watch)));
+        fn sample<'a>(
+            c: &'a Credentials,
+            a: &'a Account,
+            g: Id,
+            watch: Id,
+            started: u64,
+            completed: u64,
+            row: serde_json::Value,
+        ) -> Run<'a> {
+            Run {
+                room: g,
+                watch,
+                started,
+                completed,
+                rows: vec![row],
+                normal: true,
+                inactive: true,
+                force_gap: false,
+                credentials: c,
+                account: a,
+            }
+        }
+        poll(
+            &mut s,
+            &mut m,
+            sample(
+                &c,
+                &a,
+                g,
+                watch,
+                100_010,
+                100_020,
+                wire("baseline", 100_015),
+            ),
+        );
+        let mut ack = Message::new(
+            Role::User,
+            "synthetic acknowledged user".into(),
+            Some(a.id),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        ack.created_at_ms = 100_025;
+        ack.remote_id = Some("new-anchor".into());
+        let turn = ack.id;
+        s.append(a.id, ack).unwrap();
+        let epoch = s.rooms[0].member_epoch(a.id).unwrap().id;
+        s.rooms[0].member_deliveries.insert(
+            a.id,
+            crate::MemberDelivery {
+                epoch,
+                turn,
+                remote_id: "new-anchor".into(),
+            },
+        );
+        poll(
+            &mut s,
+            &mut m,
+            sample(
+                &c,
+                &a,
+                g,
+                watch,
+                100_030,
+                100_040,
+                wire("first-new-anchor", 100_035),
+            ),
+        );
+        assert!(m.summary(&s, &c, g).is_none());
+        poll(
+            &mut s,
+            &mut m,
+            sample(
+                &c,
+                &a,
+                g,
+                watch,
+                100_035,
+                100_038,
+                wire("clock-reversed", 100_037),
+            ),
+        );
+        poll(
+            &mut s,
+            &mut m,
+            sample(
+                &c,
+                &a,
+                g,
+                watch,
+                100_050,
+                100_060,
+                wire("first-after-clock", 100_055),
+            ),
+        );
+        assert!(m.summary(&s, &c, g).is_none());
+        poll(
+            &mut s,
+            &mut m,
+            sample(
+                &c,
+                &a,
+                g,
+                watch,
+                100_070,
+                100_080,
+                wire("second-after-clock", 100_075),
+            ),
+        );
+        assert_eq!(m.summary(&s, &c, g).unwrap().count, 1);
+        c.set(a.id, "rotated-fixture".into()).unwrap();
+        m.reconcile(&s, &c);
+        assert!(m.summary(&s, &c, g).is_none());
+        poll(
+            &mut s,
+            &mut m,
+            sample(
+                &c,
+                &a,
+                g,
+                watch,
+                100_090,
+                100_100,
+                wire("first-after-rekey", 100_095),
+            ),
+        );
+        assert!(m.summary(&s, &c, g).is_none());
+    }
+    #[test]
+    fn pending_known_private_tombstone_and_rejoin_never_count() {
+        let (mut s, c, a, g, watch) = setup();
+        let mut private = Message::new(
+            Role::Assistant,
+            "private prior local history".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        private.remote_id = Some("private-known".into());
+        private.created_at_ms = 99_999;
+        s.append(a.id, private).unwrap();
+        let mut m = GroupObservedUnread::default();
+        m.set_watch(Some((g, watch)));
+        let run = |started, completed, rows| Run {
+            room: g,
+            watch,
+            started,
+            completed,
+            rows,
+            normal: true,
+            inactive: true,
+            force_gap: false,
+            credentials: &c,
+            account: &a,
+        };
+        let mut unknown = wire("pending", 100_015);
+        unknown.as_object_mut().unwrap().remove("created_at");
+        poll(&mut s, &mut m, run(100_010, 100_020, vec![unknown]));
+        poll(
+            &mut s,
+            &mut m,
+            run(
+                100_030,
+                100_040,
+                vec![
+                    wire("pending", 100_035),
+                    wire("fresh", 100_035),
+                    wire("private-known", 100_036),
+                ],
+            ),
+        );
+        assert_eq!(m.summary(&s, &c, g).unwrap().count, 1);
+        let old = m.read_pin(&s, &c, g).unwrap();
+        poll(
+            &mut s,
+            &mut m,
+            run(
+                100_050,
+                100_060,
+                vec![
+                    json!({"id":"fresh","room_id":"fixture-room","deleted_at":"1970-01-01T00:01:40.050Z"}),
+                ],
+            ),
+        );
+        assert!(m.summary(&s, &c, g).is_none());
+        assert!(!m.mark_read(&s, &c, &old));
+        poll(
+            &mut s,
+            &mut m,
+            run(100_070, 100_080, vec![wire("before-leave", 100_075)]),
+        );
+        assert_eq!(m.summary(&s, &c, g).unwrap().count, 1);
+        s.remove_owned_member(g, a.id).unwrap();
+        m.reconcile(&s, &c);
+        s.add_owned_member(g, a.id).unwrap();
+        m.reconcile(&s, &c);
+        assert!(m.summary(&s, &c, g).is_none());
+    }
+}
