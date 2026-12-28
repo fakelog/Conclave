@@ -8654,16 +8654,21 @@ impl View {
             || conclave::room_dispatch_fence::require_direct_write_idle(&self.data, id).is_err()
     }
     fn schedule_tick(&mut self, cx: &mut Context<Self>) {
+        self.schedule_tick_with_clock(cx, conclave::now_ms);
+    }
+    fn schedule_tick_with_clock(&mut self, cx: &mut Context<Self>, mut clock: impl FnMut() -> u64) {
         if self.vault_busy {
             return;
         }
 
-        let now = conclave::now_ms();
+        // Freeze the finite set of due rows, not their decision time. A
+        // previous durable save/admission can consume substantial time.
+        let tick_started = clock();
         let due: Vec<_> = self
             .data
             .schedules
             .iter()
-            .filter(|s| s.due(now))
+            .filter(|s| s.due(tick_started))
             .map(|s| (s.id, s.target.id))
             .collect();
         for (sid, aid) in due {
@@ -8672,6 +8677,18 @@ impl View {
                 || self.data.account(aid).is_ok_and(|a| {
                     a.provider == Provider::Hermes && a.base_url.starts_with("http://127.0.0.1:")
                 });
+            let now = clock();
+            // Wall clock rollback may make a row from the initial due
+            // set future again. Do not claim or mutate it in that case.
+            let Some(row) = self
+                .data
+                .schedules
+                .iter()
+                .find(|s| s.id == sid && s.target.id == aid && s.due(now))
+            else {
+                continue;
+            };
+            let prior_run = row.history.last().map(|r| r.id);
             let dispatch = match self
                 .store
                 .claim_due(&mut self.data, sid, now, busy, available)
@@ -8684,7 +8701,25 @@ impl View {
                 }
             };
             let Some(d) = dispatch else {
-                self.status = "Schedule slot skipped; see history".into();
+                self.status = match self.data.schedules.iter().find(|s| s.id == sid) {
+                    Some(row)
+                        if row.next_at_ms.is_none()
+                            && row.history.last().map(|r| r.id) == prior_run =>
+                    {
+                        "Schedule paused: route or timezone requires review; no new run recorded."
+                    }
+                    Some(row)
+                        if row.next_at_ms.is_none()
+                            && row.history.last().is_some_and(|r| {
+                                Some(r.id) != prior_run
+                                    && r.outcome == conclave::schedule::Outcome::TargetChanged
+                            }) =>
+                    {
+                        "Schedule paused: exact target changed; see run history."
+                    }
+                    _ => "Schedule slot skipped; see history",
+                }
+                .into();
                 cx.notify();
                 continue;
             };

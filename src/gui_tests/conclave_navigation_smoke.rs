@@ -5932,3 +5932,169 @@ fn exercise_roomless_profiles() {
     })
     .unwrap();
 }
+
+#[test]
+fn native_schedule_tick_uses_fresh_decision_clock_for_each_due_row() {
+    std::thread::Builder::new()
+        .name("schedule-decision-clock".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_schedule_decision_clock)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_schedule_decision_clock() {
+    use conclave::{
+        Delivery,
+        schedule::{Outcome, Schedule},
+    };
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let path = store.path().to_owned();
+    let mut state = Snapshot::default();
+    // Actual local network is never used: literal loopback endpoints and
+    // an explicitly held worker. The injected clock is a pure test input.
+    let slot = conclave::now_ms() + 24 * 60 * 60 * 1000;
+    let mut accounts = Vec::new();
+    let mut schedules = Vec::new();
+    for i in 0..3 {
+        let account = Account::new(
+            &format!("Clock fixture {i}"),
+            Provider::OpenAiCompatible,
+            "http://127.0.0.1:1/v1",
+            "fixture-model",
+        )
+        .unwrap();
+        accounts.push(account.id);
+        state.add_account(account.clone()).unwrap();
+        schedules.push(
+            state
+                .add_schedule(
+                    Schedule::new(
+                        account,
+                        &format!("Job {i}"),
+                        "Exact local prompt",
+                        slot - 60_000,
+                        1,
+                        Some(60),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+        );
+    }
+    store.save(&state).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, state, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|cx| cx.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            v.schedule_test_hold_worker = true;
+            for &aid in &accounts {
+                v.credentials
+                    .set(aid, "synthetic-clock-fixture".into())
+                    .unwrap();
+            }
+            let mut times = [slot, slot + 10, slot + 60_001, slot - 1].into_iter();
+            v.schedule_tick_with_clock(cx, || times.next().unwrap());
+            assert!(times.next().is_none());
+            let first = &v.data.schedules[0];
+            assert_eq!(first.id, schedules[0]);
+            assert_eq!(first.history.len(), 1);
+            assert_eq!(first.history[0].outcome, Outcome::Claimed);
+            assert_eq!(first.history[0].slot_ms, slot);
+            assert_eq!(first.history[0].decision_at_ms, Some(slot + 10));
+            assert_eq!(v.data.messages(accounts[0])[0].delivery, Delivery::Sending);
+            assert!(v.schedule_test_worker.is_some());
+            let delayed = &v.data.schedules[1];
+            assert_eq!(delayed.history.len(), 1);
+            assert_eq!(delayed.history[0].outcome, Outcome::Missed);
+            assert_eq!(delayed.history[0].decision_at_ms, Some(slot + 60_001));
+            assert_eq!(delayed.history[0].finished_ms, Some(slot + 60_001));
+            assert_eq!(delayed.next_at_ms, Some(slot + 60 * 60 * 1000));
+            assert!(v.data.messages(accounts[1]).is_empty());
+            let rollback = &v.data.schedules[2];
+            assert_eq!(rollback.next_at_ms, Some(slot));
+            assert!(rollback.history.is_empty());
+            assert!(v.data.messages(accounts[2]).is_empty());
+            let durable: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(durable.schedules, v.data.schedules);
+            assert!(v.status.contains("skipped"));
+
+            // Synthetic historical target removal: a due row can safely
+            // pause without a history record; status must not tell the
+            // user to look for a nonexistent new run.
+            v.data.accounts.retain(|a| a.id != accounts[2]);
+            v.credentials.remove(accounts[2]);
+            let mut times = [slot, slot].into_iter();
+            v.schedule_tick_with_clock(cx, || times.next().unwrap());
+            assert!(times.next().is_none());
+            assert!(v.data.schedules[2].history.is_empty());
+            assert_eq!(v.data.schedules[2].next_at_ms, None);
+            assert!(v.status.contains("no new run recorded"));
+            let durable: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(durable.schedules, v.data.schedules);
+
+            // Retire the admitted worker before adapter construction.
+            v.busy
+                .get(&accounts[0])
+                .unwrap()
+                .store(true, Ordering::Release);
+            let worker = v.schedule_test_worker.take().unwrap();
+            let completion = worker.send();
+            assert_eq!(
+                v.store
+                    .complete_schedule_worker(
+                        &mut v.data,
+                        &v.credentials,
+                        &mut v.busy,
+                        completion,
+                        slot + 60_002
+                    )
+                    .unwrap(),
+                Outcome::Unknown
+            );
+            assert_eq!(
+                v.data.schedules[0].history[0].decision_at_ms,
+                Some(slot + 10)
+            );
+            assert_eq!(v.data.messages(accounts[0]).len(), 1);
+            assert_eq!(v.data.messages(accounts[0])[0].delivery, Delivery::Unknown);
+            assert!(v.schedule_test_worker.is_none() && v.busy.is_empty());
+            assert!(v.data.messages(accounts[1]).is_empty());
+        });
+    })
+    .unwrap();
+}
