@@ -53,6 +53,26 @@ pub struct Run {
     pub archived_rule: Option<ArchivedRecurrence>,
 }
 impl Run {
+    /// For timed runs this is the planned canonical slot, not an invented
+    /// actual firing time. Manual runs retain their recorded trigger instant.
+    pub fn history_slot_label(&self) -> String {
+        format!(
+            "{:?} • {}: {}",
+            self.outcome,
+            if self.manual {
+                "Manual run"
+            } else {
+                "Scheduled slot"
+            },
+            slot_label(self.slot_ms),
+        )
+    }
+    pub fn history_finished_label(&self) -> String {
+        self.finished_ms.map_or_else(
+            || "Finish not recorded".into(),
+            |ms| format!("Finished: {}", slot_label(ms)),
+        )
+    }
     pub fn archived_recurrence_label(&self) -> Option<String> {
         self.archived_rule.as_ref().map(ArchivedRecurrence::label)
     }

@@ -144,11 +144,15 @@ impl View {
         let Some(dialog) = self.schedule_delete_dialog.take() else {
             return;
         };
+        let id = dialog.review.schedule().id;
         self.status = match self
             .store
             .confirm_schedule_delete(&mut self.data, dialog.review, true)
         {
-            Ok(()) => "Local schedule and run history deleted; chat preserved.".into(),
+            Ok(()) => {
+                self.schedule_history_expanded.remove(&id);
+                "Local schedule and run history deleted; chat preserved.".into()
+            }
             Err(e) => format!("No local schedule deleted: {e}"),
         };
         w.close_dialog_by_id(handle, cx);
