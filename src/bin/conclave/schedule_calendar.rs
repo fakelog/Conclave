@@ -1131,8 +1131,27 @@ mod tests {
             assert!(w.find("calendar-next").visible());
             w.click("calendar-next", cx);
             w.render_frame(cx);
-            assert!(w.find(day_id.clone()).visible());
+            let day = w.find(day_id.clone());
+            let center = day.bounds().center();
+            let viewport = w.viewport_size();
+            assert!(
+                day.visible()
+                    && day.disabled() != Some(true)
+                    && center.x >= px(0.)
+                    && center.x < viewport.width
+                    && center.y >= px(0.)
+                    && center.y < viewport.height,
+                "calendar day is not clickable at {width}x{height}: bounds {:?}, viewport {viewport:?}",
+                day.bounds()
+            );
             w.click(day_id.clone(), cx);
+            // CalendarState emits Selected to DatePickerState through
+            // subscribe_in. GPUI drains that effect only after this outer
+            // update returns, not merely when another frame is painted.
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             let PickerDate::Single(Some(picked)) = view
                 .read(cx)
@@ -1143,7 +1162,7 @@ mod tests {
                 .read(cx)
                 .date()
             else {
-                panic!("explicit civil date not selected");
+                panic!("explicit civil date not selected after event delivery at {width}x{height}");
             };
             assert_eq!(
                 (picked.year(), picked.month(), picked.day()),
