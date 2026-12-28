@@ -3538,6 +3538,15 @@ fn exercise_schedule_review_scope(width: f32, height: f32) {
         assert_eq!(v.store.load().unwrap().schedules[0], expected);
         assert!(!v.data.schedules[0].due(conclave::now_ms()));
         assert!(v.data.messages(aid).is_empty() && v.credentials.is_empty() && v.busy.is_empty());
+        let exact_slot = expected.recorded_next_slot_label(conclave::now_ms());
+        // Ignore only the naturally moving relative minute suffix; the stored
+        // UTC instant and explicit Future marker must be painted verbatim.
+        let exact_prefix = exact_slot.split_once(" (in ").unwrap().0;
+        assert!(
+            gpui_kit::base::test_support::texts(w)
+                .iter()
+                .any(|t| t.text().starts_with(exact_prefix))
+        );
 
         // Actual Pause/Resume pointer commands retain their painted direction.
         // Replaying a stale Pause on a now-paused row used to arm a run.
@@ -3546,6 +3555,12 @@ fn exercise_schedule_review_scope(width: f32, height: f32) {
         click_schedule_list_control(w, toggle.clone(), cx);
         let paused = view.read(cx).data.schedules[0].clone();
         assert!(paused.next_at_ms.is_none());
+        w.render_frame(cx);
+        assert!(
+            gpui_kit::base::test_support::texts(w)
+                .iter()
+                .any(|t| t.text() == "Paused • No upcoming run")
+        );
         let paused_bytes = std::fs::read(&path).unwrap();
         let resume = view.read(cx).schedule_toggle_pin(&paused).unwrap();
         view.update(cx, |v, cx| v.execute_schedule_row_action(&old_pause, w, cx));

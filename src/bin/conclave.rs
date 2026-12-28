@@ -9201,7 +9201,8 @@ impl View {
                 let manual_pin=self.schedule_manual_pin(s);
                 v_flex().w_full().min_w_0().gap_1().p_3().border_1().border_color(cx.theme().border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} → {}",s.name,s.target.name)))
-                    .child(div().text_xs().child(format!("{} • {}",s.recurrence_label(),s.next_at_ms.map_or("Paused/consumed".into(),|t|format!("Due in {} min",t.saturating_sub(now).div_ceil(60000))))))
+                    .child(div().text_xs().child(s.recurrence_label()))
+                    .child(div().text_xs().child({let label=s.recorded_next_slot_label(now);label.clone().test_text(label)}))
                     .when(!s.calendar_available(),|v|v.child(div().text_xs().child("Timezone database changed. Schedule cannot run or resume; create a new reviewed schedule. History retained.")))
                     .when(s.absolute_once.is_some()&&!enabled&&!s.can_resume_absolute(now),|v|v.child(div().text_xs().child("Absolute instant elapsed or consumed; cannot resume or replay. Only unused paused schedules may be explicitly retimed.")))
                     .child(div().text_sm().child(s.prompt.clone()))
