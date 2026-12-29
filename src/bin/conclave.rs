@@ -471,6 +471,22 @@ enum TranscriptExportMode {
     Json,
     Html,
 }
+impl TranscriptExportMode {
+    fn suggested_filename(self) -> &'static str {
+        match self {
+            Self::Markdown => "conversation.md",
+            Self::Json => "conversation.json",
+            Self::Html => "conversation.html",
+        }
+    }
+    fn path_placeholder(self) -> &'static str {
+        match self {
+            Self::Markdown => "New absolute .md export path",
+            Self::Json => "New absolute .json export path",
+            Self::Html => "New absolute .html export path",
+        }
+    }
+}
 #[derive(Clone, PartialEq, Eq)]
 enum TranscriptExportScope {
     Direct(Box<Account>),
@@ -520,6 +536,42 @@ impl TranscriptExportScope {
         }
     }
 }
+// File chooser callbacks can outlive the dialog or its current destination.
+// Pin only local identity/route state; never capture transcript text or
+// credentials in the chooser itself.
+#[derive(Clone, PartialEq, Eq)]
+enum TranscriptExportOwnerPin {
+    Direct(Option<Id>),
+    Group(BTreeMap<Id, conclave::MemberEpoch>),
+}
+impl TranscriptExportOwnerPin {
+    fn capture(data: &Snapshot, scope: &TranscriptExportScope) -> Option<Self> {
+        match scope {
+            TranscriptExportScope::Direct(account) => data
+                .account_lifecycle_revision(account.id)
+                .ok()
+                .map(Self::Direct),
+            TranscriptExportScope::Group { id, .. } => data
+                .rooms
+                .iter()
+                .find(|room| room.id == *id)
+                .map(|room| Self::Group(room.member_epochs.clone())),
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+struct TranscriptExportChooser {
+    token: Id,
+    handle: gpui_kit::component::dialog::DialogId,
+    scope: TranscriptExportScope,
+    mode: TranscriptExportMode,
+    owner: TranscriptExportOwnerPin,
+    route_generation: Id,
+    settings_generation: Id,
+    path_generation: Id,
+    path: String,
+}
+
 #[cfg(test)]
 mod transcript_export_scope_tests {
     use super::{Selection, TranscriptExportScope};
@@ -2000,6 +2052,10 @@ struct View {
     #[cfg(test)]
     memory_goal_restore_fixture: Option<memory_migration::GoalRestoreFixture>,
     export_path: Entity<InputState>,
+    export_path_observed: String,
+    export_path_generation: Id,
+    transcript_export_chooser: Option<TranscriptExportChooser>,
+    transcript_export_chooser_status: Option<&'static str>,
     html_export_review: Option<conclave::export_html::HtmlExportReview>,
     json_export_review: Option<conclave::export_json::JsonExportReview>,
     transcript_export: Option<(TranscriptExportScope, TranscriptExportMode)>,
@@ -2647,7 +2703,25 @@ impl View {
         })
         .detach();
         let export_path =
-            cx.new(|cx| InputState::new(window, cx).placeholder("New absolute .md export path"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("New absolute export path"));
+        cx.observe(&export_path, |this, _, cx| {
+            // Programmatic InputState::set_value does not emit Change.
+            let current = this.export_path.read(cx).value().to_string();
+            if this.export_path_observed != current {
+                this.transcript_export_path_edited(current);
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&export_path, |this, input, event, cx| {
+            // Actual user edits get a fresh generation even if the final
+            // text is the original value (e.g. edit/undo ABA).
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.transcript_export_path_edited(input.read(cx).value().to_string());
+                cx.notify();
+            }
+        })
+        .detach();
         let room_name = cx.new(|cx| InputState::new(window, cx).placeholder("Room name"));
         let mcp_name = cx.new(|cx| InputState::new(window, cx).placeholder("MCP server name"));
         let mcp_endpoint =
@@ -2844,6 +2918,10 @@ impl View {
             #[cfg(test)]
             memory_goal_restore_fixture: None,
             export_path,
+            export_path_observed: String::new(),
+            export_path_generation: Id::new_v4(),
+            transcript_export_chooser: None,
+            transcript_export_chooser_status: None,
             html_export_review: None,
             json_export_review: None,
             transcript_export: None,
@@ -8578,14 +8656,208 @@ impl View {
         if self.workbench_tool.is_some() {
             self.close_workbench_tool(w, cx);
         }
-        self.export_path
-            .update(cx, |input, cx| input.set_value("", w, cx));
+        self.retire_transcript_export_chooser();
+        self.export_path.update(cx, |input, cx| {
+            input.set_value("", w, cx);
+            input.set_placeholder(mode.path_placeholder(), w, cx);
+        });
+        self.export_path_observed.clear();
         self.html_export_review = None;
         self.json_export_review = None;
         self.transcript_export = Some((scope, mode));
         self.open_workbench_tool(WorkbenchPage::Export, w, cx);
     }
+    fn retire_transcript_export_chooser(&mut self) {
+        self.transcript_export_chooser = None;
+        self.transcript_export_chooser_status = None;
+        self.export_path_generation = Id::new_v4();
+    }
+    fn transcript_export_path_edited(&mut self, current: String) {
+        self.export_path_observed = current;
+        self.export_path_generation = Id::new_v4();
+        if self.transcript_export_chooser.take().is_some() {
+            self.transcript_export_chooser_status = Some("Destination changed. Nothing saved.");
+        } else if self.transcript_export_chooser_status
+            != Some("Destination changed. Nothing saved.")
+        {
+            self.transcript_export_chooser_status = None;
+        }
+    }
+    fn choose_transcript_export_destination(
+        &mut self,
+        mode: TranscriptExportMode,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((handle, selection, WorkbenchPage::Export)) = self.workbench_tool else {
+            return;
+        };
+        if self.transcript_export_chooser.is_some()
+            || self.export_path.read(cx).value().as_ref() != self.export_path_observed
+        {
+            return;
+        }
+        let Some(scope) = self.transcript_export_dialog_scope(mode).cloned() else {
+            return;
+        };
+        if scope.selection() != selection {
+            return;
+        }
+        let Some(owner) = TranscriptExportOwnerPin::capture(&self.data, &scope) else {
+            return;
+        };
+        let Some(dirs) = directories::BaseDirs::new() else {
+            self.transcript_export_chooser_status =
+                Some("No local home directory for the system Save chooser. Nothing saved.");
+            cx.notify();
+            return;
+        };
+        // A newly requested destination cannot reuse a previously reviewed
+        // output, even if the system chooser is cancelled.
+        self.html_export_review = None;
+        self.json_export_review = None;
+        let pin = TranscriptExportChooser {
+            token: Id::new_v4(),
+            handle,
+            scope,
+            mode,
+            owner,
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            path_generation: self.export_path_generation,
+            path: self.export_path_observed.clone(),
+        };
+        self.transcript_export_chooser = Some(pin.clone());
+        self.transcript_export_chooser_status = Some("Choose a new local file. Nothing saved.");
+        let response = cx.prompt_for_new_path(dirs.home_dir(), Some(mode.suggested_filename()));
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = match response.await {
+                Ok(Ok(path)) => Ok(path),
+                _ => Err(()),
+            };
+            let _ = weak.update_in(cx, |view, w, cx| {
+                view.finish_transcript_export_destination(&pin, result, w, cx);
+            });
+        })
+        .detach();
+    }
+    fn finish_transcript_export_destination(
+        &mut self,
+        pin: &TranscriptExportChooser,
+        result: std::result::Result<Option<std::path::PathBuf>, ()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transcript_export_chooser.as_ref() != Some(pin) {
+            return;
+        }
+        let current = self.workbench_tool
+            == Some((pin.handle, pin.scope.selection(), WorkbenchPage::Export))
+            && self.transcript_export_dialog_scope(pin.mode) == Some(&pin.scope)
+            && TranscriptExportOwnerPin::capture(&self.data, &pin.scope).as_ref()
+                == Some(&pin.owner)
+            && self.profile_switch_route_generation == pin.route_generation
+            && self.app_settings_scope_generation == pin.settings_generation
+            && self.export_path_generation == pin.path_generation
+            && self.export_path_observed == pin.path
+            && self.export_path.read(cx).value().as_ref() == pin.path;
+        self.transcript_export_chooser = None;
+        self.export_path_generation = Id::new_v4();
+        if !current {
+            self.transcript_export_chooser_status =
+                Some("Conversation or destination changed. Nothing saved.");
+            cx.notify();
+            return;
+        }
+        self.transcript_export_chooser_status = Some(match result {
+            Ok(Some(path)) if path.is_absolute() && path.file_name().is_some() => {
+                if let Some(value) = path
+                    .to_str()
+                    .filter(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
+                {
+                    self.export_path
+                        .update(cx, |input, cx| input.set_value(value, w, cx));
+                    if self.export_path.read(cx).value().as_ref() == value {
+                        self.export_path_observed = value.to_owned();
+                        "Destination selected. Nothing saved."
+                    } else {
+                        self.export_path
+                            .update(cx, |input, cx| input.set_value(&pin.path, w, cx));
+                        self.export_path_observed = self.export_path.read(cx).value().to_string();
+                        "Choose a path that can be represented exactly. Nothing saved."
+                    }
+                } else {
+                    "Choose a path that can be represented exactly. Nothing saved."
+                }
+            }
+            Ok(Some(_)) => "Choose an absolute local file path. Nothing saved.",
+            Ok(None) => "Save chooser cancelled. Nothing saved.",
+            Err(()) => {
+                #[cfg(target_os = "linux")]
+                {
+                    "System Save chooser unavailable. Check XDG desktop portal FileChooser support. Nothing saved."
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "System Save chooser unavailable. Nothing saved."
+                }
+            }
+        });
+        cx.notify();
+    }
+    fn transcript_export_destination_fields(
+        &self,
+        mode: TranscriptExportMode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pending = self.transcript_export_chooser.is_some();
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("transcript-export-path")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Input::new(&self.export_path)
+                                    .aria_label("New absolute output path"),
+                            ),
+                    )
+                    .child(
+                        Button::new("transcript-export-choose-destination")
+                            .small()
+                            .label(if pending {
+                                "Choosing…"
+                            } else {
+                                "Choose destination…"
+                            })
+                            .disabled(pending)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.choose_transcript_export_destination(mode, w, cx)
+                            })),
+                    ),
+            )
+            .when_some(self.transcript_export_chooser_status, |panel, status| {
+                panel.child(
+                    div()
+                        .id("transcript-export-chooser-status")
+                        .test_support()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(status.test_text(status)),
+                )
+            })
+    }
     fn prepare_json_export(&mut self, cx: &mut Context<Self>) {
+        if self.transcript_export_chooser.is_some() {
+            return;
+        }
         let Some(scope) = self.transcript_export_dialog_scope(TranscriptExportMode::Json) else {
             self.json_export_review = None;
             self.status = "Export target changed. Open its menu again.".into();
@@ -8607,6 +8879,9 @@ impl View {
         cx.notify();
     }
     fn confirm_json_export(&mut self, cx: &mut Context<Self>) {
+        if self.transcript_export_chooser.is_some() {
+            return;
+        }
         let Some(review) = self.json_export_review.take() else {
             return;
         };
@@ -8629,6 +8904,9 @@ impl View {
         cx.notify();
     }
     fn prepare_html_export(&mut self, cx: &mut Context<Self>) {
+        if self.transcript_export_chooser.is_some() {
+            return;
+        }
         let Some(scope) = self.transcript_export_dialog_scope(TranscriptExportMode::Html) else {
             self.html_export_review = None;
             self.status = "Export target changed. Open its menu again.".into();
@@ -8650,6 +8928,9 @@ impl View {
         cx.notify();
     }
     fn confirm_html_export(&mut self, cx: &mut Context<Self>) {
+        if self.transcript_export_chooser.is_some() {
+            return;
+        }
         let Some(review) = self.html_export_review.take() else {
             return;
         };
@@ -8672,6 +8953,9 @@ impl View {
         cx.notify();
     }
     fn save_markdown_export(&mut self, cx: &mut Context<Self>) {
+        if self.transcript_export_chooser.is_some() {
+            return;
+        }
         let Some(scope) = self
             .transcript_export_dialog_scope(TranscriptExportMode::Markdown)
             .cloned()
@@ -14717,8 +15001,8 @@ impl View {
             {
                 return panel
                     .child(div().text_sm().child("Save the selected conversation to a new private local Markdown file. Nothing uploaded."))
-                    .child(Input::new(&self.export_path))
-                    .child(Button::new("save-transcript").primary().label("Save as new .md")
+                    .child(self.transcript_export_destination_fields(TranscriptExportMode::Markdown,cx))
+                    .child(Button::new("save-transcript").primary().label("Save as new .md").disabled(self.transcript_export_chooser.is_some())
                         .on_click(cx.listener(|this,_,_,cx|this.save_markdown_export(cx))));
             }
             if self
@@ -14727,15 +15011,15 @@ impl View {
             {
                 return panel
                     .child(div().text_xs().child("Local structured JSON. Visible message text is preserved, including any private text. No raw account or credential fields, provider routes, attachment bytes or receipt IDs. Group export excludes retained private DM history."))
-                    .child(Input::new(&self.export_path))
-                    .child(Button::new("review-transcript-json").label("Review private JSON export").on_click(cx.listener(|this,_,_,cx|this.prepare_json_export(cx))))
+                    .child(self.transcript_export_destination_fields(TranscriptExportMode::Json,cx))
+                    .child(Button::new("review-transcript-json").label("Review private JSON export").disabled(self.transcript_export_chooser.is_some()).on_click(cx.listener(|this,_,_,cx|this.prepare_json_export(cx))))
                     .when_some(self.json_export_review.as_ref(),|p,review|p
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {} messages · {} bytes",review.summary().title,review.summary().message_count,review.summary().bytes)))
                         .child(div().text_xs().child(format!("Path: {}", review.summary().destination.display())))
                         .child(div().text_xs().child(format!("Review SHA-256: {}",review.summary().approval_sha256)))
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child("JSON preview (first 4096 characters; full content includes all selected messages)"))
                         .child(div().id("transcript-json-preview").max_h(px(180.)).overflow_y_scroll().text_xs().child(review.json().chars().take(4096).collect::<String>()).test_support())
-                        .child(Button::new("confirm-transcript-json").primary().label("Save reviewed JSON once").on_click(cx.listener(|this,_,_,cx|this.confirm_json_export(cx))))
+                        .child(Button::new("confirm-transcript-json").primary().label("Save reviewed JSON once").disabled(self.transcript_export_chooser.is_some()).on_click(cx.listener(|this,_,_,cx|this.confirm_json_export(cx))))
                         .child(Button::new("discard-transcript-json").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.json_export_review=None;cx.notify();}))));
             }
             if self
@@ -14745,14 +15029,14 @@ impl View {
                 return panel.child("The conversation changed; close and reopen its export menu.");
             }
             return panel
-                .child(Input::new(&self.export_path))
-                .child(Button::new("review-transcript-html").label("Review private HTML export").on_click(cx.listener(|this,_,_,cx|this.prepare_html_export(cx))))
+                .child(self.transcript_export_destination_fields(TranscriptExportMode::Html,cx))
+                .child(Button::new("review-transcript-html").label("Review private HTML export").disabled(self.transcript_export_chooser.is_some()).on_click(cx.listener(|this,_,_,cx|this.prepare_html_export(cx))))
                 .when_some(self.html_export_review.as_ref(),|p,review|p
                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("{} · {} messages · {} bytes",review.summary().title,review.summary().message_count,review.summary().bytes)))
                     .child(div().text_xs().child(format!("Path: {}",review.summary().destination.display())))
                     .child(div().text_xs().child(format!("Review SHA-256: {}",review.summary().approval_sha256)))
                     .child(div().text_xs().child("Local private HTML, no live resources. Group export excludes retained private DM history."))
-                    .child(Button::new("confirm-transcript-html").primary().label("Save reviewed HTML once").on_click(cx.listener(|this,_,_,cx|this.confirm_html_export(cx))))
+                    .child(Button::new("confirm-transcript-html").primary().label("Save reviewed HTML once").disabled(self.transcript_export_chooser.is_some()).on_click(cx.listener(|this,_,_,cx|this.confirm_html_export(cx))))
                     .child(Button::new("discard-transcript-html").label("Discard review").on_click(cx.listener(|this,_,_,cx|{this.html_export_review=None;cx.notify();}))))
                 ;
         }
@@ -14813,6 +15097,7 @@ impl View {
                 self.prompt_fill = None;
                 self.prompt_reset(w, cx);
             } else if page == WorkbenchPage::Export {
+                self.retire_transcript_export_chooser();
                 self.html_export_review = None;
                 self.json_export_review = None;
                 self.transcript_export = None;
@@ -14945,6 +15230,7 @@ impl View {
                                     view.prompt_reset(w, cx);
                                 }
                                 if page == WorkbenchPage::Export {
+                                    view.retire_transcript_export_chooser();
                                     view.html_export_review = None;
                                     view.json_export_review = None;
                                     view.transcript_export = None;

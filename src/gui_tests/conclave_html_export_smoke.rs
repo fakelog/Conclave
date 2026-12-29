@@ -488,3 +488,300 @@ fn exercise_html_export() {
         "Private HTML export: actual direct/group Review + Confirm pointer controls, exact review title/count/path/SHA, stale path/source/target refused, exclusive mode0600 files equal reviewed bytes, escaped inert markup, retained member DM excluded; physical {dimensions:?}; no credentials/network/upload."
     );
 }
+
+#[test]
+fn native_full_transcript_system_save_choices_and_stale_scope() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let mut cx = gpui_kit::TestAppContext::build(
+                gpui_kit::TestDispatcher::new(0),
+                Some("full-transcript-system-save"),
+            );
+            exercise_full_transcript_chooser(&mut cx);
+            cx.run_until_parked();
+            cx.quit();
+            cx.run_until_parked();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_full_transcript_chooser(cx: &mut gpui_kit::TestAppContext) {
+    use super::{TranscriptExportMode as Mode, TranscriptExportScope};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for suffix in ["direct", "member"] {
+        let mut a = Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("fixture-profile-{suffix}"));
+        a.remote_room = Some(format!("fixture-room-{suffix}"));
+        ids.push(a.id);
+        data.add_account(a).unwrap();
+    }
+    let (direct, member) = (ids[0], ids[1]);
+    let direct_text = "Synthetic DIRECT Ω";
+    let private_text = "Retained PRIVATE GROUP DM";
+    let group_text = "Synthetic GROUP public Ω";
+    for (id, body) in [(direct, direct_text), (member, private_text)] {
+        data.append(
+            id,
+            Message::new(Role::Assistant, body.into(), None, Delivery::Accepted).unwrap(),
+        )
+        .unwrap();
+    }
+    let group = data
+        .create_owned_room("Public group", vec![member], RoomMode::Manual)
+        .unwrap();
+    data.rooms
+        .iter_mut()
+        .find(|r| r.id == group)
+        .unwrap()
+        .messages
+        .push(
+            Message::new(
+                Role::Assistant,
+                group_text.into(),
+                Some(member),
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        );
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let expected_md = conclave::export::markdown_current(
+        &data,
+        TranscriptTarget::DirectAccount(direct),
+        "direct",
+        data.messages(direct),
+        &data
+            .accounts
+            .iter()
+            .map(|a| (a.id, a.name.clone()))
+            .collect(),
+    )
+    .unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1400.), px(1800.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let window = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    let open = |cx: &mut gpui_kit::TestAppContext, mode, selection| {
+        cx.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(selection, w, cx);
+                let scope = TranscriptExportScope::capture(&v.data, selection).unwrap();
+                v.open_transcript_export(scope, mode, w, cx);
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let set_path = |cx: &mut gpui_kit::TestAppContext, path: &Path| {
+        cx.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.export_path
+                    .update(cx, |i, cx| i.set_value(path.to_str().unwrap(), w, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let assert_path = |cx: &mut gpui_kit::TestAppContext, value: &str, status: &str| {
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!(v.export_path.read(cx).value().as_ref(), value);
+            assert!(v.transcript_export_chooser.is_none());
+            assert!(v.transcript_export_chooser_status.unwrap().contains(status));
+        });
+    };
+    let choose = |cx: &mut gpui_kit::TestAppContext, mode| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("transcript-export-choose-destination", cx);
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.transcript_export_chooser.is_some());
+            assert_eq!(
+                w.find(match mode {
+                    Mode::Markdown => "save-transcript",
+                    Mode::Json => "review-transcript-json",
+                    Mode::Html => "review-transcript-html",
+                })
+                .disabled(),
+                Some(true)
+            );
+            view.update(cx, |v, cx| {
+                v.save_markdown_export(cx);
+                v.prepare_json_export(cx);
+                v.confirm_json_export(cx);
+                v.prepare_html_export(cx);
+                v.confirm_html_export(cx);
+                assert!(v.html_export_review.is_none() && v.json_export_review.is_none());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let answer = |cx: &mut gpui_kit::TestAppContext, path: Option<std::path::PathBuf>| {
+        cx.simulate_new_path_selection(|_| path);
+        cx.run_until_parked();
+    };
+    let old = dir.path().join("old-destination");
+    let stale = dir.path().join("stale-destination");
+    let edited = dir.path().join("edited-destination");
+    open(cx, Mode::Markdown, Selection::Account(direct));
+    set_path(cx, &old);
+    choose(cx, Mode::Markdown);
+    set_path(cx, &edited);
+    set_path(cx, &old);
+    answer(cx, Some(stale.clone()));
+    assert_path(cx, old.to_str().unwrap(), "changed");
+    assert!(!stale.exists());
+    choose(cx, Mode::Markdown);
+    open(cx, Mode::Markdown, Selection::Account(direct));
+    answer(cx, Some(stale.clone()));
+    cx.update(|cx| {
+        let v = view.read(cx);
+        assert!(v.export_path.read(cx).value().is_empty());
+        assert!(v.transcript_export_chooser.is_none());
+    });
+    set_path(cx, &old);
+    choose(cx, Mode::Markdown);
+    cx.update_window(window, |_, w, cx| {
+        let pin = view.read(cx).transcript_export_chooser.clone().unwrap();
+        view.update(cx, |v, cx| {
+            v.finish_transcript_export_destination(&pin, Err(()), w, cx)
+        });
+    })
+    .unwrap();
+    answer(cx, None);
+    assert_path(cx, old.to_str().unwrap(), "XDG desktop portal");
+    choose(cx, Mode::Markdown);
+    answer(cx, Some("relative.md".into()));
+    assert_path(cx, old.to_str().unwrap(), "absolute");
+    assert!(!old.exists());
+
+    for (mode, selection, ext) in [
+        (Mode::Markdown, Selection::Account(direct), "md"),
+        (Mode::Json, Selection::Room(group), "json"),
+        (Mode::Html, Selection::Room(group), "html"),
+    ] {
+        assert_eq!(mode.suggested_filename(), format!("conversation.{ext}"));
+        open(cx, mode, selection);
+        set_path(cx, &old);
+        choose(cx, mode);
+        answer(cx, None);
+        assert_path(cx, old.to_str().unwrap(), "cancelled");
+        choose(cx, mode);
+        let destination = dir.path().join(format!("conversation-東京 Ω.{ext}"));
+        answer(cx, Some(destination.clone()));
+        assert_path(cx, destination.to_str().unwrap(), "selected");
+        assert!(!destination.exists() && !old.exists());
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let expected = match mode {
+                Mode::Markdown => {
+                    w.click("save-transcript", cx);
+                    expected_md.clone()
+                }
+                Mode::Json => {
+                    w.click("review-transcript-json", cx);
+                    w.render_frame(cx);
+                    let expected = view
+                        .read(cx)
+                        .json_export_review
+                        .as_ref()
+                        .unwrap()
+                        .json()
+                        .to_owned();
+                    assert!(!destination.exists());
+                    w.click("confirm-transcript-json", cx);
+                    expected
+                }
+                Mode::Html => {
+                    w.click("review-transcript-html", cx);
+                    w.render_frame(cx);
+                    let expected = view
+                        .read(cx)
+                        .html_export_review
+                        .as_ref()
+                        .unwrap()
+                        .html()
+                        .to_owned();
+                    assert!(!destination.exists());
+                    w.click("confirm-transcript-html", cx);
+                    expected
+                }
+            };
+            let actual = std::fs::read_to_string(&destination).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                std::fs::metadata(&destination)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert!(actual.contains(if mode == Mode::Markdown {
+                direct_text
+            } else {
+                group_text
+            }));
+            assert!(!actual.contains(private_text));
+            assert_eq!(std::fs::read(view.read(cx).store.path()).unwrap(), baseline);
+        })
+        .unwrap();
+        choose(cx, mode);
+        answer(cx, Some(destination.clone()));
+        let before = std::fs::read(&destination).unwrap();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(
+                match mode {
+                    Mode::Markdown => "save-transcript",
+                    Mode::Json => "review-transcript-json",
+                    Mode::Html => "review-transcript-html",
+                },
+                cx,
+            );
+            assert_eq!(std::fs::read(&destination).unwrap(), before);
+            assert!(
+                view.read(cx).html_export_review.is_none()
+                    && view.read(cx).json_export_review.is_none()
+            );
+        })
+        .unwrap();
+    }
+    assert!(!old.exists() && !stale.exists() && !edited.exists());
+    println!(
+        "Full transcript chooser: three modes, exact Unicode output, private DM excluded, cancel/error/invalid/ABA/reopen fenced, existing output unchanged, workspace unchanged."
+    );
+}
