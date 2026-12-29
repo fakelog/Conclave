@@ -7332,10 +7332,10 @@ mod tests {
                             break;
                         }
                         assert!(!line.is_empty());
-                        if let Some((name, value)) = line.split_once(':') {
-                            if name.eq_ignore_ascii_case("accept-encoding") {
-                                encoding.push(value.trim().to_owned());
-                            }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("accept-encoding")
+                        {
+                            encoding.push(value.trim().to_owned());
                         }
                     }
                     write!(socket, "HTTP/1.1 200 OK\r\n{headers}Content-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
