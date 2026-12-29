@@ -981,6 +981,86 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_assignment_preserves_unmoved_custom_slots_and_rejects_other_providers() {
+        let (mut state, a, b, c) = fixture();
+        let d = account("Direct D");
+        let e = account("Direct E");
+        let non_dot = Account::new(
+            "Other provider",
+            Provider::GeminiApi,
+            Provider::GeminiApi.default_url(),
+            Provider::GeminiApi.default_model(),
+        )
+        .unwrap();
+        for account in [&d, &e, &non_dot] {
+            state.add_account(account.clone()).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut sections = Vec::new();
+        for name in ["Work", "Personal"] {
+            let create = SectionChangeReview::create(&state, name).unwrap();
+            sections.push(created_id(&create));
+            store
+                .confirm_section_change(&mut state, create, true)
+                .unwrap();
+        }
+        let (work, personal) = (sections[0], sections[1]);
+        for (id, section) in [
+            (a.id, work),
+            (b.id, work),
+            (c.id, work),
+            (d.id, personal),
+            (e.id, personal),
+        ] {
+            let assign = SectionChangeReview::assign(&state, id, Some(section)).unwrap();
+            store
+                .confirm_section_change(&mut state, assign, true)
+                .unwrap();
+        }
+        for (section, moved, prior) in [(work, c.id, a.id), (personal, e.id, d.id)] {
+            let reorder =
+                SectionChangeReview::reorder_account(&state, section, moved, Some(prior)).unwrap();
+            store
+                .confirm_section_change(&mut state, reorder, true)
+                .unwrap();
+        }
+        assert!(SectionChangeReview::assign(&state, non_dot.id, Some(work)).is_ok());
+        assert!(SectionChangeReview::assign_from_sidebar(&state, non_dot.id, Some(work)).is_err());
+        let baseline = other_state(&state);
+        let move_a =
+            SectionChangeReview::assign_from_sidebar(&state, a.id, Some(personal)).unwrap();
+        store
+            .confirm_section_change(&mut state, move_a, true)
+            .unwrap();
+        assert_eq!(
+            state.local_section_account_order(work).unwrap(),
+            vec![c.id, b.id]
+        );
+        assert_eq!(
+            state.local_section_account_order(personal).unwrap(),
+            vec![e.id, d.id, a.id]
+        );
+        assert_eq!(other_state(&state), baseline);
+        let back = SectionChangeReview::assign_from_sidebar(&state, a.id, None).unwrap();
+        store
+            .confirm_section_change(&mut state, back, true)
+            .unwrap();
+        assert_eq!(
+            state.local_section_account_order(work).unwrap(),
+            vec![c.id, b.id]
+        );
+        assert_eq!(
+            state.local_section_account_order(personal).unwrap(),
+            vec![e.id, d.id]
+        );
+        assert_eq!(other_state(&state), baseline);
+        assert_eq!(other_state(&store.load().unwrap()), baseline);
+    }
+
+    #[test]
     fn backward_default_omitted_and_invalid_preferences_rejected() {
         let (state, a, _, _) = fixture();
         let original = serde_json::to_value(&state).unwrap();
