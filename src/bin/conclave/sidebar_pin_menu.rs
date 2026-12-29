@@ -1,5 +1,6 @@
 //! Local row-specific context commands. No selection or transport changes.
 use super::*;
+use conclave::local_sections::{LocalSection, SectionChangeReview};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use sidebar_keyboard::{Roster, Row};
 
@@ -26,6 +27,13 @@ struct Action {
     opening: Id,
     rename: Option<room_rename::SidebarRoomRenamePin>,
     account_title: Option<account_rename::SidebarTitlePin>,
+    section_move: Option<SectionMove>,
+}
+
+#[derive(Clone)]
+struct SectionMove {
+    source: Option<Id>,
+    destinations: Vec<Option<LocalSection>>,
 }
 
 impl View {
@@ -118,11 +126,27 @@ impl View {
             Row::Account(id) => self.sidebar_account_title_pin(id, opening, cx),
             Row::Room(_) => None,
         };
+        let section_move = match &pin.target {
+            Target::Account(account, _, _) if account.provider == Provider::Dot => {
+                let sections = self.data.local_sections();
+                let source = sections.assigned_section(account.id);
+                let destinations: Vec<_> = std::iter::once(None)
+                    .chain(sections.sections().iter().cloned().map(Some))
+                    .filter(|destination| destination.as_ref().map(LocalSection::id) != source)
+                    .collect();
+                (!destinations.is_empty()).then_some(SectionMove {
+                    source,
+                    destinations,
+                })
+            }
+            _ => None,
+        };
         Some(Action {
             pin: pin.clone(),
             opening,
             rename,
             account_title,
+            section_move,
         })
     }
     fn sidebar_pin_dismiss(&mut self, opening: Id) {
@@ -165,6 +189,45 @@ impl View {
             self.open_sidebar_account_title(title, w, cx);
         }
     }
+    fn sidebar_section_move_apply(
+        &mut self,
+        action: &Action,
+        destination: &Option<LocalSection>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Row::Account(id), Some(movement)) = (action.pin.row, action.section_move.as_ref())
+        else {
+            return;
+        };
+        if self.sidebar_pin_menu_open != Some(action.opening)
+            || !self.sidebar_pin_current(&action.pin, w, cx)
+            || w.has_active_prompt()
+            || !movement.destinations.contains(destination)
+            || self.data.local_sections().assigned_section(id) != movement.source
+            || destination.as_ref().is_some_and(|section| {
+                self.data.local_sections().section(section.id()) != Some(section)
+            })
+        {
+            return;
+        }
+        self.sidebar_pin_menu_open = None;
+        let result = SectionChangeReview::assign_from_sidebar(
+            &self.data,
+            id,
+            destination.as_ref().map(LocalSection::id),
+        )
+        .and_then(|review| {
+            self.store
+                .confirm_section_change(&mut self.data, review, true)
+        });
+        self.status = match result {
+            Ok(()) => "Moved to local sidebar section. No conversation or route changed.".into(),
+            Err(error) => format!("Local section not changed: {error}"),
+        };
+        cx.notify();
+    }
+
     pub(super) fn sidebar_pin_menu(
         &self,
         row: Row,
@@ -237,6 +300,25 @@ impl View {
                         }),
                     );
                 }
+                if let Some(movement) = &action.section_move {
+                    menu = menu.scrollable(true).separator().label("Move to section");
+                    for destination in &movement.destinations {
+                        let label = destination.as_ref().map_or_else(
+                            || "Bots (default)".to_owned(),
+                            |section| format!("Section: {}", section.name()),
+                        );
+                        let destination = destination.clone();
+                        let action = action.clone();
+                        let action_owner = owner.clone();
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                            if let Some(entity) = action_owner.upgrade() {
+                                entity.update(cx, |view, cx| {
+                                    view.sidebar_section_move_apply(&action, &destination, w, cx)
+                                });
+                            }
+                        }));
+                    }
+                }
                 menu
             })
             .occlude(true)
@@ -249,6 +331,325 @@ mod tests {
     use super::*;
     use gpui_kit::test::{TestQueryExt, TestWindowExt};
     use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn sidebar_move_section_nonselected_and_current_exact() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_move_section(width, height))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    fn exercise_move_section(width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut ids = Vec::new();
+        for index in 0..5 {
+            let mut account =
+                Account::new("Same name", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            account.remote_profile = Some(format!("fixture-profile-{index}"));
+            account.remote_room = Some(format!("fixture-room-{index}"));
+            ids.push(account.id);
+            data.add_account(account).unwrap();
+        }
+        let (a, b, c, d, member) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
+        let current_account = data.account(a).unwrap().clone();
+        let room = data
+            .create_owned_room("Group", vec![member], conclave::RoomMode::Manual)
+            .unwrap();
+        data.set_account_pinned(c, true).unwrap();
+        let create = SectionChangeReview::create(&data, "Research section").unwrap();
+        let conclave::local_sections::SectionChangeSummary::Create { section } = create.summary()
+        else {
+            panic!("expected section creation");
+        };
+        let work = section.id();
+        store
+            .confirm_section_change(&mut data, create, true)
+            .unwrap();
+        let mut extra = Vec::new();
+        for name in std::iter::once("Bots (default)".to_owned())
+            .chain((0..30).map(|i| format!("Extra section {i}")))
+        {
+            let create = SectionChangeReview::create(&data, &name).unwrap();
+            let conclave::local_sections::SectionChangeSummary::Create { section } =
+                create.summary()
+            else {
+                panic!("expected named section");
+            };
+            extra.push(section.id());
+            store
+                .confirm_section_change(&mut data, create, true)
+                .unwrap();
+        }
+        let duplicate = extra[0];
+        let last = *extra.last().unwrap();
+        assert_eq!(
+            data.local_sections().sections().len(),
+            conclave::local_sections::MAX_LOCAL_SECTIONS
+        );
+        let assign = SectionChangeReview::assign(&data, d, Some(work)).unwrap();
+        store
+            .confirm_section_change(&mut data, assign, true)
+            .unwrap();
+        let revision = data.local_sections().revision();
+        store
+            .toggle_local_section(&mut data, work, revision, false)
+            .unwrap();
+        let revision = data.local_sections().revision();
+        store
+            .toggle_local_section(&mut data, duplicate, revision, false)
+            .unwrap();
+        let baseline = data.clone();
+        let outside_sections = |mut value: serde_json::Value| {
+            value.as_object_mut().unwrap().remove("local_sections");
+            value
+        };
+        let stable_bytes = outside_sections(serde_json::to_value(&baseline).unwrap());
+        let initial_bytes = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        app.run_until_parked();
+        let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let element = |id| SharedString::from(format!("account-{id}"));
+        let flag = Arc::new(AtomicBool::new(false));
+        let route = app
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                w.click(element(a), cx);
+                // Selection precedes synthetic credentials; inert fixture lease,
+                // no provider/account connection is ever started.
+                view.update(cx, |v, cx| {
+                    v.credentials
+                        .set(a, "synthetic-only-current-lease".into())
+                        .unwrap();
+                    v.dot_pane = DotPane::Chat;
+                    v.workbench_page = WorkbenchPage::Chat;
+                    v.dot_live = Some((current_account.clone(), flag.clone()));
+                    v.composer.update(cx, |input, cx| {
+                        input.set_value("Keep exact active text", w, cx)
+                    });
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                let v = view.read(cx);
+                assert!(v.selection == Selection::Account(a));
+                assert!(v.data.local_sections().section(work).unwrap().collapsed());
+                assert!(w.find(element(b)).visible());
+                assert!(w.try_find(element(d)).is_none());
+                assert!(w.try_find(element(member)).is_none());
+                (
+                    v.profile_switch_route_generation,
+                    v.app_settings_scope_generation,
+                    v.account_fact_scope_generation,
+                    v.schedule_row_action_generation,
+                    v.credentials.generation(a),
+                )
+            })
+            .unwrap();
+        app.run_until_parked();
+
+        // Exact stale opening and section-label change, with only fixture
+        // state changed in a sibling store and no effect on the real test workspace.
+        app.update_window(handle, |_, w, app| {
+            w.render_frame(app);
+            view.update(app, |v, cx| {
+                let pin = v.sidebar_pin_capture(Row::Account(b)).unwrap();
+                let old = v.sidebar_pin_open(&pin, w, cx).unwrap();
+                let current = v.sidebar_pin_open(&pin, w, cx).unwrap();
+                let destination = old.section_move.as_ref().unwrap().destinations[0].clone();
+                assert_eq!(destination.as_ref().map(LocalSection::id), Some(work));
+                v.sidebar_section_move_apply(&old, &destination, w, cx);
+                assert_eq!(v.sidebar_pin_menu_open, Some(current.opening));
+                let before = v.data.clone();
+                let fixture_store = Store::new(dir.path().join("shadow.json")).lock().unwrap();
+                let rename =
+                    SectionChangeReview::rename(&v.data, work, "Changed destination").unwrap();
+                fixture_store
+                    .confirm_section_change(&mut v.data, rename, true)
+                    .unwrap();
+                v.sidebar_section_move_apply(&current, &destination, w, cx);
+                assert_eq!(v.data.local_sections().assigned_section(b), None);
+                v.data = before;
+                v.sidebar_pin_dismiss(current.opening);
+                let grouped = v.sidebar_pin_capture(Row::Account(member)).unwrap();
+                assert!(v.sidebar_pin_open(&grouped, w, cx).is_none());
+                let group = v
+                    .sidebar_pin_open(&v.sidebar_pin_capture(Row::Room(room)).unwrap(), w, cx)
+                    .unwrap();
+                assert!(group.section_move.is_none());
+                v.sidebar_pin_dismiss(group.opening);
+                cx.notify();
+            });
+        })
+        .unwrap();
+        app.run_until_parked();
+        assert_eq!(std::fs::read(&path).unwrap(), initial_bytes);
+
+        // Actual stock pointer menu for same-name nonselected and then
+        // selected rows. Only the other destination is displayed.
+        for (target, to, label, absent_label) in [
+            (b, Some(work), "Section: Research section", "Bots (default)"),
+            (
+                b,
+                Some(duplicate),
+                "Section: Bots (default)",
+                "Section: Research section",
+            ),
+            (b, None, "Bots (default)", "Section: Bots (default)"),
+            (a, Some(work), "Section: Research section", "Bots (default)"),
+            (a, None, "Bots (default)", "Section: Research section"),
+        ] {
+            app.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find(element(target)).visible());
+                w.right_click(element(target), cx);
+                w.render_frame(cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+            app.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                let item = w
+                    .find_all_by_label(label)
+                    .into_iter()
+                    .find(|n| n.role() == Some(gpui_kit::Role::MenuItem))
+                    .expect("stock destination menu item");
+                assert!(item.visible());
+                assert_ne!(item.disabled(), Some(true));
+                if to == Some(duplicate) {
+                    assert!(
+                        w.find_all_by_label("Bots (default)")
+                            .iter()
+                            .any(|item| item.role() == Some(gpui_kit::Role::MenuItem)
+                                && item.visible())
+                    );
+                }
+                assert!(
+                    !w.find_all_by_label(absent_label)
+                        .iter()
+                        .any(|item| item.role() == Some(gpui_kit::Role::MenuItem))
+                );
+                w.within("popup-menu")
+                    .click(item.path().last().unwrap().clone(), cx);
+                w.render_frame(cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+            app.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                let v = view.read(cx);
+                assert!(v.selection == Selection::Account(a));
+                assert_eq!(
+                    v.composer.read(cx).value().as_ref(),
+                    "Keep exact active text"
+                );
+                assert_eq!(v.data.local_sections().assigned_section(target), to);
+                assert!(!v.data.local_sections().section(work).unwrap().collapsed());
+                assert!(w.find(element(target)).visible());
+                assert!(w.find(element(d)).visible());
+                assert!(v.data.is_account_pinned(c));
+                assert!(v.dot_watch.is_none() && v.group_watch.is_none());
+                assert!(v.dot_live.as_ref().is_some_and(|(account, lease)| account
+                    == &current_account
+                    && Arc::ptr_eq(lease, &flag)));
+                assert!(!flag.load(Ordering::Acquire));
+                assert!(v.sidebar_pin_menu_open.is_none());
+                assert_eq!(
+                    route,
+                    (
+                        v.profile_switch_route_generation,
+                        v.app_settings_scope_generation,
+                        v.account_fact_scope_generation,
+                        v.schedule_row_action_generation,
+                        v.credentials.generation(a)
+                    )
+                );
+                assert_eq!(
+                    outside_sections(serde_json::to_value(&v.data).unwrap()),
+                    stable_bytes
+                );
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap())
+                        .unwrap(),
+                    serde_json::to_value(&v.data).unwrap()
+                );
+            })
+            .unwrap();
+        }
+        // At the full 32-section limit, keyboard Up wraps to the final
+        // destination, using the stock scroll-to-item behavior.
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.right_click(element(b), cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.press("up", cx);
+            w.render_frame(cx);
+            let last_item = w
+                .find_all_by_label("Section: Extra section 29")
+                .into_iter()
+                .find(|n| n.role() == Some(gpui_kit::Role::MenuItem))
+                .unwrap();
+            assert!(last_item.visible());
+            w.press("enter", cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(v.data.local_sections().assigned_section(b), Some(last));
+            assert!(v.selection == Selection::Account(a));
+            assert_eq!(
+                v.composer.read(cx).value().as_ref(),
+                "Keep exact active text"
+            );
+            assert!(!flag.load(Ordering::Acquire));
+            assert_eq!(
+                outside_sections(serde_json::to_value(&v.data).unwrap()),
+                stable_bytes
+            );
+            assert!(w.find(element(b)).visible());
+        })
+        .unwrap();
+    }
 
     #[::core::prelude::v1::test]
     fn sidebar_context_pin_nonselected_exact() {
