@@ -80,6 +80,48 @@ impl EagerMap {
     }
 }
 
+/// Settings is a temporary center view, not a navigation to another chat.
+/// Retain only the exact local viewport; this pin grants no chat action.
+pub(super) struct SettingsScrollPin {
+    account: Account,
+    navigation: Id,
+    scroll: Id,
+    credential: Option<Id>,
+    lifecycle: Option<Id>,
+}
+impl SettingsScrollPin {
+    pub(super) fn capture(view: &View) -> Option<Self> {
+        let account = view.direct_search_account()?;
+        if view.room_creating
+            || (account.provider == Provider::Dot && view.dot_pane == DotPane::Native)
+            || !view.virtual_direct.as_ref()?.matches(account)
+        {
+            return None;
+        }
+        Some(Self {
+            account: account.clone(),
+            navigation: view.profile_switch_route_generation,
+            scroll: view.direct_scroll_generation,
+            credential: view.credentials.generation(account.id),
+            lifecycle: view.data.account_lifecycle_revision(account.id).ok()?,
+        })
+    }
+
+    pub(super) fn current(&self, view: &View) -> bool {
+        view.direct_search_account() == Some(&self.account)
+            && !view.room_creating
+            && !(self.account.provider == Provider::Dot && view.dot_pane == DotPane::Native)
+            && self.navigation == view.profile_switch_route_generation
+            && self.scroll == view.direct_scroll_generation
+            && self.credential == view.credentials.generation(self.account.id)
+            && view.data.account_lifecycle_revision(self.account.id).ok() == Some(self.lifecycle)
+            && view
+                .virtual_direct
+                .as_ref()
+                .is_some_and(|t| t.matches(&self.account))
+    }
+}
+
 /// A single coherent, borrowed model/search projection. Only the retained
 /// timeline copies messages, author names or query text when they change.
 pub(super) struct DirectProjection<'a> {

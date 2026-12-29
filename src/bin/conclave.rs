@@ -1840,6 +1840,7 @@ struct View {
     group_scroll_request: Option<virtual_group::GroupScrollRequest>,
     virtual_direct: Option<virtual_direct::DirectTimeline>,
     direct_eager_map: Option<virtual_direct::EagerMap>,
+    direct_settings_scroll: Option<virtual_direct::SettingsScrollPin>,
     virtual_direct_request: Option<virtual_direct::ScrollRequest>,
     #[cfg(test)]
     virtual_direct_disabled: bool,
@@ -2690,6 +2691,7 @@ impl View {
             group_scroll_request: None,
             virtual_direct: None,
             direct_eager_map: None,
+            direct_settings_scroll: None,
             virtual_direct_request: None,
             #[cfg(test)]
             virtual_direct_disabled: false,
@@ -12742,8 +12744,24 @@ impl View {
         if self.virtual_direct_disabled {
             self.virtual_direct = None;
             self.direct_eager_map = None;
+            self.direct_settings_scroll = None;
             self.virtual_direct_request = None;
             return;
+        }
+        if let Some(pin) = self.direct_settings_scroll.as_ref() {
+            if !pin.current(self) {
+                self.virtual_direct = None;
+                self.reset_direct_scroll();
+                self.virtual_direct_request = None;
+            } else if self.app_settings_open {
+                // Settings never mounts the hidden timeline. Drop any old
+                // scroll request; the current local projection is rebuilt or
+                // synchronized normally before returning to the chat.
+                self.virtual_direct_request = None;
+                return;
+            } else {
+                self.direct_settings_scroll = None;
+            }
         }
         let route = self
             .direct_search_account()

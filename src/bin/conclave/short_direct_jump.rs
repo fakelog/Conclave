@@ -23,6 +23,7 @@ impl View {
         self.direct_search_scroll = ScrollHandle::new();
         self.direct_scroll_generation = Id::new_v4();
         self.direct_eager_map = None;
+        self.direct_settings_scroll = None;
     }
 
     fn short_jump_account(&self, id: Id) -> Option<&Account> {

@@ -512,6 +512,9 @@ impl View {
             });
         }
         self.invalidate_schedule_authorization(w, cx);
+        if !self.app_settings_open {
+            self.direct_settings_scroll = virtual_direct::SettingsScrollPin::capture(self);
+        }
         self.app_settings_open = true;
         self.app_settings_state
             .read(cx)
