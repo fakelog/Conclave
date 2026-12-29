@@ -237,10 +237,15 @@ fn redact(text: &str, summary: &mut NativeExportSummary) -> Zeroizing<String> {
             // label in the same token; -H/--header can precede a quoted label.
             let header = lower
                 .strip_prefix("--header=")
-                .or_else(|| (line_start || header_marker).then_some(lower.as_str()))
-                .map(|s| s.trim_start_matches(['"', '\'']));
-            cookie_line |=
-                header.is_some_and(|h| h.starts_with("cookie:") || h.starts_with("set-cookie:"));
+                .or_else(|| (line_start || header_marker).then_some(lower.as_str()));
+            cookie_line |= header.is_some_and(|raw| {
+                let name = raw.trim_start_matches(['"', '\'']);
+                name.starts_with("cookie:") || name.starts_with("set-cookie:")
+                    // Also accept an exact JSON header key at this same
+                    // boundary, including the first key of a compact object.
+                    || ["\"cookie\":", "\"set-cookie\":", "{\"cookie\":", "{\"set-cookie\":"]
+                        .iter().any(|prefix| raw.trim_start_matches('\'').starts_with(prefix))
+            });
             let separator = token
                 .chars()
                 .all(|c| matches!(c, '=' | ':' | '"' | '\'' | ','));
@@ -719,8 +724,17 @@ mod tests {
             "After shell header line\n",
             "--header='Set-Cookie: first=INLINE_COOKIE_FIRST_FIXTURE; second=INLINE_COOKIE_SECOND_FIXTURE'\n",
             "After inline shell header\n",
+            "\"Cookie\": \"first=JSON_COOKIE_FIRST_FIXTURE; second=JSON_COOKIE_SECOND_FIXTURE\"\n",
+            "After quoted header line\n",
+            "  \"Set-Cookie\": \"first=JSON_SET_FIRST_FIXTURE; second=JSON_SET_SECOND_FIXTURE\"\n",
+            "After quoted set header\n",
+            "{\"Cookie\":\"first=COMPACT_COOKIE_FIRST_FIXTURE; second=COMPACT_COOKIE_SECOND_FIXTURE\"}\n",
+            "After compact first key\n",
+            "curl --header='\"Cookie\": first=MARKED_JSON_FIRST_FIXTURE; second=MARKED_JSON_SECOND_FIXTURE'\n",
+            "After marked JSON key\n",
             "Cookie:\nHarmless next line remains\n",
             "Inline prose Cookie: first=INLINE_PROSE_FIXTURE adjacent words stay\n",
+            "Inline prose \"Cookie\": first=INLINE_QUOTED_FIXTURE adjacent quoted words stay\n",
             "Ordinary Basic examples stay visible\n",
         );
         let id = complete(
@@ -760,7 +774,16 @@ mod tests {
             "HEADER_SECOND_FIXTURE",
             "INLINE_COOKIE_FIRST_FIXTURE",
             "INLINE_COOKIE_SECOND_FIXTURE",
+            "JSON_COOKIE_FIRST_FIXTURE",
+            "JSON_COOKIE_SECOND_FIXTURE",
+            "JSON_SET_FIRST_FIXTURE",
+            "JSON_SET_SECOND_FIXTURE",
+            "COMPACT_COOKIE_FIRST_FIXTURE",
+            "COMPACT_COOKIE_SECOND_FIXTURE",
+            "MARKED_JSON_FIRST_FIXTURE",
+            "MARKED_JSON_SECOND_FIXTURE",
             "INLINE_PROSE_FIXTURE",
+            "INLINE_QUOTED_FIXTURE",
             "PRIVATE-PROFILE-FIXTURE",
             "PRIVATE-ROOM-FIXTURE",
             "PRIVATE-THREAD-FIXTURE",
@@ -787,8 +810,13 @@ mod tests {
             "After second header line",
             "After shell header line",
             "After inline shell header",
+            "After quoted header line",
+            "After quoted set header",
+            "After compact first key",
+            "After marked JSON key",
             "Harmless next line remains",
             "adjacent words stay",
+            "adjacent quoted words stay",
             "Ordinary Basic examples stay visible",
             "Local turn 1 — Completed",
             "Other private text may remain; do not publish without review.",
