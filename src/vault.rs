@@ -20,6 +20,24 @@ const MAGIC: &[u8; 8] = b"DPOOLV01";
 const HEADER: usize = 48;
 const MAX_VAULT: usize = 9 * 1024 * 1024;
 
+// Same on-disk JSON map, but never accept ambiguous account identities.
+// Parsed values remain zeroized even if a later duplicate or invalid entry
+// rejects the whole authenticated plaintext before Credentials::set.
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct VaultRecords(
+    #[serde(deserialize_with = "crate::model::deserialize_unique_map")]
+    BTreeMap<Id, VaultRecordValue>,
+);
+struct VaultRecordValue(Zeroizing<String>);
+impl<'de> serde::Deserialize<'de> for VaultRecordValue {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer).map(|s| Self(Zeroizing::new(s)))
+    }
+}
+
 pub struct Vault {
     path: PathBuf,
 }
@@ -174,13 +192,13 @@ impl Vault {
                 )
                 .map_err(|_| Error::Invalid("wrong vault passphrase or damaged vault"))?,
         );
-        let map: BTreeMap<Id, String> = serde_json::from_slice(&plain).map_err(|_| Error::Local)?;
+        let VaultRecords(map) = serde_json::from_slice(&plain).map_err(|_| Error::Local)?;
         if map.len() > 512 {
             return Err(Error::Limit);
         }
         let mut credentials = Credentials::default();
-        for (id, value) in map {
-            credentials.set(id, value)?;
+        for (id, mut value) in map {
+            credentials.set(id, std::mem::take(&mut *value.0))?;
         }
         Ok(credentials)
     }
@@ -267,6 +285,84 @@ mod workspace_session_tests {
         let mut keys = Credentials::default();
         keys.set(id, format!("synthetic-workspace-{name}")).unwrap();
         (store, id, keys)
+    }
+
+    #[test]
+    fn duplicate_vault_identity_is_rejected_before_open_or_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut state = Snapshot::default();
+        let mut account =
+            Account::new("fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let id = Id::parse_str("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa").unwrap();
+        account.id = id;
+        state.add_account(account).unwrap();
+        store.save(&state).unwrap();
+        let lease = store.lock_vault_sibling().unwrap();
+        let vault = Vault::new(lease.path().to_owned());
+        let ids = BTreeSet::from([id]);
+        let upper = id.to_string().to_uppercase();
+        let mut valid = Credentials::default();
+        valid.set(id, "synthetic-first-value".into()).unwrap();
+        vault
+            .save_locked_session(&lease, PASS, valid, &ids)
+            .unwrap();
+        let canonical = fs::read(lease.path()).unwrap();
+        assert_eq!(
+            vault
+                .open_locked_session(&lease, PASS, &ids)
+                .unwrap()
+                .get(id)
+                .unwrap()
+                .as_str(),
+            "synthetic-first-value"
+        );
+        // An authenticated but malformed plaintext from a writer holding the
+        // fixture passphrase; not a bypass of ciphertext integrity.
+        for (duplicate, replacement) in [(id.to_string(), "synthetic-other-value"), (upper, "")] {
+            let plain = Zeroizing::new(format!(
+                r#"{{"{id}":"synthetic-first-value","{duplicate}":"{replacement}"}}"#
+            ));
+            let mut header = [0u8; HEADER];
+            header[..8].copy_from_slice(MAGIC);
+            getrandom::fill(&mut header[8..]).unwrap();
+            let key = Vault::key(PASS, &header[8..24]).unwrap();
+            let cipher = XChaCha20Poly1305::new((&*key).into());
+            let ciphertext = cipher
+                .encrypt(
+                    XNonce::from_slice(&header[24..]),
+                    Payload {
+                        msg: plain.as_bytes(),
+                        aad: &header,
+                    },
+                )
+                .unwrap();
+            let mut bytes = header.to_vec();
+            bytes.extend_from_slice(&ciphertext);
+            fs::write(lease.path(), &bytes).unwrap();
+            assert!(matches!(
+                vault.open_locked_session(&lease, PASS, &ids),
+                Err(Error::Local)
+            ));
+            assert_eq!(fs::read(lease.path()).unwrap(), bytes);
+            assert!(matches!(
+                vault.save_locked_session(&lease, PASS, Credentials::default(), &ids),
+                Err(Error::Local)
+            ));
+            assert_eq!(fs::read(lease.path()).unwrap(), bytes);
+        }
+        fs::write(lease.path(), canonical).unwrap();
+        assert_eq!(
+            vault
+                .open_locked_session(&lease, PASS, &ids)
+                .unwrap()
+                .get(id)
+                .unwrap()
+                .as_str(),
+            "synthetic-first-value"
+        );
     }
 
     #[test]
