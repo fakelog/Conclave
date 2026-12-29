@@ -115,12 +115,25 @@ fn exercise_chooser(cx: &mut gpui_kit::TestAppContext) {
         assert!(t.path_value.is_empty());
     });
     choose(cx);
-    open_answer(cx, Some(vec![source.clone(), other.clone()]));
-    cx.update(|app| {
-        let t = view.read(app).prompt_transfer.as_ref().unwrap();
-        assert!(t.feedback.as_ref().unwrap().0.contains("exactly one"));
-        assert!(t.path_value.is_empty());
-    });
+    // The test platform itself rejects multiple selection for a single-file
+    // Open prompt. Exercise the defensive application completion branch
+    // explicitly and retire its pending simulated response normally.
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| {
+            let pin = v.prompt_transfer.as_ref().unwrap().chooser.clone().unwrap();
+            v.prompt_transfer_finish_chooser(
+                &pin,
+                Err(super::PromptChooserFailure::SelectionCount),
+                w,
+                cx,
+            );
+            let t = v.prompt_transfer.as_ref().unwrap();
+            assert!(t.feedback.as_ref().unwrap().0.contains("exactly one"));
+            assert!(t.path_value.is_empty());
+        });
+    })
+    .unwrap();
+    open_answer(cx, None);
     // The test platform cannot synthesize a platform error; use the exact
     // completion seam and drain the actual still-pending platform response.
     choose(cx);
