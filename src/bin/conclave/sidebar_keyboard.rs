@@ -71,9 +71,20 @@ impl<'a> Roster<'a> {
                     rows,
                 });
             }
+            // More than one populated named section would repeat the
+            // same complete validation. Keep the exact singleton path for
+            // the common small/empty case; malformed bulk state keeps the
+            // original unsorted fallback for every section.
+            let mut bulk_orders =
+                (by_section.len() > 1).then(|| data.local_section_account_orders());
             for section in sections.sections() {
                 if let Some(mut rows) = by_section.remove(&Some(section.id())) {
-                    if let Ok(order) = data.local_section_account_order(section.id()) {
+                    let order = match &mut bulk_orders {
+                        Some(Ok(orders)) => orders.remove(&section.id()),
+                        Some(Err(_)) => None,
+                        None => data.local_section_account_order(section.id()).ok(),
+                    };
+                    if let Some(order) = order {
                         let ranks: BTreeMap<_, _> = order
                             .into_iter()
                             .enumerate()

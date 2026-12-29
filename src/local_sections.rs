@@ -4,7 +4,7 @@
 //! membership, credentials, schedule pins, history or transport.
 use crate::{Account, Error, Id, MemberEpoch, Result, Snapshot, Store, room_ownership::RoomOwner};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_LOCAL_SECTIONS: usize = 32;
 pub const MAX_SECTION_NAME_CHARS: usize = 40;
@@ -235,6 +235,41 @@ impl Snapshot {
             .iter()
             .filter_map(|account| members.contains(&account.id).then_some(account.id))
             .collect())
+    }
+
+    /// Ephemeral exact order for every named section from one validation.
+    /// Includes all assigned identities (including hidden, grouped, pinned
+    /// or archived); callers still filter their visible presentation rows.
+    /// Untouched and empty sections keep their original global order.
+    pub fn local_section_account_orders(&self) -> Result<BTreeMap<Id, Vec<Id>>> {
+        let known: BTreeSet<_> = self.accounts.iter().map(|a| a.id).collect();
+        if known.len() != self.accounts.len() {
+            return Err(Error::Conflict);
+        }
+        self.local_sections.validate(&known)?;
+        let sections = &self.local_sections;
+        let mut orders: BTreeMap<_, Vec<_>> = sections
+            .sections
+            .iter()
+            .map(|s| (s.id, Vec::new()))
+            .collect();
+        let assignments: BTreeMap<_, _> = sections
+            .assignments
+            .iter()
+            .map(|a| (a.account, a.section))
+            .collect();
+        for account in &self.accounts {
+            if let Some(section) = assignments.get(&account.id) {
+                orders
+                    .get_mut(section)
+                    .ok_or(Error::Conflict)?
+                    .push(account.id);
+            }
+        }
+        for order in &sections.account_orders {
+            *orders.get_mut(&order.section).ok_or(Error::Conflict)? = order.accounts.clone();
+        }
+        Ok(orders)
     }
 
     pub fn local_section_account_rows(&self, section: Id) -> Result<Vec<SectionAccountRow>> {
@@ -1149,6 +1184,11 @@ mod tests {
             .confirm_section_change(&mut state, change, true)
             .unwrap();
         assert_eq!(ids(&state), vec![d.id, a.id, c.id, b.id, e.id]);
+        assert_eq!(
+            state.local_section_account_orders().unwrap()[&work],
+            ids(&state)
+        );
+        assert_eq!(named_capture(&state, false), named_capture(&state, true));
         assert_eq!(other_state(&state), before);
         let mut reloaded = store.load().unwrap();
         assert_eq!(ids(&reloaded), ids(&state));
@@ -1676,5 +1716,254 @@ mod tests {
                 .unwrap();
         }
         assert!(SectionChangeReview::create(&state, "Overflow").is_err());
+    }
+    fn projection_fixture(accounts: usize, sections: usize) -> Snapshot {
+        let mut state = Snapshot::default();
+        for i in 0..accounts {
+            state
+                .add_account(account(&format!("Synthetic {i}")))
+                .unwrap();
+        }
+        state.local_sections.revision = Some(Id::new_v4());
+        for n in 0..sections {
+            let section = Id::new_v4();
+            state.local_sections.sections.push(LocalSection {
+                id: section,
+                name: format!("Section {n}"),
+                collapsed: n % 7 == 0,
+            });
+            let mut members = Vec::new();
+            for a in state.accounts.iter().skip(n).step_by(sections) {
+                state.local_sections.assignments.push(Assignment {
+                    account: a.id,
+                    section,
+                });
+                members.push(a.id);
+            }
+            members.reverse();
+            state
+                .local_sections
+                .account_orders
+                .push(SectionAccountOrder {
+                    section,
+                    accounts: members,
+                });
+        }
+        state.validate().unwrap();
+        state
+    }
+    // Same named regular roster selection/grouping/rank sort path as
+    // Sidebar Roster::capture. No rendering or persistence in the timing.
+    fn named_capture(state: &Snapshot, bulk: bool) -> Vec<(Option<Id>, Vec<Id>)> {
+        use std::collections::BTreeMap;
+        let sections = state.local_sections();
+        let mut by_section = BTreeMap::<Option<Id>, Vec<_>>::new();
+        for row in state
+            .direct_display_roster()
+            .into_iter()
+            .filter(|a| !a.pinned())
+        {
+            let section = sections
+                .assigned_section(row.account().id)
+                .filter(|id| sections.section(*id).is_some());
+            by_section
+                .entry(section)
+                .or_default()
+                .push(row.account().id);
+        }
+        let mut orders = if bulk {
+            state.local_section_account_orders().ok()
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        if let Some(rows) = by_section.remove(&None) {
+            out.push((None, rows));
+        }
+        for section in sections.sections() {
+            if let Some(mut rows) = by_section.remove(&Some(section.id())) {
+                let order = if bulk {
+                    orders.as_mut().and_then(|o| o.remove(&section.id()))
+                } else {
+                    state.local_section_account_order(section.id()).ok()
+                };
+                if let Some(order) = order {
+                    let ranks: BTreeMap<_, _> = order
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, id)| (id, i))
+                        .collect();
+                    rows.sort_by_key(|id| ranks.get(id).copied().unwrap_or(usize::MAX));
+                }
+                out.push((Some(section.id()), rows));
+            }
+        }
+        out
+    }
+    #[test]
+    fn bulk_section_orders_exact_singleton_semantics() {
+        let mut state = projection_fixture(512, 32);
+        let bulk = state.local_section_account_orders().unwrap();
+        assert_eq!(bulk.len(), 32);
+        for section in state.local_sections.sections() {
+            assert_eq!(
+                bulk[&section.id()],
+                state.local_section_account_order(section.id()).unwrap()
+            );
+        }
+        assert_eq!(named_capture(&state, false), named_capture(&state, true));
+        // Mixed explicit/legacy sections, empty named section, unassigned
+        // accounts, hidden named sections, grouped and pinned rows.
+        state = projection_fixture(16, 4);
+        let sections = state
+            .local_sections
+            .sections
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>();
+        state
+            .local_sections
+            .account_orders
+            .retain(|o| o.section == sections[0]);
+        state
+            .local_sections
+            .assignments
+            .retain(|a| a.section != sections[3]);
+        let first = state.accounts[0].id;
+        let second = state.accounts[1].id;
+        state.set_account_pinned(first, true).unwrap();
+        state
+            .create_owned_room("Synthetic group", vec![second], RoomMode::Manual)
+            .unwrap();
+        state.accounts.swap(5, 9);
+        state.validate().unwrap();
+        let before = serde_json::to_vec(&state).unwrap();
+        let bulk = state.local_section_account_orders().unwrap();
+        for section in state.local_sections.sections() {
+            assert_eq!(
+                bulk[&section.id()],
+                state.local_section_account_order(section.id()).unwrap()
+            );
+        }
+        assert!(bulk[&sections[0]].contains(&first));
+        assert!(bulk[&sections[1]].contains(&second));
+        assert!(bulk[&sections[3]].is_empty());
+        assert_eq!(named_capture(&state, false), named_capture(&state, true));
+        assert!(
+            !named_capture(&state, true)
+                .iter()
+                .flat_map(|(_, rows)| rows)
+                .any(|id| *id == first || *id == second)
+        );
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        assert!(
+            Snapshot::default()
+                .local_section_account_orders()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(state.local_section_account_order(Id::new_v4()).is_err());
+    }
+    #[test]
+    fn bulk_section_orders_fail_closed_like_singleton_and_keep_fallback() {
+        let state = projection_fixture(16, 4);
+        let section = state.local_sections.sections[0].id;
+        for malformed in 0..8 {
+            let mut candidate = state.clone();
+            match malformed {
+                0 => candidate.accounts.push(candidate.accounts[0].clone()),
+                1 => candidate
+                    .local_sections
+                    .sections
+                    .push(candidate.local_sections.sections[0].clone()),
+                2 => candidate
+                    .local_sections
+                    .assignments
+                    .push(candidate.local_sections.assignments[0].clone()),
+                3 => candidate.local_sections.assignments[0].account = Id::new_v4(),
+                4 => {
+                    candidate.local_sections.account_orders[0].accounts.pop();
+                }
+                5 => candidate
+                    .local_sections
+                    .account_orders
+                    .push(candidate.local_sections.account_orders[0].clone()),
+                6 => candidate.local_sections.revision = None,
+                7 => candidate.local_sections.assignments[0].section = Id::new_v4(),
+                _ => unreachable!(),
+            }
+            let before = serde_json::to_vec(&candidate).unwrap();
+            let bulk = candidate
+                .local_section_account_orders()
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                bulk,
+                candidate
+                    .local_section_account_order(section)
+                    .unwrap_err()
+                    .to_string()
+            );
+            for section in candidate.local_sections.sections() {
+                assert_eq!(
+                    bulk,
+                    candidate
+                        .local_section_account_order(section.id())
+                        .unwrap_err()
+                        .to_string()
+                );
+            }
+            assert_eq!(
+                named_capture(&candidate, false),
+                named_capture(&candidate, true)
+            );
+            assert_eq!(serde_json::to_vec(&candidate).unwrap(), before);
+        }
+    }
+    #[test]
+    #[ignore = "paired synthetic benchmark; run explicitly"]
+    fn benchmark_bulk_section_projection() {
+        use std::{hint::black_box, time::Instant};
+        for (accounts, sections, repeats) in [
+            (16, 1, 32),
+            (16, 2, 32),
+            (32, 4, 16),
+            (128, 8, 8),
+            (512, 2, 3),
+            (512, 32, 3),
+        ] {
+            let state = projection_fixture(accounts, sections);
+            assert_eq!(state.accounts.len(), accounts);
+            assert_eq!(state.local_sections.account_orders.len(), sections);
+            assert_eq!(named_capture(&state, false), named_capture(&state, true));
+            let mut current = Vec::new();
+            let mut bulk = Vec::new();
+            for _ in 0..2 {
+                black_box(named_capture(&state, false));
+                black_box(named_capture(&state, true));
+            }
+            for i in 0..9 {
+                for optimized in [i % 2 == 1, i % 2 == 0] {
+                    let start = Instant::now();
+                    for _ in 0..repeats {
+                        black_box(named_capture(black_box(&state), optimized));
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 1000.0 / repeats as f64;
+                    if optimized {
+                        bulk.push(ms)
+                    } else {
+                        current.push(ms)
+                    }
+                }
+            }
+            current.sort_by(f64::total_cmp);
+            bulk.sort_by(f64::total_cmp);
+            eprintln!(
+                "accounts={accounts} sections={sections} repeats={repeats} current_ms={current:?} bulk_ms={bulk:?} medians {:.4} / {:.4} speedup {:.2}x",
+                current[4],
+                bulk[4],
+                current[4] / bulk[4]
+            );
+        }
     }
 }
