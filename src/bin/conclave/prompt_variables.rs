@@ -59,6 +59,10 @@ impl Template {
         let mut text = String::new();
         let mut pos = 0;
         let mut needs_review = false;
+        // Nested openers reconsider a suffix ending at the same first
+        // closing delimiter. Reuse its offset until it is consumed; seeking
+        // a new close then scans only a later, disjoint source range.
+        let mut cached_close = None;
         while pos < body.len() {
             let Some(relative) = body[pos..].find("{{") else {
                 text.push_str(&body[pos..]);
@@ -73,11 +77,17 @@ impl Template {
                 needs_review = true;
                 continue;
             }
-            let Some(relative_close) = body[open + 2..].find("}}") else {
-                text.push_str(&body[open..]);
-                break;
+            let close = if let Some(close) = cached_close.filter(|&close| close >= open + 2) {
+                close
+            } else {
+                let Some(relative_close) = body[open + 2..].find("}}") else {
+                    text.push_str(&body[open..]);
+                    break;
+                };
+                let close = open + 2 + relative_close;
+                cached_close = Some(close);
+                close
             };
-            let close = open + 2 + relative_close;
             let raw = &body[open + 2..close];
             if raw.contains("{{") {
                 text.push_str("{{");
