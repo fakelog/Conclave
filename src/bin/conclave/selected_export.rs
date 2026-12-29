@@ -57,6 +57,7 @@ pub(super) struct SelectedExportDialog {
     path_value: String,
     preview: Entity<TextareaState>,
     source: Option<SelectedExportReview>,
+    copy_requested: bool,
     destination: Option<DestinationReview>,
     error: Option<String>,
 }
@@ -105,6 +106,7 @@ impl SelectedExportDialog {
     }
     fn clear_source(&mut self, w: &mut Window, cx: &mut Context<View>) {
         self.source = None;
+        self.copy_requested = false;
         self.destination = None;
         self.error = None;
         self.generation = Id::new_v4();
@@ -304,6 +306,7 @@ impl View {
             if d.path_value != value {
                 d.path_value = value;
                 d.destination = None;
+                d.copy_requested = false;
                 d.error = None;
                 d.generation = Id::new_v4();
                 cx.notify();
@@ -362,6 +365,7 @@ impl View {
             path_value: String::new(),
             preview,
             source: None,
+            copy_requested: false,
             destination: None,
             error: None,
         });
@@ -467,6 +471,35 @@ impl View {
         }
         cx.notify();
     }
+    /// Copy only the exact literal Markdown body of the currently reviewed
+    /// selection. The painted approval and dialog generation are both
+    /// required; an old action cannot copy a newer review.
+    fn copy_selected_markdown(
+        &mut self,
+        handle: DialogId,
+        generation: Id,
+        approval: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.selected_export_action_ok(handle, generation, cx) {
+            return false;
+        }
+        let d = self.selected_export_dialog.as_ref().unwrap();
+        if d.format != Format::Markdown || !d.source_matches_controls(cx) {
+            return false;
+        }
+        let source = d.source.as_ref().unwrap();
+        let Ok(body) = source.verify(&self.data, approval) else {
+            return false;
+        };
+        // GPUI's clipboard API has no delivery receipt. Request a local
+        // clipboard write only; do not send, save or read the clipboard.
+        cx.write_to_clipboard(ClipboardItem::new_string(body.to_owned()));
+        self.selected_export_dialog.as_mut().unwrap().copy_requested = true;
+        cx.notify();
+        true
+    }
+
     fn review_selected_destination(
         &mut self,
         handle: DialogId,
@@ -490,6 +523,7 @@ impl View {
         let d = self.selected_export_dialog.as_mut().unwrap();
         d.generation = Id::new_v4();
         d.destination = None;
+        d.copy_requested = false;
         d.error = None;
         match result {
             Ok(review) => d.destination = Some(review),
@@ -586,7 +620,17 @@ impl View {
             .when_some(d.source.as_ref().filter(|_|d.source_matches_controls(cx)),|p,source|{
                 let summary=source.summary();
                 p.child(v_flex().gap_1()
-                    .child(div().id("selected-export-source-summary").test_support().text_sm().child(format!("{} selected messages · {} bytes",summary.message_count(),summary.bytes())))
+                    .child(h_flex().gap_2().flex_wrap().items_center()
+                        .child(div().id("selected-export-source-summary").test_support().text_sm().child(format!("{} selected messages · {} bytes",summary.message_count(),summary.bytes())))
+                        .when(summary.format()==Format::Markdown,|row|{
+                            let approval=summary.approval_sha256().to_owned();
+                            row.child(Button::new("selected-export-copy-markdown").small().label("Copy reviewed Markdown")
+                                .on_click(cx.listener(move|v,_,_,cx|{
+                                    v.copy_selected_markdown(handle,generation,&approval,cx);
+                                })))
+                        }))
+                    .when(d.copy_requested,|p|p.child(div().id("selected-export-copy-status").test_support().text_xs().text_color(muted)
+                        .child("Clipboard copy requested. Nothing saved or sent.".test_text("Clipboard copy requested. Nothing saved or sent."))))
                     .child(div().text_xs().text_color(muted).child(format!("Body SHA-256: {}",summary.body_sha256())))
                     .child(div().text_xs().text_color(muted).child(format!("Source approval SHA-256: {}",summary.approval_sha256())))
                     .child(div().id("selected-export-literal-preview").test_support()
@@ -760,11 +804,14 @@ mod native_tests {
                 w.render_frame(cx);
                 assert!(w.find("selected-export-dialog-body").visible());
                 assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+                assert!(w.try_find("selected-export-copy-markdown").is_none());
+                cx.write_to_clipboard(ClipboardItem::new_string("copy sentinel".into()));
                 w.click("selected-export-review-source", cx);
                 let d = view.read(cx).selected_export_dialog.as_ref().unwrap();
                 let source = d.source.as_ref().unwrap();
                 assert_eq!(source.summary().message_ids(), &[ids[1]]);
                 assert_eq!(source.summary().format(), Format::Html);
+                assert!(w.try_find("selected-export-copy-markdown").is_none());
                 assert_eq!(d.preview.read(cx).value().as_ref(), source.body());
                 assert!(source.body().contains("&lt;script&gt;Ω&lt;/script&gt;"));
                 assert!(
@@ -772,10 +819,22 @@ mod native_tests {
                         && !source.body().contains("Exact range end")
                 );
                 let exact = source.body().to_owned();
+                let (handle, generation, approval) = (
+                    d.handle,
+                    d.generation,
+                    source.summary().approval_sha256().to_owned(),
+                );
                 view.update(cx, |v, cx| {
+                    assert!(!v.copy_selected_markdown(handle, generation, &approval, cx));
                     let path = v.selected_export_dialog.as_ref().unwrap().path.clone();
                     path.update(cx, |i, cx| i.set_value(stale.to_str().unwrap(), w, cx));
                 });
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("copy sentinel")
+                );
                 exact
             })
             .unwrap();
@@ -867,6 +926,13 @@ mod native_tests {
             let d = view.read(cx).selected_export_dialog.as_ref().unwrap();
             assert!(d.source.is_none() && d.error.is_some());
             assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+            assert!(w.try_find("selected-export-copy-markdown").is_none());
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("copy sentinel")
+            );
         })
         .unwrap();
         choose_last(&mut cx, 3, ids[3]);
@@ -886,17 +952,67 @@ mod native_tests {
                     !source.body().contains("PRIVATE preceding prompt")
                         && !source.body().contains("Unresolved gap")
                 );
-                let exact = source.body().to_owned();
+                source.body().to_owned()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let copy_pin = cx
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                let d = view.read(cx).selected_export_dialog.as_ref().unwrap();
+                let source = d.source.as_ref().unwrap();
+                let pin = (
+                    d.handle,
+                    d.generation,
+                    source.summary().approval_sha256().to_owned(),
+                );
+                assert!(d.path_value.is_empty() && d.destination.is_none());
+                assert!(w.find("selected-export-copy-markdown").visible());
+                view.update(cx, |v, cx| {
+                    assert!(!v.copy_selected_markdown(pin.0, pin.1, "wrong digest", cx))
+                });
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("copy sentinel")
+                );
+                w.click("selected-export-copy-markdown", cx);
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some(expected_range.as_str())
+                );
+                assert!(!range.exists());
+                assert!(
+                    view.read(cx)
+                        .selected_export_dialog
+                        .as_ref()
+                        .unwrap()
+                        .copy_requested
+                );
                 view.update(cx, |v, cx| {
                     let path = v.selected_export_dialog.as_ref().unwrap().path.clone();
                     path.update(cx, |i, cx| i.set_value(range.to_str().unwrap(), w, cx));
                 });
-                exact
+                pin
             })
             .unwrap();
         cx.run_until_parked();
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
+            cx.write_to_clipboard(ClipboardItem::new_string("stale copy sentinel".into()));
+            view.update(cx, |v, cx| {
+                assert!(!v.copy_selected_markdown(copy_pin.0, copy_pin.1, &copy_pin.2, cx))
+            });
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("stale copy sentinel")
+            );
+            assert!(!range.exists());
             w.click("selected-export-review-destination", cx);
             w.click("selected-export-save", cx);
         })
@@ -931,10 +1047,24 @@ mod native_tests {
             w.click("selected-export-review-destination", cx);
             let d = view.read(cx).selected_export_dialog.as_ref().unwrap();
             let (handle, generation) = (d.handle, d.generation);
+            let approval = d
+                .source
+                .as_ref()
+                .unwrap()
+                .summary()
+                .approval_sha256()
+                .to_owned();
             view.update(cx, |v, cx| {
                 let original = v.data.clone();
                 v.data.conversations.get_mut(&id).unwrap().messages[1].text =
                     "Changed exact UUID".into();
+                assert!(!v.copy_selected_markdown(handle, generation, &approval, cx));
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("stale copy sentinel")
+                );
                 v.save_selected_export(handle, generation, w, cx);
                 assert!(!rejected.exists());
                 v.invalidate_selected_export(w, cx);
