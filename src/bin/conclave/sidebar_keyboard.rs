@@ -270,11 +270,26 @@ impl Keyboard {
             return false;
         };
         let scroll = self.scroll(rail, target.region);
+        let viewport = scroll.bounds();
+        if viewport.size.height <= px(0.) {
+            return false;
+        }
         match target.position {
-            Position::Child(i) => scroll.scroll_to_item(i),
+            Position::Child(i) => {
+                if !scroll
+                    .bounds_for_item(i)
+                    .is_some_and(|bounds| bounds.size.height > px(0.))
+                {
+                    return false;
+                }
+                scroll.scroll_to_item(i);
+            }
             Position::Nested => {
-                if let Some(bounds) = entry.bounds.get() {
-                    let viewport = scroll.bounds();
+                if let Some(bounds) = entry
+                    .bounds
+                    .get()
+                    .filter(|bounds| bounds.size.height > px(0.))
+                {
                     let offset = scroll.offset();
                     let top = bounds.top() + offset.y;
                     let bottom = bounds.bottom() + offset.y;
@@ -498,6 +513,34 @@ mod tests {
                 assert_eq!(w.find(element(order[0])).focused(), Some(true));
                 w.press("ctrl-down", cx);
                 assert_eq!(w.find(element(order[0])).focused(), Some(true));
+                // Exercise the actual move seam with missing stock layout
+                // geometry, while the exact first button still owns focus.
+                view.update(cx, |v, cx| {
+                    let focus = v.sidebar_keyboard.cache.borrow().entries[&order[0]]
+                        .focus
+                        .clone();
+                    let roster = Roster::capture(&v.data, is_rail);
+                    if is_rail {
+                        let old = std::mem::take(&mut v.sidebar_keyboard.rail_direct);
+                        assert!(
+                            !v.sidebar_keyboard
+                                .move_focus(order[0], &focus, true, &roster, is_rail, w, cx)
+                        );
+                        v.sidebar_keyboard.rail_direct = old;
+                    } else {
+                        let bounds = v.sidebar_keyboard.cache.borrow().entries[&order[1]]
+                            .bounds
+                            .clone();
+                        let old = bounds.take();
+                        assert!(old.is_some());
+                        assert!(
+                            !v.sidebar_keyboard
+                                .move_focus(order[0], &focus, true, &roster, is_rail, w, cx)
+                        );
+                        bounds.set(old);
+                    }
+                    assert!(focus.is_focused(w));
+                });
                 for &row in &order[1..] {
                     w.press("down", cx);
                     w.render_frame(cx);
