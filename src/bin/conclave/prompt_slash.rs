@@ -650,3 +650,590 @@ mod tests {
         assert!(slash_query("prefix /word!", "prefix /wo".len()).is_none());
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod keyboard_tests {
+    use super::*;
+    use conclave::prompts::PromptDraft;
+    use gpui_kit::test::TestWindowExt;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn native_slash_keyboard_exact_literal_review_and_stock_passthrough() {
+        std::thread::Builder::new()
+            .name("slash-keyboard-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                for (width, height) in [(1440., 900.), (1024., 768.)] {
+                    exercise(width, height);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    // Actual native key events, without TestWindowExt::press's forced
+    // render-before/render-after. GPUI may itself draw a dirty window.
+    fn raw_key(w: &mut Window, cx: &mut App, key: &str) {
+        let keystroke = Keystroke::parse_with_os(key, cx.platform_info().os).unwrap();
+        w.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    }
+    fn raw_character(w: &mut Window, cx: &mut App, text: &str) -> Keystroke {
+        let mut keystroke = Keystroke::parse_with_os(text, cx.platform_info().os).unwrap();
+        keystroke.key_char = Some(text.into());
+        w.dispatch_keystroke(keystroke.clone(), cx);
+        // Release after the subsequent chords; a separate KeyUp dispatch can
+        // redraw the dirty window before the stale-paint observation.
+        keystroke
+    }
+    fn exercise(width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut ids = Vec::new();
+        for name in ["Direct", "Alpha", "Beta"] {
+            let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("fixture-profile-{name}"));
+            a.remote_room = Some(format!("fixture-room-{name}"));
+            ids.push(a.id);
+            data.add_account(a).unwrap();
+        }
+        let direct = ids[0];
+        let group = data
+            .create_owned_room("Keyboard fixture", vec![ids[1], ids[2]], RoomMode::Manual)
+            .unwrap();
+        let literal = data
+            .prompts
+            .create(
+                PromptDraft::new(
+                    "Review",
+                    "Check exact inputs",
+                    None,
+                    None,
+                    Some("review".into()),
+                )
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        let invalid_body = (0..21)
+            .map(|n| format!("{{{{value{n}}}}}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let invalid = data
+            .prompts
+            .create(
+                PromptDraft::new(
+                    "Review invalid",
+                    &invalid_body,
+                    None,
+                    None,
+                    Some("review-invalid".into()),
+                )
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        let variable = data
+            .prompts
+            .create(
+                PromptDraft::new(
+                    "Review variables",
+                    "Review {{clipboard}} / {{date}} {{cursor}} done",
+                    None,
+                    None,
+                    Some("review-fill".into()),
+                )
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        let mut scroll_ids = Vec::new();
+        for i in 0..8 {
+            scroll_ids.push(
+                data.prompts
+                    .create(
+                        PromptDraft::new(
+                            &format!("Scroll {i:02}"),
+                            "Local scroll fixture text",
+                            None,
+                            None,
+                            Some(format!("scroll-{i:02}")),
+                        )
+                        .unwrap(),
+                        1,
+                    )
+                    .unwrap(),
+            );
+        }
+        store.save(&data).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let row = |id| SharedString::from(format!("composer-slash-{id}"));
+        let set = |text: &str, caret: usize, w: &mut Window, cx: &mut App| {
+            view.update(cx, |v, cx| {
+                v.composer.update(cx, |input, cx| {
+                    input.set_value(text, w, cx);
+                    input.set_selections(vec![(caret..caret, false)], cx);
+                    input.focus(w, cx);
+                });
+                cx.notify();
+            });
+        };
+        let check_clean = |v: &View, round: usize, mark: &str| {
+            let r = v.data.rooms.iter().find(|r| r.id == group).unwrap();
+            assert!(
+                v.data.dot_unsent.is_empty()
+                    && v.data.messages(direct).is_empty()
+                    && v.busy.is_empty()
+                    && r.messages.is_empty()
+                    && r.queue.is_empty()
+                    && r.active.is_none(),
+                "unexpected dispatch at {mark}, round {round}, {width}×{height}: unsent={} direct_rows={} busy={:?} group_rows={} group_queue={} group_active={} status={}",
+                v.data.dot_unsent.items().len(),
+                v.data.messages(direct).len(),
+                v.busy.keys().collect::<Vec<_>>(),
+                r.messages.len(),
+                r.queue.len(),
+                r.active.is_some(),
+                v.status
+            );
+        };
+        let original = "Прежде /review afterward";
+        let caret = "Прежде /re".len();
+        for (round, selection) in [Selection::Account(direct), Selection::Room(group)]
+            .into_iter()
+            .enumerate()
+        {
+            app.update_window(handle, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    v.composer
+                        .update(cx, |input, cx| input.set_value("", w, cx));
+                    v.navigate(selection, w, cx);
+                    v.set_group_watch(None); // no real provider or credentials
+                    v.inspector = false;
+                    cx.notify();
+                });
+                set(original, caret, w, cx);
+                w.render_frame(cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+            let baseline = std::fs::read(&path).unwrap();
+            if round == 0 {
+                // Existing composer-local capture must already be installed
+                // on the empty/nonmatching frame. The next three actual key
+                // events run in a single update with no render between them.
+                app.update_window(handle, |_, w, cx| {
+                    set("Prefix ", "Prefix ".len(), w, cx);
+                    w.render_frame(cx);
+                    assert!(view.read(cx).slash_keyboard.paint_scope().is_none());
+                    let typed = raw_character(w, cx, "/");
+                    let v = view.read(cx);
+                    assert!(v.has_matching_slash_suggestions(cx));
+                    assert!(
+                        v.slash_keyboard
+                            .paint_scope()
+                            .as_ref()
+                            .is_none_or(|p| !v.slash_keyboard_current(p, cx))
+                    );
+                    raw_key(w, cx, "ctrl-enter");
+                    raw_key(w, cx, "shift-enter");
+                    w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: typed }), cx);
+                })
+                .unwrap();
+                app.run_until_parked();
+                app.update_window(handle, |_, w, cx| {
+                    check_clean(view.read(cx), round, "new match before any paint");
+                    assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                    assert_eq!(
+                        view.read(cx).composer.read(cx).value().as_ref(),
+                        "Prefix /\n"
+                    );
+                    set("/review", 7, w, cx);
+                    w.render_frame(cx);
+                    let old = view.read(cx).slash_keyboard.paint_scope().unwrap();
+                    // Matching A to matching B, without a new paint. A
+                    // negative guard may not rely on the stale A menu.
+                    let typed = raw_character(w, cx, "-");
+                    let v = view.read(cx);
+                    assert!(v.has_matching_slash_suggestions(cx));
+                    assert!(!v.slash_keyboard_current(&old, cx));
+                    raw_key(w, cx, "ctrl-enter");
+                    raw_key(w, cx, "shift-enter");
+                    w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: typed }), cx);
+                })
+                .unwrap();
+                app.run_until_parked();
+                app.update_window(handle, |_, w, cx| {
+                    check_clean(view.read(cx), round, "matching A to B before paint");
+                    assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                    assert_eq!(
+                        view.read(cx).composer.read(cx).value().as_ref(),
+                        "/review-\n"
+                    );
+                    set(original, caret, w, cx);
+                    w.render_frame(cx);
+                })
+                .unwrap();
+                app.run_until_parked();
+            }
+            let stale = app
+                .update_window(handle, |_, w, cx| {
+                    w.render_frame(cx);
+                    assert!(w.find("composer-slash-suggestions").visible());
+                    assert!(w.try_find("composer-mention-suggestions").is_none());
+                    assert_eq!(w.find(row(literal)).selected(), Some(true));
+                    assert_eq!(w.find(row(invalid)).disabled(), Some(true));
+                    assert!(
+                        view.read(cx)
+                            .composer
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(w)
+                    );
+                    let stale = view.read(cx).slash_keyboard.paint_scope().unwrap();
+                    // Wrap to the explicit existing Library action and back;
+                    // disabled template cannot receive the selection.
+                    w.press("up", cx);
+                    w.render_frame(cx);
+                    assert_eq!(w.find("composer-slash-library").selected(), Some(true));
+                    w.press("down", cx);
+                    w.render_frame(cx);
+                    assert_eq!(w.find(row(literal)).selected(), Some(true));
+                    w.press("down", cx);
+                    w.render_frame(cx);
+                    assert_eq!(w.find(row(variable)).selected(), Some(true));
+                    let frame = w.render_to_image().unwrap();
+                    assert!(frame.pixels().any(|p| p.0 != frame.get_pixel(0, 0).0));
+                    check_clean(view.read(cx), round, "arrow selection");
+                    assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), original);
+                    assert_eq!(
+                        view.read(cx).composer.read(cx).selections(),
+                        vec![(caret..caret, false)]
+                    );
+                    assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                    // Plain Enter invokes the existing variable review, never
+                    // inserts unreviewed content or invokes the queue/send.
+                    w.press("enter", cx);
+                    stale
+                })
+                .unwrap();
+            app.run_until_parked();
+            app.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                let v = view.read(cx);
+                assert!(v.prompt_fill.is_some());
+                check_clean(v, round, "variable review");
+                assert!(w.find("prompt-variable-form").visible());
+                assert!(w.try_find("prompt-variable-confirm").is_none());
+                assert_eq!(v.composer.read(cx).value().as_ref(), original);
+                assert!(
+                    v.prompt_fill
+                        .as_ref()
+                        .unwrap()
+                        .fields
+                        .iter()
+                        .all(|(_, f)| f.read(cx).value().is_empty())
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                w.click("prompt-variable-cancel", cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+            app.advance_clock(std::time::Duration::from_secs(1));
+            app.run_until_parked();
+            if round == 0 {
+                let aba = "Before /rev after";
+                let position = "Before /rev".len();
+                let prior = app
+                    .update_window(handle, |_, w, cx| {
+                        set(aba, position, w, cx);
+                        w.render_frame(cx);
+                        let prior = view.read(cx).slash_keyboard.paint_scope().unwrap();
+                        // Actual user edit+undo-equivalent in one dispatch turn.
+                        w.input("x", cx);
+                        w.press("backspace", cx);
+                        prior
+                    })
+                    .unwrap();
+                app.run_until_parked();
+                app.update_window(handle, |_, w, cx| {
+                    w.render_frame(cx);
+                    view.update(cx, |v, cx| {
+                        assert_eq!(v.composer.read(cx).value().as_ref(), aba);
+                        assert!(!v.keyboard_slash(&prior, SlashKey::Insert, w, cx));
+                        let current = v.slash_keyboard.paint_scope().unwrap();
+                        v.shortcut_focus.focus(w, cx);
+                        assert!(!v.keyboard_slash(&current, SlashKey::Insert, w, cx));
+                        v.composer.update(cx, |input, cx| {
+                            input.focus(w, cx);
+                            input.set_selections(
+                                vec![(0..0, false), (position..position, false)],
+                                cx,
+                            );
+                        });
+                        assert!(v.composer_slash_pin(cx).is_none());
+                        assert!(!v.keyboard_slash(&current, SlashKey::Insert, w, cx));
+                        v.composer.update(cx, |input, cx| {
+                            input.set_selections(vec![(position..position, false)], cx);
+                            input.replace_and_mark_text_in_range(None, "あ", Some(0..1), w, cx);
+                        });
+                        assert!(v.composer.read(cx).is_composing());
+                        assert!(v.composer_slash_pin(cx).is_none());
+                        assert!(!v.keyboard_slash(&current, SlashKey::Insert, w, cx));
+                        v.composer.update(cx, |input, cx| input.unmark_text(w, cx));
+                        cx.notify();
+                    });
+                    set("Another /rev", 12, w, cx);
+                    w.render_frame(cx);
+                    w.press("up", cx);
+                    w.render_frame(cx);
+                    assert_eq!(w.find("composer-slash-library").selected(), Some(true));
+                    w.press("enter", cx);
+                })
+                .unwrap();
+                app.run_until_parked();
+                app.update_window(handle, |_, w, cx| {
+                    w.render_frame(cx);
+                    assert!(
+                        view.read(cx)
+                            .workbench_tool
+                            .is_some_and(|(_, _, page)| page == WorkbenchPage::Prompts)
+                    );
+                    assert!(view.read(cx).prompt_fill.is_none());
+                    assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                    view.update(cx, |v, cx| v.close_workbench_tool(w, cx));
+                })
+                .unwrap();
+                app.run_until_parked();
+                app.advance_clock(std::time::Duration::from_secs(1));
+                app.run_until_parked();
+            }
+            // Reopen a different literal slash query, verify old painted
+            // scope/changed caret and stock modified input cannot insert.
+            let draft = "До /rev afterward";
+            let new_caret = "До /rev".len();
+            app.update_window(handle, |_, w, cx| {
+                set(draft, new_caret, w, cx);
+                w.render_frame(cx);
+                view.update(cx, |v, cx| {
+                    assert!(v.prompt_fill.is_none() && v.workbench_tool.is_none());
+                    assert!(!v.keyboard_slash(&stale, SlashKey::Insert, w, cx));
+                    let pin = v.slash_keyboard.paint_scope().unwrap();
+                    v.composer.update(cx, |input, cx| {
+                        input.set_selections(vec![(0..0, false)], cx)
+                    });
+                    assert!(!v.keyboard_slash(&pin, SlashKey::Insert, w, cx));
+                    v.composer.update(cx, |input, cx| {
+                        input.set_selections(vec![(new_caret..new_caret, false)], cx)
+                    });
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                if round == 0 {
+                    w.press("ctrl-enter", cx);
+                    w.render_frame(cx);
+                    assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), draft);
+                    check_clean(view.read(cx), round, "immediate ctrl-enter");
+                }
+                w.press("shift-enter", cx);
+                w.render_frame(cx);
+                assert!(view.read(cx).composer.read(cx).value().contains('\n'));
+                assert_eq!(std::fs::read(&path).unwrap(), baseline);
+            })
+            .unwrap();
+            app.run_until_parked();
+            app.update_window(handle, |_, w, cx| {
+                check_clean(
+                    view.read(cx),
+                    round,
+                    "after parked modified actions / before Tab",
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                set(draft, new_caret, w, cx);
+                w.render_frame(cx);
+                assert_eq!(w.find(row(literal)).selected(), Some(true));
+                // Real Tab accepts the selected literal through the exact
+                // existing usage-save path, not a send or an indentation.
+                w.press("tab", cx);
+                w.render_frame(cx);
+                let v = view.read(cx);
+                assert_eq!(
+                    v.composer.read(cx).value().as_ref(),
+                    "До Check exact inputs afterward"
+                );
+                assert_eq!(
+                    v.composer.read(cx).selections(),
+                    vec![(
+                        "До Check exact inputs".len().."До Check exact inputs".len(),
+                        false
+                    )]
+                );
+                assert_eq!(
+                    v.data.prompts.get(literal).unwrap().usage_count,
+                    (round + 1) as u64
+                );
+                assert_eq!(v.data.prompts.get(variable).unwrap().usage_count, 0);
+                check_clean(v, round, "after explicit literal Tab");
+                assert_eq!(v.store.load().unwrap().prompts, v.data.prompts);
+            })
+            .unwrap();
+            app.run_until_parked();
+            let used = std::fs::read(&path).unwrap();
+            app.update_window(handle, |_, w, cx| {
+                set("/review-invalid", "/review-invalid".len(), w, cx);
+                w.render_frame(cx);
+                assert_eq!(w.find(row(invalid)).disabled(), Some(true));
+                assert!(view.read(cx).slash_keyboard.paint_scope().is_none());
+                assert!(view.read(cx).has_matching_slash_suggestions(cx));
+                if round == 0 {
+                    w.press("ctrl-enter", cx);
+                    w.press("shift-enter", cx);
+                } else {
+                    w.press("enter", cx);
+                }
+                w.render_frame(cx);
+                assert!(view.read(cx).composer.read(cx).value().contains('\n'));
+                set(
+                    "Prefix /no-local-match",
+                    "Prefix /no-local-match".len(),
+                    w,
+                    cx,
+                );
+                w.render_frame(cx);
+                assert!(w.find("composer-slash-suggestions").visible());
+                assert!(view.read(cx).slash_keyboard.paint_scope().is_none());
+                w.press("enter", cx);
+                w.render_frame(cx);
+                assert!(view.read(cx).composer.read(cx).value().contains('\n'));
+                assert_eq!(std::fs::read(&path).unwrap(), used);
+                set("/rev", 4, w, cx);
+                w.render_frame(cx);
+                w.press("escape", cx);
+                w.render_frame(cx);
+                assert!(w.try_find("composer-slash-suggestions").is_none());
+                assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), "/rev");
+                if round == 0 {
+                    set("/scroll", 7, w, cx);
+                    w.render_frame(cx);
+                    assert_eq!(w.find(row(scroll_ids[0])).selected(), Some(true));
+                    w.press("up", cx);
+                    w.render_frame(cx);
+                    assert_eq!(w.find("composer-slash-library").selected(), Some(true));
+                    w.press("up", cx);
+                    w.render_frame(cx);
+                    let last = w.find(row(*scroll_ids.last().unwrap()));
+                    let list = w.find("composer-slash-list").bounds();
+                    assert_eq!(last.selected(), Some(true));
+                    assert!(
+                        last.bounds().top() >= list.top()
+                            && last.bounds().bottom() <= list.bottom()
+                    );
+                    assert!(view.read(cx).slash_keyboard.scroll.offset().y < px(0.));
+                    w.press("down", cx);
+                    w.render_frame(cx);
+                    w.press("down", cx);
+                    w.render_frame(cx);
+                    assert_eq!(w.find(row(scroll_ids[0])).selected(), Some(true));
+                    assert_eq!(view.read(cx).slash_keyboard.scroll.offset().y, px(0.));
+                    w.press("escape", cx);
+                    w.render_frame(cx);
+                    assert!(w.try_find("composer-slash-suggestions").is_none());
+                }
+                if round == 1 {
+                    set("@Be", 3, w, cx);
+                    w.render_frame(cx);
+                    assert!(w.find("composer-mention-suggestions").visible());
+                    assert!(w.try_find("composer-slash-suggestions").is_none());
+                    w.press("enter", cx);
+                    w.render_frame(cx);
+                    assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), "@Beta ");
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), used);
+            })
+            .unwrap();
+            app.run_until_parked();
+            app.update_window(handle, |_, _, cx| {
+                check_clean(
+                    view.read(cx),
+                    round,
+                    "after parked disabled-match / no-match / Escape",
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), used);
+            })
+            .unwrap();
+        }
+        // Separate deliberate ordinary Ctrl+Enter with NO matching slash
+        // candidate. Local queue behavior must remain available and exact.
+        let unmatched = "/no-local-match";
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.composer
+                    .update(cx, |input, cx| input.set_value("", w, cx));
+                v.navigate(Selection::Account(direct), w, cx);
+                cx.notify();
+            });
+            set(unmatched, unmatched.len(), w, cx);
+            w.render_frame(cx);
+            assert!(w.find("composer-slash-suggestions").visible());
+            assert!(!view.read(cx).has_matching_slash_suggestions(cx));
+            w.press("ctrl-enter", cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, _, cx| {
+            let v = view.read(cx);
+            let items = v.data.dot_unsent.items();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].target().id, direct);
+            assert_eq!(items[0].text(), unmatched);
+            assert_eq!(v.store.load().unwrap().dot_unsent.items(), items);
+            assert!(
+                v.data.messages(direct).is_empty()
+                    && v.busy.is_empty()
+                    && v.composer.read(cx).value().is_empty()
+            );
+        })
+        .unwrap();
+    }
+}
