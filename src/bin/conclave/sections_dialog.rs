@@ -737,7 +737,7 @@ impl View {
                                                     if count == 1 { "" } else { "s" }
                                                 ),
                                             ))
-                                            .when(archived_count > 0, |details| details.child(div().text_xs().text_color(muted).child("Restore archived accounts before removing this section."))),
+                                            .when(archived_count > 0, |details| details.child(div().text_xs().text_color(muted).child("Restore archived accounts before removing this section.".test_text("Restore archived accounts before removing this section.")))),
                                     )
                                     .when(sections.sections().len() > 1, |row| {
                                         row.child(
