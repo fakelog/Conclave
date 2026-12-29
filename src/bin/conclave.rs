@@ -10929,6 +10929,7 @@ impl View {
                     ),
             );
         }
+        let jump_pins = self.search_jump_pins(cx);
         view.child(
             div()
                 .id("search-results")
@@ -10938,11 +10939,10 @@ impl View {
                 .child(
                     v_flex()
                         .gap_2()
-                        .children(self.search_results.hits.iter().enumerate().map(
-                            |(index, hit)| {
+                        .children(self.search_results.hits.iter().zip(jump_pins).enumerate().map(
+                            |(index, (hit,jump_pin))| {
                                 let source = hit.source.clone();
                                 let id = hit.message;
-                                let jump_pin = self.search_jump_pin(hit,cx);
                                 let archived = matches!(&source, conclave::search::Source::Account(id) if self.data.is_account_archived(*id));
                                 v_flex()
                                     .gap_1()

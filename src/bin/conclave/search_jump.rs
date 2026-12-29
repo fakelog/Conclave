@@ -1,6 +1,6 @@
 //! Explicit local history navigation from an exact cached search result.
 use super::*;
-use conclave::search::{Hit, JumpKey, Source};
+use conclave::search::{JumpKey, Source};
 
 #[derive(Clone)]
 pub(super) struct JumpPin {
@@ -39,23 +39,36 @@ impl View {
         }
         cx.notify();
     }
-    pub(super) fn search_jump_pin(&self, hit: &Hit, cx: &App) -> Option<JumpPin> {
-        let key = hit.jump.as_ref()?;
+    pub(super) fn search_jump_pins(&self, cx: &App) -> Vec<Option<JumpPin>> {
         let query = self.search_query.read(cx).value();
         if self.selection != Selection::Search
             || self.search_busy
             || self.search_result_query.as_ref() != Some(&query)
-            || !key.current(&self.data)
         {
-            return None;
+            return vec![None; self.search_results.hits.len()];
         }
-        Some(JumpPin {
-            key: key.clone(),
-            query,
-            revision: self.search_revision,
-            navigation: self.profile_switch_route_generation,
-            settings: self.app_settings_scope_generation,
-        })
+        let keys = self
+            .search_results
+            .hits
+            .iter()
+            .map(|hit| hit.jump.as_ref())
+            .collect::<Vec<_>>();
+        let current = JumpKey::current_batch(&self.data, &keys);
+        keys.into_iter()
+            .zip(current)
+            .map(|(key, valid)| {
+                if !valid {
+                    return None;
+                }
+                Some(JumpPin {
+                    key: key?.clone(),
+                    query: query.clone(),
+                    revision: self.search_revision,
+                    navigation: self.profile_switch_route_generation,
+                    settings: self.app_settings_scope_generation,
+                })
+            })
+            .collect()
     }
     pub(super) fn open_search_jump(
         &mut self,
@@ -284,7 +297,7 @@ mod tests {
                 );
                 let private_read = SharedString::from(format!("search-hit-{p}"));
                 assert!(w.find(private_read).visible());
-                let old = v.search_jump_pin(&v.search_results.hits[d], app).unwrap();
+                let old = v.search_jump_pins(app)[d].clone().unwrap();
                 (
                     SharedString::from(format!("search-jump-{d}")),
                     SharedString::from(format!("search-jump-{g}")),

@@ -2,7 +2,7 @@
 //! No credentials, external requests, or implicit remote session switching.
 use crate::{Error, Id, Message, Result, Role, Snapshot};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const MAX_QUERY: usize = 256;
 const MAX_RESULTS: usize = 100;
@@ -109,6 +109,72 @@ impl JumpKey {
                 && !deleted(snapshot, &self.source, m)
                 && digest(m) == Some(self.revision)
         })
+    }
+    /// Ephemeral display-only validation aligned to the supplied results.
+    /// None, stale, missing or duplicate rows are always false. No route
+    /// or row index survives this call; actions must still call current().
+    pub fn current_batch(snapshot: &Snapshot, keys: &[Option<&Self>]) -> Vec<bool> {
+        enum Row<'a> {
+            Missing,
+            Unique(&'a Message),
+            Duplicate,
+        }
+        let mut by_source = BTreeMap::<&Source, Vec<(usize, &Self)>>::new();
+        for (index, key) in keys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, key)| key.map(|k| (i, k)))
+        {
+            by_source.entry(&key.source).or_default().push((index, key));
+        }
+        let mut current = vec![false; keys.len()];
+        for (source, entries) in by_source {
+            if let [(index, key)] = entries.as_slice() {
+                current[*index] = key.current(snapshot);
+                continue;
+            }
+            let Some(route) = jump_route(snapshot, source) else {
+                continue;
+            };
+            let messages = match *source {
+                Source::Account(id) => snapshot.messages(id),
+                Source::Room(id) => match snapshot.rooms.iter().find(|r| r.id == id) {
+                    Some(r) => &r.messages,
+                    None => continue,
+                },
+                Source::Archived(_) => continue,
+            };
+            // Index only UUIDs requested for this exact current source,
+            // not every transcript row. Record duplicate IDs before any
+            // deletion/digest check, just like the singleton predicate.
+            let mut rows = HashMap::with_capacity(entries.len());
+            for (_, key) in &entries {
+                if key.route == route {
+                    rows.insert(key.message, Row::Missing);
+                }
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            for message in messages {
+                if let Some(row) = rows.get_mut(&message.id) {
+                    *row = match row {
+                        Row::Missing => Row::Unique(message),
+                        _ => Row::Duplicate,
+                    };
+                }
+            }
+            for (index, key) in entries {
+                if key.route != route {
+                    continue;
+                }
+                if let Some(Row::Unique(message)) = rows.get(&key.message) {
+                    current[index] = !deleted(snapshot, source, message)
+                        && digest(*message) == Some(key.revision);
+                }
+            }
+        }
+        current
     }
 }
 #[derive(Debug, Default, Clone, Serialize)]
@@ -394,6 +460,13 @@ mod tests {
             .confirm_account_lifecycle(&mut state, &credentials, review, approval, &protected)
             .unwrap();
         assert!(!direct_key.current(&state));
+        assert_eq!(
+            JumpKey::current_batch(
+                &state,
+                &[Some(direct_key), Some(public_key), Some(direct_key), None]
+            ),
+            vec![false, public_key.current(&state), false, false]
+        );
     }
     #[test]
     fn jump_key_never_rebinds_same_uuid_in_another_local_session() {
@@ -420,9 +493,17 @@ mod tests {
             .clone()
             .unwrap();
         assert!(key.current(&state));
+        assert_eq!(
+            JumpKey::current_batch(&state, &[Some(&key), None, Some(&key)]),
+            vec![true, false, true]
+        );
         state.create_local_session(id, "New").unwrap();
         state.append(id, row).unwrap();
         assert!(!key.current(&state));
+        assert_eq!(
+            JumpKey::current_batch(&state, &[Some(&key), None, Some(&key)]),
+            vec![false, false, false]
+        );
     }
     #[test]
     fn local_search_scopes_orders_limits_and_resolves() {
@@ -484,5 +565,296 @@ mod tests {
         assert!(got.contains("İSTANBUL"));
         assert!(got.starts_with('…') && got.ends_with('…'));
         assert!(got.chars().count() <= SNIPPET);
+    }
+    // Include key preparation (cloning only the exact current keys), as
+    // the sidebar render does after the aligned display mask.
+    fn current_bulk_fixture(snapshot: &Snapshot, keys: &[&JumpKey]) -> Vec<Option<JumpKey>> {
+        let keys = keys.iter().copied().map(Some).collect::<Vec<_>>();
+        let current = JumpKey::current_batch(snapshot, &keys);
+        keys.into_iter()
+            .zip(current)
+            .map(|(key, valid)| if valid { key.cloned() } else { None })
+            .collect()
+    }
+    fn current_single_fixture(snapshot: &Snapshot, keys: &[&JumpKey]) -> Vec<Option<JumpKey>> {
+        keys.iter()
+            .map(|key| key.current(snapshot).then(|| (*key).clone()))
+            .collect()
+    }
+    fn jump_perf_fixture(
+        direct: usize,
+        groups: usize,
+        members: usize,
+        rows: usize,
+        hits: usize,
+    ) -> Snapshot {
+        let mut s = Snapshot::default();
+        let mut account_ids = Vec::new();
+        for i in 0..direct + groups * members {
+            let mut a = Account::new(
+                &format!("Synthetic {i}"),
+                Provider::Dot,
+                Provider::Dot.default_url(),
+                "",
+            )
+            .unwrap();
+            a.remote_profile = Some(format!("profile-{i}"));
+            a.remote_room = Some(format!("room-{i}"));
+            account_ids.push(a.id);
+            s.add_account(a).unwrap();
+        }
+        let mk = |source: usize, role: Role| {
+            (0..rows)
+                .map(|i| {
+                    let text = if i % (rows / hits) == 0 && i / (rows / hits) < hits {
+                        format!("needle row {i} in source {source}")
+                    } else {
+                        format!("ordinary row {i} in source {source}")
+                    };
+                    let mut m = Message::new(role, text, None, Delivery::Accepted).unwrap();
+                    m.created_at_ms = (i * (direct + groups) + source + 1) as u64;
+                    m
+                })
+                .collect::<Vec<_>>()
+        };
+        for (i, id) in account_ids.iter().take(direct).copied().enumerate() {
+            s.conversations.insert(
+                id,
+                Conversation {
+                    account: id,
+                    messages: mk(i, Role::Assistant),
+                },
+            );
+        }
+        for g in 0..groups {
+            let start = direct + g * members;
+            s.create_owned_room(
+                &format!("Public group {g}"),
+                account_ids[start..start + members].to_vec(),
+                RoomMode::Manual,
+            )
+            .unwrap();
+            s.rooms.last_mut().unwrap().messages = mk(direct + g, Role::User);
+        }
+        s.validate().unwrap();
+        s
+    }
+    #[test]
+    fn jump_batch_matches_singleton_stale_deleted_and_duplicates() {
+        let mut state = jump_perf_fixture(3, 2, 4, 100, 10);
+        let account = state.accounts[0].id;
+        let direct_id = state.conversations.get_mut(&account).unwrap().messages[0].id;
+        state.conversations.get_mut(&account).unwrap().messages[0].remote_id =
+            Some("fixture-direct-deleted".into());
+        // Actual durable provenance for one public assistant observation,
+        // so group tombstones use the exact source route, not a guessed ID.
+        let group = state.rooms[0].id;
+        let member = state.rooms[0].members[0];
+        let author = state.account(member).unwrap().clone();
+        let epoch = state.rooms[0].member_epoch(member).unwrap();
+        let mut canonical = Message::new(
+            Role::Assistant,
+            "needle projected".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        canonical.remote_id = Some("fixture-public-deleted".into());
+        state.append(member, canonical.clone()).unwrap();
+        let mut public = Message::new(
+            Role::Assistant,
+            canonical.text.clone(),
+            Some(member),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        public.remote_id = canonical.remote_id.clone();
+        public.created_at_ms = canonical.created_at_ms;
+        let public_id = public.id;
+        let stamp =
+            crate::room_projected_provenance::ProjectionProvenance::new(&author, epoch, &canonical)
+                .unwrap();
+        state.rooms[0].messages[0] = public;
+        state.rooms[0]
+            .projection_provenance
+            .insert(public_id, stamp);
+        state.validate().unwrap();
+        let results = search(&state, "needle", 100).unwrap();
+        let keys = results
+            .hits
+            .iter()
+            .filter_map(|h| h.jump.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), 50);
+        let direct = keys.iter().find(|k| k.message == direct_id).unwrap();
+        let public = keys.iter().find(|k| k.message == public_id).unwrap();
+        assert_eq!(direct.source, Source::Account(account));
+        assert_eq!(public.source, Source::Room(group));
+        let mut wrong_route = (*direct).clone();
+        wrong_route.route[0] ^= 1;
+        let mut wrong_row = (*public).clone();
+        wrong_row.revision[0] ^= 1;
+        let mut archived = (*direct).clone();
+        archived.source = Source::Archived("non-current".into());
+        // Preserve alignment including no-jump rows, repeated requests
+        // for a UUID, and contradictory revisions on the same UUID.
+        let aligned = results
+            .hits
+            .iter()
+            .map(|h| h.jump.as_ref())
+            .chain([
+                None,
+                Some(*direct),
+                Some(*public),
+                Some(&wrong_route),
+                Some(&wrong_row),
+                Some(&archived),
+            ])
+            .collect::<Vec<_>>();
+        let compare = |s: &Snapshot| {
+            let expected = aligned
+                .iter()
+                .map(|key| key.is_some_and(|k| k.current(s)))
+                .collect::<Vec<_>>();
+            assert_eq!(JumpKey::current_batch(s, &aligned), expected);
+        };
+        compare(&state);
+        assert_eq!(
+            current_single_fixture(&state, &keys),
+            current_bulk_fixture(&state, &keys)
+        );
+        for mutation in 0..8 {
+            let mut changed = state.clone();
+            match mutation {
+                0 => changed
+                    .conversations
+                    .get_mut(&account)
+                    .unwrap()
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == direct_id)
+                    .unwrap()
+                    .text
+                    .push_str(" changed"),
+                1 => {
+                    let rows = &mut changed.conversations.get_mut(&account).unwrap().messages;
+                    let row = rows.iter().find(|m| m.id == direct_id).unwrap().clone();
+                    rows.push(row);
+                }
+                2 => {
+                    let rows = &mut changed
+                        .rooms
+                        .iter_mut()
+                        .find(|r| r.id == group)
+                        .unwrap()
+                        .messages;
+                    let row = rows.iter().find(|m| m.id == public_id).unwrap().clone();
+                    rows.push(row);
+                }
+                3 => changed.add_owned_member(group, account).unwrap(),
+                4 => changed
+                    .rooms
+                    .iter_mut()
+                    .find(|r| r.id == group)
+                    .unwrap()
+                    .name
+                    .push_str(" changed"),
+                5 => {
+                    changed
+                        .conversations
+                        .get_mut(&account)
+                        .unwrap()
+                        .messages
+                        .retain(|m| m.id != direct_id);
+                }
+                6 | 7 => {
+                    let (who, remote) = if mutation == 6 {
+                        (account, "fixture-direct-deleted")
+                    } else {
+                        (member, "fixture-public-deleted")
+                    };
+                    let author = changed.account(who).unwrap().clone();
+                    let tombstone=crate::dot_tombstone::RemoteTombstone::from_wire(&author,&serde_json::json!({
+                        "room_id":author.remote_room.as_deref().unwrap(),"id":remote,"deleted_at":"2026-01-01T00:00:00Z"
+                    })).unwrap().unwrap();
+                    changed.dot_tombstones.insert(&author, tombstone).unwrap();
+                    assert!(!if mutation == 6 {
+                        direct.current(&changed)
+                    } else {
+                        public.current(&changed)
+                    });
+                }
+                _ => unreachable!(),
+            }
+            compare(&changed);
+            assert_eq!(
+                current_single_fixture(&changed, &keys),
+                current_bulk_fixture(&changed, &keys),
+                "mutation {mutation}"
+            );
+        }
+        assert!(JumpKey::current_batch(&state, &[]).is_empty());
+        assert_eq!(JumpKey::current_batch(&state, &[None]), vec![false]);
+    }
+    #[test]
+    #[ignore = "paired synthetic benchmark; run explicitly"]
+    fn benchmark_jump_current_batch() {
+        use std::{hint::black_box, time::Instant};
+        // 100 hits from a 10k-row direct source or a 32-member group;
+        // 100 hits from 16 direct/4 8-member public sources; small singleton control.
+        for (name, direct, groups, members, rows, hits, repeats) in [
+            ("direct10k", 1, 0, 0, 10000, 100, 3),
+            ("group10k32", 0, 1, 32, 10000, 100, 3),
+            ("mixed20x1k", 16, 4, 8, 1000, 5, 3),
+            ("singleton20", 16, 4, 8, 20, 1, 16),
+            ("small10", 1, 0, 0, 100, 10, 16),
+        ] {
+            let state = jump_perf_fixture(direct, groups, members, rows, hits);
+            let results = search(&state, "needle", 100).unwrap();
+            let keys = results
+                .hits
+                .iter()
+                .filter_map(|h| h.jump.as_ref())
+                .collect::<Vec<_>>();
+            assert_eq!(keys.len(), (direct + groups) * hits);
+            assert!(keys.iter().all(|key| key.current(&state)));
+            assert_eq!(
+                current_single_fixture(&state, &keys),
+                current_bulk_fixture(&state, &keys)
+            );
+            for _ in 0..2 {
+                black_box(current_single_fixture(&state, &keys));
+                black_box(current_bulk_fixture(&state, &keys));
+            }
+            let mut single = Vec::new();
+            let mut bulk = Vec::new();
+            for i in 0..9 {
+                for optimized in [i % 2 == 1, i % 2 == 0] {
+                    let start = Instant::now();
+                    for _ in 0..repeats {
+                        if optimized {
+                            black_box(current_bulk_fixture(black_box(&state), black_box(&keys)));
+                        } else {
+                            black_box(current_single_fixture(black_box(&state), black_box(&keys)));
+                        }
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 1000.0 / repeats as f64;
+                    if optimized {
+                        bulk.push(ms)
+                    } else {
+                        single.push(ms)
+                    }
+                }
+            }
+            single.sort_by(f64::total_cmp);
+            bulk.sort_by(f64::total_cmp);
+            eprintln!(
+                "{name} hits={} rows/source={rows} samples={single:?} bulk={bulk:?} median_ms {:.4} / {:.4} ({:.2}x)",
+                keys.len(),
+                single[4],
+                bulk[4],
+                single[4] / bulk[4]
+            );
+        }
     }
 }
