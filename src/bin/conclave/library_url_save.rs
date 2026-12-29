@@ -1,9 +1,12 @@
-//! Explicit reviewed save-only URL-based Library node. No arbitrary URLs,
-//! fabricated file_id, hidden downloads, or stale worker output writes.
+//! Explicit reviewed Library Save for known-ID and URL-only nodes. The
+//! typed targets are distinct; no fallback, hidden download or stale write.
 use super::*;
 use conclave::{
     active_route::{RouteUse, WorkerRoutePin},
-    dot::{LibraryNode, LibraryRoster, LibraryUrlOnlyDownloaded, LibraryUrlOnlyTarget},
+    dot::{
+        DownloadTarget, Downloaded, LibraryNode, LibraryRoster, LibraryUrlOnlyDownloaded,
+        LibraryUrlOnlyTarget,
+    },
     export::PinnedOutput,
     room_ownership::RoomOwner,
 };
@@ -31,8 +34,7 @@ struct LibraryUrlScope {
 impl LibraryUrlBase {
     fn pin(self, roster: &LibraryRoster, node: &LibraryNode) -> conclave::Result<LibraryUrlScope> {
         if self.observation != roster.observation_id()
-            || !node.url_only_downloadable
-            || node.file_id.is_some()
+            || (node.file_id.is_none() && !node.url_only_downloadable)
         {
             return Err(Error::Conflict);
         }
@@ -57,16 +59,28 @@ impl LibraryUrlPaintScope {
         self.base.clone().pin(roster, node).ok()
     }
 }
+enum LibrarySaveTarget {
+    Known(DownloadTarget),
+    UrlOnly(LibraryUrlOnlyTarget),
+}
+struct KnownLibraryDownload {
+    downloaded: Downloaded,
+    media_scope: Option<conclave::download_preview::SavedMediaScope>,
+}
+enum LibrarySaveDownloaded {
+    Known(Box<KnownLibraryDownload>),
+    UrlOnly(LibraryUrlOnlyDownloaded),
+}
 pub(super) struct LibraryUrlPicker {
     token: Id,
     scope: LibraryUrlScope,
-    target: LibraryUrlOnlyTarget,
+    target: LibrarySaveTarget,
 }
 pub(super) struct LibraryUrlReviewDialog {
     handle: DialogId,
     review_id: Id,
     scope: LibraryUrlScope,
-    target: LibraryUrlOnlyTarget,
+    target: LibrarySaveTarget,
     destination: PinnedOutput,
     invalidated: bool,
 }
@@ -81,7 +95,7 @@ pub(super) struct LibraryUrlTestCompletion {
     scope: LibraryUrlScope,
     review_id: Id,
     destination: PinnedOutput,
-    result: conclave::Result<LibraryUrlOnlyDownloaded>,
+    result: conclave::Result<LibrarySaveDownloaded>,
 }
 impl View {
     fn library_url_route(&self, id: Id) -> bool {
@@ -169,7 +183,7 @@ impl View {
         node: &LibraryNode,
         cx: &App,
     ) -> conclave::Result<LibraryUrlScope> {
-        if !node.url_only_downloadable || node.file_id.is_some() {
+        if node.file_id.is_none() && !node.url_only_downloadable {
             return Err(Error::Conflict);
         }
         let (base, roster) = self.library_url_base(id, cx)?;
@@ -180,7 +194,7 @@ impl View {
         if !roster
             .items
             .iter()
-            .any(|node| node.url_only_downloadable && node.file_id.is_none())
+            .any(|node| node.file_id.is_some() || node.url_only_downloadable)
         {
             return None;
         }
@@ -197,6 +211,8 @@ impl View {
     fn library_url_idle(&self, id: Id) -> bool {
         self.library_url_worker.is_none()
             && self.library_url_picker.is_none()
+            && self.account_file_review.is_none()
+            && self.remote_preview_review.is_none()
             && self.history_save_picker.is_none()
             && self.dot_picker_request.is_none()
             && self.account_file_worker.is_none()
@@ -231,9 +247,10 @@ impl View {
     ) -> Button {
         let painted = paint.and_then(|p| p.pin(self.dot_library_observed.as_ref()?, node));
         let enabled = paint.is_some_and(|p| p.enabled) && painted.is_some();
-        Button::new(SharedString::from(format!("lib-url-save-{}", node.id)))
+        let known = node.file_id.is_some();
+        Button::new(SharedString::from(format!("lib-{}-save-{}", if known {"known"} else {"url"}, node.id)))
             .label(format!("Save {}…", node.title))
-            .accessibility_label(format!("Save URL-only library file {}", node.title))
+            .accessibility_label(format!("Save {}library file {}", if known {""} else {"URL-only "}, node.title))
             .tooltip("Choose a new local file and review the exact node. Nothing downloaded before confirmation.")
             .disabled(!enabled)
             .on_click(cx.listener(move |v, _, w, cx| {
@@ -262,7 +279,14 @@ impl View {
             .dot_library_observed
             .as_ref()
             .ok_or(Error::Conflict)
-            .and_then(|roster| roster.url_only_target(&scope.base.account, &scope.node.id));
+            .and_then(|roster| match scope.node.file_id.as_deref() {
+                Some(file) => roster
+                    .download_target(&scope.base.account, &scope.node.id, file)
+                    .map(LibrarySaveTarget::Known),
+                None => roster
+                    .url_only_target(&scope.base.account, &scope.node.id)
+                    .map(LibrarySaveTarget::UrlOnly),
+            });
         let Ok(target) = result else {
             self.status = "Library node changed. Nothing downloaded.".into();
             cx.notify();
@@ -385,7 +409,7 @@ impl View {
     fn show_library_url_review(
         &mut self,
         scope: LibraryUrlScope,
-        target: LibraryUrlOnlyTarget,
+        target: LibrarySaveTarget,
         destination: PinnedOutput,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -401,15 +425,24 @@ impl View {
             let title=d.scope.node.title.clone();let node_id=d.scope.node.id.clone();let account=d.scope.base.account.name.clone();
             let workspace=d.scope.base.account.dot_account_id.as_deref().unwrap_or("Credential default (not inferred)").to_owned();
             let path=d.destination.path().to_string_lossy().into_owned();
+            let detail=match d.scope.node.file_id.as_deref() {
+                Some(file)=>format!("Exact library node: {node_id} • File: {file}"),
+                None=>format!("Exact library node: {node_id} • URL-only file"),
+            };
+            let review_text=match (&d.target,d.scope.base.owner) {
+                (LibrarySaveTarget::Known(_),RoomOwner::Direct)=>"Confirm a fresh account Library lookup, exact file metadata and one bounded download. A supported local preview may be offered only after saving. No automatic open or overwrite. Leaving this scope cancels the save.",
+                (LibrarySaveTarget::Known(_),RoomOwner::Group(_))=>"Confirm a fresh account Library lookup, exact file metadata and one bounded download. Group management is save-only; no preview or overwrite. Leaving this scope cancels the save.",
+                (LibrarySaveTarget::UrlOnly(_),_)=>"Confirm one fresh account library lookup and one bounded storage download. The reviewed node has no server file ID; save-only, no automatic preview or overwrite. Leaving this scope cancels the save.",
+            };
             let cancel=weak.clone();let confirm=weak.clone();let closed=weak.clone();
             dialog.title("Review library file save").width(window.rem_size()*34.).overlay_closable(false)
                 .child(v_flex().id("library-url-save-dialog").gap_2().test_support()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().text_xs().child(format!("Exact library node: {node_id} • file")))
+                    .child(div().text_xs().child(detail))
                     .child(div().text_xs().child(format!("Account: {account} • Workspace: {workspace}")))
                     .child(div().text_sm().child("New output file"))
                     .child(div().id("library-url-output-review").max_h(rems(6.)).overflow_y_scroll().child(div().text_xs().whitespace_normal().child(path.clone().test_text(path))).test_support())
-                    .child(div().text_sm().child("Confirm one fresh account library lookup and one bounded storage download. The reviewed node has no server file ID; save-only, no automatic preview or overwrite. Leaving this scope cancels the save."))
+                    .child(div().text_sm().child(review_text))
                     .when(!current,|p|p.child(div().text_sm().child("Review changed or is unavailable. Cancel and reopen; nothing saved."))))
                 .footer(h_flex().gap_2().flex_wrap()
                     .child(Button::new("library-url-save-cancel").label("Cancel").on_click(move|_,w,app|{let _=cancel.update(app,|v,cx|v.close_library_url_review(handle,review_id,w,cx));}))
@@ -549,6 +582,15 @@ impl View {
         let scope = d.scope;
         let destination = d.destination;
         let target = d.target;
+        let media_scope = match (&target, scope.base.owner) {
+            (LibrarySaveTarget::Known(target), RoomOwner::Direct) => target
+                .capture_media_scope(&self.data, &self.credentials)
+                .ok(),
+            _ => None,
+        };
+        if matches!(&target, LibrarySaveTarget::Known(_)) {
+            self.dot_saved_preview = None;
+        }
         let flag = pin.cancellation();
         self.busy.insert(id, flag.clone());
         self.library_url_worker = Some(LibraryUrlWorker {
@@ -560,10 +602,27 @@ impl View {
         cx.notify();
         #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
         if let Some(bytes) = self.library_url_test_transport.as_ref() {
-            let result = conclave::dot::library_url_only_downloaded_for_desktop_fixture(
-                &target,
-                bytes.clone(),
-            );
+            let result = match &target {
+                LibrarySaveTarget::Known(target) => {
+                    conclave::dot::library_known_downloaded_for_desktop_fixture(
+                        target,
+                        bytes.clone(),
+                    )
+                    .map(|downloaded| {
+                        LibrarySaveDownloaded::Known(Box::new(KnownLibraryDownload {
+                            downloaded,
+                            media_scope,
+                        }))
+                    })
+                }
+                LibrarySaveTarget::UrlOnly(target) => {
+                    conclave::dot::library_url_only_downloaded_for_desktop_fixture(
+                        target,
+                        bytes.clone(),
+                    )
+                    .map(LibrarySaveDownloaded::UrlOnly)
+                }
+            };
             self.library_url_test_pending = Some(LibraryUrlTestCompletion {
                 pin,
                 scope,
@@ -575,13 +634,28 @@ impl View {
         }
         // Detached worker only retrieves bytes; never writes the output file.
         let task = cx.background_executor().spawn(async move {
-            let result = pin.adapter().and_then(|adapter| {
-                adapter.dot_download_library_url_only(
-                    pin.account(),
-                    Some(secret.as_str()),
-                    &target,
-                    &pin.cancellation(),
-                )
+            let result = pin.adapter().and_then(|adapter| match target {
+                LibrarySaveTarget::Known(target) => adapter
+                    .dot_download(
+                        pin.account(),
+                        Some(secret.as_str()),
+                        &target,
+                        &pin.cancellation(),
+                    )
+                    .map(|downloaded| {
+                        LibrarySaveDownloaded::Known(Box::new(KnownLibraryDownload {
+                            downloaded,
+                            media_scope,
+                        }))
+                    }),
+                LibrarySaveTarget::UrlOnly(target) => adapter
+                    .dot_download_library_url_only(
+                        pin.account(),
+                        Some(secret.as_str()),
+                        &target,
+                        &pin.cancellation(),
+                    )
+                    .map(LibrarySaveDownloaded::UrlOnly),
             });
             (pin, result)
         });
@@ -599,7 +673,7 @@ impl View {
         scope: LibraryUrlScope,
         review_id: Id,
         destination: PinnedOutput,
-        result: conclave::Result<LibraryUrlOnlyDownloaded>,
+        result: conclave::Result<LibrarySaveDownloaded>,
         cx: &mut Context<Self>,
     ) {
         let id = scope.base.account.id;
@@ -630,7 +704,70 @@ impl View {
         // path edit, credential replacement, or cancellation.
         self.status = if current {
             match result {
-                Ok(downloaded) if downloaded.receipt().library_node_id == scope.node.id => {
+                Ok(LibrarySaveDownloaded::Known(known))
+                    if scope.node.file_id.as_deref()
+                        == Some(known.downloaded.receipt().file_id.as_str())
+                        && known.downloaded.receipt().library_node_id.as_deref()
+                            == Some(scope.node.id.as_str())
+                        && known.downloaded.receipt().message_id.is_none() =>
+                {
+                    let KnownLibraryDownload {
+                        downloaded,
+                        media_scope,
+                    } = *known;
+                    let saved = if scope.base.owner == RoomOwner::Direct {
+                        #[cfg(target_os = "linux")]
+                        let saved =
+                            save_with_media_candidate(&downloaded, &destination, media_scope);
+                        #[cfg(not(target_os = "linux"))]
+                        let saved = {
+                            let _ = media_scope;
+                            downloaded.save_pinned_with_preview(&destination)
+                        };
+                        saved
+                    } else {
+                        downloaded.save_pinned(&destination).map(|()| None)
+                    };
+                    match saved {
+                        Ok(preview) => {
+                            // Current exact callback and direct ownership are
+                            // already proved. Scoped media must additionally
+                            // match the current viewer before offering it.
+                            #[cfg(target_os = "linux")]
+                            let preview = preview.filter(|snapshot| match snapshot {
+                                conclave::download_preview::SavedPreview::Audio(audio) => audio
+                                    .matches_current(
+                                        &self.data,
+                                        &self.credentials,
+                                        conclave::download_preview::SavedMediaPane::Library,
+                                    ),
+                                #[cfg(all(feature = "pdf-preview", target_arch = "x86_64"))]
+                                conclave::download_preview::SavedPreview::Pdf(pdf) => pdf
+                                    .matches_current(
+                                        &self.data,
+                                        &self.credentials,
+                                        conclave::download_preview::SavedPdfPane::Library,
+                                    ),
+                                _ => true,
+                            });
+                            self.dot_saved_preview = preview.map(|snapshot| {
+                                DotSavedPreview::new(scope.base.account.clone(), snapshot)
+                            });
+                            format!(
+                                "Saved new library file: {} bytes • SHA-256 {}",
+                                downloaded.receipt().bytes,
+                                downloaded.receipt().sha256
+                            )
+                        }
+                        Err(e) => {
+                            format!("Library file not saved: {e}. Destination was not overwritten.")
+                        }
+                    }
+                }
+                Ok(LibrarySaveDownloaded::UrlOnly(downloaded))
+                    if scope.node.file_id.is_none()
+                        && downloaded.receipt().library_node_id == scope.node.id =>
+                {
                     match downloaded.save_pinned(&destination) {
                         Ok(()) => format!(
                             "Saved new URL-only library file: {} bytes • SHA-256 {}",
@@ -663,17 +800,23 @@ mod tests {
     };
     use std::{cell::RefCell, path::Path, rc::Rc};
     const SECRET: &str = "synthetic-local-library-fixture-key";
-    const DATA: &[u8] = b"exact synthetic URL-only bytes\n";
-    const BUTTON: &str = "lib-url-save-libfile_native_fixture";
+    const DATA: &[u8] = b"exact synthetic Library bytes\n";
     #[::core::prelude::v1::test]
     fn native_url_only_library_review_and_stale_save_fences() {
+        run_exercise(false);
+    }
+    #[::core::prelude::v1::test]
+    fn native_known_library_review_and_stale_save_fences() {
+        run_exercise(true);
+    }
+    fn run_exercise(known: bool) {
         std::thread::Builder::new()
             .name("library-url-save".into())
             .stack_size(64 * 1024 * 1024)
-            .spawn(|| {
+            .spawn(move || {
                 let dispatcher = gpui_kit::TestDispatcher::new(0);
                 let mut cx = gpui_kit::TestAppContext::build(dispatcher, Some("library-url-save"));
-                exercise(&mut cx);
+                exercise(&mut cx, known);
                 cx.run_until_parked();
                 cx.quit();
                 cx.run_until_parked();
@@ -682,7 +825,12 @@ mod tests {
             .join()
             .unwrap();
     }
-    fn exercise(cx: &mut gpui_kit::TestAppContext) {
+    fn exercise(cx: &mut gpui_kit::TestAppContext, known: bool) {
+        let button = if known {
+            "lib-known-save-known-fixture"
+        } else {
+            "lib-url-save-libfile_native_fixture"
+        };
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
@@ -697,6 +845,13 @@ mod tests {
         .unwrap();
         a.set_dot_account_id("fixture-workspace").unwrap();
         let id = a.id;
+        let roster = |secret: &str| {
+            if known {
+                conclave::dot::delete_library_roster_for_desktop_fixture(&a,secret,&serde_json::json!({"items":[{"node_id":"known-fixture","file_id":"file_known_fixture","title":"Known fixture","node_type":"file"}]})).unwrap()
+            } else {
+                conclave::dot::library_url_only_roster_for_desktop_fixture(&a, secret).unwrap()
+            }
+        };
         data.add_account(a.clone()).unwrap();
         store.save(&data).unwrap();
         // No selected remote profile/room, hence no automatic direct watch.
@@ -760,10 +915,10 @@ mod tests {
         let choose = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
-                crate::reveal_inspector_section(w, BUTTON, app);
-                assert!(w.find(BUTTON).visible());
-                assert_ne!(w.find(BUTTON).disabled(), Some(true));
-                w.click(BUTTON, app);
+                crate::reveal_inspector_section(w, button, app);
+                assert!(w.find(button).visible());
+                assert_ne!(w.find(button).disabled(), Some(true));
+                w.click(button, app);
                 let v = view.read(app);
                 assert!(v.library_url_picker.is_some());
                 assert!(
@@ -792,9 +947,15 @@ mod tests {
                 assert_eq!(d.scope.base.account.id, id);
                 assert_eq!(d.destination.path(), path);
                 assert_eq!(d.scope.base.raw_path.as_ref(), path.to_str().unwrap());
-                assert_eq!(d.scope.node.id, "libfile_native_fixture");
-                assert_eq!(d.target.node_id(), "libfile_native_fixture");
-                assert!(d.scope.node.file_id.is_none());
+                if known {
+                    assert_eq!(d.scope.node.id,"known-fixture");
+                    assert_eq!(d.scope.node.file_id.as_deref(),Some("file_known_fixture"));
+                    assert!(matches!(&d.target,LibrarySaveTarget::Known(_)));
+                } else {
+                    assert_eq!(d.scope.node.id, "libfile_native_fixture");
+                    assert!(matches!(&d.target,LibrarySaveTarget::UrlOnly(t) if t.node_id()=="libfile_native_fixture"));
+                    assert!(d.scope.node.file_id.is_none());
+                }
                 assert_eq!(
                     d.scope.base.account.dot_account_id.as_deref(),
                     Some("fixture-workspace")
@@ -846,15 +1007,14 @@ mod tests {
         cx.update(|app| {
             view.update(app, |v, cx| {
                 v.credentials.set(id, SECRET.into()).unwrap();
-                v.dot_library_observed = Some(
-                    conclave::dot::library_url_only_roster_for_desktop_fixture(&a, SECRET).unwrap(),
-                );
+                v.dot_library_observed = Some(roster(SECRET));
                 v.library_url_test_transport = Some(DATA.to_vec());
                 cx.notify();
             })
         });
         cx.run_until_parked();
-        cx.update_window(window, |_, w, app| {
+        if !known {
+            cx.update_window(window, |_, w, app| {
             view.update(app, |v, cx| {
                 use std::{hint::black_box, time::Instant};
                 let original = v.data.clone();
@@ -950,8 +1110,9 @@ mod tests {
                 cx.notify();
             });
         }).unwrap();
-        cx.run_until_parked();
-        assert!(!cx.did_prompt_for_new_path());
+            cx.run_until_parked();
+            assert!(!cx.did_prompt_for_new_path());
+        }
         let first = dir.path().join("first-東京.bin");
         let other = dir.path().join("other.bin");
         let stale = dir.path().join("stale.bin");
@@ -1014,9 +1175,7 @@ mod tests {
         choose(cx);
         cx.update(|app| {
             view.update(app, |v, cx| {
-                v.dot_library_observed = Some(
-                    conclave::dot::library_url_only_roster_for_desktop_fixture(&a, SECRET).unwrap(),
-                );
+                v.dot_library_observed = Some(roster(SECRET));
                 cx.notify();
             });
         });
@@ -1128,13 +1287,7 @@ mod tests {
                 v.credentials
                     .set(id, "replacement synthetic key".into())
                     .unwrap();
-                v.dot_library_observed = Some(
-                    conclave::dot::library_url_only_roster_for_desktop_fixture(
-                        &a,
-                        "replacement synthetic key",
-                    )
-                    .unwrap(),
-                );
+                v.dot_library_observed = Some(roster("replacement synthetic key"));
                 cx.notify();
             })
         });
@@ -1155,13 +1308,7 @@ mod tests {
         assert!(!first.exists());
         cx.update(|app| {
             view.update(app, |v, cx| {
-                v.dot_library_observed = Some(
-                    conclave::dot::library_url_only_roster_for_desktop_fixture(
-                        &a,
-                        "replacement synthetic key",
-                    )
-                    .unwrap(),
-                );
+                v.dot_library_observed = Some(roster("replacement synthetic key"));
                 cx.notify();
             })
         });
@@ -1209,8 +1356,56 @@ mod tests {
         cx.update(|app| {
             let v = view.read(app);
             assert!(v.library_url_worker.is_none() && v.busy.is_empty());
-            assert!(v.status.contains("Saved new URL-only library file"));
-            assert!(v.dot_saved_preview.is_none());
+            if known {
+                assert!(v.status.contains("Saved new library file"));
+                assert!(matches!(v.dot_saved_preview.as_ref().map(|p|&p.snapshot),Some(conclave::download_preview::SavedPreview::Text(t)) if t.text().as_bytes()==DATA && t.path()==Some(first.as_path())));
+            } else {
+                assert!(v.status.contains("Saved new URL-only library file"));
+                assert!(v.dot_saved_preview.is_none());
+            }
         });
+        if known {
+            let grouped = dir.path().join("grouped.bin");
+            cx.update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    v.data.rooms.push(
+                        conclave::Room::new("Managed group", vec![id], conclave::RoomMode::Manual)
+                            .unwrap(),
+                    );
+                    v.data.validate().unwrap();
+                    v.group_management = true;
+                    let node = v.dot_library_observed.as_ref().unwrap().items[0].clone();
+                    let scope = v.library_url_scope(id, &node, cx).unwrap();
+                    assert!(matches!(scope.base.owner, RoomOwner::Group(_)));
+                    v.choose_library_url_output(&scope, w, cx);
+                    assert!(v.library_url_picker.is_some());
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(cx.did_prompt_for_new_path());
+            answer(cx, Some(grouped.clone()));
+            assert!(!grouped.exists());
+            cx.update(|app| {
+                let v = view.read(app);
+                assert!(
+                    v.library_url_review_dialog.is_some()
+                        && v.library_url_test_pending.is_none()
+                        && v.busy.is_empty()
+                );
+            });
+            confirm(cx);
+            assert!(!grouped.exists());
+            finish(cx);
+            assert_eq!(std::fs::read(grouped).unwrap(), DATA);
+            cx.update(|app| {
+                let v = view.read(app);
+                assert!(
+                    v.dot_saved_preview.is_none()
+                        && v.library_url_worker.is_none()
+                        && v.busy.is_empty()
+                );
+            });
+        }
     }
 }

@@ -1792,6 +1792,24 @@ pub fn library_url_only_downloaded_for_desktop_fixture(
         preview_nonce: None,
     })
 }
+/// Synthetic canonical Library-file receipt for native chooser tests only.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn library_known_downloaded_for_desktop_fixture(
+    target: &DownloadTarget,
+    bytes: Vec<u8>,
+) -> Result<Downloaded> {
+    if target.message_id.is_some()
+        || target.library_node_id.is_none()
+        || bytes.len() > crate::download_preview::MAX_PREVIEW_BYTES
+    {
+        return Err(Error::Conflict);
+    }
+    let mut downloaded = desktop_fixture_downloaded("text/plain", bytes)?;
+    downloaded.receipt.library_node_id = target.library_node_id.clone();
+    downloaded.receipt.file_id = target.file_id.clone();
+    Ok(downloaded)
+}
 /// Synthetic native URL-only preview fixture; retains the actual body-only
 /// sanitizer and exact reviewed plan binding. No production transport bypass.
 #[cfg(feature = "desktop-smoke")]
