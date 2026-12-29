@@ -1978,6 +1978,41 @@ mod tests {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
                 crate::reveal_inspector_section(w, button.clone(), app);
+                // A registered visible row can be partially clipped by the
+                // inspector scroll host. Pointer clicks target its center.
+                for _ in 0..12 {
+                    w.render_frame(app);
+                    let row = w.find(button.clone());
+                    let center = row.bounds().center();
+                    let host = w.find("workbench-scroll").bounds();
+                    let top = host.origin.y.max(px(0.));
+                    let bottom = (host.origin.y + host.size.height).min(w.viewport_size().height);
+                    let nested = w.try_find("dot-download-list").map(|r|r.bounds());
+                    let nested_contains = nested.is_none_or(|b| center.y > b.origin.y+px(2.) && center.y < b.origin.y+b.size.height-px(2.));
+                    if row.visible() && nested_contains && center.y > top + px(2.) && center.y < bottom - px(2.) {
+                        break;
+                    }
+                    eprintln!(
+                        "history save row clipped: {center:?} host={host:?} viewport={:?}",
+                        w.viewport_size()
+                    );
+                    let (scroll_id, target_center) = if center.y>top+px(2.) && center.y<bottom-px(2.) && !nested_contains {
+                        let b=nested.unwrap(); ("dot-download-list",b.center().y)
+                    } else { ("workbench-scroll",(top+bottom)/2.) };
+                    let delta=(target_center-center.y).clamp(px(-90.),px(90.));
+                    w.scroll(scroll_id,ScrollDelta::Pixels(point(px(0.),delta)),app);
+                }
+                let row = w.find(button.clone());
+                let center = row.bounds().center();
+                let host = w.find("workbench-scroll").bounds();
+                assert!(
+                    row.visible()
+                        && center.y > host.origin.y.max(px(0.))
+                        && center.y
+                            < (host.origin.y + host.size.height).min(w.viewport_size().height),
+                    "exact history button center outside viewport: {:?}",
+                    row.bounds()
+                );
                 assert_ne!(w.find(button.clone()).disabled(), Some(true));
                 assert_eq!(
                     w.try_find("dot-download-0").is_some(),
@@ -1997,9 +2032,19 @@ mod tests {
                         .is_none()
                     );
                 }
+                {
+                    let v=view.read(app);
+                    let row=v.data.messages(id).iter().find(|m|m.id==local).unwrap();
+                    let att=&row.dot_attachments[0];
+                    let scope=v.history_part_scope(id,local,row.remote_id.as_deref().unwrap(),(kind,att)).unwrap();
+                    assert!(v.history_part_scope_current(&scope,app));
+                    assert!(v.history_part_scope_idle(&scope));
+                    assert!(Plan::prepare(&scope,&v.data,&v.credentials).is_ok());
+                    assert!(!w.has_active_dialog(app)&&!w.has_active_sheet(app)&&!w.has_active_prompt());
+                }
                 w.click(button.clone(), app);
                 let v = view.read(app);
-                let picker = v.history_save_picker.as_ref().unwrap();
+                let picker = v.history_save_picker.as_ref().unwrap_or_else(||panic!("history click did not choose: target={:?}, host={:?}, nested={:?}, status={}",w.find(button.clone()).bounds(),w.find("workbench-scroll").bounds(),w.try_find("dot-download-list").map(|r|r.bounds()),v.status));
                 assert!(
                     picker
                         .media
