@@ -1298,6 +1298,7 @@ impl Snapshot {
     /// The account identity used throughout dispatch/lease guards is untouched.
     pub fn set_account_pinned(&mut self, id: Id, pinned: bool) -> Result<()> {
         self.account(id)?;
+        self.require_active_lifecycle(id)?;
         if !pinned {
             self.forget_account_pin(id);
             return Ok(());
@@ -1314,7 +1315,7 @@ impl Snapshot {
     }
     /// Exact local ID cleanup to include in a future account-removal
     /// transaction. Does not delete accounts, histories, or credentials.
-    pub fn forget_account_pin(&mut self, id: Id) {
+    pub(crate) fn forget_account_pin(&mut self, id: Id) {
         self.pinned_accounts.retain(|&pinned| pinned != id);
     }
     /// Configuration writes are account-level management, not historical

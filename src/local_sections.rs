@@ -208,9 +208,9 @@ impl Snapshot {
         &self.local_sections
     }
 
-    /// Exact display order of all assigned accounts, including grouped,
-    /// pinned and ownership-conflicted rows that must remain hidden from the
-    /// regular direct sidebar. Untouched sections follow the existing global
+    /// Exact display order of all assigned accounts, including archived,
+    /// grouped, pinned and ownership-conflicted rows that must remain hidden
+    /// from the regular direct sidebar. Untouched sections follow the existing global
     /// account order without writing a preference or changing that array.
     pub fn local_section_account_order(&self, section: Id) -> Result<Vec<Id>> {
         let known: BTreeSet<_> = self.accounts.iter().map(|a| a.id).collect();
@@ -258,6 +258,10 @@ pub struct SectionAccountRow {
     pub name: String,
     pub owner: Option<RoomOwner>,
     pub pinned: bool,
+    /// Archived rows retain their stored section slot and pin, but cannot
+    /// be moved through the active account ordering controls.
+    pub archived: bool,
+    lifecycle_revision: Option<Id>,
 }
 
 fn section_account_row(
@@ -284,6 +288,8 @@ fn section_account_row(
             name: account.name.clone(),
             owner,
             pinned: state.is_account_pinned(id),
+            archived: state.is_account_archived(id),
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
         },
         epoch,
     ))
@@ -394,6 +400,8 @@ pub struct SectionChangeReview {
     original: LocalSections,
     successor: LocalSections,
     assigned_account: Option<Account>,
+    assigned_lifecycle_revision: Option<Id>,
+    remove_member_lifecycle: Vec<(Id, Option<Id>)>,
     account_order_pin: Option<SectionAccountOrderPin>,
     summary: SectionChangeSummary,
 }
@@ -417,11 +425,34 @@ impl SectionChangeReview {
         state.local_sections.validate(&known)?;
         successor.changed();
         successor.validate(&known)?;
+        let assigned_lifecycle_revision = assigned_account
+            .as_ref()
+            .map(|a| state.account_lifecycle_revision(a.id))
+            .transpose()?
+            .flatten();
+        let remove_member_lifecycle = match &summary {
+            SectionChangeSummary::Remove {
+                moved_to_default, ..
+            } => moved_to_default
+                .iter()
+                .map(|&id| {
+                    if state.is_account_archived(id) {
+                        return Err(Error::Invalid(
+                            "restore archived accounts before removing this section",
+                        ));
+                    }
+                    Ok((id, state.account_lifecycle_revision(id)?))
+                })
+                .collect::<Result<Vec<_>>>()?,
+            _ => vec![],
+        };
         Ok(Self {
             id: Id::new_v4(),
             original: state.local_sections.clone(),
             successor,
             assigned_account,
+            assigned_lifecycle_revision,
+            remove_member_lifecycle,
             account_order_pin: None,
             summary,
         })
@@ -523,8 +554,10 @@ impl SectionChangeReview {
         )
     }
     /// Move one account's display position within its exact named section.
-    /// Hidden group-owned/pinned assignments retain their slots without ever
-    /// creating a direct conversation or reordering global account records.
+    /// Group-owned/pinned active assignments remain reorderable without
+    /// creating a direct conversation. Archived rows retain fixed original
+    /// slots; only the nonarchived subset is reordered, never the global
+    /// account array.
     pub fn reorder_account(
         state: &Snapshot,
         section: Id,
@@ -538,15 +571,27 @@ impl SectionChangeReview {
         let mut next = state.local_sections.clone();
         let section = next.section(section).cloned().ok_or(Error::NotFound)?;
         let original_order = pin.rows();
-        let mut successor_order = original_order.clone();
-        let from = successor_order
+        if original_order
+            .iter()
+            .any(|row| row.archived && (row.account == account || Some(row.account) == before))
+        {
+            return Err(Error::Invalid(
+                "restore archived account before changing its position",
+            ));
+        }
+        let mut active_order = original_order
+            .iter()
+            .filter(|row| !row.archived)
+            .cloned()
+            .collect::<Vec<_>>();
+        let from = active_order
             .iter()
             .position(|row| row.account == account)
             .ok_or(Error::NotFound)?;
-        let moved = successor_order.remove(from);
+        let moved = active_order.remove(from);
         let target = before
             .map(|id| {
-                successor_order
+                active_order
                     .iter()
                     .find(|row| row.account == id)
                     .cloned()
@@ -554,13 +599,27 @@ impl SectionChangeReview {
             })
             .transpose()?;
         let at = match before {
-            Some(id) => successor_order
+            Some(id) => active_order
                 .iter()
                 .position(|row| row.account == id)
                 .ok_or(Error::NotFound)?,
-            None => successor_order.len(),
+            None => active_order.len(),
         };
-        successor_order.insert(at, moved.clone());
+        active_order.insert(at, moved.clone());
+        let mut active = active_order.into_iter();
+        let successor_order = original_order
+            .iter()
+            .map(|row| {
+                if row.archived {
+                    Ok(row.clone())
+                } else {
+                    active.next().ok_or(Error::Conflict)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if active.next().is_some() {
+            return Err(Error::Conflict);
+        }
         if successor_order == original_order {
             return Err(Error::Invalid("unchanged local account order"));
         }
@@ -584,6 +643,7 @@ impl SectionChangeReview {
         Ok(review)
     }
     pub fn assign(state: &Snapshot, account: Id, to: Option<Id>) -> Result<Self> {
+        state.require_active_lifecycle(account)?;
         let current = state.account(account)?.clone();
         current.validate()?;
         let mut next = state.local_sections.clone();
@@ -613,10 +673,19 @@ impl SectionChangeReview {
     }
     pub fn current(&self, state: &Snapshot) -> bool {
         state.local_sections == self.original
-            && self
-                .assigned_account
-                .as_ref()
-                .is_none_or(|a| state.account(a.id).ok() == Some(a))
+            && self.assigned_account.as_ref().is_none_or(|a| {
+                state.account(a.id).ok() == Some(a)
+                    && !state.is_account_archived(a.id)
+                    && state
+                        .account_lifecycle_revision(a.id)
+                        .is_ok_and(|revision| revision == self.assigned_lifecycle_revision)
+            })
+            && self.remove_member_lifecycle.iter().all(|(id, revision)| {
+                !state.is_account_archived(*id)
+                    && state
+                        .account_lifecycle_revision(*id)
+                        .is_ok_and(|current| current == *revision)
+            })
             && self
                 .account_order_pin
                 .as_ref()
@@ -980,6 +1049,123 @@ mod tests {
             vec![c.id, a.id, b.id]
         );
         assert_eq!(loaded.accounts, state.accounts);
+    }
+
+    #[test]
+    fn archived_section_slots_and_pins_are_read_only_and_reviews_fence_restore_aba() {
+        use crate::account_lifecycle::{LifecycleReview, LifecycleState};
+        let (mut state, a, b, c) = fixture();
+        let d = account("Other direct D");
+        let mut e = account("Other direct E");
+        e.remote_profile = Some("E-profile".into());
+        e.remote_room = Some("E-room".into());
+        state.add_account(d.clone()).unwrap();
+        state.add_account(e.clone()).unwrap();
+        let room = state
+            .create_owned_room("Group", vec![b.id], RoomMode::Manual)
+            .unwrap();
+        state.set_account_pinned(c.id, true).unwrap();
+        state.set_account_pinned(e.id, true).unwrap();
+        let mut keys = Credentials::default();
+        keys.set(c.id, "synthetic-section-lifecycle-only".into())
+            .unwrap();
+        let generation = keys.generation(c.id);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().join("state.json")).lock().unwrap();
+        let create = SectionChangeReview::create(&state, "Work").unwrap();
+        let work = created_id(&create);
+        store
+            .confirm_section_change(&mut state, create, true)
+            .unwrap();
+        for id in [a.id, b.id, c.id, d.id, e.id] {
+            let assign = SectionChangeReview::assign(&state, id, Some(work)).unwrap();
+            store
+                .confirm_section_change(&mut state, assign, true)
+                .unwrap();
+        }
+        let ids = |s: &Snapshot| s.local_section_account_order(work).unwrap();
+        let original = ids(&state);
+        assert_eq!(original, vec![a.id, b.id, c.id, d.id, e.id]);
+        let pin_before = state.local_section_account_rows(work).unwrap();
+        let old_assign = SectionChangeReview::assign(&state, c.id, None).unwrap();
+        let old_order =
+            SectionChangeReview::reorder_account(&state, work, d.id, Some(a.id)).unwrap();
+        let old_remove = SectionChangeReview::remove(&state, work).unwrap();
+        let update = |state: &mut Snapshot, id: Id, target| {
+            let r = LifecycleReview::prepare(state, &keys, id, target, &BTreeSet::new()).unwrap();
+            let review_id = r.id();
+            store
+                .confirm_account_lifecycle(state, &keys, r, review_id, &BTreeSet::new())
+                .unwrap();
+        };
+        update(&mut state, c.id, LifecycleState::Archived);
+        assert!(!old_assign.current(&state));
+        assert!(!old_order.current(&state));
+        assert!(!old_remove.current(&state));
+        assert_ne!(state.local_section_account_rows(work).unwrap(), pin_before);
+        assert_eq!(ids(&state), original);
+        assert!(state.is_account_pinned(c.id));
+        assert!(state.set_account_pinned(c.id, false).is_err());
+        assert!(state.set_account_pinned(c.id, true).is_err());
+        assert!(SectionChangeReview::assign(&state, c.id, None).is_err());
+        assert!(SectionChangeReview::reorder_account(&state, work, c.id, Some(a.id)).is_err());
+        assert!(SectionChangeReview::reorder_account(&state, work, d.id, Some(c.id)).is_err());
+        assert!(SectionChangeReview::remove(&state, work).is_err());
+
+        update(&mut state, c.id, LifecycleState::Active);
+        // Exactly the original local Account, section revision, owner,
+        // pin, credential bytes and slot return; only lifecycle changed.
+        assert_eq!(ids(&state), original);
+        assert_eq!(state.account(c.id).unwrap(), &c);
+        assert_eq!(keys.generation(c.id), generation);
+        assert!(state.is_account_pinned(c.id));
+        assert!(!old_assign.current(&state));
+        assert!(!old_order.current(&state));
+        assert!(!old_remove.current(&state));
+        assert_ne!(state.local_section_account_rows(work).unwrap(), pin_before);
+        let before = serde_json::to_vec(&state).unwrap();
+        for stale in [old_assign, old_order, old_remove] {
+            assert!(
+                store
+                    .confirm_section_change(&mut state, stale, true)
+                    .is_err()
+            );
+        }
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+
+        update(&mut state, c.id, LifecycleState::Archived);
+        update(&mut state, e.id, LifecycleState::Archived);
+        let rows = state.local_section_account_rows(work).unwrap();
+        assert!(rows[2].archived && rows[2].pinned);
+        assert!(rows[4].archived && rows[4].pinned);
+        assert_eq!(rows[1].owner, Some(RoomOwner::Group(room)));
+        let before = other_state(&state);
+        let change = SectionChangeReview::reorder_account(&state, work, d.id, Some(a.id)).unwrap();
+        assert!(
+            matches!(change.summary(), SectionChangeSummary::ReorderAccount { successor_order, .. }
+            if successor_order.iter().map(|r| r.account).collect::<Vec<_>>() == vec![d.id,a.id,c.id,b.id,e.id])
+        );
+        store
+            .confirm_section_change(&mut state, change, true)
+            .unwrap();
+        assert_eq!(ids(&state), vec![d.id, a.id, c.id, b.id, e.id]);
+        assert_eq!(other_state(&state), before);
+        let mut reloaded = store.load().unwrap();
+        assert_eq!(ids(&reloaded), ids(&state));
+        assert!(reloaded.is_account_pinned(c.id) && reloaded.is_account_pinned(e.id));
+        assert_eq!(reloaded.local_sections().assigned_section(c.id), Some(work));
+        assert_eq!(reloaded.local_sections().assigned_section(e.id), Some(work));
+        let change = SectionChangeReview::reorder_account(&reloaded, work, d.id, None).unwrap();
+        store
+            .confirm_section_change(&mut reloaded, change, true)
+            .unwrap();
+        assert_eq!(ids(&reloaded), original);
+        update(&mut reloaded, c.id, LifecycleState::Active);
+        update(&mut reloaded, e.id, LifecycleState::Active);
+        assert!(SectionChangeReview::assign(&reloaded, c.id, None).is_ok());
+        assert!(SectionChangeReview::remove(&reloaded, work).is_ok());
+        assert_eq!(ids(&reloaded), original);
+        assert!(reloaded.is_account_pinned(c.id) && reloaded.is_account_pinned(e.id));
     }
 
     #[test]

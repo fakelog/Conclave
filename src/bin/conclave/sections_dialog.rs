@@ -40,11 +40,15 @@ pub(super) struct SectionsDialog {
 }
 fn section_account_label(row: &SectionAccountRow, peers: &[SectionAccountRow]) -> String {
     use conclave::room_ownership::RoomOwner;
-    let status = match row.owner {
-        Some(RoomOwner::Group(_)) => " · group-owned (hidden DM)",
-        None => " · ownership conflict (hidden DM)",
-        Some(RoomOwner::Direct) if row.pinned => " · pinned",
-        Some(RoomOwner::Direct) => "",
+    let status = if row.archived {
+        " · Archived (retained position)"
+    } else {
+        match row.owner {
+            Some(RoomOwner::Group(_)) => " · group-owned (hidden DM)",
+            None => " · ownership conflict (hidden DM)",
+            Some(RoomOwner::Direct) if row.pinned => " · pinned",
+            Some(RoomOwner::Direct) => "",
+        }
     };
     if peers
         .iter()
@@ -127,7 +131,7 @@ impl View {
             .small()
             .label("Move section")
             .accessibility_label(format!("Move section for {name}"))
-            .disabled(disabled || row.is_none())
+            .disabled(disabled || row.is_none() || self.data.is_account_archived(id))
             .dropdown_menu(move |mut menu, _, _| {
                 for (section, label) in &choices {
                     let owner = owner.clone();
@@ -700,6 +704,7 @@ impl View {
                             .map(|(position, section)| {
                                 let id = section.id();
                                 let count = sections.members(id).count();
+                                let archived_count = sections.members(id).filter(|account| self.data.is_account_archived(*account)).count();
                                 let previous = position
                                     .checked_sub(1)
                                     .and_then(|i| sections.sections().get(i))
@@ -731,7 +736,8 @@ impl View {
                                                     "{count} assigned account{}",
                                                     if count == 1 { "" } else { "s" }
                                                 ),
-                                            )),
+                                            ))
+                                            .when(archived_count > 0, |details| details.child(div().text_xs().text_color(muted).child("Restore archived accounts before removing this section."))),
                                     )
                                     .when(sections.sections().len() > 1, |row| {
                                         row.child(
@@ -849,6 +855,7 @@ impl View {
                                         .small()
                                         .ghost()
                                         .label("Remove")
+                                        .disabled(archived_count > 0)
                                         .accessibility_label(format!(
                                             "Remove section {}",
                                             section.name()
@@ -869,7 +876,7 @@ impl View {
                     .section(*section)
                     .map_or("Named section", |s| s.name());
                 body = body.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Order accounts in {name}")))
-                    .child(div().text_xs().text_color(muted).child("This is the display order in this named section only. Pinned or group-owned accounts retain their position for when they return."));
+                    .child(div().text_xs().text_color(muted).child("This is the display order in this named section only. Pinned or group-owned accounts retain their position for when they return. Archived positions are fixed until restored."));
                 let current = self
                     .data
                     .local_section_account_rows(*section)
@@ -884,12 +891,13 @@ impl View {
                     let screen = d.screen_id;
                     body = body.children(rows.iter().enumerate().map(|(position, row)| {
                         let id = row.account;
-                        let previous = position
-                            .checked_sub(1)
-                            .and_then(|i| rows.get(i))
+                        let previous = (!row.archived)
+                            .then(|| rows[..position].iter().rev().find(|r| !r.archived))
+                            .flatten()
                             .map(|r| r.account);
-                        let down_before = rows.get(position + 2).map(|r| r.account);
-                        let can_down = position + 1 < rows.len();
+                        let mut following = rows[position + 1..].iter().filter(|r| !r.archived);
+                        let can_down = !row.archived && following.next().is_some();
+                        let down_before = following.next().map(|r| r.account);
                         let label = section_account_label(row, rows);
                         let up_label = format!("Move account {label} up");
                         let down_label = format!("Move account {label} down");
@@ -1045,7 +1053,7 @@ impl View {
                         let description = before.as_ref().map_or_else(
                             || {
                                 format!(
-                                    "Move {} to the end of {}.",
+                                    "Move {} to the end of active accounts in {}.",
                                     section_account_label(moved, original_order),
                                     section.name()
                                 )
@@ -1376,32 +1384,67 @@ mod tests {
             std::thread::Builder::new()
                 .name(format!("section-account-order-{width}"))
                 .stack_size(64 * 1024 * 1024)
-                .spawn(move || exercise_account_order(width, height))
+                .spawn(move || exercise_account_order(width, height, false))
                 .unwrap()
                 .join()
                 .unwrap();
         }
     }
 
-    fn exercise_account_order(width: f32, height: f32) {
+    #[::core::prelude::v1::test]
+    fn native_archive_section_slot_retained_and_active_order_restored() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .name(format!("archived-section-order-{width}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_account_order(width, height, true))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    fn exercise_account_order(width: f32, height: f32, archive_slot: bool) {
+        use conclave::account_lifecycle::{LifecycleReview, LifecycleState};
+        use std::collections::BTreeSet;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
         let store = Store::new(path.clone()).lock().unwrap();
         let mut data = Snapshot::default();
         let mut ids = Vec::new();
-        for name in ["Alpha", "Beta", "Grouped", "Pinned", "Default"] {
+        let names: Vec<_> = if archive_slot {
+            vec![
+                "Alpha",
+                "Archived fixture",
+                "Beta",
+                "Grouped",
+                "Pinned",
+                "Default",
+            ]
+        } else {
+            vec!["Alpha", "Beta", "Grouped", "Pinned", "Default"]
+        };
+        for name in names {
             let account =
                 Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
             ids.push(account.id);
             data.add_account(account).unwrap();
         }
+        let archived = archive_slot.then(|| ids.remove(1));
         let [a, b, grouped, pinned, default]: [Id; 5] = ids.try_into().unwrap();
+        let original_order = [Some(a), archived, Some(b), Some(grouped), Some(pinned)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let successor_order = [Some(b), archived, Some(a), Some(grouped), Some(pinned)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         let room = data
             .create_owned_room("Owned group", vec![grouped], RoomMode::Manual)
             .unwrap();
         data.set_account_pinned(pinned, true).unwrap();
         store.save(&data).unwrap();
-        let unchanged = other_state(&data);
         let create = SectionChangeReview::create(&data, "Work").unwrap();
         let SectionChangeSummary::Create { section } = create.summary() else {
             panic!("create section")
@@ -1410,12 +1453,41 @@ mod tests {
         store
             .confirm_section_change(&mut data, create, true)
             .unwrap();
-        for id in [a, b, grouped, pinned] {
+        for id in original_order.iter().copied() {
             let assign = SectionChangeReview::assign(&data, id, Some(section)).unwrap();
             store
                 .confirm_section_change(&mut data, assign, true)
                 .unwrap();
         }
+        if let Some(id) = archived {
+            data.append(
+                id,
+                Message::new(
+                    Role::Assistant,
+                    "Retained fixture".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            store.save(&data).unwrap();
+            let credentials = Credentials::default();
+            let protected = BTreeSet::new();
+            let review = LifecycleReview::prepare(
+                &data,
+                &credentials,
+                id,
+                LifecycleState::Archived,
+                &protected,
+            )
+            .unwrap();
+            let review_id = review.id();
+            store
+                .confirm_account_lifecycle(&mut data, &credentials, review, review_id, &protected)
+                .unwrap();
+        }
+        let unchanged = other_state(&data);
         let baseline = std::fs::read(&path).unwrap();
         let cell = Rc::new(RefCell::new(None::<Entity<View>>));
         let capture = cell.clone();
@@ -1459,6 +1531,9 @@ mod tests {
                     .y
             };
             assert!(by(a) < by(b));
+            if let Some(id) = archived {
+                assert!(w.try_find(node("account", id)).is_none());
+            }
             w.click("app-settings-open", cx);
             crate::app_settings::click_settings_page(w, "ChatGPT Dot accounts", cx);
             query(&view, "Configure sections", w, cx);
@@ -1471,12 +1546,25 @@ mod tests {
             w.render_frame(cx);
             let entry=node("section-accounts",section);
             assert!(w.find(entry.clone()).visible());
+            if archived.is_some() {
+                assert_eq!(w.find(node("section-remove",section)).disabled(),Some(true));
+                assert!(gpui_kit::base::test_support::texts(w).iter().any(|t|t.text()=="Restore archived accounts before removing this section." && t.visible()));
+                assert_eq!(std::fs::read(&path).unwrap(),baseline);
+            }
             w.click(entry.clone(),cx);
             w.render_frame(cx);
             let d=view.read(cx).sections_dialog.as_ref().unwrap();
-            assert!(matches!(&d.screen,SectionScreen::Accounts{section:s,rows} if *s==section && rows.iter().map(|r|r.account).collect::<Vec<_>>()==vec![a,b,grouped,pinned]));
+            assert!(matches!(&d.screen,SectionScreen::Accounts{section:s,rows} if *s==section && rows.iter().map(|r|r.account).collect::<Vec<_>>()==original_order));
             let (handle,screen)=(d.handle,d.screen_id);
             assert_eq!(w.find(node("section-account-up",a)).disabled(),Some(true));
+            if let Some(id)=archived {
+                assert_eq!(w.find(node("section-account-up",id)).disabled(),Some(true));
+                assert_eq!(w.find(node("section-account-down",id)).disabled(),Some(true));
+                assert!(gpui_kit::base::test_support::texts(w).iter().any(|t|t.visible() && t.text()=="Archived fixture · Archived (retained position)"));
+                view.update(cx,|v,cx|v.review_section_account_reorder(handle,screen,id,Some(a),w,cx));
+                assert!(matches!(view.read(cx).sections_dialog.as_ref().unwrap().screen,SectionScreen::Accounts{..}));
+                assert_eq!(std::fs::read(&path).unwrap(),baseline);
+            }
             assert_eq!(w.find(node("section-account-down",pinned)).disabled(),Some(true));
             let texts=gpui_kit::base::test_support::texts(w);
             assert!(texts.iter().any(|t|t.visible()&&t.text()=="Grouped · group-owned (hidden DM)"));
@@ -1492,8 +1580,10 @@ mod tests {
             let old=r.id();
             assert!(matches!(r.summary(),SectionChangeSummary::ReorderAccount{moved,before,..} if moved.account==b && before.as_ref().map(|r|r.account)==Some(a)));
             let texts=gpui_kit::base::test_support::texts(w);
-            assert!(texts.iter().any(|t|t.visible() && t.text().starts_with("Current order: Alpha → Beta")));
-            assert!(texts.iter().any(|t|t.visible() && t.text().starts_with("New order: Beta → Alpha")));
+            let before_label = if archived.is_some() {"Current order: Alpha → Archived fixture · Archived (retained position) → Beta"} else {"Current order: Alpha → Beta"};
+            let after_label = if archived.is_some() {"New order: Beta → Archived fixture · Archived (retained position) → Alpha"} else {"New order: Beta → Alpha"};
+            assert!(texts.iter().any(|t|t.visible() && t.text().starts_with(before_label)));
+            assert!(texts.iter().any(|t|t.visible() && t.text().starts_with(after_label)));
             assert_eq!(std::fs::read(&path).unwrap(),baseline);
             w.click("sections-back",cx);
             view.update(cx,|v,cx|{
@@ -1516,7 +1606,7 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(),baseline);
             w.render_frame(cx);
             w.click("sections-confirm",cx);
-            assert_eq!(view.read(cx).data.local_section_account_order(section).unwrap(),vec![b,a,grouped,pinned]);
+            assert_eq!(view.read(cx).data.local_section_account_order(section).unwrap(),successor_order);
             assert_eq!(other_state(&view.read(cx).data),unchanged);
         }).unwrap();
         app.advance_clock(Duration::from_secs(1));
@@ -1538,7 +1628,7 @@ mod tests {
                 let saved = v.store.load().unwrap();
                 assert_eq!(
                     saved.local_section_account_order(section).unwrap(),
-                    vec![b, a, grouped, pinned]
+                    successor_order
                 );
                 assert_eq!(other_state(&saved), unchanged);
                 v.data = saved;
@@ -1567,6 +1657,47 @@ mod tests {
             let v = view.read(cx);
             assert!(v.data.require_group_owner(room, grouped).is_ok());
             assert!(v.credentials.is_empty() && v.busy.is_empty());
+            if let Some(id) = archived {
+                assert!(w.try_find(node("account", id)).is_none());
+                // Explicit local lifecycle Store transition: no provider,
+                // credentials, selection, or section assignment is changed.
+                view.update(cx, |v, cx| {
+                    let protected = BTreeSet::new();
+                    let review = LifecycleReview::prepare(
+                        &v.data,
+                        &v.credentials,
+                        id,
+                        LifecycleState::Active,
+                        &protected,
+                    )
+                    .unwrap();
+                    let review_id = review.id();
+                    v.store
+                        .confirm_account_lifecycle(
+                            &mut v.data,
+                            &v.credentials,
+                            review,
+                            review_id,
+                            &protected,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        v.data.local_section_account_order(section).unwrap(),
+                        successor_order
+                    );
+                    assert!(!v.data.is_account_archived(id));
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                let mut by = |id| {
+                    w.within(node("sidebar-section", section))
+                        .find(node("account", id))
+                        .bounds()
+                        .origin
+                        .y
+                };
+                assert!(by(b) < by(id) && by(id) < by(a));
+            }
         })
         .unwrap();
     }
