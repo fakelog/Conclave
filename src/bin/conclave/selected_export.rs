@@ -42,6 +42,15 @@ impl SelectItem for BoundaryChoice {
 }
 type BoundaryState = SelectState<SearchableVec<BoundaryChoice>>;
 
+#[derive(Clone, PartialEq, Eq)]
+struct DestinationChooser {
+    handle: DialogId,
+    generation: Id,
+    format: Format,
+    approval: String,
+    path: String,
+}
+
 pub(super) struct SelectedExportDialog {
     handle: DialogId,
     generation: Id,
@@ -59,6 +68,8 @@ pub(super) struct SelectedExportDialog {
     source: Option<SelectedExportReview>,
     copy_requested: bool,
     destination: Option<DestinationReview>,
+    chooser: Option<DestinationChooser>,
+    chooser_status: Option<&'static str>,
     error: Option<String>,
 }
 impl SelectedExportDialog {
@@ -108,6 +119,8 @@ impl SelectedExportDialog {
         self.source = None;
         self.copy_requested = false;
         self.destination = None;
+        self.chooser = None;
+        self.chooser_status = None;
         self.error = None;
         self.generation = Id::new_v4();
         self.preview
@@ -306,6 +319,8 @@ impl View {
             if d.path_value != value {
                 d.path_value = value;
                 d.destination = None;
+                d.chooser = None;
+                d.chooser_status = None;
                 d.copy_requested = false;
                 d.error = None;
                 d.generation = Id::new_v4();
@@ -367,6 +382,8 @@ impl View {
             source: None,
             copy_requested: false,
             destination: None,
+            chooser: None,
+            chooser_status: None,
             error: None,
         });
         cx.notify();
@@ -500,6 +517,126 @@ impl View {
         true
     }
 
+    fn choose_selected_destination(
+        &mut self,
+        handle: DialogId,
+        generation: Id,
+        approval: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selected_export_action_ok(handle, generation, cx) {
+            return;
+        }
+        let d = self.selected_export_dialog.as_mut().unwrap();
+        if d.chooser.is_some() || !d.source_matches_controls(cx) {
+            return;
+        }
+        let source = d.source.as_ref().unwrap();
+        if source.summary().approval_sha256() != approval {
+            return;
+        }
+        // A new chooser retires any previously painted destination commit.
+        // The reviewed source (and independent Clipboard action) is retained.
+        d.generation = Id::new_v4();
+        d.destination = None;
+        d.error = None;
+        let Some(dirs) = directories::BaseDirs::new() else {
+            d.chooser_status =
+                Some("No local home directory for the system Save chooser. Nothing saved.");
+            cx.notify();
+            return;
+        };
+        let pin = DestinationChooser {
+            handle,
+            generation: d.generation,
+            format: d.format,
+            approval: approval.to_owned(),
+            path: d.path_value.clone(),
+        };
+        d.chooser = Some(pin.clone());
+        d.chooser_status = Some("Choose a new local file. Nothing saved.");
+        let name = match pin.format {
+            Format::Html => "conversation.html",
+            Format::Markdown => "conversation.md",
+        };
+        let response = cx.prompt_for_new_path(dirs.home_dir(), Some(name));
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = match response.await {
+                Ok(Ok(path)) => Ok(path),
+                _ => Err(()),
+            };
+            let _ = weak.update_in(cx, |v, w, cx| {
+                v.finish_selected_destination(&pin, result, w, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_selected_destination(
+        &mut self,
+        pin: &DestinationChooser,
+        result: std::result::Result<Option<PathBuf>, ()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .selected_export_dialog
+            .as_ref()
+            .is_some_and(|d| d.chooser.as_ref() == Some(pin))
+        {
+            return;
+        }
+        let current = self.selected_export_action_ok(pin.handle, pin.generation, cx)
+            && self.selected_export_dialog.as_ref().is_some_and(|d| {
+                d.format == pin.format
+                    && d.path_value == pin.path
+                    && d.source_matches_controls(cx)
+                    && d.source
+                        .as_ref()
+                        .is_some_and(|s| s.summary().approval_sha256() == pin.approval)
+            });
+        let d = self.selected_export_dialog.as_mut().unwrap();
+        d.chooser = None;
+        d.generation = Id::new_v4();
+        if !current {
+            d.chooser_status = Some("Selection changed. Nothing saved.");
+            cx.notify();
+            return;
+        }
+        d.chooser_status = Some(match result {
+            Ok(Some(path)) if path.is_absolute() => {
+                if let Some(value) = path.to_str().filter(|s| !s.contains(['\r', '\n', '\0'])) {
+                    d.path.update(cx, |input, cx| input.set_value(value, w, cx));
+                    if d.path.read(cx).value().as_ref() == value {
+                        d.path_value = value.to_owned();
+                        "Destination selected. Review destination before saving."
+                    } else {
+                        d.path
+                            .update(cx, |input, cx| input.set_value(&pin.path, w, cx));
+                        "Choose a path that can be represented exactly. Nothing saved."
+                    }
+                } else {
+                    "Choose a path that can be represented exactly. Nothing saved."
+                }
+            }
+            Ok(Some(_)) => "Choose an absolute local path. Nothing saved.",
+            Ok(None) => "Save chooser cancelled. Nothing saved.",
+            Err(()) => {
+                #[cfg(target_os = "linux")]
+                {
+                    "System Save chooser unavailable. Check XDG desktop portal FileChooser support. Nothing saved."
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "System Save chooser unavailable. Nothing saved."
+                }
+            }
+        });
+        cx.notify();
+    }
+
     fn review_selected_destination(
         &mut self,
         handle: DialogId,
@@ -510,7 +647,7 @@ impl View {
             return;
         }
         let d = self.selected_export_dialog.as_ref().unwrap();
-        if !d.source_matches_controls(cx) {
+        if d.chooser.is_some() || !d.source_matches_controls(cx) {
             return;
         }
         let source = d.source.as_ref().unwrap();
@@ -542,7 +679,7 @@ impl View {
             return;
         }
         let d = self.selected_export_dialog.as_mut().unwrap();
-        if !d.destination_matches_controls(cx) {
+        if d.chooser.is_some() || !d.destination_matches_controls(cx) {
             return;
         }
         let Some(destination) = d.destination.take() else {
@@ -637,7 +774,15 @@ impl View {
                         .child(Textarea::new(&d.preview).readonly(true).h(rems(12.)).aria_label("Exact literal selected export body"))))
             })
             .child(Form::new().child(Field::new().label(if d.format==Format::Html{"Destination (new absolute .html path)"}else{"Destination (new absolute .md path)"}).required(true)
-                .child(div().id("selected-export-path").test_support().child(Input::new(&d.path).aria_label("New absolute output path")))))
+                .child(h_flex().gap_2().items_center()
+                    .child(div().id("selected-export-path").test_support().flex_1().min_w_0().child(Input::new(&d.path).aria_label("New absolute output path")))
+                    .when_some(d.source.as_ref().filter(|_|d.source_matches_controls(cx)),|row,source|{
+                        let approval=source.summary().approval_sha256().to_owned();
+                        row.child(Button::new("selected-export-choose-destination").small().label("Choose destination…")
+                            .disabled(d.chooser.is_some())
+                            .on_click(cx.listener(move|v,_,w,cx|v.choose_selected_destination(handle,generation,&approval,w,cx))))
+                    }))))
+            .when_some(d.chooser_status,|p,status|p.child(div().id("selected-export-chooser-status").test_support().text_xs().text_color(muted).child(status.test_text(status))))
             .when_some(d.destination.as_ref().filter(|_|d.destination_matches_controls(cx)),|p,destination|{
                 let summary=destination.summary();
                 p.child(v_flex().id("selected-export-destination-summary").test_support().gap_1().text_xs().text_color(muted)
@@ -683,7 +828,9 @@ impl View {
             .child(
                 Button::new("selected-export-review-destination")
                     .label("Review destination")
-                    .disabled(!source || destination || d.path_value.is_empty())
+                    .disabled(
+                        d.chooser.is_some() || !source || destination || d.path_value.is_empty(),
+                    )
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.review_selected_destination(handle, generation, cx)
                     })),
@@ -692,7 +839,7 @@ impl View {
                 Button::new("selected-export-save")
                     .primary()
                     .label("Save reviewed")
-                    .disabled(!destination)
+                    .disabled(d.chooser.is_some() || !destination)
                     .on_click(cx.listener(move |v, _, w, cx| {
                         v.save_selected_export(handle, generation, w, cx)
                     })),
@@ -714,6 +861,297 @@ mod native_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+    #[::core::prelude::v1::test]
+    fn native_selected_export_system_destination_exact_async_scope() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let dispatcher = gpui_kit::TestDispatcher::new(0);
+                let mut cx = gpui_kit::TestAppContext::build(
+                    dispatcher,
+                    Some("selected-export-system-destination"),
+                );
+                exercise_system_destination(&mut cx);
+                cx.run_until_parked();
+                cx.quit();
+                cx.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn exercise_system_destination(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace.json");
+        let store = Store::new(workspace.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Chooser fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-chooser-profile".into());
+        account.remote_room = Some("fixture-chooser-room".into());
+        let account_id = account.id;
+        data.add_account(account).unwrap();
+        let row = Message::new(
+            Role::Assistant,
+            "Exact local selected body Ω".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        let row_id = row.id;
+        data.append(account_id, row).unwrap();
+        store.save(&data).unwrap();
+        let baseline = fs::read(&workspace).unwrap();
+        let path = dir.path().join("selected-東京 Ω.html");
+        let edited = dir.path().join("edited.html");
+        let stale = dir.path().join("stale.html");
+        let markdown = dir.path().join("selected-Ω.md");
+        let existing = dir.path().join("existing.html");
+        fs::write(&existing, "keep exact bytes").unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let share = SharedString::from(format!("direct-share-message-{row_id}"));
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{account_id}")), cx);
+            w.click(share.clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let review = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("selected-export-review-source", cx);
+                assert!(
+                    view.read(cx)
+                        .selected_export_dialog
+                        .as_ref()
+                        .unwrap()
+                        .source
+                        .is_some()
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let choose = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find("selected-export-choose-destination").visible());
+                w.click("selected-export-choose-destination", cx);
+                assert!(
+                    view.read(cx)
+                        .selected_export_dialog
+                        .as_ref()
+                        .unwrap()
+                        .chooser
+                        .is_some()
+                );
+                assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+            })
+            .unwrap();
+            assert!(cx.did_prompt_for_new_path());
+        };
+        let answer = |cx: &mut gpui_kit::TestAppContext, path: Option<PathBuf>| {
+            cx.simulate_new_path_selection(|_| path);
+            cx.run_until_parked();
+        };
+        review(cx);
+        // Cancel does not set a destination, create a file or discard source.
+        choose(cx);
+        answer(cx, None);
+        cx.update(|app| {
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert!(
+                d.chooser.is_none()
+                    && d.source.is_some()
+                    && d.destination.is_none()
+                    && d.path_value.is_empty()
+            );
+            assert_eq!(
+                d.chooser_status,
+                Some("Save chooser cancelled. Nothing saved.")
+            );
+        });
+        // Simulate the platform's unavailable completion seam (test platform
+        // can produce cancellation but not a platform error).
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let pending = v
+                    .selected_export_dialog
+                    .as_ref()
+                    .unwrap()
+                    .chooser
+                    .clone()
+                    .unwrap();
+                v.finish_selected_destination(&pending, Err(()), w, cx);
+                let d = v.selected_export_dialog.as_ref().unwrap();
+                assert!(d.chooser.is_none() && d.path_value.is_empty());
+                assert!(d.chooser_status.unwrap().contains("FileChooser support"));
+            });
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        cx.update(|app| {
+            assert!(
+                view.read(app)
+                    .selected_export_dialog
+                    .as_ref()
+                    .unwrap()
+                    .path_value
+                    .is_empty()
+            )
+        });
+        // An edit retires this exact chooser; old result cannot replace it.
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let input = v.selected_export_dialog.as_ref().unwrap().path.clone();
+                input.update(cx, |i, cx| i.set_value(edited.to_str().unwrap(), w, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        answer(cx, Some(stale.clone()));
+        cx.update(|app| {
+            assert_eq!(
+                view.read(app)
+                    .selected_export_dialog
+                    .as_ref()
+                    .unwrap()
+                    .path_value,
+                edited.to_str().unwrap()
+            )
+        });
+        // Format switch also invalidates source/chooser even if path same.
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            w.click("selected-export-markdown", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        answer(cx, Some(stale.clone()));
+        cx.update(|app| {
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert_eq!(d.format, Format::Markdown);
+            assert_eq!(d.path_value, edited.to_str().unwrap());
+            assert!(d.chooser.is_none() && d.source.is_none());
+        });
+        review(cx);
+        choose(cx);
+        answer(cx, Some(markdown.clone()));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert_eq!(d.path_value, markdown.to_str().unwrap());
+            assert!(d.destination.is_none());
+            assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+            w.click("selected-export-copy-markdown", app);
+            assert!(
+                view.read(app)
+                    .selected_export_dialog
+                    .as_ref()
+                    .unwrap()
+                    .copy_requested
+            );
+        })
+        .unwrap();
+        assert!(!markdown.exists());
+        // A close/reopen ABA must not let the old result touch the new dialog.
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            w.click("selected-export-cancel", app);
+            w.render_frame(app);
+            w.click(share.clone(), app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        review(cx);
+        answer(cx, Some(stale.clone()));
+        cx.update(|app| {
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert_eq!(d.format, Format::Html);
+            assert!(d.path_value.is_empty() && d.destination.is_none());
+        });
+        choose(cx);
+        answer(cx, Some(existing.clone()));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("selected-export-review-destination", app);
+            let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+            assert!(d.error.is_some() && d.destination.is_none());
+            assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep exact bytes");
+        choose(cx);
+        answer(cx, Some(path.clone()));
+        let expected = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                let d = view.read(app).selected_export_dialog.as_ref().unwrap();
+                assert_eq!(d.path_value, path.to_str().unwrap());
+                assert!(d.chooser.is_none() && d.destination.is_none());
+                assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+                let expected = d.source.as_ref().unwrap().body().to_owned();
+                w.click("selected-export-review-destination", app);
+                assert!(!path.exists());
+                assert_eq!(
+                    view.read(app)
+                        .selected_export_dialog
+                        .as_ref()
+                        .unwrap()
+                        .destination
+                        .as_ref()
+                        .unwrap()
+                        .summary()
+                        .destination(),
+                    path.as_path()
+                );
+                w.click("selected-export-save", app);
+                expected
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!edited.exists() && !stale.exists() && !markdown.exists());
+        assert_eq!(fs::read(&workspace).unwrap(), baseline);
     }
     fn exercise() {
         let dir = tempfile::tempdir().unwrap();
