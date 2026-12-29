@@ -49,6 +49,9 @@ impl View {
             self.fast_memory_path.revision = Id::new_v4();
         }
     }
+    pub(super) fn memory_snapshot_path_revision(&self) -> Id {
+        self.fast_memory_path.revision
+    }
     fn fast_memory_route(&self, id: Id) -> bool {
         self.selection == Selection::Account(id)
             && self.dot_pane == DotPane::Goals

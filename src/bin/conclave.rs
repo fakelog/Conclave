@@ -2767,6 +2767,7 @@ impl View {
         cx.subscribe(&dot_memory_path, |this, _, event, cx| {
             if matches!(event, gpui_kit::component::input::InputEvent::Change) {
                 this.reconcile_fast_memory_path(true, cx);
+                this.reconcile_verified_memory_path(cx);
                 cx.notify();
             }
         })

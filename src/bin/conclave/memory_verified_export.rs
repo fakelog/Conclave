@@ -1,24 +1,52 @@
 //! Separate explicitly requested, read-only verified direct-room snapshot.
 //! No history merge, remote send, automatic fetch or implicit file write.
 use super::*;
-use conclave::dot_memory_snapshot::{
-    VerifiedFastMemoryDocument, VerifiedFastMemoryPlan, VerifiedMemoryObserved,
+use conclave::{
+    active_route::RouteUse,
+    dot_memory_snapshot::{
+        VerifiedFastMemoryDocument, VerifiedFastMemoryPlan, VerifiedMemoryObserved,
+    },
 };
 use gpui_kit::component::WindowExt as _;
 
-pub(super) struct VerifiedMemoryPending {
-    id: Id,
+#[derive(Clone, PartialEq, Eq)]
+struct VerifiedMemoryIntent {
     account: Account,
     generation: Id,
+    lifecycle: Option<Id>,
     route_generation: Id,
     settings_generation: Id,
-    path: std::path::PathBuf,
+    raw_path: String,
+    path_revision: Id,
+}
+impl VerifiedMemoryIntent {
+    fn scope_current(&self, v: &View) -> bool {
+        let id = self.account.id;
+        v.verified_memory_route(id)
+            && v.data
+                .active_account_for(&self.account, RouteUse::Direct)
+                .is_ok()
+            && v.credentials.generation(id) == Some(self.generation)
+            && v.data
+                .account_lifecycle_revision(id)
+                .is_ok_and(|r| r == self.lifecycle)
+            && v.profile_switch_route_generation == self.route_generation
+            && v.app_settings_scope_generation == self.settings_generation
+    }
+    fn current(&self, v: &View, cx: &App) -> bool {
+        self.scope_current(v)
+            && v.dot_memory_path.read(cx).value().as_ref() == self.raw_path
+            && v.memory_snapshot_path_revision() == self.path_revision
+    }
+}
+pub(super) struct VerifiedMemoryPending {
+    id: Id,
+    intent: VerifiedMemoryIntent,
     cancel: Arc<AtomicBool>,
 }
 pub(super) struct VerifiedMemoryReview {
     id: Id,
-    route_generation: Id,
-    settings_generation: Id,
+    intent: VerifiedMemoryIntent,
     document: VerifiedFastMemoryDocument,
 }
 
@@ -51,8 +79,24 @@ impl View {
             && self.verified_memory_pending.is_none()
             && self.verified_memory_review.is_none()
     }
-    fn verified_memory_path(&self, cx: &App) -> std::path::PathBuf {
-        std::path::PathBuf::from(self.dot_memory_path.read(cx).value().to_string())
+    fn verified_memory_intent(&self, id: Id, cx: &App) -> Option<VerifiedMemoryIntent> {
+        if !self.verified_memory_route(id) {
+            return None;
+        }
+        Some(VerifiedMemoryIntent {
+            account: self
+                .data
+                .active_account(id, RouteUse::Direct)
+                .ok()?
+                .account()
+                .clone(),
+            generation: self.credentials.generation(id)?,
+            lifecycle: self.data.account_lifecycle_revision(id).ok()?,
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            raw_path: self.dot_memory_path.read(cx).value().to_string(),
+            path_revision: self.memory_snapshot_path_revision(),
+        })
     }
     pub(super) fn cancel_verified_memory_export(&mut self) {
         if let Some(pending) = self.verified_memory_pending.take() {
@@ -66,18 +110,10 @@ impl View {
         let pending_stale = self
             .verified_memory_pending
             .as_ref()
-            .is_some_and(|pending| {
-                !self.verified_memory_route(pending.account.id)
-                    || self.data.account(pending.account.id).ok() != Some(&pending.account)
-                    || self.credentials.generation(pending.account.id) != Some(pending.generation)
-                    || pending.route_generation != self.profile_switch_route_generation
-                    || pending.settings_generation != self.app_settings_scope_generation
-            });
+            .is_some_and(|pending| !pending.intent.scope_current(self));
         let review_stale = self.verified_memory_review.as_ref().is_some_and(|review| {
             let id = review.document.account_id();
-            !self.verified_memory_route(id)
-                || review.route_generation != self.profile_switch_route_generation
-                || review.settings_generation != self.app_settings_scope_generation
+            !review.intent.scope_current(self)
                 || self.outbound_session_busy(id, false)
                 || !review.document.matches(&self.data, &self.credentials, id)
         });
@@ -87,27 +123,33 @@ impl View {
     }
     pub(super) fn reconcile_verified_memory_path(&mut self, cx: &App) {
         self.reconcile_verified_memory_export();
-        let path = self.verified_memory_path(cx);
         if self
             .verified_memory_pending
             .as_ref()
-            .is_some_and(|pending| pending.path != path)
+            .is_some_and(|p| !p.intent.current(self, cx))
             || self
                 .verified_memory_review
                 .as_ref()
-                .is_some_and(|review| review.document.output_path() != path.as_path())
+                .is_some_and(|r| !r.intent.current(self, cx))
         {
             self.cancel_verified_memory_export();
         }
     }
-    fn read_verified_memory_export(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.verified_memory_read_allowed(id)
+    fn read_verified_memory_export(
+        &mut self,
+        intent: &VerifiedMemoryIntent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = intent.account.id;
+        if !intent.current(self, cx)
+            || !self.verified_memory_read_allowed(id)
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
         {
             return;
         }
-        let path = self.verified_memory_path(cx);
+        let path = std::path::PathBuf::from(&intent.raw_path);
         let plan = match VerifiedFastMemoryPlan::prepare(&self.data, &self.credentials, id, &path) {
             Ok(plan) => plan,
             Err(e) => {
@@ -120,19 +162,12 @@ impl View {
         let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             return;
         };
-        let Some(generation) = self.credentials.generation(id) else {
-            return;
-        };
         let operation = Id::new_v4();
         let cancel = pin.cancellation();
         self.busy.insert(id, cancel.clone());
         self.verified_memory_pending = Some(VerifiedMemoryPending {
             id: operation,
-            account: pin.account().clone(),
-            generation,
-            route_generation: self.profile_switch_route_generation,
-            settings_generation: self.app_settings_scope_generation,
-            path,
+            intent: intent.clone(),
             cancel,
         });
         self.status="Reading one verified recent direct-room page and fast memory. No message will be sent; no file written yet.".into();
@@ -207,11 +242,9 @@ impl View {
             current?;
             if w.has_active_dialog(cx)
                 || w.has_active_sheet(cx)
-                || !self.verified_memory_route(id)
+                || pending.intent.account.id != id
+                || !pending.intent.current(self, cx)
                 || self.outbound_session_busy(id, false)
-                || self.verified_memory_path(cx) != pending.path
-                || self.profile_switch_route_generation != pending.route_generation
-                || self.app_settings_scope_generation != pending.settings_generation
                 || !plan.matches(&self.data, &self.credentials, id)
             {
                 return Err(Error::Conflict);
@@ -222,8 +255,7 @@ impl View {
             Ok(document) => {
                 self.verified_memory_review = Some(VerifiedMemoryReview {
                     id: operation,
-                    route_generation: pending.route_generation,
-                    settings_generation: pending.settings_generation,
+                    intent: pending.intent,
                     document,
                 });
                 "Review the exact private verified snapshot and destination. Nothing saved.".into()
@@ -236,11 +268,10 @@ impl View {
         self.verified_memory_review.as_ref().is_some_and(|review| {
             let id = review.document.account_id();
             review.id == operation
-                && review.route_generation == self.profile_switch_route_generation
-                && review.settings_generation == self.app_settings_scope_generation
-                && self.verified_memory_route(id)
+                && review.intent.account.id == id
+                && review.intent.current(self, cx)
                 && !self.outbound_session_busy(id, false)
-                && review.document.output_path() == self.verified_memory_path(cx).as_path()
+                && review.document.output_path().to_str() == Some(review.intent.raw_path.as_str())
                 && review.document.matches(&self.data, &self.credentials, id)
         })
     }
@@ -273,10 +304,11 @@ impl View {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let intent = self.verified_memory_intent(id, cx);
         v_flex().gap_1()
             .child(div().text_xs().text_color(muted).child(format!("Optional fresh verified direct DM text (one page, up to {} rows and 128 KiB, no pagination). Separate review before saving; no merge or send.",conclave::dot_memory_snapshot::VERIFIED_RECENT_ROOM_LIMIT)))
-            .child(Button::new("dot-memory-snapshot-verified").label("Include verified recent room text").disabled(!self.verified_memory_read_allowed(id))
-                .on_click(cx.listener(move|this,_,w,cx|this.read_verified_memory_export(id,w,cx))))
+            .child(Button::new("dot-memory-snapshot-verified").label("Include verified recent room text").disabled(!self.verified_memory_read_allowed(id)||intent.is_none())
+                .on_click(cx.listener(move|this,_,w,cx|if let Some(intent)=intent.as_ref(){this.read_verified_memory_export(intent,w,cx)})))
             .when_some(self.verified_memory_pending.as_ref(),|p,pending|{
                 let operation=pending.id;
                 p.child(Button::new("dot-memory-verified-cancel-read").small().label("Cancel verified read")
@@ -319,5 +351,245 @@ impl View {
                         }
                     }))))
             })
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use std::{cell::RefCell, path::PathBuf, rc::Rc};
+    #[::core::prelude::v1::test]
+    fn native_verified_memory_exact_painted_and_raw_path_scope() {
+        std::thread::Builder::new()
+            .name("verified-memory-path-scope".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut cx = gpui_kit::TestAppContext::build(
+                    gpui_kit::TestDispatcher::new(0),
+                    Some("verified-memory-path-scope"),
+                );
+                exercise(&mut cx);
+                cx.run_until_parked();
+                cx.quit();
+                cx.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("initial.md");
+        let alias = format!("{}//initial.md", dir.path().to_str().unwrap());
+        assert_eq!(PathBuf::from(&alias), path);
+        assert_ne!(alias, path.to_str().unwrap());
+        let replacement = dir.path().join("replacement.md");
+        let valid = dir.path().join("current.md");
+        let workspace = dir.path().join("workspace.json");
+        let store = Store::new(workspace.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut a = Account::new(
+            "Synthetic verified snapshot",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.set_dot_account_id("verified-memory-fixture-workspace")
+            .unwrap();
+        a.remote_profile = Some("verified-memory-fixture-profile".into());
+        a.remote_room = Some("verified-memory-fixture-room".into());
+        let id = a.id;
+        data.add_account(a).unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&workspace).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                app,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click(SharedString::from(format!("account-{id}")), app);
+            w.click("workbench-category-Memory", app);
+            crate::open_inspector_section(w, "dot-pane-Goals", app);
+            view.update(app, |v, cx| {
+                v.verified_memory_fixture_hold = true;
+                v.credentials.set(id, "fixture-token".into()).unwrap();
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let set_path = |cx: &mut gpui_kit::TestAppContext, p: &str| {
+            cx.update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    v.dot_memory_path.update(cx, |i, cx| i.set_value(p, w, cx))
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let click_read = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                crate::reveal_inspector_section(w, "dot-memory-snapshot-verified", app);
+                assert_ne!(
+                    w.find("dot-memory-snapshot-verified").disabled(),
+                    Some(true)
+                );
+                w.click("dot-memory-snapshot-verified", app);
+                let v = view.read(app);
+                assert!(v.verified_memory_fixture_plan.is_some());
+                assert!(v.busy.contains_key(&id));
+            })
+            .unwrap();
+        };
+        let complete = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                view.update(app, |v, cx| v.complete_verified_memory_fixture(w, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        set_path(cx, path.to_str().unwrap());
+        click_read(cx);
+        // Distinct real event turns. PathBuf normalizes repeated separators,
+        // but user edited the exact visible approved path.
+        set_path(cx, &alias);
+        set_path(cx, path.to_str().unwrap());
+        complete(cx);
+        let revived = cx.update(|app| view.read(app).verified_memory_review.is_some());
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.cancel_verified_memory_export();
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        // Retain the exact previously painted action and then edit its field.
+        set_path(cx, path.to_str().unwrap());
+        let painted = cx.update(|app| view.read(app).verified_memory_intent(id, app).unwrap());
+        set_path(cx, replacement.to_str().unwrap());
+        let adopted = cx
+            .update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    v.read_verified_memory_export(&painted, w, cx);
+                    v.verified_memory_fixture_plan.is_some()
+                })
+            })
+            .unwrap();
+        if adopted {
+            cx.update(|app| view.update(app, |v, _| v.cancel_verified_memory_export()));
+            complete(cx);
+        }
+        assert!(
+            !revived && !adopted,
+            "raw path ABA revived a held review: {revived}; old painted action adopted replacement path: {adopted}"
+        );
+        assert!(!path.exists() && !replacement.exists());
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(
+                v.busy.is_empty()
+                    && v.verified_memory_pending.is_none()
+                    && v.verified_memory_review.is_none()
+            );
+        });
+        // An already reviewed document also expires on equivalent raw edits.
+        set_path(cx, path.to_str().unwrap());
+        click_read(cx);
+        complete(cx);
+        let old_review =
+            cx.update(|app| view.read(app).verified_memory_review.as_ref().unwrap().id);
+        set_path(cx, &alias);
+        set_path(cx, path.to_str().unwrap());
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.verified_memory_review.is_none());
+                v.save_verified_memory_export(old_review, w, cx);
+                assert!(!path.exists());
+            })
+        })
+        .unwrap();
+        // Coalesced change/undo events can leave the exact text unchanged.
+        // The shared path revision still retires the held observation.
+        click_read(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                for raw in [alias.as_str(), path.to_str().unwrap()] {
+                    v.dot_memory_path.update(cx, |i, cx| {
+                        i.set_value(raw, w, cx);
+                        cx.emit(gpui_kit::component::input::InputEvent::Change);
+                    });
+                }
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|app| assert!(view.read(app).verified_memory_pending.is_none()));
+        // The callback's original lease cannot remove a replacement.
+        let competitor = Arc::new(AtomicBool::new(false));
+        cx.update(|app| {
+            view.update(app, |v, _| {
+                v.busy.insert(id, competitor.clone());
+            })
+        });
+        complete(cx);
+        cx.update(|app| {
+            view.update(app, |v, _| {
+                assert!(
+                    v.busy
+                        .get(&id)
+                        .is_some_and(|lease| Arc::ptr_eq(lease, &competitor))
+                );
+                assert!(v.verified_memory_review.is_none() && !path.exists());
+                v.busy.remove(&id);
+            })
+        });
+        set_path(cx, valid.to_str().unwrap());
+        click_read(cx);
+        complete(cx);
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            crate::reveal_inspector_section(w, "dot-memory-verified-confirm", app);
+            assert!(!valid.exists());
+            w.click("dot-memory-verified-confirm", app);
+            assert!(valid.exists());
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&valid).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(
+                std::fs::read_to_string(&valid)
+                    .unwrap()
+                    .contains("Synthetic verified room text")
+            );
+            assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
+        })
+        .unwrap();
     }
 }
