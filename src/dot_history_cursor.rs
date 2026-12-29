@@ -627,8 +627,53 @@ impl ForwardScan {
         }
         let next = page.cursors().next.clone();
         let more = page.has_more();
+        // A repeated ID may carry fresh observations (e.g. an edit or a
+        // newly seen tombstone). Compare only the latest prior normalized
+        // observation of that ID; parser-local UUIDs are not wire data.
+        let latest = |remote: &str| {
+            self.result.pages.iter().rev().find(|prior| {
+                prior
+                    .messages()
+                    .iter()
+                    .any(|old| old.remote_id.as_deref() == Some(remote))
+                    || prior
+                        .tombstones()
+                        .iter()
+                        .any(|old| old.remote_id() == remote)
+            })
+        };
+        let repeated_terminal = !more
+            && new == 0
+            && !ids.is_empty()
+            && page.skipped() == 0
+            && page.messages().iter().all(|row| {
+                row.remote_id
+                    .as_deref()
+                    .and_then(latest)
+                    .is_some_and(|prior| {
+                        prior.messages().iter().any(|old| {
+                            old.remote_id == row.remote_id
+                                && *old
+                                    == crate::Message {
+                                        id: old.id,
+                                        ..row.clone()
+                                    }
+                        })
+                    })
+            })
+            && page.tombstones().iter().all(|tombstone| {
+                latest(tombstone.remote_id())
+                    .is_some_and(|prior| prior.tombstones().contains(tombstone))
+            });
         self.result.pages.push(page);
         if !more {
+            // An explicitly terminal window need not contain new rows, but
+            // a wholly repeated nonempty continuation is not proof of a
+            // completed scan. Preserve its observations and stop without
+            // following another cursor or inferring missing coverage.
+            if repeated_terminal {
+                self.gap(HistoryGap::RepeatedPage);
+            }
             self.finished = true;
             return Ok(None);
         }

@@ -764,6 +764,130 @@ fn forward_cursor_loop_empty_budget_repeated_page_and_legacy_gap() {
     assert!(matches!(invalid, Err(Error::Protocol)));
 }
 #[test]
+fn forward_terminal_wholly_repeated_page_is_reported_as_gap() {
+    use crate::dot_history_cursor::HistoryGap;
+    let a = make_account("cursor");
+    let mut credentials = crate::Credentials::default();
+    credentials
+        .set(a.id, "fixture-cursor-token".into())
+        .unwrap();
+    let mut state = Snapshot::default();
+    state.add_account(a.clone()).unwrap();
+    let generation = credentials.generation(a.id).unwrap();
+    let row = cursor_row("same", "same", "2026-01-01T00:00:01Z");
+    let scan = forward_fixture(
+        &a,
+        generation,
+        None,
+        vec![
+            (None, json!({"items":[row.clone()],"next_cursor":"first"})),
+            (
+                Some("first".into()),
+                json!({"items":[row],"has_more":false}),
+            ),
+        ],
+    )
+    .unwrap();
+    // The server explicitly stopped, but did not provide any new record
+    // on the wholly repeated continuation. Import its bounded observations,
+    // rather than infer that it completed the requested window.
+    assert_eq!(scan.report().pages, 2);
+    assert_eq!(scan.report().observed_ids, 1);
+    assert_eq!(scan.report().duplicate_ids, 1);
+    assert!(!scan.report().has_more);
+    assert_eq!(scan.report().gaps, vec![HistoryGap::RepeatedPage]);
+    assert_eq!(
+        scan.merge_direct(&mut state, &credentials).unwrap(),
+        Merge {
+            added: 1,
+            updated: 0
+        }
+    );
+    assert_eq!(state.messages(a.id).len(), 1);
+}
+
+#[test]
+fn forward_terminal_overlap_with_changed_data_is_not_a_repeated_page() {
+    let a = make_account("cursor");
+    let mut credentials = crate::Credentials::default();
+    credentials
+        .set(a.id, "fixture-cursor-token".into())
+        .unwrap();
+    let mut state = Snapshot::default();
+    state.add_account(a.clone()).unwrap();
+    let generation = credentials.generation(a.id).unwrap();
+    let row = cursor_row("same", "initial", "2026-01-01T00:00:01Z");
+    let edited = cursor_row("same", "edited", "2026-01-01T00:00:01Z");
+    let scan = forward_fixture(
+        &a,
+        generation,
+        None,
+        vec![
+            (None, json!({"items":[row],"next_cursor":"first"})),
+            (
+                Some("first".into()),
+                json!({"items":[edited],"has_more":false}),
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(scan.report().duplicate_ids, 1);
+    assert!(!scan.report().has_more);
+    assert!(scan.report().gaps.is_empty());
+    scan.merge_direct(&mut state, &credentials).unwrap();
+    assert_eq!(state.messages(a.id).len(), 1);
+    assert_eq!(state.messages(a.id)[0].text, "edited");
+}
+
+#[test]
+fn terminal_overlap_compares_latest_observation_not_any_older_matching_row() {
+    use crate::dot_history_cursor::HistoryGap;
+    let a = make_account("cursor");
+    let generation = Id::new_v4();
+    let initial = cursor_row("same", "initial", "2026-01-01T00:00:01Z");
+    let edited = cursor_row("same", "edited", "2026-01-01T00:00:01Z");
+    let other = cursor_row("other", "new", "2026-01-01T00:00:02Z");
+    for terminal_matches_latest in [false, true] {
+        let terminal = if terminal_matches_latest {
+            edited.clone()
+        } else {
+            initial.clone()
+        };
+        let scan = forward_fixture(
+            &a,
+            generation,
+            None,
+            vec![
+                (
+                    None,
+                    json!({"items":[initial.clone()],"next_cursor":"first"}),
+                ),
+                (
+                    Some("first".into()),
+                    json!({"items":[edited.clone(),other.clone()],"next_cursor":"second"}),
+                ),
+                (
+                    Some("second".into()),
+                    json!({"items":[terminal],"has_more":false}),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(scan.report().pages, 3);
+        assert_eq!(scan.report().duplicate_ids, 2);
+        assert!(!scan.report().has_more);
+        assert_eq!(
+            scan.report().gaps,
+            if terminal_matches_latest {
+                vec![HistoryGap::RepeatedPage]
+            } else {
+                vec![]
+            }
+        );
+    }
+}
+
+#[test]
 fn forward_scan_rejects_stale_credential_generation_and_exact_account_change() {
     use crate::{Credentials, dot_history_cursor::ForwardScan};
     let a = make_account("cursor");
