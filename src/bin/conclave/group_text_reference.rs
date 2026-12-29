@@ -1,4 +1,4 @@
-//! Local preparation and explicitly reviewed single-recipient queue admission.
+//! Local preparation and explicitly reviewed ordered-recipient queue admission.
 //! No dispatch, automatic observation, clipboard action, remote upload or network.
 use super::*;
 use conclave::group_text_reference::{
@@ -42,6 +42,7 @@ impl Drop for Pending {
 pub(super) struct GroupTextDialog {
     id: Id,
     handle: DialogId,
+    focus: FocusHandle,
     pin: Pin,
     chooser: Option<Id>,
     choice: Option<Choice>,
@@ -251,6 +252,7 @@ impl View {
             return;
         }
         let id = Id::new_v4();
+        let previous_focus = w.focused(cx);
         let weak = cx.weak_entity();
         let handle = w.open_dialog(cx, move |dialog, window, app| {
             let body = weak.upgrade().map(|entity| {
@@ -293,9 +295,14 @@ impl View {
                     });
                 })
         });
+        let Some(focus) = w.focused(cx).filter(|f| previous_focus.as_ref() != Some(f)) else {
+            w.close_dialog_by_id(handle, cx);
+            return;
+        };
         self.group_text_dialog = Some(GroupTextDialog {
             id,
             handle,
+            focus,
             pin: pin.clone(),
             chooser: None,
             choice: None,
@@ -557,7 +564,7 @@ impl View {
             .collect::<Vec<_>>();
         let caption = self.composer.read(cx).value();
         let explicit_selected_target = !group_text_has_explicit_recipient(caption.as_ref())
-            && state.pin.recipients.selected.len() == 1;
+            && !state.pin.recipients.selected.is_empty();
         let bytes = prepared
             .outbound_body_bytes(caption.as_ref(), &ids, explicit_selected_target)
             .ok()?;
@@ -565,6 +572,20 @@ impl View {
             bytes,
             bytes > conclave::MAX_TEXT || caption.len() > conclave::MAX_TEXT,
         ))
+    }
+    fn group_text_targets(
+        &self,
+        state: &GroupTextDialog,
+        caption: &str,
+    ) -> conclave::Result<Vec<Id>> {
+        // The existing composer owns selection and ordering. Never resolve
+        // mentions in a compiled reference body, or choose an unselected bot.
+        composer_group_targets(
+            &self.data,
+            state.pin.group,
+            caption,
+            Some(state.pin.recipients.as_ref()),
+        )
     }
     fn outbound_inputs(&self, id: Id, cx: &App) -> conclave::Result<OutboundInputs> {
         if !self.group_text_current(id, cx)
@@ -579,14 +600,9 @@ impl View {
         let caption = Zeroizing::new(self.composer.read(cx).value().to_string());
         // Only the already-painted original caption participates in routing.
         // Never pass a compiled reference body to the mention resolver.
-        let targets = composer_group_targets(
-            &self.data,
-            state.pin.group,
-            caption.as_str(),
-            Some(state.pin.recipients.as_ref()),
-        )?;
+        let targets = self.group_text_targets(state, caption.as_str())?;
         let explicit_selected_target = !group_text_has_explicit_recipient(caption.as_str())
-            && state.pin.recipients.selected.len() == 1;
+            && !state.pin.recipients.selected.is_empty();
         Ok(OutboundInputs {
             caption,
             targets,
@@ -620,6 +636,15 @@ impl View {
             cx.notify();
         }
     }
+    fn group_text_review_window_current(&self, id: Id, w: &mut Window, cx: &mut App) -> bool {
+        w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && !w.has_active_prompt()
+            && self
+                .group_text_dialog
+                .as_ref()
+                .is_some_and(|state| state.id == id && state.focus.contains_focused(w, cx))
+    }
     fn review_group_text_outbound(
         &mut self,
         id: Id,
@@ -628,7 +653,7 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !w.has_active_dialog(cx) || w.has_active_sheet(cx) || !self.group_text_current(id, cx) {
+        if !self.group_text_review_window_current(id, w, cx) || !self.group_text_current(id, cx) {
             return;
         }
         let result = (|| -> conclave::Result<OutboundReferenceReview> {
@@ -656,8 +681,8 @@ impl View {
                     state.outbound = Some(review);
                     state.status = "Exact outgoing body reviewed locally. Nothing queued or sent.".into();
                 }
-                Err(Error::Limit) => state.status = "Text exceeds the local 262,144-byte message limit. Remove references or shorten caption. No additional truncation or queueing.".into(),
-                Err(_) => state.status = "Review unavailable. Choose exactly one current Dot recipient in a manual group with a credential, stop observation and wait for all work, and keep the total within the text limit. Nothing queued.".into(),
+                Err(Error::Limit) => state.status = "Recipient count exceeds the group turn limit or text exceeds the local 262,144-byte limit. Choose fewer recipients, remove references or shorten caption. No additional truncation or queueing.".into(),
+                Err(_) => state.status = "Review unavailable. Choose one or more current Dot recipients in a manual group, each with a credential, within the turn limit; stop observation, wait for all work and keep the total within the text limit. Nothing queued.".into(),
             }
             cx.notify();
         }
@@ -686,8 +711,7 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !w.has_active_dialog(cx)
-            || w.has_active_sheet(cx)
+        if !self.group_text_review_window_current(id, w, cx)
             || !self.group_text_current(id, cx)
             || !self.group_text_dialog.as_ref().is_some_and(|state| {
                 state
@@ -698,7 +722,7 @@ impl View {
         {
             return;
         }
-        let result = (|| -> conclave::Result<()> {
+        let result = (|| -> conclave::Result<usize> {
             let inputs = self.outbound_inputs(id, cx)?;
             let state = self.group_text_dialog.as_mut().ok_or(Error::NotFound)?;
             let prepared = state.prepared.as_ref().ok_or(Error::NotFound)?;
@@ -706,40 +730,27 @@ impl View {
             state.review_generation = Id::new_v4();
             let input = inputs.borrow(&self.credentials);
             let candidate = review.confirm(review_id, &self.data, prepared, &input, true)?;
-            if !candidate.matches_current(&self.data, prepared, &input) {
-                return Err(Error::Conflict);
-            }
-            let mut next = self.data.clone();
-            let room = next
-                .rooms
-                .iter_mut()
-                .find(|r| r.id == candidate.group())
-                .ok_or(Error::NotFound)?;
-            room.submit(candidate.body().to_owned(), &[candidate.target().id])?;
-            let turn = room.queue.front().ok_or(Error::Conflict)?;
-            if room.queue.len() != 1
-                || turn.member != candidate.target().id
-                || turn.prompt != candidate.body()
-                || turn.depth != 0
-                || turn.invoked_by.is_some()
-                || room
-                    .messages
-                    .last()
-                    .is_none_or(|message| message.text != candidate.body())
-            {
-                return Err(Error::Conflict);
-            }
-            self.store.save(&next)?;
-            self.data = next;
-            Ok(())
+            let count = candidate.targets().len();
+            // The Store revalidates the consumed review and atomically admits
+            // one public body and every exact ordered local target, or none.
+            // It does not start observation or dispatch.
+            self.store
+                .enqueue_group_text_reference(&mut self.data, candidate, prepared, &input)?;
+            Ok(count)
         })();
         match result {
-            Ok(()) => {
+            Ok(count) => {
                 self.close_group_text_reference(id, w, cx);
                 self.restored_draft = None;
                 self.composer.update(cx, |i, cx| i.set_value("", w, cx));
                 self.group_recipients = None;
-                self.status = "Exact reviewed text queued locally once. Use Send next to dispatch; observation remains stopped.".into();
+                self.status = if count == 1 {
+                    "Exact reviewed text queued locally once. Use Send next to dispatch; observation remains stopped.".into()
+                } else {
+                    format!(
+                        "Exact reviewed text queued locally for {count} recipients. Use Send next separately for each; observation remains stopped."
+                    )
+                };
             }
             Err(_) => {
                 if let Some(state) = self.group_text_dialog.as_mut().filter(|s| s.id == id) {
@@ -772,6 +783,7 @@ impl View {
         );
         if let Some(review) = &state.outbound {
             let review_id = review.id();
+            let count = review.targets().len();
             return footer
                 .child(
                     Button::new("group-text-outbound-back")
@@ -783,7 +795,11 @@ impl View {
                 .child(
                     Button::new("group-text-queue-confirm")
                         .primary()
-                        .label("Queue text for recipient")
+                        .label(if count == 1 {
+                            "Queue text for recipient".into()
+                        } else {
+                            format!("Queue text for {count} recipients")
+                        })
                         .disabled(
                             self.group_watch.is_some() || !self.group_observation_leases.is_empty(),
                         )
@@ -818,6 +834,9 @@ impl View {
                             || self
                                 .group_text_outbound_size(state, cx)
                                 .is_none_or(|(_, over)| over)
+                            || self
+                                .group_text_targets(state, self.composer.read(cx).value().as_ref())
+                                .is_err()
                             || self.group_watch.is_some()
                             || !self.group_observation_leases.is_empty(),
                     )
@@ -835,25 +854,48 @@ impl View {
         height: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let recipient = format!("Recipient: {} (Dot)", review.target().name);
-        let route = format!(
-            "Profile: {} · Room: {}",
-            review
-                .target()
-                .remote_profile
-                .as_deref()
-                .unwrap_or_default(),
-            review.target().remote_room.as_deref().unwrap_or_default()
-        );
+        let count = review.targets().len();
         let bytes = format!("{} UTF-8 bytes", review.body().len());
         let body = review.body().to_owned();
+        let recipient_rows = review.targets().enumerate().map(|(index, target)| {
+            let name = if count == 1 {
+                format!("Recipient: {} (Dot)", target.name)
+            } else {
+                format!("{}. {} (Dot)", index + 1, target.name)
+            };
+            let route = format!(
+                "Profile: {} · Room: {}",
+                target.remote_profile.as_deref().unwrap_or_default(),
+                target.remote_room.as_deref().unwrap_or_default()
+            );
+            v_flex()
+                .id(SharedString::from(format!(
+                    "group-text-reviewed-target-{}",
+                    target.id
+                )))
+                .gap_1()
+                .child(div().text_sm().child(name.clone().test_text(name)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(route.clone().test_text(route)),
+                )
+                .test_support()
+        });
         v_flex().id("group-text-dialog").gap_2().min_w_0()
             .child(div().text_sm().child("Review exact outgoing text"))
-            .child(div().text_sm().child(recipient.clone().test_text(recipient)))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(route.clone().test_text(route)))
+            .when(count > 1,|panel|panel.child(div().text_sm().child(format!("Recipients ({count}) in dispatch order"))))
+            .child(v_flex().id("group-text-reviewed-targets").gap_1()
+                .max_h(if count==1 {height*0.16} else {height*0.22}).overflow_y_scroll()
+                .children(recipient_rows).test_support())
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(bytes.clone().test_text(bytes)))
-            .child(div().text_sm().child("Queueing saves the full body in local group history and a pending turn. Send next separately dispatches it and records the outgoing journal. Restart clears pending turns and pauses the group; no automatic resend. Observation remains stopped."))
-            .child(div().id("group-text-outbound-scroll").max_h(height*0.52).overflow_y_scroll()
+            .child(div().text_sm().child(if count==1 {
+                "Queueing saves the full body in local group history and a pending turn. Send next separately dispatches it and records the outgoing journal. Restart clears pending turns and pauses the group; no automatic resend. Observation remains stopped.".to_owned()
+            } else {
+                format!("Queueing saves one full body in local group history and {count} pending turns. Send next separately dispatches each exact recipient and records the outgoing journal. Restart clears pending turns and pauses the group; no automatic resend. Observation remains stopped.")
+            }))
+            .child(div().id("group-text-outbound-scroll").max_h(if count==1{height*0.52}else{height*0.40}).overflow_y_scroll()
                 .child(div().id("group-text-outbound-body").font_family("monospace").text_sm()
                     .child(body.clone().test_text(body)).test_support()).test_support())
             .child(div().id("group-text-status").text_xs().text_color(cx.theme().muted_foreground)
@@ -871,12 +913,15 @@ impl View {
         }
         let id = state.id;
         let size = self.group_text_outbound_size(state, cx);
+        let targets = self
+            .group_text_targets(state, self.composer.read(cx).value().as_ref())
+            .ok();
         let selected = state
             .prepared
             .as_ref()
             .and_then(|p| p.added().iter().find(|r| Some(r.id()) == state.selected));
         v_flex().id("group-text-dialog").min_w_0().gap_2()
-            .child(div().text_sm().child("Preparation alone does not insert or send anything. Reference text, including @mentions, stays literal. Review text to send and Queue text for recipient are separate actions."))
+            .child(div().text_sm().child("Preparation alone does not insert or send anything. Reference text, including @mentions, stays literal. Review text to send and Queue text are separate actions."))
             .child(Button::new("group-text-choose").small().label("Choose text files…")
                 .disabled(state.pending.is_some()||state.chooser.is_some()||state.prepared.is_some()||self.group_text_worker.is_some())
                 .on_click(cx.listener(move|this,_,w,cx|this.choose_group_text_paths(id,w,cx))))
@@ -890,6 +935,11 @@ impl View {
             .when(self.group_watch.is_none() && !self.group_observation_leases.is_empty(), |panel| panel.child(div().text_xs().child("Waiting for existing observation reads before outgoing review.")))
             .when(state.prepared.as_ref().is_some_and(|p| !p.added().is_empty()), |panel| panel.child(div().text_xs().text_color(cx.theme().muted_foreground)
                 .child("Review includes all retained files in this order. Remove a candidate to exclude it.")))
+            .when_some(targets.as_ref(),|panel,targets|{
+                let label=format!("{} explicit recipient{} from the group composer; review shows exact dispatch order.",targets.len(),if targets.len()==1{""}else{"s"});
+                panel.child(div().id("group-text-recipient-count").text_xs().text_color(cx.theme().muted_foreground).child(label.clone().test_text(label)).test_support())
+            })
+            .when(targets.is_none(),|panel|panel.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Choose recipients in the group composer before reviewing outgoing text.")))
             .when_some(size, |panel, (bytes, over)| {
                 let label = format!("Text to send: {bytes} / {} UTF-8 bytes", conclave::MAX_TEXT);
                 panel.child(div().id("group-text-outbound-size").text_xs()

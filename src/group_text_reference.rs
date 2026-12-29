@@ -2,8 +2,8 @@
 //! roomAttachments.ts (bb0d6f53). No provider, composer, history, dispatch,
 //! recursive directory reading or reference persistence.
 use crate::{
-    Account, Credentials, Error, Id, MemberEpoch, Provider, Result, RoomMode, Snapshot,
-    room_caps_edit::RoomCapsScope,
+    Account, Credentials, Delivery, Error, Id, MemberEpoch, Provider, Result, Role, RoomMode,
+    Snapshot, Store, room_caps_edit::RoomCapsScope,
 };
 use std::{
     collections::BTreeSet,
@@ -277,7 +277,7 @@ impl PreparedReferences {
 }
 /// Fixed caption for a reference-only request, in the original BotArk
 /// submitBrief spirit. Never supplies a recipient; the caller must have
-/// explicitly selected exactly one target first.
+/// explicitly selected one or more targets first.
 pub const REFERENCE_ONLY_CAPTION: &str = "Please review the attached references.";
 
 fn outbound_caption(caption: &str, explicit_selected_target: bool) -> Result<&str> {
@@ -340,6 +340,7 @@ fn outbound_byte_count(caption: &str, items: &[&TextReference]) -> Result<usize>
 pub struct OutboundReferenceInput<'a> {
     pub caption: &'a str,
     pub targets: &'a [Id],
+    /// True only for an explicit nonempty current selection (not a fallback).
     pub explicit_selected_target: bool,
     pub reference_ids: &'a [Id],
     pub credentials: &'a Credentials,
@@ -375,6 +376,15 @@ impl From<&TextReference> for ReferenceFingerprint {
     }
 }
 
+/// Exact ordered recipient witness; no credential secret is retained.
+#[derive(PartialEq, Eq)]
+struct ReferenceRecipient {
+    account: Account,
+    epoch: MemberEpoch,
+    lifecycle: Option<Id>,
+    credential_generation: Id,
+}
+
 /// Session-only one-shot review. No Store or dispatch capability. Body
 /// contains only the exact approved caption and selected retained literals;
 /// neither local IDs nor paths nor private history are appended.
@@ -382,9 +392,7 @@ impl From<&TextReference> for ReferenceFingerprint {
 pub struct OutboundReferenceReview {
     id: Id,
     scope: RoomCapsScope,
-    target: Account,
-    epoch: MemberEpoch,
-    credential_generation: Id,
+    recipients: Vec<ReferenceRecipient>,
     caption: Zeroizing<String>,
     explicit_selected_target: bool,
     references: Vec<ReferenceFingerprint>,
@@ -396,9 +404,14 @@ impl OutboundReferenceReview {
         prepared: &PreparedReferences,
         input: &OutboundReferenceInput<'_>,
     ) -> Result<Self> {
-        let [target_id] = input.targets else {
-            return Err(Error::Invalid("exactly one resolved reference target"));
-        };
+        if input.targets.is_empty()
+            || input.targets.len() > 32
+            || input.targets.iter().collect::<BTreeSet<_>>().len() != input.targets.len()
+        {
+            return Err(Error::Invalid(
+                "distinct resolved reference targets required",
+            ));
+        }
         if input.caption.len() > crate::MAX_TEXT || input.reference_ids.len() > MAX_ROOM_REFERENCES
         {
             return Err(Error::Limit);
@@ -416,32 +429,42 @@ impl OutboundReferenceReview {
         if scope.mode() != RoomMode::Manual {
             return Err(Error::Conflict);
         }
-        let target = state
-            .active_account(*target_id, crate::active_route::RouteUse::Group(group))?
-            .account()
-            .clone();
-        if target.provider != Provider::Dot
-            || target
-                .remote_profile
-                .as_deref()
-                .is_none_or(|id| !crate::dot::valid_id(id))
-            || target
-                .remote_room
-                .as_deref()
-                .is_none_or(|id| !crate::dot::valid_id(id))
-        {
-            return Err(Error::Invalid("exact Dot profile and room required"));
+        if input.targets.len() > usize::from(scope.caps().max_turns) {
+            return Err(Error::Limit);
         }
         let room = state
             .rooms
             .iter()
             .find(|room| room.id == group)
             .ok_or(Error::NotFound)?;
-        let epoch = room.member_epoch(*target_id)?;
-        let credential_generation = input
-            .credentials
-            .generation(*target_id)
-            .ok_or(Error::Conflict)?;
+        let mut recipients = Vec::with_capacity(input.targets.len());
+        for &target_id in input.targets {
+            let account = state
+                .active_account(target_id, crate::active_route::RouteUse::Group(group))?
+                .account()
+                .clone();
+            if account.provider != Provider::Dot
+                || account
+                    .remote_profile
+                    .as_deref()
+                    .is_none_or(|id| !crate::dot::valid_id(id))
+                || account
+                    .remote_room
+                    .as_deref()
+                    .is_none_or(|id| !crate::dot::valid_id(id))
+            {
+                return Err(Error::Invalid("exact Dot profile and room required"));
+            }
+            recipients.push(ReferenceRecipient {
+                account,
+                epoch: room.member_epoch(target_id)?,
+                lifecycle: state.account_lifecycle_revision(target_id)?,
+                credential_generation: input
+                    .credentials
+                    .generation(target_id)
+                    .ok_or(Error::Conflict)?,
+            });
+        }
         let caption = outbound_caption(input.caption, input.explicit_selected_target)?;
         let items = prepared.outbound_items(input.reference_ids)?;
         let bytes = outbound_byte_count(caption, &items)?;
@@ -467,9 +490,7 @@ impl OutboundReferenceReview {
         Ok(Self {
             id: Id::new_v4(),
             scope,
-            target,
-            epoch,
-            credential_generation,
+            recipients,
             caption: Zeroizing::new(input.caption.to_owned()),
             explicit_selected_target: input.explicit_selected_target,
             references,
@@ -482,8 +503,8 @@ impl OutboundReferenceReview {
     pub fn group(&self) -> Id {
         self.scope.room()
     }
-    pub fn target(&self) -> &Account {
-        &self.target
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = &Account> {
+        self.recipients.iter().map(|recipient| &recipient.account)
     }
     pub fn body(&self) -> &str {
         self.body.as_str()
@@ -521,15 +542,15 @@ impl OutboundReferenceReview {
     }
 }
 
-/// Only the exact consumed review can construct this candidate. A future
-/// queue path must revalidate it at admission; nothing is dispatched here.
+/// Only the exact consumed review can construct this candidate. Queue
+/// admission revalidates it; nothing is dispatched here.
 pub struct ConfirmedReferenceBody(OutboundReferenceReview);
 impl ConfirmedReferenceBody {
     pub fn group(&self) -> Id {
         self.0.group()
     }
-    pub fn target(&self) -> &Account {
-        self.0.target()
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = &Account> {
+        self.0.targets()
     }
     pub fn body(&self) -> &str {
         self.0.body()
@@ -541,6 +562,55 @@ impl ConfirmedReferenceBody {
         input: &OutboundReferenceInput<'_>,
     ) -> bool {
         self.0.matches_current(state, prepared, input)
+    }
+}
+
+impl Store {
+    /// Atomically admit the exact reviewed ordered recipients and literal
+    /// body. No partial admission, dispatch, retries or provider access.
+    pub fn enqueue_group_text_reference(
+        &self,
+        state: &mut Snapshot,
+        candidate: ConfirmedReferenceBody,
+        prepared: &PreparedReferences,
+        input: &OutboundReferenceInput<'_>,
+    ) -> Result<()> {
+        if !candidate.matches_current(state, prepared, input) {
+            return Err(Error::Conflict);
+        }
+        let ids = candidate
+            .targets()
+            .map(|account| account.id)
+            .collect::<Vec<_>>();
+        let mut next = state.clone();
+        let room = next
+            .rooms
+            .iter_mut()
+            .find(|room| room.id == candidate.group())
+            .ok_or(Error::NotFound)?;
+        let previous_messages = room.messages.len();
+        room.submit(candidate.body().to_owned(), &ids)?;
+        if room.queue.len() != ids.len()
+            || room.queue.iter().zip(&ids).any(|(turn, target)| {
+                turn.member != *target
+                    || turn.prompt != candidate.body()
+                    || turn.depth != 0
+                    || turn.invoked_by.is_some()
+            })
+            || room.messages.len() != previous_messages + 1
+            || room.messages.last().is_none_or(|message| {
+                message.role != Role::User
+                    || message.delivery != Delivery::Accepted
+                    || message.member.is_some()
+                    || message.remote_id.is_some()
+                    || message.text != candidate.body()
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        self.save(&next)?;
+        *state = next;
+        Ok(())
     }
 }
 
@@ -818,7 +888,10 @@ mod tests {
                 "@Alpha caption\n\n[Reference: second.txt]\n{retained}\n\n[Reference: first.txt]\n{first}"
             )
         );
-        assert_eq!(review.target().id, aid);
+        assert_eq!(
+            review.targets().map(|target| target.id).collect::<Vec<_>>(),
+            [aid]
+        );
         assert!(!review.body().contains(&aid.to_string()));
         assert!(!review.body().contains(&ids[0].to_string()));
         assert!(!review.body().contains(dir.path().to_str().unwrap()));
@@ -865,7 +938,13 @@ mod tests {
             .confirm(id, &state, &prepared, &current, true)
             .unwrap();
         assert_eq!(confirmed.group(), group);
-        assert_eq!(confirmed.target().id, aid);
+        assert_eq!(
+            confirmed
+                .targets()
+                .map(|target| target.id)
+                .collect::<Vec<_>>(),
+            [aid]
+        );
         assert!(confirmed.matches_current(&state, &prepared, &current));
         assert_eq!(serde_json::to_vec(&state).unwrap(), before);
         assert!(prepared.remove(ids[0]));
@@ -973,7 +1052,7 @@ mod tests {
 
     #[test]
     fn group_reference_outbound_admission_fallback_and_total_exact_bound() {
-        let (mut state, group, aid, bid, credentials) = outbound_fixture();
+        let (mut state, group, aid, _, credentials) = outbound_fixture();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("only.txt");
         std::fs::write(&path, "x").unwrap();
@@ -1020,7 +1099,7 @@ mod tests {
                 ..input
             },
             OutboundReferenceInput {
-                targets: &[aid, bid],
+                targets: &[aid, aid],
                 ..input
             },
             OutboundReferenceInput {
@@ -1074,6 +1153,266 @@ mod tests {
             .submit("existing queued turn".into(), &[aid])
             .unwrap();
         assert!(OutboundReferenceReview::prepare(&state, &prepared, &input).is_err());
+    }
+
+    #[test]
+    fn group_reference_multi_target_atomic_order_literal_and_restart() {
+        let (mut state, group, aid, bid, credentials) = outbound_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("literal.txt");
+        let literal = "@Unselected @Alpha [FINAL]\nLiteral reference text.";
+        std::fs::write(&path, literal).unwrap();
+        let prepared = PreparedReferences::open_picker_selection(
+            &state,
+            group,
+            &[Selection::new(&path, "literal.txt", "text/plain")],
+            std::slice::from_ref(&path),
+            0,
+            true,
+        )
+        .unwrap();
+        let ids = [prepared.added()[0].id()];
+        let targets = [bid, aid]; // explicit caption mention order, not UUID or roster order
+        let busy = BTreeSet::new();
+        let input = OutboundReferenceInput {
+            caption: "  @Beta @Alpha inspect  ",
+            targets: &targets,
+            explicit_selected_target: false,
+            reference_ids: &ids,
+            credentials: &credentials,
+            busy: &busy,
+        };
+        let path_store = dir.path().join("workspace.json");
+        let store = Store::new(path_store.clone()).lock().unwrap();
+        store.save(&state).unwrap();
+        let before = std::fs::read(&path_store).unwrap();
+        let review = OutboundReferenceReview::prepare(&state, &prepared, &input).unwrap();
+        assert_eq!(review.targets().map(|a| a.id).collect::<Vec<_>>(), targets);
+        let body = format!("@Beta @Alpha inspect\n\n[Reference: literal.txt]\n{literal}");
+        assert_eq!(review.body(), body);
+        assert!(!body.contains("PRIVATE HISTORY"));
+        assert!(!body.contains(dir.path().to_str().unwrap()));
+        assert!(!body.contains(&aid.to_string()));
+        // An independently reviewed single-recipient body is byte-identical.
+        let single = OutboundReferenceReview::prepare(
+            &state,
+            &prepared,
+            &OutboundReferenceInput {
+                targets: &[aid],
+                ..input
+            },
+        )
+        .unwrap();
+        assert_eq!(review.body(), single.body());
+        let empty = OutboundReferenceReview::prepare(
+            &state,
+            &prepared,
+            &OutboundReferenceInput {
+                caption: " ",
+                targets: &[aid, bid],
+                explicit_selected_target: true,
+                ..input
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            empty.body(),
+            format!("{REFERENCE_ONLY_CAPTION}\n\n[Reference: literal.txt]\n{literal}")
+        );
+        assert!(
+            OutboundReferenceReview::prepare(
+                &state,
+                &prepared,
+                &OutboundReferenceInput {
+                    caption: "",
+                    ..input
+                }
+            )
+            .is_err()
+        );
+        let review_id = review.id();
+        let candidate = review
+            .confirm(review_id, &state, &prepared, &input, true)
+            .unwrap();
+        assert_eq!(std::fs::read(&path_store).unwrap(), before);
+        let private_history = state.messages(aid).to_vec();
+        let prior = state.rooms[0].messages.clone();
+        store
+            .enqueue_group_text_reference(&mut state, candidate, &prepared, &input)
+            .unwrap();
+        assert_eq!(state.messages(aid), private_history);
+        let room = &state.rooms[0];
+        assert_eq!(&room.messages[..prior.len()], prior);
+        assert_eq!(room.messages.len(), prior.len() + 1);
+        let message = room.messages.last().unwrap();
+        assert_eq!(message.role, Role::User);
+        assert_eq!(message.delivery, Delivery::Accepted);
+        assert_eq!(message.member, None);
+        assert_eq!(message.remote_id, None);
+        assert_eq!(message.text, body);
+        assert!(room.active.is_none() && room.paused.is_none());
+        assert_eq!(
+            room.queue.iter().map(|t| t.member).collect::<Vec<_>>(),
+            targets
+        );
+        assert!(
+            room.queue
+                .iter()
+                .all(|turn| turn.prompt == body && turn.depth == 0 && turn.invoked_by.is_none())
+        );
+        assert_ne!(room.queue[0].id, room.queue[1].id);
+        let persisted: Snapshot =
+            serde_json::from_slice(&std::fs::read(&path_store).unwrap()).unwrap();
+        persisted.validate().unwrap();
+        assert_eq!(persisted.rooms[0].queue, room.queue);
+        assert_eq!(persisted.rooms[0].messages, room.messages);
+        // Recovery clears queued turns; no auto-dispatch.
+        let recovered = store.load().unwrap();
+        assert!(recovered.rooms[0].queue.is_empty());
+        assert!(recovered.rooms[0].active.is_none());
+        assert!(recovered.rooms[0].paused.is_some());
+        assert_eq!(recovered.rooms[0].messages, room.messages);
+    }
+
+    #[test]
+    fn group_reference_multi_target_stale_or_invalid_never_partially_commits() {
+        let (mut state, group, aid, bid, credentials) = outbound_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("literal.txt");
+        std::fs::write(&file, "text @Alpha").unwrap();
+        let prepared = PreparedReferences::open_picker_selection(
+            &state,
+            group,
+            &[Selection::new(&file, "literal.txt", "text/plain")],
+            std::slice::from_ref(&file),
+            0,
+            true,
+        )
+        .unwrap();
+        let ids = [prepared.added()[0].id()];
+        let targets = [aid, bid];
+        let busy = BTreeSet::new();
+        let input = OutboundReferenceInput {
+            caption: "explicit selection",
+            targets: &targets,
+            explicit_selected_target: true,
+            reference_ids: &ids,
+            credentials: &credentials,
+            busy: &busy,
+        };
+        let store_path = dir.path().join("workspace.json");
+        let store = Store::new(store_path.clone()).lock().unwrap();
+        store.save(&state).unwrap();
+        let bytes = std::fs::read(&store_path).unwrap();
+        let original = state.clone();
+        let candidate = || {
+            let review = OutboundReferenceReview::prepare(&original, &prepared, &input).unwrap();
+            let id = review.id();
+            review
+                .confirm(id, &original, &prepared, &input, true)
+                .unwrap()
+        };
+        let mut changed_credential = credentials.clone();
+        changed_credential
+            .set(bid, "different synthetic credential".into())
+            .unwrap();
+        let mut missing = Credentials::default();
+        missing.set(aid, "only first synthetic".into()).unwrap();
+        let held = BTreeSet::from([bid]);
+        for invalid in [
+            OutboundReferenceInput {
+                targets: &[bid, aid],
+                ..input
+            },
+            OutboundReferenceInput {
+                targets: &[aid, aid],
+                ..input
+            },
+            OutboundReferenceInput {
+                targets: &[aid, Id::new_v4()],
+                ..input
+            },
+            OutboundReferenceInput {
+                targets: &[aid],
+                ..input
+            },
+            OutboundReferenceInput {
+                credentials: &changed_credential,
+                ..input
+            },
+            OutboundReferenceInput {
+                credentials: &missing,
+                ..input
+            },
+            OutboundReferenceInput {
+                busy: &held,
+                ..input
+            },
+        ] {
+            let before = serde_json::to_vec(&state).unwrap();
+            assert!(
+                store
+                    .enqueue_group_text_reference(&mut state, candidate(), &prepared, &invalid)
+                    .is_err()
+            );
+            assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+            assert_eq!(std::fs::read(&store_path).unwrap(), bytes);
+        }
+        // Current malformed target or stale exact scope cannot admit first only.
+        let mut alternatives = Vec::new();
+        let mut changed = original.clone();
+        changed.account_mut(bid).unwrap().remote_room = Some("changed-room".into());
+        alternatives.push(changed);
+        let mut changed = original.clone();
+        changed.account_mut(bid).unwrap().remote_profile = None;
+        alternatives.push(changed);
+        let mut changed = original.clone();
+        changed.account_mut(bid).unwrap().remote_profile =
+            original.account(aid).unwrap().remote_profile.clone();
+        alternatives.push(changed);
+        let mut changed = original.clone();
+        changed.remove_owned_member(group, bid).unwrap();
+        changed.add_owned_member(group, bid).unwrap();
+        alternatives.push(changed);
+        let mut changed = original.clone();
+        changed.rooms[0].caps.max_turns = 1;
+        assert!(matches!(
+            OutboundReferenceReview::prepare(&changed, &prepared, &input),
+            Err(Error::Limit)
+        ));
+        alternatives.push(changed);
+        let mut changed = original.clone();
+        changed.rooms[0]
+            .submit("new pending turn".into(), &[aid])
+            .unwrap();
+        alternatives.push(changed);
+        let mut changed = serde_json::to_value(&original).unwrap();
+        changed["account_lifecycle"] = serde_json::json!([{
+            "account": bid, "revision": Id::new_v4(), "state": "active"
+        }]);
+        let changed: Snapshot = serde_json::from_value(changed).unwrap();
+        changed.validate().unwrap();
+        alternatives.push(changed);
+        for mut changed in alternatives {
+            let before = serde_json::to_vec(&changed).unwrap();
+            assert!(
+                store
+                    .enqueue_group_text_reference(&mut changed, candidate(), &prepared, &input)
+                    .is_err()
+            );
+            assert_eq!(serde_json::to_vec(&changed).unwrap(), before);
+            assert_eq!(std::fs::read(&store_path).unwrap(), bytes);
+        }
+        // Store gate failure also preserves both the caller and disk.
+        let unlocked = Store::new(store_path.clone());
+        let before = serde_json::to_vec(&state).unwrap();
+        assert!(
+            unlocked
+                .enqueue_group_text_reference(&mut state, candidate(), &prepared, &input)
+                .is_err()
+        );
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        assert_eq!(std::fs::read(&store_path).unwrap(), bytes);
     }
 
     fn utf16(text: &str, little: bool, bom: bool) -> Vec<u8> {
