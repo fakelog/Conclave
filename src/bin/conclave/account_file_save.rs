@@ -751,7 +751,6 @@ mod tests {
                         && v.account_file_test_pending.is_none()
                         && v.busy.is_empty()
                 );
-                assert!(v.dot_download_path.read(app).value().is_empty());
                 assert_eq!(
                     v.attachment_choose_reason(id, app),
                     Some("Finish the current account-file save first.")
@@ -774,7 +773,6 @@ mod tests {
                         && v.account_file_test_pending.is_none()
                         && v.busy.is_empty()
                 );
-                assert!(v.dot_download_path.read(app).value().is_empty());
                 assert!(v.dot_watch.is_none() && v.dot_live.is_none());
                 assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
             })

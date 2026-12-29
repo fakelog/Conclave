@@ -258,20 +258,15 @@ mod tests {
                 v.secret.update(cx, |i, cx| i.set_value("", w, cx));
                 v.composer.update(cx, |i, cx| i.set_value("", w, cx));
                 assert!(v.open_inspector_pane(direct, DotPane::Media, w, cx));
-                v.dot_download_path.update(cx, |i, cx| {
-                    i.set_value("/synthetic/retained-library-output.txt", w, cx)
-                });
                 v.composer.read(cx).focus_handle(cx).focus(w, cx);
             });
             w.render_frame(app);
             w.press("ctrl-i", app);
             assert!(!view.read(app).inspector);
-            assert_eq!(
-                view.read(app).dot_download_path.read(app).value().as_ref(),
-                "/synthetic/retained-library-output.txt"
-            );
             w.press("ctrl-i", app);
             assert!(view.read(app).inspector);
+            w.render_frame(app);
+            assert!(w.try_find("dot-received-download-path").is_none());
             view.update(app, |v, cx| v.open_command_palette(w, cx));
         })
         .unwrap();

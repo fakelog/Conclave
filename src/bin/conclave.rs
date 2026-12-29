@@ -2110,7 +2110,6 @@ struct View {
     dot_files_input: Entity<TextareaState>,
     attachment_metadata_open: Option<composer_attachments::MetadataDisclosureScope>,
     dot_workspace_id: Entity<InputState>,
-    dot_download_path: Entity<InputState>,
     dot_memory_path: Entity<InputState>,
     fast_memory_path: memory_fast_export::PathState,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -2827,8 +2826,6 @@ impl View {
         .detach();
         let dot_workspace_id =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional ChatGPT workspace ID"));
-        let dot_download_path =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Explicit new output file path"));
         let dot_memory_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("New absolute private .md path"));
         cx.observe(&dot_memory_path, |this, _, cx| {
@@ -3113,7 +3110,6 @@ impl View {
             dot_files_input,
             attachment_metadata_open: None,
             dot_workspace_id,
-            dot_download_path,
             dot_memory_path,
             fast_memory_path: memory_fast_export::PathState::default(),
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -10440,8 +10436,6 @@ impl View {
             self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
             self.secret.update(cx, |i, cx| i.set_value("", w, cx));
             self.dot_workspace_id
-                .update(cx, |i, cx| i.set_value("", w, cx));
-            self.dot_download_path
                 .update(cx, |i, cx| i.set_value("", w, cx));
             self.cancel_verified_memory_export();
             self.dot_memory_path

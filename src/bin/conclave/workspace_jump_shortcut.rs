@@ -602,10 +602,7 @@ mod tests {
             cx.run_until_parked();
             cx.update_window(handle, |_, w, app| {
                 view.update(app, |v, cx| {
-                    // Completed local destinations alone are not a draft.
-                    v.dot_download_path.update(cx, |input, cx| {
-                        input.set_value("/synthetic/saved.pdf", w, cx)
-                    });
+                    // A completed local memory destination alone is not a draft.
                     v.dot_memory_path.update(cx, |input, cx| {
                         input.set_value("/synthetic/saved.md", w, cx)
                     });

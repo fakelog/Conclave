@@ -1955,8 +1955,7 @@ mod tests {
         let output = dir.path().join("saved-東京.txt");
         let stale = dir.path().join("stale.txt");
         let existing = dir.path().join("existing.txt");
-        let raw = dir.path().join("account-only-path.txt");
-        let other = dir.path().join("other-account-only-path.txt");
+        let other = dir.path().join("cancelled-output.txt");
         let button = SharedString::from(match kind {
             SourceKind::Part => format!("history-part-save-{local}-fixture-part"),
             SourceKind::File => format!("history-file-save-{local}-CalpicoFile_fixture"),
@@ -1975,17 +1974,6 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        let set_raw = |cx: &mut gpui_kit::TestAppContext, path: &std::path::Path| {
-            cx.update_window(window, |_, w, app| {
-                view.update(app, |v, cx| {
-                    v.dot_download_path
-                        .update(cx, |i, cx| i.set_value(path.to_str().unwrap(), w, cx));
-                    cx.notify();
-                })
-            })
-            .unwrap();
-            cx.run_until_parked();
-        };
         let choose = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
@@ -2116,19 +2104,11 @@ mod tests {
             cx.run_until_parked();
         };
 
-        // No shared raw path is needed. A held chooser has no worker or output.
+        // A held chooser has no worker or output.
         choose(&mut cx);
         answer(&mut cx, None);
         idle(&mut cx);
-        cx.update(|app| {
-            assert!(
-                view.read(app)
-                    .dot_download_path
-                    .read(app)
-                    .value()
-                    .is_empty()
-            )
-        });
+        assert!(!output.exists() && !other.exists());
         std::fs::write(&existing, b"keep").unwrap();
         choose(&mut cx);
         answer(&mut cx, Some(existing.clone()));
@@ -2231,27 +2211,24 @@ mod tests {
         cx.run_until_parked();
         assert!(!stale.exists());
 
-        // Unrelated account-file path edits do not change this destination or
-        // cancel its approval. Real chooser, then exact dialog/focus.
-        set_raw(&mut cx, &raw);
-        let old = open(&mut cx, &output);
+        // Cancel a distinct destination, then review a fresh chooser result.
+        // Old dialog callbacks cannot authorize either output.
+        let old = open(&mut cx, &other);
         cx.update_window(window, |_, w, app| {
             w.click(kind.cancel_element(), app);
             assert!(view.read(app).history_part_review.is_none());
         })
         .unwrap();
         motion(&mut cx);
+        idle(&mut cx);
+        assert!(!other.exists());
         choose(&mut cx);
-        set_raw(&mut cx, &other);
         answer(&mut cx, Some(output.clone()));
         let current = cx.update(|app| {
             let v = view.read(app);
             let d = v.history_part_review.as_ref().unwrap();
             assert_eq!(d.destination.path(), output.as_path());
-            assert_eq!(
-                v.dot_download_path.read(app).value().as_ref(),
-                other.to_str().unwrap()
-            );
+            assert!(!other.exists() && !output.exists());
             (d.handle, d.id)
         });
         assert_ne!(old, current);
@@ -2269,8 +2246,7 @@ mod tests {
         .unwrap();
         motion(&mut cx);
         confirm(&mut cx);
-        assert!(!output.exists());
-        set_raw(&mut cx, &raw);
+        assert!(!output.exists() && !other.exists());
         complete(&mut cx);
         idle(&mut cx);
         assert_eq!(std::fs::read(&output).unwrap(), data);
@@ -2284,12 +2260,8 @@ mod tests {
             assert!(
                 v.status.contains("Saved exact history attachment:") && v.status.contains(&sha)
             );
-            assert_eq!(
-                v.dot_download_path.read(app).value().as_ref(),
-                raw.to_str().unwrap()
-            );
         });
-        assert!(!raw.exists() && !other.exists());
+        assert!(!other.exists());
 
         // Exact pinned parent identity/no overwrite, including changes after
         // explicit approval while a synthetic transport receipt is held.

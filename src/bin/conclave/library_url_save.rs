@@ -875,7 +875,14 @@ mod tests {
                 let d = view.read(app).library_url_review_dialog.as_ref().unwrap();
                 assert_eq!(d.scope.base.account.id, id);
                 assert_eq!(d.destination.path(), path);
-                assert!(view.read(app).dot_download_path.read(app).value().is_empty());
+                let v = view.read(app);
+                assert!(
+                    v.library_url_picker.is_none()
+                        && v.library_url_worker.is_none()
+                        && v.library_url_test_pending.is_none()
+                        && v.busy.is_empty()
+                );
+                assert!(!path.exists());
                 if known {
                     assert_eq!(d.scope.node.id,"known-fixture");
                     assert_eq!(d.scope.node.file_id.as_deref(),Some("file_known_fixture"));
@@ -1046,20 +1053,28 @@ mod tests {
         let other = dir.path().join("other.bin");
         let stale = dir.path().join("stale.bin");
         cx.update(|app| {
+            let v = view.read(app);
             assert!(
-                view.read(app)
-                    .dot_download_path
-                    .read(app)
-                    .value()
-                    .is_empty()
-            )
+                v.library_url_picker.is_none()
+                    && v.library_url_review_dialog.is_none()
+                    && v.library_url_worker.is_none()
+                    && v.library_url_test_pending.is_none()
+                    && v.busy.is_empty()
+            );
         });
+        assert!(!first.exists() && !other.exists() && !stale.exists());
         choose(cx);
         answer(cx, None);
         cx.update(|app| {
             let v = view.read(app);
             assert!(v.status.contains("cancelled") && v.library_url_review_dialog.is_none());
-            assert!(v.dot_download_path.read(app).value().is_empty());
+            assert!(
+                v.library_url_picker.is_none()
+                    && v.library_url_worker.is_none()
+                    && v.library_url_test_pending.is_none()
+                    && v.busy.is_empty()
+            );
+            assert!(!first.exists() && !other.exists() && !stale.exists());
         });
         // Test platform has no error injection: use exact completion seam
         // and then drain the original simulated native chooser response.
@@ -1074,14 +1089,16 @@ mod tests {
         .unwrap();
         answer(cx, Some(stale.clone()));
         cx.update(|app| {
+            let v = view.read(app);
             assert!(
-                view.read(app)
-                    .dot_download_path
-                    .read(app)
-                    .value()
-                    .is_empty()
-            )
+                v.library_url_picker.is_none()
+                    && v.library_url_review_dialog.is_none()
+                    && v.library_url_worker.is_none()
+                    && v.library_url_test_pending.is_none()
+                    && v.busy.is_empty()
+            );
         });
+        assert!(!first.exists() && !other.exists() && !stale.exists());
         // A cancelled chooser's exact opening may not fill a replacement,
         // even when its source and destination are identical.
         choose(cx);
@@ -1152,7 +1169,13 @@ mod tests {
         answer(cx, Some(stale.clone()));
         cx.update(|app| {
             let v = view.read(app);
-            assert!(v.dot_download_path.read(app).value().is_empty());
+            assert!(
+                v.library_url_picker.is_none()
+                    && v.library_url_worker.is_none()
+                    && v.library_url_test_pending.is_none()
+                    && v.busy.is_empty()
+            );
+            assert!(!first.exists() && !other.exists() && !stale.exists());
             assert!(v.library_url_review_dialog.is_none() && v.busy.is_empty());
         });
         let old_review = open(cx, &first);

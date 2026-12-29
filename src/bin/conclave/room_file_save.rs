@@ -641,7 +641,6 @@ mod tests {
         state.append(id, generic).unwrap();
         state.validate().unwrap();
         store.save(&state).unwrap();
-        let raw = dir.path().join("untouched-advanced-path.txt");
         let slot = Rc::new(RefCell::new(None::<Entity<View>>));
         let capture = slot.clone();
         cx.update(gpui_kit::init);
@@ -679,8 +678,6 @@ mod tests {
                 v.credentials
                     .set(id, "synthetic-room-credential".into())
                     .unwrap();
-                v.dot_download_path
-                    .update(cx, |i, cx| i.set_value(raw.to_str().unwrap(), w, cx));
                 assert!(
                     v.remote_room_preview_source(
                         id,
@@ -796,10 +793,6 @@ mod tests {
                     !v.room_file_save_active()
                         && v.room_file_save_test_pending.is_none()
                         && v.busy.is_empty()
-                );
-                assert_eq!(
-                    v.dot_download_path.read(app).value().as_ref(),
-                    raw.to_str().unwrap()
                 );
                 assert!(v.dot_watch.is_none() && v.dot_live.is_none());
             });

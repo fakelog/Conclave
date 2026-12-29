@@ -3068,7 +3068,7 @@ fn exercise_eight_attachment_chips(width: f32, height: f32) {
 }
 
 #[test]
-fn native_received_download_section_keeps_upload_first_and_retains_output_draft() {
+fn native_received_download_section_keeps_upload_first_and_hides_empty_downloads() {
     std::thread::Builder::new()
         .name("conclave-received-download-composition".into())
         .stack_size(64 * 1024 * 1024)
@@ -3204,12 +3204,9 @@ fn exercise_received_download_section(width: f32, height: f32) {
         assert!(w.try_find(known_history).is_some());
         crate::reveal_inspector_section(w, "dot-download-0", app);
         assert!(w.find("dot-download-0").visible());
-        // Hidden Library output state is not a Media download path and must
-        // neither expose a raw field nor keep an empty attachment section.
+        // Removing the final received row hides the empty download section
+        // without hiding upload controls or exposing a raw field.
         view.update(app, |v, cx| {
-            v.dot_download_path.update(cx, |input, cx| {
-                input.set_value(output.to_str().unwrap(), w, cx)
-            });
             v.data
                 .merge_dot_page(
                     id,
@@ -3223,18 +3220,6 @@ fn exercise_received_download_section(width: f32, height: f32) {
         assert!(w.try_find("dot-received-download-heading").is_none());
         assert!(w.try_find("dot-received-download-path").is_none());
         assert!(w.try_find("dot-download-0").is_none());
-        assert_eq!(
-            view.read(app).dot_download_path.read(app).value().as_ref(),
-            output.to_str().unwrap()
-        );
-        view.update(app, |v, cx| {
-            v.dot_download_path
-                .update(cx, |input, cx| input.set_value("", w, cx));
-            cx.notify();
-        });
-        w.render_frame(app);
-        assert!(w.try_find("dot-received-download-heading").is_none());
-        assert!(w.try_find("dot-received-download-path").is_none());
         assert!(w.try_find("dot-files-choose").is_some());
         let v = view.read(app);
         assert!(v.busy.is_empty());

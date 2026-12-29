@@ -1226,7 +1226,14 @@ mod tests {
                 assert!(v.remote_preview_test_pending.is_none() && v.busy.is_empty());
                 v.invalidate_remote_preview_scope(w, cx);
                 assert!(v.remote_preview_review.is_none() && v.dot_saved_preview.is_none());
-                assert!(v.dot_download_path.read(cx).value().is_empty());
+                assert!(
+                    !v.account_file_save_active()
+                        && !v.room_file_save_active()
+                        && !v.history_media_save_active()
+                        && v.library_url_picker.is_none()
+                        && v.library_url_review_dialog.is_none()
+                        && v.library_url_worker.is_none()
+                );
                 assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
             })
         })
@@ -1782,7 +1789,15 @@ mod tests {
                 w.click(room_button.clone(), cx);
                 assert!(view.read(cx).remote_preview_review.is_some());
                 assert!(view.read(cx).remote_preview_test_pending.is_none());
-                assert!(view.read(cx).dot_download_path.read(cx).value().is_empty());
+                let v = view.read(cx);
+                assert!(
+                    !v.account_file_save_active()
+                        && !v.room_file_save_active()
+                        && !v.history_media_save_active()
+                        && v.library_url_picker.is_none()
+                        && v.library_url_review_dialog.is_none()
+                        && v.library_url_worker.is_none()
+                );
             })
             .unwrap();
             app.run_until_parked();
@@ -1957,7 +1972,14 @@ mod tests {
             let v = view.read(cx);
             assert!(v.dot_saved_preview.is_none() && v.saved_document.is_none());
             assert!(v.busy.is_empty());
-            assert!(v.dot_download_path.read(cx).value().is_empty());
+            assert!(
+                !v.account_file_save_active()
+                    && !v.room_file_save_active()
+                    && !v.history_media_save_active()
+                    && v.library_url_picker.is_none()
+                    && v.library_url_review_dialog.is_none()
+                    && v.library_url_worker.is_none()
+            );
             assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
             assert!(!dir.path().join("report.md").exists());
         })
