@@ -139,19 +139,35 @@ mod tests {
         }
     }
 
-    fn choose(w: &mut Window, cx: &mut App, label: &str) {
-        w.click("artifact-author-filter", cx);
-        w.render_frame(cx);
-        let item = w
-            .find_all_by_label(label)
-            .into_iter()
-            .find(|item| item.role() == Some(gpui_kit::Role::MenuItem))
-            .expect("exact stock author menu item");
-        assert!(item.visible());
-        assert_ne!(item.disabled(), Some(true));
-        w.within("popup-menu")
-            .click(item.path().last().unwrap().clone(), cx);
-        w.render_frame(cx);
+    fn choose(
+        cx: &mut gpui_kit::HeadlessAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        label: &str,
+    ) {
+        // Real separate input turns let the stock popup's deferred
+        // DismissEvent retire its menu before another user click.
+        cx.update_window(handle, |_, w, app| {
+            w.render_frame(app);
+            w.click("artifact-author-filter", app);
+            w.render_frame(app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, app| {
+            w.render_frame(app);
+            let item = w
+                .find_all_by_label(label)
+                .into_iter()
+                .find(|item| item.role() == Some(gpui_kit::Role::MenuItem))
+                .unwrap_or_else(|| panic!("exact stock author menu item {label}"));
+            assert!(item.visible());
+            assert_ne!(item.disabled(), Some(true));
+            w.within("popup-menu")
+                .click(item.path().last().unwrap().clone(), app);
+            w.render_frame(app);
+        })
+        .unwrap();
+        cx.run_until_parked();
     }
 
     fn exercise(width: f32, height: f32) {
@@ -260,18 +276,24 @@ mod tests {
         let private_card = card(Source::Direct(member), private_row, Kind::Final);
         let direct_label = format!("Same · local ID {direct}");
         let member_label = format!("Same · local ID {member}");
+        let stale = cx
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                w.within("workspace-lens-tabs").click(1usize, cx);
+                w.render_frame(cx);
+                assert!(w.find("artifact-author-filter").visible());
+                assert!(w.find("artifact-query").visible());
+                assert!(w.try_find(private_card.clone()).is_none());
+                assert!(w.try_find(direct_card.clone()).is_some());
+                assert!(w.try_find(public_card.clone()).is_some());
+                assert!(w.try_find(unassigned_card.clone()).is_some());
+                view.read(cx).artifact_author_pin().unwrap()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        choose(&mut cx, handle, &direct_label);
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
-            w.within("workspace-lens-tabs").click(1usize, cx);
-            w.render_frame(cx);
-            assert!(w.find("artifact-author-filter").visible());
-            assert!(w.find("artifact-query").visible());
-            assert!(w.try_find(private_card.clone()).is_none());
-            assert!(w.try_find(direct_card.clone()).is_some());
-            assert!(w.try_find(public_card.clone()).is_some());
-            assert!(w.try_find(unassigned_card.clone()).is_some());
-            let stale = view.read(cx).artifact_author_pin().unwrap();
-            choose(w, cx, &direct_label);
             assert_eq!(view.read(cx).artifact_author.selected(), Some(direct));
             assert!(w.try_find(direct_card.clone()).is_some());
             assert!(w.try_find(code_card.clone()).is_some());
@@ -285,40 +307,53 @@ mod tests {
             w.render_frame(cx);
             assert!(w.try_find(code_card.clone()).is_some());
             assert!(w.try_find(direct_card.clone()).is_none());
-            choose(w, cx, &member_label);
-            assert!(w.find("artifact-empty").visible());
-            w.within("artifact-kind-tabs").click(1usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        choose(&mut cx, handle, &member_label);
+        let removed = cx
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(view.read(cx).artifact_author.selected(), Some(member));
+                assert!(w.find("artifact-empty").visible());
+                w.within("artifact-kind-tabs").click(1usize, cx);
+                w.render_frame(cx);
+                assert!(w.try_find(public_card.clone()).is_some());
+                assert!(w.try_find(direct_card.clone()).is_none());
+                // Query also composes with the selected author and kind.
+                view.update(cx, |v, cx| {
+                    v.artifact_query
+                        .update(cx, |input, cx| input.set_value("Direct", w, cx))
+                });
+                w.render_frame(cx);
+                assert!(w.find("artifact-empty").visible());
+                view.update(cx, |v, cx| {
+                    v.artifact_query
+                        .update(cx, |input, cx| input.set_value("report", w, cx))
+                });
+                w.render_frame(cx);
+                assert!(w.try_find(public_card.clone()).is_some());
+                // Removing the visible author from the bounded gallery must not
+                // silently broaden selection. Simulate a local model refresh.
+                let removed = view.update(cx, |v, cx| {
+                    let row = v.data.rooms[0].messages.remove(0);
+                    cx.notify();
+                    row
+                });
+                w.render_frame(cx);
+                assert_eq!(view.read(cx).artifact_author.selected(), Some(member));
+                assert!(w.find("artifact-empty").visible());
+                let stale = view.read(cx).artifact_author_pin().unwrap();
+                view.update(cx, |v, cx| {
+                    assert!(!v.choose_artifact_author(&stale, Some(member), w, cx))
+                });
+                removed
+            })
+            .unwrap();
+        cx.run_until_parked();
+        choose(&mut cx, handle, "All authors");
+        cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
-            assert!(w.try_find(public_card.clone()).is_some());
-            assert!(w.try_find(direct_card.clone()).is_none());
-            // Query also composes with the selected author and kind.
-            view.update(cx, |v, cx| {
-                v.artifact_query
-                    .update(cx, |input, cx| input.set_value("Direct", w, cx))
-            });
-            w.render_frame(cx);
-            assert!(w.find("artifact-empty").visible());
-            view.update(cx, |v, cx| {
-                v.artifact_query
-                    .update(cx, |input, cx| input.set_value("report", w, cx))
-            });
-            w.render_frame(cx);
-            assert!(w.try_find(public_card.clone()).is_some());
-            // Removing the visible author from the bounded gallery must not
-            // silently broaden selection. Simulate a local model refresh.
-            let removed = view.update(cx, |v, cx| {
-                let row = v.data.rooms[0].messages.remove(0);
-                cx.notify();
-                row
-            });
-            w.render_frame(cx);
-            assert_eq!(view.read(cx).artifact_author.selected(), Some(member));
-            assert!(w.find("artifact-empty").visible());
-            let stale = view.read(cx).artifact_author_pin().unwrap();
-            view.update(cx, |v, cx| {
-                assert!(!v.choose_artifact_author(&stale, Some(member), w, cx))
-            });
-            choose(w, cx, "All authors");
             assert_eq!(view.read(cx).artifact_author.selected(), None);
             let current = view.read(cx).artifact_author_pin().unwrap();
             view.update(cx, |v, cx| {
