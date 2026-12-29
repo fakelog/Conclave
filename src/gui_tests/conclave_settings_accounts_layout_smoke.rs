@@ -664,3 +664,217 @@ fn exercise_account_row_scope(
     })
     .unwrap();
 }
+
+/// Exercise actual Vault page Save/Unlock buttons with only synthetic
+/// credentials in a temporary workspace. An independently retained record
+/// must not become available in this workspace; stale directory leases
+/// must not start either operation against a replacement directory.
+#[test]
+fn native_vault_save_unlock_retains_sibling_records_and_refuses_replaced_workspace() {
+    std::thread::Builder::new()
+        .name("local-vault-save-unlock-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_vault_save_unlock)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_vault_save_unlock() {
+    use conclave::{Credentials, Id, vault::Vault};
+    use std::collections::BTreeSet;
+
+    const PASS: &str = "synthetic vault passphrase only";
+    const SESSION_A: &str = "synthetic-session-a-not-real";
+    const DORMANT_B: &str = "synthetic-dormant-b-not-real";
+    const FOREIGN: &str = "synthetic-other-workspace-not-real";
+    let root = tempfile::tempdir().unwrap();
+    let live = root.path().join("live");
+    let backup = root.path().join("backup");
+    let path = live.join("workspace.json");
+    let vault_path = live.join("credentials.vault");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let make = |name| Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    let first = make("Synthetic local account A");
+    let second = make("Synthetic local account B");
+    let (a, b) = (first.id, second.id);
+    data.add_account(first).unwrap();
+    data.add_account(second).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let foreign = Id::new_v4();
+    let mut seeded = Credentials::default();
+    seeded.set(b, DORMANT_B.into()).unwrap();
+    seeded.set(foreign, FOREIGN.into()).unwrap();
+    Vault::new(vault_path.clone())
+        .save_session(PASS, seeded, &BTreeSet::from([b, foreign]))
+        .unwrap();
+    let seed_bytes = std::fs::read(&vault_path).unwrap();
+
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |app| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            app,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let generation = cx.update(|app| {
+        view.update(app, |v, cx| {
+            assert!(v.selection == Selection::Workspace);
+            v.credentials.set(a, SESSION_A.into()).unwrap();
+            assert_eq!(v.credentials.len(), 1);
+            cx.notify();
+            v.credentials.generation(a).unwrap()
+        })
+    });
+    cx.update_window(handle, |_, w, app| {
+        w.render_frame(app);
+        w.click("app-settings-open", app);
+        crate::app_settings::click_settings_page(w, "Password Vault", app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let entry = |cx: &mut gpui_kit::HeadlessAppContext, button: &'static str| {
+        cx.update_window(handle, |_, w, app| {
+            assert!(view.read(app).vault_settings_visible(app));
+            let pass = view.read(app).vault_pass.clone();
+            pass.update(app, |i, cx| i.set_value(PASS, w, cx));
+            w.render_frame(app);
+            assert!(w.find(button).visible());
+            assert_ne!(w.find(button).disabled(), Some(true));
+            w.click(button, app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    entry(&mut cx, "vault-save");
+    cx.update(|app| {
+        let v = view.read(app);
+        assert!(!v.vault_busy && v.busy.is_empty());
+        assert!(v.status.contains("Encrypted vault saved"), "{}", v.status);
+        assert!(v.vault_pass.read(app).value().is_empty());
+        assert!(
+            v.credentials
+                .get(a)
+                .is_some_and(|s| s.as_str() == SESSION_A)
+        );
+        assert_eq!(v.credentials.generation(a), Some(generation));
+        assert_eq!(v.credentials.len(), 1);
+        assert!(!v.credentials.contains(b) && !v.credentials.contains(foreign));
+    });
+    let saved_bytes = std::fs::read(&vault_path).unwrap();
+    assert_ne!(seed_bytes, saved_bytes);
+    for literal in [PASS, SESSION_A, DORMANT_B, FOREIGN] {
+        assert!(
+            !saved_bytes
+                .windows(literal.len())
+                .any(|p| p == literal.as_bytes())
+        );
+    }
+    let retained = Vault::new(vault_path.clone()).open(PASS).unwrap();
+    assert_eq!(retained.len(), 3);
+    assert!(retained.get(a).is_some_and(|s| s.as_str() == SESSION_A));
+    assert!(retained.get(b).is_some_and(|s| s.as_str() == DORMANT_B));
+    assert!(retained.get(foreign).is_some_and(|s| s.as_str() == FOREIGN));
+    drop(retained);
+
+    cx.update_window(handle, |_, w, app| {
+        w.render_frame(app);
+        assert_ne!(w.find("vault-lock").disabled(), Some(true));
+        w.click("vault-lock", app);
+        assert!(view.read(app).credentials.is_empty());
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&vault_path).unwrap(), saved_bytes);
+
+    entry(&mut cx, "vault-open");
+    cx.update(|app| {
+        let v = view.read(app);
+        assert!(!v.vault_busy && v.busy.is_empty());
+        assert!(
+            v.status.contains("Vault unlocked into session"),
+            "{}",
+            v.status
+        );
+        assert!(v.vault_pass.read(app).value().is_empty());
+        assert_eq!(v.credentials.len(), 2);
+        assert!(
+            v.credentials
+                .get(a)
+                .is_some_and(|s| s.as_str() == SESSION_A)
+        );
+        assert!(
+            v.credentials
+                .get(b)
+                .is_some_and(|s| s.as_str() == DORMANT_B)
+        );
+        assert!(!v.credentials.contains(foreign));
+        assert_ne!(v.credentials.generation(a), Some(generation));
+    });
+    assert_eq!(std::fs::read(&vault_path).unwrap(), saved_bytes);
+    assert_eq!(std::fs::read(&path).unwrap(), baseline);
+
+    // The original workspace's live directory is displaced while the View
+    // retains its cooperative lease. Neither stale GUI action may resolve
+    // a new workspace's identically named vault or start asynchronous crypto.
+    std::fs::rename(&live, &backup).unwrap();
+    std::fs::create_dir(&live).unwrap();
+    let sentinel = b"synthetic replacement directory sentinel";
+    std::fs::write(&vault_path, sentinel).unwrap();
+    for button in ["vault-save", "vault-open"] {
+        entry(&mut cx, button);
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(!v.vault_busy && v.busy.is_empty());
+            assert!(v.status.starts_with("Vault:"), "{}", v.status);
+            assert!(
+                v.credentials
+                    .get(a)
+                    .is_some_and(|s| s.as_str() == SESSION_A)
+            );
+            assert!(
+                v.credentials
+                    .get(b)
+                    .is_some_and(|s| s.as_str() == DORMANT_B)
+            );
+            assert_eq!(v.credentials.len(), 2);
+        });
+        assert_eq!(std::fs::read(&vault_path).unwrap(), sentinel);
+        assert_eq!(
+            std::fs::read(backup.join("credentials.vault")).unwrap(),
+            saved_bytes
+        );
+        assert_eq!(
+            std::fs::read(backup.join("workspace.json")).unwrap(),
+            baseline
+        );
+        assert!(!path.exists());
+    }
+}
