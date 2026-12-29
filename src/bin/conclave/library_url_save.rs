@@ -13,11 +13,21 @@ use gpui_kit::component::{WindowExt as _, dialog::DialogId};
 struct LibraryUrlScope {
     account: Account,
     generation: Id,
+    lifecycle: Option<Id>,
+    route_generation: Id,
+    settings_generation: Id,
+    observation: Id,
     owner: RoomOwner,
     epoch: Option<conclave::MemberEpoch>,
     management: bool,
     node: LibraryNode,
     raw_path: SharedString,
+    path_revision: Id,
+}
+pub(super) struct LibraryUrlPicker {
+    token: Id,
+    scope: LibraryUrlScope,
+    target: LibraryUrlOnlyTarget,
 }
 pub(super) struct LibraryUrlReviewDialog {
     handle: DialogId,
@@ -97,27 +107,30 @@ impl View {
             .credentials
             .generation(id)
             .ok_or(Error::MissingCredential)?;
+        let secret = self.credentials.get(id).ok_or(Error::MissingCredential)?;
         let roster = self
             .dot_library_observed
             .as_ref()
-            .filter(|r| r.matches(account))
+            .filter(|r| r.matches_credential(account, secret.as_str()))
             .ok_or(Error::Conflict)?;
         let mut rows = roster.items.iter().filter(|r| r.id == node.id);
         if rows.next() != Some(node) || rows.next().is_some() {
             return Err(Error::Conflict);
         }
         let raw_path = self.dot_download_path.read(cx).value();
-        if raw_path.trim().is_empty() {
-            return Err(Error::Invalid("new output path"));
-        }
         Ok(LibraryUrlScope {
             account: account.clone(),
             generation,
+            lifecycle: self.data.account_lifecycle_revision(id)?,
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            observation: roster.observation_id(),
             owner,
             epoch,
             management: self.group_management,
             node: node.clone(),
             raw_path,
+            path_revision: self.library_url_path_revision,
         })
     }
     fn library_url_scope_current(&self, scope: &LibraryUrlScope, cx: &App) -> bool {
@@ -126,6 +139,11 @@ impl View {
     }
     fn library_url_idle(&self, id: Id) -> bool {
         self.library_url_worker.is_none()
+            && self.library_url_picker.is_none()
+            && self.history_save_picker.is_none()
+            && self.dot_picker_request.is_none()
+            && self.account_file_worker.is_none()
+            && self.history_part_worker.is_none()
             && !self.proxy_locked(id)
             && !self.room_caps_busy_ids().contains(&id)
             && self.rename_dialog.is_none()
@@ -154,50 +172,166 @@ impl View {
         node: &LibraryNode,
         cx: &mut Context<Self>,
     ) -> Button {
+        let painted = self.library_url_scope(id, node, cx).ok();
         let enabled = self.library_url_review_dialog.is_none()
             && self.library_url_idle(id)
-            && self.library_url_scope(id, node, cx).is_ok();
-        let painted = node.clone();
+            && painted.is_some();
         Button::new(SharedString::from(format!("lib-url-save-{}", node.id)))
-            .label(format!("Review save {}", node.title))
-            .accessibility_label(format!("Review URL-only library file {}", node.title))
-            .tooltip("Review exact node and new output path before a fresh authenticated download")
+            .label(format!("Save {}…", node.title))
+            .accessibility_label(format!("Save URL-only library file {}", node.title))
+            .tooltip("Choose a new local file and review the exact node. Nothing downloaded before confirmation.")
             .disabled(!enabled)
-            .on_click(
-                cx.listener(move |v, _, w, cx| v.open_library_url_review(id, &painted, w, cx)),
-            )
+            .on_click(cx.listener(move |v, _, w, cx| {
+                if let Some(scope) = painted.as_ref() {
+                    v.choose_library_url_output(scope, w, cx);
+                }
+            }))
     }
-    fn open_library_url_review(
+    fn choose_library_url_output(
         &mut self,
-        id: Id,
-        node: &LibraryNode,
+        scope: &LibraryUrlScope,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.library_url_review_dialog.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
-            || !self.library_url_idle(id)
+            || !self.library_url_idle(scope.account.id)
+            || !self.library_url_scope_current(scope, cx)
         {
             return;
         }
-        let result =
-            (|| -> conclave::Result<(LibraryUrlScope, LibraryUrlOnlyTarget, PinnedOutput)> {
-                let scope = self.library_url_scope(id, node, cx)?;
-                let roster = self.dot_library_observed.as_ref().ok_or(Error::Conflict)?;
-                let target = roster.url_only_target(&scope.account, &scope.node.id)?;
-                let destination =
-                    PinnedOutput::prepare(std::path::Path::new(scope.raw_path.trim()))?;
-                Ok((scope, target, destination))
-            })();
-        let (scope, target, destination) = match result {
-            Ok(r) => r,
-            Err(e) => {
-                self.status = format!("Library save review unavailable: {e}.");
+        // The already observed node yields only a private exact capability,
+        // never a URL or fetch. No output is pinned until the user chooses.
+        let result = self
+            .dot_library_observed
+            .as_ref()
+            .ok_or(Error::Conflict)
+            .and_then(|roster| roster.url_only_target(&scope.account, &scope.node.id));
+        let Ok(target) = result else {
+            self.status = "Library node changed. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        };
+        let Some(dirs) = directories::BaseDirs::new() else {
+            self.status =
+                "No local home directory for the system Save chooser. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        };
+        let token = Id::new_v4();
+        self.library_url_picker = Some(LibraryUrlPicker {
+            token,
+            scope: scope.clone(),
+            target,
+        });
+        // Never expose an untrusted remote filename to the system chooser.
+        let response = cx.prompt_for_new_path(dirs.home_dir(), Some("library-file"));
+        self.status = "Choose a new local output. Nothing downloaded yet.".into();
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = match response.await {
+                Ok(Ok(path)) => Ok(path),
+                _ => Err(()),
+            };
+            let _ = weak.update_in(cx, |v, w, cx| {
+                v.finish_library_url_choice(token, result, w, cx)
+            });
+        })
+        .detach();
+    }
+    fn finish_library_url_choice(
+        &mut self,
+        token: Id,
+        result: std::result::Result<Option<std::path::PathBuf>, ()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .library_url_picker
+            .as_ref()
+            .is_some_and(|picker| picker.token == token)
+        {
+            return;
+        }
+        let picker = self.library_url_picker.take().unwrap();
+        if self.library_url_review_dialog.is_some()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || !self.library_url_idle(picker.scope.account.id)
+            || !self.library_url_scope_current(&picker.scope, cx)
+        {
+            self.status = "Library Save chooser target changed. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        }
+        let path = match result {
+            Ok(Some(path)) if path.is_absolute() => path,
+            Ok(Some(_)) => {
+                self.status =
+                    "Choose a new, unused absolute local file. Nothing downloaded.".into();
+                cx.notify();
+                return;
+            }
+            Ok(None) => {
+                self.status = "Save chooser cancelled. Nothing downloaded.".into();
+                cx.notify();
+                return;
+            }
+            Err(()) => {
+                self.status = system_chooser_failure_status(SystemChooserFailure::Save {
+                    paused_group: false,
+                });
                 cx.notify();
                 return;
             }
         };
+        // Metadata-only local pin; this does not create a file.
+        let Ok(destination) = PinnedOutput::prepare(&path) else {
+            self.status = "Choose a new, unused local file. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        };
+        let Some(value) = path.to_str() else {
+            self.status =
+                "Choose a path that can be represented exactly. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        };
+        self.dot_download_path
+            .update(cx, |input, cx| input.set_value(value, w, cx));
+        if self.dot_download_path.read(cx).value().as_ref() != value {
+            self.dot_download_path.update(cx, |input, cx| {
+                input.set_value(picker.scope.raw_path.clone(), w, cx)
+            });
+            self.status =
+                "Choose a path that can be represented exactly. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        }
+        // Keep the existing shared path's sticky manual-edit cancellation.
+        // Programmatic selection is recorded synchronously before the Review.
+        self.invalidate_library_url_path(cx);
+        let expected = LibraryUrlScope {
+            raw_path: self.dot_download_path.read(cx).value(),
+            path_revision: self.library_url_path_revision,
+            ..picker.scope
+        };
+        if !self.library_url_scope_current(&expected, cx) {
+            self.status = "Library Save chooser target changed. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        }
+        self.show_library_url_review(expected, picker.target, destination, w, cx);
+    }
+    fn show_library_url_review(
+        &mut self,
+        scope: LibraryUrlScope,
+        target: LibraryUrlOnlyTarget,
+        destination: PinnedOutput,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let review_id = Id::new_v4();
         let weak = cx.weak_entity();
         let opening = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -258,6 +392,9 @@ impl View {
         }
     }
     pub(super) fn cancel_library_url_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.library_url_picker.take().is_some() {
+            cx.notify();
+        }
         if let Some((handle, review_id)) = self
             .library_url_review_dialog
             .as_ref()
@@ -272,14 +409,25 @@ impl View {
         }
     }
     pub(super) fn invalidate_library_url_path(&mut self, cx: &App) {
+        self.reconcile_library_url_path(false, cx);
+    }
+    pub(super) fn reconcile_library_url_path(&mut self, user_change: bool, cx: &App) {
         let raw = self.dot_download_path.read(cx).value();
+        if user_change || self.library_url_path_observed != raw {
+            self.library_url_path_observed = raw.clone();
+            self.library_url_path_revision = Id::new_v4();
+            if self.library_url_picker.take().is_some() {
+                self.status = "Output path changed. Nothing downloaded.".into();
+            }
+        }
         if let Some(d) = self.library_url_review_dialog.as_mut()
-            && d.scope.raw_path != raw
+            && (d.scope.raw_path != raw || d.scope.path_revision != self.library_url_path_revision)
         {
             d.invalidated = true;
         }
         if let Some(worker) = self.library_url_worker.as_ref()
-            && worker.scope.raw_path != raw
+            && (worker.scope.raw_path != raw
+                || worker.scope.path_revision != self.library_url_path_revision)
         {
             worker.cancel.store(true, Ordering::Release);
         }
@@ -287,6 +435,15 @@ impl View {
     pub(super) fn invalidate_library_url_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         // Existing scoped overlay invalidation pattern: only react to an
         // actual lost owner/pane/path/credential, never notify unconditionally.
+        if self
+            .library_url_picker
+            .as_ref()
+            .is_some_and(|p| !self.library_url_scope_current(&p.scope, cx))
+        {
+            self.library_url_picker = None;
+            self.status = "Library Save chooser target changed. Nothing downloaded.".into();
+            cx.notify();
+        }
         if let Some((handle, id)) = self
             .library_url_review_dialog
             .as_ref()
@@ -454,12 +611,19 @@ mod tests {
         std::thread::Builder::new()
             .name("library-url-save".into())
             .stack_size(64 * 1024 * 1024)
-            .spawn(exercise)
+            .spawn(|| {
+                let dispatcher = gpui_kit::TestDispatcher::new(0);
+                let mut cx = gpui_kit::TestAppContext::build(dispatcher, Some("library-url-save"));
+                exercise(&mut cx);
+                cx.run_until_parked();
+                cx.quit();
+                cx.run_until_parked();
+            })
             .unwrap()
             .join()
             .unwrap();
     }
-    fn exercise() {
+    fn exercise(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
@@ -480,11 +644,6 @@ mod tests {
         // Synthetic transport mode remains installed for EVERY confirmation.
         let slot = Rc::new(RefCell::new(None::<Entity<View>>));
         let capture = slot.clone();
-        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
-            gpui_kit::platform::current_platform(true).text_system(),
-            Arc::new(gpui_kit::assets::Assets),
-            gpui_kit::platform::current_headless_renderer,
-        );
         cx.update(gpui_kit::init);
         cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
         let opening = cx.update(move |cx| {
@@ -510,7 +669,7 @@ mod tests {
         let window = cx.update(|app| app.windows().last().copied()).unwrap();
         drop(opening);
         let view = slot.borrow_mut().take().unwrap();
-        let select_library = |cx: &mut gpui_kit::HeadlessAppContext| {
+        let select_library = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
                 w.click(SharedString::from(format!("account-{id}")), app);
@@ -528,7 +687,7 @@ mod tests {
             .unwrap();
             cx.run_until_parked();
         };
-        let set_path = |cx: &mut gpui_kit::HeadlessAppContext, path: &Path| {
+        let set_path = |cx: &mut gpui_kit::TestAppContext, path: &Path| {
             cx.update_window(window, |_, w, app| {
                 view.update(app, |v, cx| {
                     v.dot_download_path.update(cx, |input, cx| {
@@ -539,22 +698,41 @@ mod tests {
             .unwrap();
             cx.run_until_parked();
         };
-        let open = |cx: &mut gpui_kit::HeadlessAppContext| {
+        let choose = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
                 crate::reveal_inspector_section(w, BUTTON, app);
                 assert!(w.find(BUTTON).visible());
                 assert_ne!(w.find(BUTTON).disabled(), Some(true));
                 w.click(BUTTON, app);
+                let v = view.read(app);
+                assert!(v.library_url_picker.is_some());
+                assert!(
+                    v.library_url_review_dialog.is_none()
+                        && v.library_url_test_pending.is_none()
+                        && v.busy.is_empty()
+                );
             })
             .unwrap();
             cx.run_until_parked();
+            assert!(cx.did_prompt_for_new_path());
+        };
+        let answer = |cx: &mut gpui_kit::TestAppContext, path: Option<std::path::PathBuf>| {
+            cx.simulate_new_path_selection(|_| path);
+            cx.run_until_parked();
+        };
+        let open = |cx: &mut gpui_kit::TestAppContext, path: &Path| {
+            choose(cx);
+            answer(cx, Some(path.to_owned()));
+            assert!(!path.exists());
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
                 assert!(w.find("library-url-save-dialog").visible());
                 assert!(w.find("library-url-output-review").visible());
                 let d = view.read(app).library_url_review_dialog.as_ref().unwrap();
                 assert_eq!(d.scope.account.id, id);
+                assert_eq!(d.destination.path(), path);
+                assert_eq!(d.scope.raw_path.as_ref(), path.to_str().unwrap());
                 assert_eq!(d.scope.node.id, "libfile_native_fixture");
                 assert_eq!(d.target.node_id(), "libfile_native_fixture");
                 assert!(d.scope.node.file_id.is_none());
@@ -566,11 +744,11 @@ mod tests {
             })
             .unwrap()
         };
-        let motion = |cx: &mut gpui_kit::HeadlessAppContext| {
+        let motion = |cx: &mut gpui_kit::TestAppContext| {
             cx.advance_clock(std::time::Duration::from_secs(1));
             cx.run_until_parked();
         };
-        let confirm = |cx: &mut gpui_kit::HeadlessAppContext| {
+        let confirm = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
                 assert!(w.find("library-url-save-confirm").visible());
@@ -587,7 +765,7 @@ mod tests {
             .unwrap();
             motion(cx);
         };
-        let finish = |cx: &mut gpui_kit::HeadlessAppContext| {
+        let finish = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, _, app| {
                 view.update(app, |v, cx| {
                     let pending = v.library_url_test_pending.take().unwrap();
@@ -604,7 +782,7 @@ mod tests {
             .unwrap();
             cx.run_until_parked();
         };
-        select_library(&mut cx);
+        select_library(cx);
         cx.update(|app| {
             view.update(app, |v, cx| {
                 v.credentials.set(id, SECRET.into()).unwrap();
@@ -616,10 +794,82 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        let first = dir.path().join("first.bin");
+        let first = dir.path().join("first-東京.bin");
         let other = dir.path().join("other.bin");
-        set_path(&mut cx, &first);
-        let old_review = open(&mut cx);
+        let stale = dir.path().join("stale.bin");
+        cx.update(|app| {
+            assert!(
+                view.read(app)
+                    .dot_download_path
+                    .read(app)
+                    .value()
+                    .is_empty()
+            )
+        });
+        choose(cx);
+        answer(cx, None);
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(v.status.contains("cancelled") && v.library_url_review_dialog.is_none());
+            assert!(v.dot_download_path.read(app).value().is_empty());
+        });
+        // Test platform has no error injection: use exact completion seam
+        // and then drain the original simulated native chooser response.
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let token = v.library_url_picker.as_ref().unwrap().token;
+                v.finish_library_url_choice(token, Err(()), w, cx);
+                assert!(v.status.contains("FileChooser support"));
+            });
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        cx.update(|app| {
+            assert!(
+                view.read(app)
+                    .dot_download_path
+                    .read(app)
+                    .value()
+                    .is_empty()
+            )
+        });
+        // Shared path edits retire the exact pending chooser even after ABA.
+        choose(cx);
+        set_path(cx, &other);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.dot_download_path
+                    .update(cx, |i, cx| i.set_value("", w, cx))
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        answer(cx, Some(stale.clone()));
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(v.dot_download_path.read(app).value().is_empty());
+            assert!(v.library_url_review_dialog.is_none() && v.library_url_test_pending.is_none());
+        });
+        // Same account/node metadata in a replacement observation is not the
+        // painted source. Reject old chooser without touching the path.
+        choose(cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.dot_library_observed = Some(
+                    conclave::dot::library_url_only_roster_for_desktop_fixture(&a, SECRET).unwrap(),
+                );
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        answer(cx, Some(stale.clone()));
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(v.dot_download_path.read(app).value().is_empty());
+            assert!(v.library_url_review_dialog.is_none() && v.busy.is_empty());
+        });
+        let old_review = open(cx, &first);
         cx.update_window(window, |_, w, app| {
             let v = view.read(app);
             let d = v.library_url_review_dialog.as_ref().unwrap();
@@ -630,9 +880,9 @@ mod tests {
             assert!(view.read(app).library_url_review_dialog.is_none());
         })
         .unwrap();
-        motion(&mut cx);
-        let stale_path = open(&mut cx);
-        set_path(&mut cx, &other);
+        motion(cx);
+        let stale_path = open(cx, &first);
+        set_path(cx, &other);
         cx.update_window(window, |_, w, app| {
             view.update(app, |v, cx| {
                 v.confirm_library_url_save(stale_path.0, stale_path.1, w, cx)
@@ -642,9 +892,9 @@ mod tests {
             assert!(!first.exists() && !other.exists());
         })
         .unwrap();
-        motion(&mut cx);
-        set_path(&mut cx, &first);
-        let fresh = open(&mut cx);
+        motion(cx);
+        set_path(cx, &first);
+        let fresh = open(cx, &first);
         assert_ne!(fresh.1, old_review.1);
         cx.update_window(window, |_, w, app| {
             view.update(app, |v, cx| {
@@ -653,12 +903,12 @@ mod tests {
             assert!(view.read(app).library_url_test_pending.is_none());
         })
         .unwrap();
-        confirm(&mut cx);
+        confirm(cx);
         assert!(!first.exists());
         // Change then restore the input; cancellation remains sticky and the
         // original pinned path receives no bytes after a delayed completion.
-        set_path(&mut cx, &other);
-        set_path(&mut cx, &first);
+        set_path(cx, &other);
+        set_path(cx, &first);
         cx.update(|app| {
             let v = view.read(app);
             assert!(
@@ -670,15 +920,15 @@ mod tests {
             );
             assert!(v.busy.contains_key(&id));
         });
-        finish(&mut cx);
+        finish(cx);
         assert!(!first.exists() && !other.exists());
         cx.update(|app| {
             let v = view.read(app);
             assert!(v.library_url_worker.is_none() && v.busy.is_empty());
         });
         // The exact owned lease is not a replaceable map key.
-        let _ = open(&mut cx);
-        confirm(&mut cx);
+        let _ = open(cx, &first);
+        confirm(cx);
         let replacement = Arc::new(AtomicBool::new(false));
         cx.update(|app| {
             view.update(app, |v, cx| {
@@ -686,7 +936,7 @@ mod tests {
                 cx.notify();
             })
         });
-        finish(&mut cx);
+        finish(cx);
         assert!(!first.exists());
         cx.update(|app| {
             view.update(app, |v, cx| {
@@ -697,21 +947,21 @@ mod tests {
         });
         // Navigate away and back with the same account/path before the fake
         // completion; the exact prior worker remains cancelled.
-        let _ = open(&mut cx);
-        confirm(&mut cx);
+        let _ = open(cx, &first);
+        confirm(cx);
         cx.update_window(window, |_, w, app| {
             view.update(app, |v, cx| v.navigate(Selection::Workspace, w, cx));
             assert!(view.read(app).selection == Selection::Workspace);
         })
         .unwrap();
-        select_library(&mut cx);
-        set_path(&mut cx, &first);
-        finish(&mut cx);
+        select_library(cx);
+        set_path(cx, &first);
+        finish(cx);
         assert!(!first.exists());
         // Exact credential generation and current node metadata are both
         // rechecked at completion, even with the same local account UUID.
-        let _ = open(&mut cx);
-        confirm(&mut cx);
+        let _ = open(cx, &first);
+        confirm(cx);
         cx.update(|app| {
             view.update(app, |v, cx| {
                 v.credentials
@@ -728,10 +978,10 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        finish(&mut cx);
+        finish(cx);
         assert!(!first.exists());
-        let _ = open(&mut cx);
-        confirm(&mut cx);
+        let _ = open(cx, &first);
+        confirm(cx);
         cx.update(|app| {
             view.update(app, |v, cx| {
                 v.dot_library_observed.as_mut().unwrap().items[0].title =
@@ -740,7 +990,7 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        finish(&mut cx);
+        finish(cx);
         assert!(!first.exists());
         cx.update(|app| {
             view.update(app, |v, cx| {
@@ -757,14 +1007,17 @@ mod tests {
         cx.run_until_parked();
         // Existing output is rejected at review, not overwritten by a send.
         std::fs::write(&other, b"existing sentinel").unwrap();
-        set_path(&mut cx, &other);
-        cx.update_window(window, |_, w, app| {
-            w.render_frame(app);
-            crate::reveal_inspector_section(w, BUTTON, app);
-            w.click(BUTTON, app);
-            assert!(view.read(app).library_url_review_dialog.is_none());
-        })
-        .unwrap();
+        choose(cx);
+        answer(cx, Some(other.clone()));
+        cx.update(|app| {
+            let v = view.read(app);
+            assert!(
+                v.library_url_review_dialog.is_none()
+                    && v.library_url_test_pending.is_none()
+                    && v.busy.is_empty()
+            );
+            assert!(v.status.contains("unused local file"));
+        });
         assert_eq!(std::fs::read(&other).unwrap(), b"existing sentinel");
         // Parent replacement after the exact review cannot write through a
         // fresh pathname or the originally pinned descriptor.
@@ -772,21 +1025,26 @@ mod tests {
         let moved = dir.path().join("old-parent");
         std::fs::create_dir(&parent).unwrap();
         let child = parent.join("report.bin");
-        set_path(&mut cx, &child);
-        let _ = open(&mut cx);
-        confirm(&mut cx);
+        let _ = open(cx, &child);
+        confirm(cx);
         std::fs::rename(&parent, &moved).unwrap();
         std::fs::create_dir(&parent).unwrap();
-        finish(&mut cx);
+        finish(cx);
         assert!(!child.exists() && !moved.join("report.bin").exists());
         // Successful explicit current completion saves the exact test bytes
         // only after the shared worker/lease/path callback checks.
-        set_path(&mut cx, &first);
-        let _ = open(&mut cx);
-        confirm(&mut cx);
+        set_path(cx, &first);
+        let _ = open(cx, &first);
+        confirm(cx);
         assert!(!first.exists());
-        finish(&mut cx);
+        finish(cx);
         assert_eq!(std::fs::read(&first).unwrap(), DATA);
+        assert!(!stale.exists());
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         cx.update(|app| {
             let v = view.read(app);
             assert!(v.library_url_worker.is_none() && v.busy.is_empty());

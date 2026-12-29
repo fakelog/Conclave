@@ -2208,6 +2208,9 @@ struct View {
     #[cfg(test)]
     goal_editor_fixture_last: Option<(conclave::dot_goal::GoalObservation, Option<String>)>,
     dot_library_observed: Option<conclave::dot::LibraryRoster>,
+    library_url_picker: Option<library_url_save::LibraryUrlPicker>,
+    library_url_path_observed: SharedString,
+    library_url_path_revision: Id,
     library_url_review_dialog: Option<library_url_save::LibraryUrlReviewDialog>,
     library_url_worker: Option<library_url_save::LibraryUrlWorker>,
     account_file_review: Option<account_file_save::AccountFileReview>,
@@ -2739,6 +2742,13 @@ impl View {
             cx.notify();
         })
         .detach();
+        cx.subscribe(&dot_download_path, |this, _, event, cx| {
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.reconcile_library_url_path(true, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let dot_memory_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("New absolute private .md path"));
         cx.observe(&dot_memory_path, |this, _, cx| {
@@ -3132,6 +3142,9 @@ impl View {
             #[cfg(test)]
             goal_editor_fixture_last: None,
             dot_library_observed: None,
+            library_url_picker: None,
+            library_url_path_observed: SharedString::default(),
+            library_url_path_revision: Id::new_v4(),
             library_url_review_dialog: None,
             library_url_worker: None,
             account_file_review: None,
@@ -17290,7 +17303,7 @@ impl View {
                                 .child(div().text_xs().child(format!("{} nodes • more: {}",roster.items.len(),roster.has_more)))
                                 .child(div().id("dot-library-nodes").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().map(|node|div().text_xs().child(format!("{} • {} • {}",node.title,node.kind.as_deref().unwrap_or("unknown"),node.id)))))))
                             .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
-                                .child(div().text_xs().child("To download from library, enter new output path and choose exact file:"))
+                                .child(div().text_xs().child("Known-ID library files: enter a new output path. URL-only files: use Save to choose a destination."))
                                 .child(Input::new(&self.dot_download_path))
                                 .child(div().id("dot-library-file-buttons").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().filter_map(|node|node.file_id.as_ref().map(|file|(node,file))).enumerate().map(|(n,(node,file))|{
                                     let node_id=node.id.clone();let file_id=file.clone();
