@@ -2913,7 +2913,10 @@ fn exercise_eight_attachment_chips(width: f32, height: f32) {
         reveal(w, "dot-file-metadata-rows", cx);
         w.click("dot-file-metadata-rows", cx);
         w.press("ctrl-a", cx);
-        w.input(rows, cx);
+        // Actual stock paste action, not one rendered frame per path byte.
+        // The isolated headless clipboard contains only synthetic rows.
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(rows.into()));
+        w.press("ctrl-v", cx);
         w.render_frame(cx);
         assert_eq!(
             view.read(cx).dot_files_input.read(cx).value().as_ref(),
