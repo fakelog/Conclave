@@ -19,6 +19,14 @@ impl View {
             || self.local_memory_editor.pending()
             || self.sealed_memory.lifecycle_work_pending(cx)
             || self.verified_memory_pending.is_some()
+            || self.verified_memory_review.is_some()
+            || self.dot_memory_source_review.is_some()
+            || self.dot_memory_draft_origin.is_some()
+            || self.dot_memory_save_review.is_some()
+            || !self.dot_memory_source_path.read(cx).value().is_empty()
+            || !self.dot_memory_edit_text.read(cx).value().is_empty()
+            || !self.dot_memory_draft_path.read(cx).value().is_empty()
+            || matches!(self.selection, Selection::Account(id) | Selection::Room(id) if self.busy.contains_key(&id))
             || self.composer.read(cx).is_composing()
             || self.direct_search_query.read(cx).is_composing()
             || self.group_find_query.read(cx).is_composing()
@@ -199,6 +207,42 @@ mod tests {
                     i.unmark_text(w, cx);
                     i.set_value("", w, cx);
                 });
+                v.dot_pane = DotPane::Goals;
+                v.inspector = true;
+                v.dot_memory_source_path
+                    .update(cx, |i, cx| i.set_value("/synthetic/not-opened.md", w, cx));
+                v.shortcut_focus.focus(w, cx);
+                cx.notify();
+            });
+            w.render_frame(app);
+            w.press("ctrl-n", app);
+            assert!(view.read(app).add_dialog.is_none());
+            assert_eq!(
+                view.read(app)
+                    .dot_memory_source_path
+                    .read(app)
+                    .value()
+                    .as_ref(),
+                "/synthetic/not-opened.md"
+            );
+            let lease = Arc::new(AtomicBool::new(false));
+            view.update(app, |v, cx| {
+                v.dot_memory_source_path
+                    .update(cx, |i, cx| i.set_value("", w, cx));
+                v.busy.insert(direct, lease.clone());
+                cx.notify();
+            });
+            w.render_frame(app);
+            w.press("ctrl-n", app);
+            assert!(view.read(app).add_dialog.is_none());
+            assert!(
+                view.read(app)
+                    .busy
+                    .get(&direct)
+                    .is_some_and(|current| Arc::ptr_eq(current, &lease))
+            );
+            view.update(app, |v, cx| {
+                v.busy.remove(&direct);
                 v.open_command_palette(w, cx);
             });
         })
