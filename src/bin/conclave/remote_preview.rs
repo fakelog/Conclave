@@ -4,8 +4,8 @@ use super::*;
 use conclave::{
     active_route::{RouteUse, WorkerRoutePin},
     dot::{
-        DownloadTarget, LibraryNode, LibraryUrlOnlyPreview, LibraryUrlOnlyPreviewPlan,
-        RemoteAttachment,
+        DownloadTarget, LibraryNode, LibraryRoster, LibraryUrlOnlyPreview,
+        LibraryUrlOnlyPreviewPlan, RemoteAttachment,
     },
     download_preview::{SavedMediaScope, SavedPreview},
 };
@@ -64,6 +64,80 @@ impl PreviewPin {
                 node.id
             ),
         }
+    }
+}
+#[derive(Clone, Copy)]
+enum LibraryPreviewKind {
+    Known,
+    UrlOnly,
+}
+struct LibraryPreviewBase {
+    account: Account,
+    generation: Id,
+    route_generation: Id,
+    settings_generation: Id,
+    observation: Id,
+}
+impl LibraryPreviewBase {
+    fn pin(
+        &self,
+        roster: &LibraryRoster,
+        node: &LibraryNode,
+        kind: LibraryPreviewKind,
+    ) -> Option<PreviewPin> {
+        if roster.observation_id() != self.observation
+            || roster.items.iter().filter(|n| n.id == node.id).count() != 1
+            || !roster.items.contains(node)
+        {
+            return None;
+        }
+        // Preserve exact capability/target checks for each distinct kind.
+        // An observed URL-only row never becomes a fabricated file ID.
+        let source = match kind {
+            LibraryPreviewKind::Known => {
+                roster
+                    .download_target(&self.account, &node.id, node.file_id.as_deref()?)
+                    .ok()?;
+                Source::Library {
+                    observation: self.observation,
+                    node: node.clone(),
+                }
+            }
+            LibraryPreviewKind::UrlOnly => {
+                if node.file_id.is_some() || !node.url_only_downloadable {
+                    return None;
+                }
+                roster.url_only_target(&self.account, &node.id).ok()?;
+                Source::LibraryUrlOnly {
+                    observation: self.observation,
+                    node: node.clone(),
+                }
+            }
+        };
+        Some(PreviewPin {
+            account: self.account.clone(),
+            generation: self.generation,
+            route_generation: self.route_generation,
+            settings_generation: self.settings_generation,
+            source,
+        })
+    }
+}
+/// Ephemeral render-only Preview scope, independent of Library Save.
+/// Reacquire complete scope/idle and the typed plan on every click; do
+/// not store a credential, target, or authorization in this common pin.
+pub(super) struct LibraryPreviewPaintScope {
+    base: LibraryPreviewBase,
+    enabled: bool,
+}
+impl LibraryPreviewPaintScope {
+    fn pin(
+        &self,
+        roster: &LibraryRoster,
+        node: &LibraryNode,
+        kind: LibraryPreviewKind,
+    ) -> Option<PreviewPin> {
+        self.base.pin(roster, node, kind)
     }
 }
 pub(super) struct RemotePreviewReview {
@@ -288,52 +362,45 @@ impl View {
         }
         self.open_remote_preview_review(&review, w, cx);
     }
-    fn remote_library_preview_pin(&self, id: Id, node: &LibraryNode) -> Option<PreviewPin> {
+    fn remote_library_preview_base(&self, id: Id) -> Option<(LibraryPreviewBase, &LibraryRoster)> {
         let (a, generation) = self.remote_preview_account(id, DotPane::Library)?;
         let roster = self.dot_library_observed.as_ref()?;
         let secret = self.credentials.get(id)?;
-        if !roster.matches_credential(a, &secret)
-            || roster.items.iter().filter(|n| n.id == node.id).count() != 1
-            || !roster.items.contains(node)
-        {
+        if !roster.matches_credential(a, &secret) {
             return None;
         }
-        roster
-            .download_target(a, &node.id, node.file_id.as_deref()?)
-            .ok()?;
-        Some(PreviewPin {
-            account: a.clone(),
-            generation,
-            route_generation: self.profile_switch_route_generation,
-            settings_generation: self.app_settings_scope_generation,
-            source: Source::Library {
+        Some((
+            LibraryPreviewBase {
+                account: a.clone(),
+                generation,
+                route_generation: self.profile_switch_route_generation,
+                settings_generation: self.app_settings_scope_generation,
                 observation: roster.observation_id(),
-                node: node.clone(),
             },
-        })
+            roster,
+        ))
+    }
+    fn remote_library_preview_pin(&self, id: Id, node: &LibraryNode) -> Option<PreviewPin> {
+        let (base, roster) = self.remote_library_preview_base(id)?;
+        base.pin(roster, node, LibraryPreviewKind::Known)
     }
     fn remote_library_url_preview_pin(&self, id: Id, node: &LibraryNode) -> Option<PreviewPin> {
-        let (a, generation) = self.remote_preview_account(id, DotPane::Library)?;
+        let (base, roster) = self.remote_library_preview_base(id)?;
+        base.pin(roster, node, LibraryPreviewKind::UrlOnly)
+    }
+    pub(super) fn library_preview_paint_scope(&self, id: Id) -> Option<LibraryPreviewPaintScope> {
         let roster = self.dot_library_observed.as_ref()?;
-        let secret = self.credentials.get(id)?;
-        if node.file_id.is_some()
-            || !node.url_only_downloadable
-            || !roster.matches_credential(a, &secret)
-            || roster.items.iter().filter(|n| n.id == node.id).count() != 1
-            || !roster.items.contains(node)
+        if !roster
+            .items
+            .iter()
+            .any(|n| n.file_id.is_some() || n.url_only_downloadable)
         {
             return None;
         }
-        roster.url_only_target(a, &node.id).ok()?;
-        Some(PreviewPin {
-            account: a.clone(),
-            generation,
-            route_generation: self.profile_switch_route_generation,
-            settings_generation: self.app_settings_scope_generation,
-            source: Source::LibraryUrlOnly {
-                observation: roster.observation_id(),
-                node: node.clone(),
-            },
+        let (base, _) = self.remote_library_preview_base(id)?;
+        Some(LibraryPreviewPaintScope {
+            base,
+            enabled: self.remote_preview_review.is_none() && self.remote_preview_idle(id),
         })
     }
     fn library_url_preview_plan_current(
@@ -414,28 +481,44 @@ impl View {
     }
     pub(super) fn library_file_preview_button(
         &self,
-        id: Id,
         node: &LibraryNode,
+        paint: Option<&LibraryPreviewPaintScope>,
         cx: &mut Context<Self>,
     ) -> Button {
-        self.remote_preview_button(
-            self.remote_library_preview_pin(id, node),
+        let pin = paint.and_then(|p| {
+            p.pin(
+                self.dot_library_observed.as_ref()?,
+                node,
+                LibraryPreviewKind::Known,
+            )
+        });
+        let enabled = pin.is_some() && paint.is_some_and(|p| p.enabled);
+        self.preview_button_with_enabled(
+            pin,
+            enabled,
             format!("library-file-preview-{}", node.id),
-            id,
             &node.title,
             cx,
         )
     }
     pub(super) fn library_url_preview_button(
         &self,
-        id: Id,
         node: &LibraryNode,
+        paint: Option<&LibraryPreviewPaintScope>,
         cx: &mut Context<Self>,
     ) -> Button {
-        self.remote_preview_button(
-            self.remote_library_url_preview_pin(id, node),
+        let pin = paint.and_then(|p| {
+            p.pin(
+                self.dot_library_observed.as_ref()?,
+                node,
+                LibraryPreviewKind::UrlOnly,
+            )
+        });
+        let enabled = pin.is_some() && paint.is_some_and(|p| p.enabled);
+        self.preview_button_with_enabled(
+            pin,
+            enabled,
             format!("library-url-preview-{}", node.id),
-            id,
             &node.title,
             cx,
         )
@@ -448,17 +531,25 @@ impl View {
         title: &str,
         cx: &mut Context<Self>,
     ) -> Button {
+        let enabled =
+            pin.is_some() && self.remote_preview_review.is_none() && self.remote_preview_idle(id);
+        self.preview_button_with_enabled(pin, enabled, button, title, cx)
+    }
+    fn preview_button_with_enabled(
+        &self,
+        pin: Option<PreviewPin>,
+        enabled: bool,
+        button: String,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) -> Button {
         Button::new(SharedString::from(button))
             .small()
             .outline()
             .label("Review preview")
             .accessibility_label(format!("Review preview {title}"))
             .tooltip("Fetch exact selected file for in-memory preview only; no file written")
-            .disabled(
-                pin.is_none()
-                    || self.remote_preview_review.is_some()
-                    || !self.remote_preview_idle(id),
-            )
+            .disabled(!enabled)
             .on_click(cx.listener(move |v, _, w, cx| {
                 if let Some(pin) = pin.as_ref() {
                     v.open_remote_preview_review(pin, w, cx)
@@ -938,6 +1029,15 @@ mod tests {
         })
         .unwrap();
         app.run_until_parked();
+        if width == 1440. {
+            app.update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    audit_library_preview_scope(v, aid, &account, w, cx)
+                });
+            })
+            .unwrap();
+            app.run_until_parked();
+        }
         let open = |app: &mut gpui_kit::HeadlessAppContext| {
             app.update_window(window, |_, w, cx| {
                 w.render_frame(cx);
@@ -1107,6 +1207,172 @@ mod tests {
         })
         .unwrap();
         assert!(!dir.path().join("Native fixture file").exists());
+    }
+
+    fn audit_library_preview_scope(
+        v: &mut View,
+        aid: Id,
+        account: &Account,
+        w: &mut Window,
+        cx: &mut Context<View>,
+    ) {
+        use std::{hint::black_box, time::Instant};
+        let original = v.data.clone();
+        let old_roster = v.dot_library_observed.take().unwrap();
+        let full =
+            conclave::dot::library_url_only_roster_batch_for_desktop_fixture(account, TOKEN, 25)
+                .unwrap();
+        v.dot_library_observed = Some(full);
+        let mut members = Vec::new();
+        for i in 1..512 {
+            let mut other = Account::new(
+                &format!("fixture {i}"),
+                Provider::Dot,
+                Provider::Dot.default_url(),
+                "",
+            )
+            .unwrap();
+            other.remote_profile = Some(format!("synthetic-profile-{i}"));
+            other.remote_room = Some(format!("synthetic-room-{i}"));
+            members.push(other.id);
+            v.data.add_account(other).unwrap();
+        }
+        for (i, chunk) in members.chunks(32).enumerate() {
+            v.data.rooms.push(
+                conclave::Room::new(
+                    &format!("fixture group {i}"),
+                    chunk.to_vec(),
+                    RoomMode::Manual,
+                )
+                .unwrap(),
+            );
+        }
+        v.data.validate().unwrap();
+        let roster = v.dot_library_observed.as_ref().unwrap();
+        let baseline = || {
+            roster
+                .items
+                .iter()
+                .map(|node| {
+                    let pin = v.remote_library_url_preview_pin(aid, node);
+                    let enabled = pin.is_some()
+                        && v.remote_preview_review.is_none()
+                        && v.remote_preview_idle(aid);
+                    (pin, enabled)
+                })
+                .collect::<Vec<_>>()
+        };
+        let shared = || {
+            let paint = v.library_preview_paint_scope(aid).unwrap();
+            roster
+                .items
+                .iter()
+                .map(|node| {
+                    let pin = paint.pin(roster, node, LibraryPreviewKind::UrlOnly);
+                    let enabled = pin.is_some() && paint.enabled;
+                    (pin, enabled)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(baseline() == shared());
+        assert!(
+            baseline()
+                .iter()
+                .all(|(pin, enabled)| pin.is_some() && *enabled)
+        );
+        black_box(baseline());
+        black_box(shared());
+        fn sample<T>(f: &impl Fn() -> T) -> f64 {
+            let t = Instant::now();
+            for _ in 0..10 {
+                black_box(f());
+            }
+            t.elapsed().as_secs_f64() * 1000. / 10.
+        }
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for i in 0..7 {
+            if i % 2 == 0 {
+                before.push(sample(&baseline));
+                after.push(sample(&shared));
+            } else {
+                after.push(sample(&shared));
+                before.push(sample(&baseline));
+            }
+        }
+        before.sort_by(f64::total_cmp);
+        after.sort_by(f64::total_cmp);
+        eprintln!(
+            "Library Preview actual View scope batch, 512/16/25: min/median/max {:.3}/{:.3}/{:.3} -> {:.3}/{:.3}/{:.3} ms",
+            before[0], before[3], before[6], after[0], after[3], after[6]
+        );
+        let stale = shared()[0].0.clone().unwrap();
+        let full = v.dot_library_observed.as_ref().unwrap().clone();
+        v.dot_library_observed = Some(
+            conclave::dot::library_url_only_roster_batch_for_desktop_fixture(account, TOKEN, 25)
+                .unwrap(),
+        );
+        assert!(!v.remote_preview_current(&stale));
+        v.open_remote_preview_review(&stale, w, cx);
+        assert!(v.remote_preview_review.is_none());
+        v.dot_library_observed = Some(full);
+        // Tampered and duplicate display rows cannot create a pin.
+        let roster = v.dot_library_observed.as_ref().unwrap();
+        let paint = v.library_preview_paint_scope(aid).unwrap();
+        let mut changed = roster.items[0].clone();
+        changed.title.push_str(" changed");
+        assert!(
+            paint
+                .pin(roster, &changed, LibraryPreviewKind::UrlOnly)
+                .is_none()
+        );
+        assert!(v.remote_library_url_preview_pin(aid, &changed).is_none());
+        let duplicate = roster.items[0].clone();
+        v.dot_library_observed
+            .as_mut()
+            .unwrap()
+            .items
+            .push(duplicate.clone());
+        let roster = v.dot_library_observed.as_ref().unwrap();
+        let paint = v.library_preview_paint_scope(aid).unwrap();
+        assert!(
+            paint
+                .pin(roster, &duplicate, LibraryPreviewKind::UrlOnly)
+                .is_none()
+        );
+        assert!(v.remote_library_url_preview_pin(aid, &duplicate).is_none());
+        // Exact known-ID and URL-only Preview scopes share only common
+        // route/credential checks, never the per-kind target capability.
+        v.dot_library_observed=Some(conclave::dot::delete_library_roster_for_desktop_fixture(account,TOKEN,&serde_json::json!({"items":[
+            {"node_id":"known-node","title":"Known","node_type":"file","file_id":"file_known"},
+            {"node_id":"libfile_mixed_fixture","title":"URL only","node_type":"file","download_url":"https://files.oaiusercontent.com/synthetic-only","account_id":"fixture-workspace"}
+        ]})).unwrap());
+        let check_mixed = |v: &View| {
+            let roster = v.dot_library_observed.as_ref().unwrap();
+            let paint = v.library_preview_paint_scope(aid).unwrap();
+            assert_eq!(
+                paint.enabled,
+                v.remote_preview_review.is_none() && v.remote_preview_idle(aid)
+            );
+            for node in &roster.items {
+                let known = paint.pin(roster, node, LibraryPreviewKind::Known);
+                let url = paint.pin(roster, node, LibraryPreviewKind::UrlOnly);
+                assert!(known == v.remote_library_preview_pin(aid, node));
+                assert!(url == v.remote_library_url_preview_pin(aid, node));
+                assert_ne!(known.is_some(), url.is_some());
+            }
+        };
+        check_mixed(v);
+        v.busy.insert(aid, Arc::new(AtomicBool::new(false)));
+        check_mixed(v);
+        assert!(!v.library_preview_paint_scope(aid).unwrap().enabled);
+        v.busy.remove(&aid);
+        v.group_management = true;
+        assert!(v.library_preview_paint_scope(aid).is_none());
+        v.group_management = false;
+        v.data = original;
+        v.dot_library_observed = Some(old_roster);
+        cx.notify();
     }
 
     fn exercise_direct_row_preview() {

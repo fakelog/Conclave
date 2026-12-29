@@ -17259,6 +17259,7 @@ impl View {
                         }
                         if self.dot_pane == DotPane::Library {
                             let url_paint = self.library_url_paint_scope(id, cx);
+                            let preview_paint = self.library_preview_paint_scope(id);
                             panel=panel
                             .child(div().text_sm().child("Account Pages and Files"))
                             .child(div().text_xs().child("Library is workspace-wide, not restricted to the selected Dot room."))
@@ -17271,8 +17272,8 @@ impl View {
                                 .child(Input::new(&self.dot_download_path))
                                 .child(div().id("dot-library-file-buttons").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().filter_map(|node|node.file_id.as_ref().map(|file|(node,file))).enumerate().map(|(n,(node,file))|{
                                     let node_id=node.id.clone();let file_id=file.clone();
-                                    v_flex().gap_1().child(Button::new(SharedString::from(format!("lib-download-{n}"))).label(format!("Save {} ({})",node.title,file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_library_file(id,node_id.clone(),file_id.clone(),cx)))).child(self.library_file_preview_button(id,node,cx))
-                                })).children(roster.items.iter().filter(|node|node.url_only_downloadable&&node.file_id.is_none()).map(|node|v_flex().gap_1().child(self.library_url_save_button(node,url_paint.as_ref(),cx)).child(self.library_url_preview_button(id,node,cx)))))))
+                                    v_flex().gap_1().child(Button::new(SharedString::from(format!("lib-download-{n}"))).label(format!("Save {} ({})",node.title,file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_library_file(id,node_id.clone(),file_id.clone(),cx)))).child(self.library_file_preview_button(node,preview_paint.as_ref(),cx))
+                                })).children(roster.items.iter().filter(|node|node.url_only_downloadable&&node.file_id.is_none()).map(|node|v_flex().gap_1().child(self.library_url_save_button(node,url_paint.as_ref(),cx)).child(self.library_url_preview_button(node,preview_paint.as_ref(),cx)))))))
                             .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
                                 .child(v_flex().gap_1().children(roster.items.iter().filter(|n|n.file_id.is_none()&&n.kind.as_deref().is_none_or(|k|matches!(k,"page"|"document"|"spatial"))).map(|n|{
                                     self.dot_delete_row_button(id,dot_delete_ui::DeleteUiRow::Page(n.clone()),cx)
