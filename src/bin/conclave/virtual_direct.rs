@@ -61,6 +61,19 @@ impl EagerMap {
         })
     }
 
+    pub(super) fn same_unfiltered_source(&self, view: &View, account: &Account) -> bool {
+        &self.account == account
+            && self.scroll_generation == view.direct_scroll_generation
+            && self.navigation == view.profile_switch_route_generation
+            && self.settings == view.app_settings_scope_generation
+            && view
+                .data
+                .messages(account.id)
+                .iter()
+                .map(|m| m.id)
+                .eq(self.rows.iter().copied())
+    }
+
     pub(super) fn anchor(&self, view: &View, account: &Account) -> Option<ScrollRequest> {
         if &self.account != account
             || self.scroll_generation != view.direct_scroll_generation
@@ -168,6 +181,7 @@ fn requested_match(hits: &[Id], requested: Option<Id>) -> Option<Id> {
 pub(super) struct DirectTimeline {
     account: Account,
     state: Entity<MessageScrollerState>,
+    layout_revision: std::cell::Cell<Id>,
     messages: Arc<[Message]>,
     indices: Arc<[usize]>,
     chronology: Arc<[RowChronology]>,
@@ -260,6 +274,7 @@ impl DirectTimeline {
         let result = Self {
             account,
             state,
+            layout_revision: std::cell::Cell::new(Id::new_v4()),
             messages: projected,
             indices,
             chronology,
@@ -460,6 +475,7 @@ impl DirectTimeline {
         self.rich_start = next_rich;
         self.reply_buttons = reply_buttons;
         if changed || filter_changed {
+            self.layout_revision.set(Id::new_v4());
             self.state.update(cx, |state, cx| {
                 // One contiguous splice preserves unmodified measured rows.
                 if filter_changed
@@ -505,6 +521,7 @@ impl DirectTimeline {
     /// Stock MessageScroller remeasurement preserves the logical item anchor.
     pub(super) fn remeasure_article(&self, id: Id, cx: &mut Context<View>) {
         if let Some(index) = index_of(&self.messages, &self.indices, id) {
+            self.layout_revision.set(Id::new_v4());
             self.state.update(cx, |state, cx| {
                 state.remeasure_items(index..index + 1, cx);
             });
@@ -526,6 +543,8 @@ impl DirectTimeline {
         &self,
         reply_action: Option<super::reply_send::ReplyRowAction>,
         copy_action: Option<super::direct_copy::CopyRowAction>,
+        new_observed: Option<String>,
+        tail_measure: Option<AnyElement>,
     ) -> impl IntoElement {
         let messages = self.messages.clone();
         let indices = self.indices.clone();
@@ -580,9 +599,39 @@ impl DirectTimeline {
                 )
                 .with_list_style(list_style)
                 .with_row_style(row_style)
+                .with_jump_button_renderer(move |button| {
+                    if let Some(label) = new_observed {
+                        button
+                            .label(label.clone())
+                            .tooltip(format!("Jump to latest · {label}"))
+                            .accessibility_label(format!("Jump to latest · {label}"))
+                    } else {
+                        button
+                    }
+                })
                 .with_jump_button_transition(std::time::Duration::ZERO)
                 .size_full(),
             )
+            .when_some(tail_measure, |view, element| view.relative().child(element))
+    }
+    pub(super) fn matches_current_projection(
+        &self,
+        snapshot: &Snapshot,
+        account: &Account,
+    ) -> bool {
+        !self.filter
+            && self.matches(account)
+            && direct_projection_matches(
+                &snapshot.dot_direct_deletion_index(account.id),
+                snapshot.messages(account.id),
+                &self.messages,
+            )
+    }
+    pub(super) fn layout_revision(&self) -> Id {
+        self.layout_revision.get()
+    }
+    pub(super) fn scroller(&self) -> &Entity<MessageScrollerState> {
+        &self.state
     }
     #[cfg(test)]
     pub(super) fn state(&self) -> &Entity<MessageScrollerState> {

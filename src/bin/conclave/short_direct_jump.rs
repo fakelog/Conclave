@@ -61,7 +61,7 @@ impl InitialTailPin {
 
 // BotArk MessageList.tsx uses this threshold for the away-from-tail affordance.
 // GPUI's offset is negative as the viewport scrolls toward its positive max.
-fn away_from_tail(scroll: &ScrollHandle) -> bool {
+pub(super) fn away_from_tail(scroll: &ScrollHandle) -> bool {
     scroll.max_offset().y + scroll.offset().y >= px(120.)
 }
 
@@ -71,6 +71,8 @@ impl View {
     }
     pub(super) fn reset_direct_scroll(&mut self) {
         self.direct_initial_tail = None;
+        self.clear_tail_badge();
+        self.direct_tail_observer = None;
         self.direct_search_scroll = ScrollHandle::new();
         self.direct_scroll_generation = Id::new_v4();
         self.direct_eager_map = None;
@@ -136,6 +138,7 @@ impl View {
             return false;
         }
         self.direct_initial_tail = None;
+        self.clear_tail_badge();
         self.direct_search_scroll.scroll_to_bottom();
         // This button disappears at the tail; return focus to the existing
         // conversational input rather than leave it on a removed control.
@@ -192,6 +195,16 @@ impl View {
         };
         let pin = Rc::new(pin);
         let away = away_from_tail(&self.direct_search_scroll);
+        // The existing away affordance schedules a redraw on its first
+        // actual geometry transition. Do not hash a following eager chat.
+        let tail_scope = (away || self.direct_tail_badge.is_some())
+            .then(|| self.tail_badge_scope(id))
+            .flatten()
+            .and_then(|scope| {
+                self.tail_layout_evidence(&scope)
+                    .map(|evidence| (scope, evidence))
+            });
+        let tail_label = self.tail_badge_label(id);
         let scroll = self.direct_search_scroll.clone();
         let weak = cx.weak_entity();
         let measurement_pin = pin.clone();
@@ -214,6 +227,17 @@ impl View {
             .child(
                 canvas(
                     move |_, w, cx| {
+                        if let Some((scope, evidence)) = tail_scope.clone() {
+                            let weak = weak.clone();
+                            let layout = measurement_pin.clone();
+                            w.defer(cx, move |w, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.short_jump_current(&layout) {
+                                        this.measure_tail_badge(&scope, &evidence, w, cx);
+                                    }
+                                });
+                            });
+                        }
                         if let Some(initial) = initial.clone() {
                             let measured_extent = scroll.max_offset().y;
                             let measured_offset = scroll.offset().y;
@@ -267,6 +291,12 @@ impl View {
                                 .rounded_full()
                                 .tooltip("Jump to latest")
                                 .accessibility_label("Jump to latest")
+                                .when_some(tail_label, |button, label| {
+                                    button
+                                        .label(label.clone())
+                                        .tooltip(format!("Jump to latest · {label}"))
+                                        .accessibility_label(format!("Jump to latest · {label}"))
+                                })
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.apply_short_direct_jump(&pin, w, cx);
                                 })),

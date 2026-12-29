@@ -163,6 +163,29 @@ pub fn fresh_live_dot_tail_ids(
     }
 }
 
+/// Prune previously tracked exact local/remote pairs; never add records.
+pub fn retain_live_dot_tail_rows(state: &Snapshot, id: Id, rows: &mut BTreeMap<Id, String>) {
+    if rows.is_empty() {
+        return;
+    }
+    let room = state
+        .account(id)
+        .ok()
+        .and_then(|a| a.remote_room.as_deref());
+    let deleted = state.dot_direct_deletion_index(id);
+    let visible: BTreeSet<_> = state
+        .messages(id)
+        .iter()
+        .filter_map(|row| {
+            let remote = rows.get(&row.id)?;
+            (row.remote_id.as_ref() == Some(remote)
+                && visible_assistant(|remote| deleted.contains(remote), room, row))
+            .then_some(row.id)
+        })
+        .collect();
+    rows.retain(|id, _| visible.contains(id));
+}
+
 /// The live callback has already checked its exact registered cancellation
 /// lease and room/actor proof. No secret or message content is stored here.
 pub struct Observation<'a> {

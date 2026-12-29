@@ -125,6 +125,8 @@ mod direct_article;
 mod direct_copy;
 #[path = "conclave/direct_reader.rs"]
 mod direct_reader;
+#[path = "conclave/direct_tail_badge.rs"]
+mod direct_tail_badge;
 #[path = "conclave/group_queue_removal.rs"]
 mod group_queue_removal;
 #[path = "conclave/group_queue_resume.rs"]
@@ -2014,6 +2016,9 @@ struct View {
     direct_search_scroll: ScrollHandle,
     direct_scroll_generation: Id,
     direct_initial_tail: Option<short_direct_jump::InitialTailPin>,
+    direct_tail_badge: Option<direct_tail_badge::TailBadge>,
+    direct_tail_layout: Option<direct_tail_badge::MeasuredTailLayout>,
+    direct_tail_observer: Option<Subscription>,
     direct_reader: Option<direct_reader::DirectReader>,
     direct_article_expanded: BTreeMap<Id, direct_copy::DirectCopyPin>,
     selected_export_dialog: Option<selected_export::SelectedExportDialog>,
@@ -3021,6 +3026,9 @@ impl View {
             direct_search_scroll: ScrollHandle::new(),
             direct_scroll_generation: Id::new_v4(),
             direct_initial_tail: None,
+            direct_tail_badge: None,
+            direct_tail_layout: None,
+            direct_tail_observer: None,
             direct_reader: None,
             direct_article_expanded: BTreeMap::new(),
             selected_export_dialog: None,
@@ -13388,7 +13396,7 @@ impl View {
         }
         self.scroll_direct_search(None, cx);
     }
-    fn sync_virtual_direct(&mut self, cx: &mut Context<Self>) {
+    fn sync_virtual_direct(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .direct_initial_tail
             .as_ref()
@@ -13521,6 +13529,7 @@ impl View {
                 fresh_tail,
                 cx,
             ));
+            self.observe_retained_tail(window, cx);
         }
     }
     fn toggle_conversation_details(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -14003,7 +14012,7 @@ impl View {
             ))
             .when(room, |p|p.when_some(self.group_find_panel(id,group_find_paint,cx),|p,find|p.child(find)))
             .when(room, |p|p.when_some(self.group_goal_strip(id,cx),|p,strip|p.child(strip)))
-            .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone(),copy_action.clone()).into_any_element()}else if let Some(timeline)=virtual_group {self.group_follow_view(id,timeline.render(cx.weak_entity()),cx)}else{
+            .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone(),copy_action.clone(),self.tail_badge_label(id),self.retained_tail_measure(id,cx)).into_any_element()}else if let Some(timeline)=virtual_group {self.group_follow_view(id,timeline.render(cx.weak_entity()),cx)}else{
                 let list = v_flex()
                     .id("messages")
                     .gap(px(0.))
@@ -18049,7 +18058,8 @@ impl Render for View {
             self.search_results = Default::default();
             self.search_open = None;
         }
-        self.sync_virtual_direct(cx);
+        self.sync_virtual_direct(window, cx);
+        self.reconcile_tail_badge(window, cx);
         self.prune_direct_articles(cx);
         self.invalidate_direct_reader(window, cx);
         self.invalidate_selected_export(window, cx);

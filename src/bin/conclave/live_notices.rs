@@ -34,7 +34,7 @@ pub(super) struct LiveBellPin {
     settings: Id,
 }
 impl LiveBellPin {
-    fn matches(&self, other: &Self) -> bool {
+    pub(super) fn matches(&self, other: &Self) -> bool {
         self.account == other.account
             && self.credential == other.credential
             && self.lifecycle == other.lifecycle
@@ -323,6 +323,7 @@ impl View {
                 observation.now_ms,
             );
         self.store.save(&next)?;
+        self.record_tail_badge(&next, &observation, cx);
         self.observed_unread
             .observe_live(&self.data, &next, &self.credentials, observation);
         self.data = next;
