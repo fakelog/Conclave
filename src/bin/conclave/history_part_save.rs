@@ -778,10 +778,11 @@ impl View {
                 match result {
                     Ok(Ok(Some(path))) if path.is_absolute()=>match PinnedOutput::prepare(&path){
                         Ok(destination)=>v.show_history_part_review(&scope,plan,destination,w,cx),
-                        Err(_)=>{v.status="Choose a new, unused local file. Nothing downloaded.".into();cx.notify();},
+                        Err(_)=>{v.status=if paused_group{"Choose a new, unused local file. Group observation remains stopped; nothing downloaded."}else{"Choose a new, unused local file. Nothing downloaded."}.into();cx.notify();},
                     },
                     Ok(Ok(None))=>{v.status=if paused_group{"Save chooser cancelled. Group observation remains stopped; nothing downloaded."}else{"Save chooser cancelled. Nothing downloaded."}.into();cx.notify();},
-                    _=>{v.status="System Save chooser unavailable or invalid output. Nothing downloaded.".into();cx.notify();},
+                    Ok(Ok(Some(_)))=>{v.status=if paused_group{"Choose a new, unused local file. Group observation remains stopped; nothing downloaded."}else{"Choose a new, unused local file. Nothing downloaded."}.into();cx.notify();},
+                    _=>{v.status=system_chooser_failure_status(SystemChooserFailure::Save{paused_group});cx.notify();},
                 }
             });
         }).detach();

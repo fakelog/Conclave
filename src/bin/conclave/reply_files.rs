@@ -213,7 +213,7 @@ impl View {
                                 let sha=format!("SHA-256: {}",file.sha256);
                                 v_flex().gap_1().child(div().text_xs().child(line.clone().test_text(line))).child(div().text_xs().child(sha.clone().test_text(sha)))
                             }))).test_support()))
-                    .child(div().text_xs().child(d.status.clone()))
+                    .child(div().id("reply-files-status").text_xs().child(d.status.clone().test_text(d.status.clone())).test_support())
                     .when(!current,|p|p.child(div().text_xs().child("Reply, caption or route changed. Cancel and reopen; nothing sent."))))
                 .footer(h_flex().gap_2().flex_wrap()
                     .child(Button::new("reply-files-cancel").label("Cancel").on_click(move|_,w,app|{let _=cancel.update(app,|v,cx|v.close_reply_files(handle,id,w,cx));}))
@@ -352,7 +352,7 @@ impl View {
                 Err(e) => format!("No eligible files selected: {e}. Nothing read."),
             },
             Ok(None) => "Chooser cancelled. Nothing read.".into(),
-            Err(()) => "Native chooser unavailable. Nothing read.".into(),
+            Err(()) => system_chooser_failure_status(SystemChooserFailure::Read),
         };
         cx.notify();
     }
@@ -750,6 +750,35 @@ mod tests {
                 w.render_frame(app);
                 assert_ne!(w.find("dot-reply-files-open").disabled(), Some(true));
                 w.click("dot-reply-files-open", app);
+                let failed_status = system_chooser_failure_status(SystemChooserFailure::Read);
+                for (result, expected) in [
+                    (Err(()), failed_status.as_str()),
+                    (Ok(None), "Chooser cancelled. Nothing read."),
+                ] {
+                    view.update(app, |v, cx| {
+                        let token = Id::new_v4();
+                        let d = v.reply_files_dialog.as_mut().unwrap();
+                        let dialog = d.id;
+                        d.chooser = Some(token);
+                        v.apply_reply_files_choice(dialog, token, result, cx);
+                        let d = v.reply_files_dialog.as_ref().unwrap();
+                        assert_eq!(d.status, expected);
+                        assert!(
+                            d.choice.is_none()
+                                && d.chooser.is_none()
+                                && d.pending.is_none()
+                                && d.prepared.is_none()
+                        );
+                    });
+                    w.render_frame(app);
+                    assert!(
+                        gpui_kit::base::test_support::texts(w)
+                            .iter()
+                            .any(|t| t.text() == expected
+                                && t.path().contains(&"reply-files-status".into()))
+                    );
+                    assert_eq!(w.find("reply-files-send-confirm").disabled(), Some(true));
+                }
                 let token = Id::new_v4();
                 view.update(app, |v, cx| {
                     let d = v.reply_files_dialog.as_mut().unwrap();

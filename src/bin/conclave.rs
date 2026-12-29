@@ -643,6 +643,34 @@ struct DotImageDraft {
     image: Arc<conclave::attachment::PreparedImage>,
     preview: Arc<Image>,
 }
+// Keep the system chooser's unavailable state distinct from normal
+// cancellation. Never surface raw platform/service error payloads or infer a
+// packaging mode; on Linux the shared GPUI chooser uses the XDG FileChooser.
+#[derive(Clone, Copy)]
+enum SystemChooserFailure {
+    Select,
+    Read,
+    Save { paused_group: bool },
+}
+fn system_chooser_failure_status(failure: SystemChooserFailure) -> String {
+    let (kind, outcome) = match failure {
+        SystemChooserFailure::Select => ("file", "Nothing selected."),
+        SystemChooserFailure::Read => ("file", "No file read."),
+        SystemChooserFailure::Save {
+            paused_group: false,
+        } => ("Save", "Nothing downloaded."),
+        SystemChooserFailure::Save { paused_group: true } => (
+            "Save",
+            "Group observation remains stopped; nothing downloaded.",
+        ),
+    };
+    #[cfg(target_os = "linux")]
+    let guidance = " Check XDG desktop portal FileChooser support.";
+    #[cfg(not(target_os = "linux"))]
+    let guidance = "";
+    format!("System {kind} chooser unavailable.{guidance} {outcome}")
+}
+
 /// Session-only exact paths returned by the native picker, never a parent
 /// folder grant. The editable row text may change name/MIME, not path.
 #[derive(Clone)]
@@ -933,6 +961,36 @@ mod dot_file_gui_tests {
         a.remote_room = Some("room-fixture".into());
         a
     }
+    #[test]
+    fn system_chooser_unavailable_guidance_is_local_and_scope_specific() {
+        use super::{SystemChooserFailure as Failure, system_chooser_failure_status as status};
+        #[cfg(target_os = "linux")]
+        let guidance = " Check XDG desktop portal FileChooser support.";
+        #[cfg(not(target_os = "linux"))]
+        let guidance = "";
+        for (failure, kind, outcome) in [
+            (Failure::Select, "file", "Nothing selected."),
+            (Failure::Read, "file", "No file read."),
+            (
+                Failure::Save {
+                    paused_group: false,
+                },
+                "Save",
+                "Nothing downloaded.",
+            ),
+            (
+                Failure::Save { paused_group: true },
+                "Save",
+                "Group observation remains stopped; nothing downloaded.",
+            ),
+        ] {
+            assert_eq!(
+                status(failure),
+                format!("System {kind} chooser unavailable.{guidance} {outcome}")
+            );
+        }
+    }
+
     #[test]
     fn native_picker_row_metadata_and_exact_paths() {
         let a = target();
@@ -6587,7 +6645,7 @@ impl View {
                         Err(e)=>format!("No files selected: {e}. Use manual entry or the image preview if needed."),
                     },
                     Ok(Ok(None))=>"File chooser cancelled. Nothing selected.".into(),
-                    _=>"Native file chooser unavailable. Use manual approved folder and file rows.".into(),
+                    _=>system_chooser_failure_status(SystemChooserFailure::Select),
                 };
                 cx.notify();
             });

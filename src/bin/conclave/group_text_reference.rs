@@ -389,7 +389,8 @@ impl View {
                             .filter(|s| s.id == id && s.chooser == Some(token))
                         {
                             state.chooser = None;
-                            state.status = "Native chooser unavailable. No file read.".into();
+                            state.status =
+                                system_chooser_failure_status(SystemChooserFailure::Read);
                             cx.notify();
                         }
                     }
