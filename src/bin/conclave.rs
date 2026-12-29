@@ -14115,6 +14115,11 @@ impl View {
                                 if this.keyboard_mention(&scope,MentionKey::Insert,w,cx){cx.stop_propagation();}
                             }))
                     })
+                    .capture_action(cx.listener(|this,action:&gpui_kit::component::input::Enter,w,cx|{
+                        if this.suppress_slash_secondary(action,w,cx){
+                            cx.stop_propagation();
+                        }
+                    }))
                     .when_some(self.slash_keyboard.paint_scope(),|panel,scope|{
                         use gpui_kit::component::input::{MoveUp,MoveDown,Enter,IndentInline,Escape};
                         use prompt_slash::SlashKey;

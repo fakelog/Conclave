@@ -350,6 +350,30 @@ impl View {
                             .eq(painted.items.iter())
                 })
     }
+    /// Suppress only the existing Direct secondary Enter queue shortcut
+    /// for the exact *current* matching slash token. This negative guard does
+    /// not choose a template or require a fresh paint: the stock input emits
+    /// PressEnter asynchronously, and a later changed draft is not evidence
+    /// that the original key was meant to queue ordinary text.
+    pub(super) fn suppress_slash_secondary(
+        &self,
+        action: &gpui_kit::component::input::Enter,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // The stock key binding has already resolved exact secondary Enter.
+        // Window's modifier snapshot is updated by separate platform events,
+        // so it is not reliable evidence for this typed action.
+        action.secondary
+            && !action.shift
+            && matches!(self.selection, Selection::Account(_))
+            && !w.default_prevented()
+            && !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && !w.has_active_prompt()
+            && self.composer.read(cx).focus_handle(cx).is_focused(w)
+            && self.has_matching_slash_suggestions(cx)
+    }
     /// Capture the stock plain Input actions, before its normal edit handler.
     /// No matching rows, modified/IME keys, or other focus retain ordinary
     /// input behavior. Explicit selection calls the same existing review.
