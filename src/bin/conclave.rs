@@ -17259,24 +17259,43 @@ impl View {
                             );
                         }
                         if self.dot_pane == DotPane::Media {
-                            panel=panel
-                            .child(div().text_sm().child("Download observed room attachments"))
-                            .child(Input::new(&self.dot_download_path))
-                            .child(div().text_xs().child("Choose an exact new output filename, then click the observed file below. No overwrite or auto-open."))
-                            .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
-                                self.data.messages(id).iter().rev().filter_map(|m|m.remote_id.as_ref().filter(|remote|self.data.dot_message_deleted_at(id,remote).is_none()).map(|remote|(remote,m))).flat_map(|(remote,m)|m.dot_attachments.iter().filter_map(move|att|att.file_id.as_ref().filter(|file|conclave::dot::valid_id(file)).map(|file|(remote,file,att,m.id)))).take(32).enumerate().map(|(n,(remote,file,att,local_message))|{
-                                    let alternative=conclave::dot::account_file_id(file).then(||self.account_file_save_button(id,local_message,remote,file,att,cx));
-                                    let preview=self.room_file_preview_button(id,local_message,remote,file,att,cx);
-                                    let history_alternative=self.history_file_save_button(id,local_message,remote,att,cx);
-                                    let remote=remote.clone();let file=file.clone();
-                                    v_flex().gap_1()
-                                        .child(Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx))))
-                                        .child(preview)
-                                        .child(history_alternative)
-                                        .when_some(alternative,|row,button|row.child(button))
+                            // Presence comes from the same bounded observed rows as the
+                            // download actions, independent of transient authorization.
+                            let known_rows = self
+                                .data
+                                .messages(id)
+                                .iter()
+                                .rev()
+                                .filter_map(|m| {
+                                    m.remote_id
+                                        .as_ref()
+                                        .filter(|remote| {
+                                            self.data.dot_message_deleted_at(id, remote).is_none()
+                                        })
+                                        .map(|remote| (remote, m))
                                 })
-                            )))
-                            .child(self.history_part_buttons(id,cx))
+                                .flat_map(|(remote, m)| {
+                                    m.dot_attachments.iter().filter_map(move |att| {
+                                        att.file_id
+                                            .as_ref()
+                                            .filter(|file| conclave::dot::valid_id(file))
+                                            .map(|file| (remote, file, att, m.id))
+                                    })
+                                })
+                                .take(32)
+                                .collect::<Vec<_>>();
+                            let part_rows = self.history_part_rows(id);
+                            let received_download_visible = !known_rows.is_empty()
+                                || !part_rows.is_empty()
+                                || !self.dot_download_path.read(cx).value().is_empty()
+                                || self.account_file_review.is_some()
+                                || self.account_file_worker.is_some()
+                                || self.history_part_review.is_some()
+                                || self.history_part_worker.is_some()
+                                || self.history_save_picker.is_some()
+                                || self.library_url_review_dialog.is_some()
+                                || self.library_url_worker.is_some();
+                            panel=panel
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
                             .child({let chooser_pin=self.attachment_chooser_action_pin(id,cx); Button::new("dot-files-choose").label(if self.dot_picker_request.is_some() {"Choosing files…"} else if self.attachment_append_pin(id,cx).is_some() {"Add more files…"} else {"Choose files…"})
                                 .tooltip(self.attachment_choose_reason(id,cx).unwrap_or("Choose exact local paths; no bytes read until review"))
@@ -17391,6 +17410,25 @@ impl View {
                                             })),
                                     )
                                 },
+                            )
+                            .when(received_download_visible, |panel| panel
+                            .child(div().id("dot-received-download-heading").text_sm().child("Download observed room attachments").test_support())
+                            .child(div().id("dot-received-download-path").child(Input::new(&self.dot_download_path)).test_support())
+                            .child(div().text_xs().child("Choose an exact new output filename, then click the observed file below. No overwrite or auto-open."))
+                            .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
+                                known_rows.into_iter().enumerate().map(|(n,(remote,file,att,local_message))|{
+                                    let alternative=conclave::dot::account_file_id(file).then(||self.account_file_save_button(id,local_message,remote,file,att,cx));
+                                    let preview=self.room_file_preview_button(id,local_message,remote,file,att,cx);
+                                    let history_alternative=self.history_file_save_button(id,local_message,remote,att,cx);
+                                    let remote=remote.clone();let file=file.clone();
+                                    v_flex().gap_1()
+                                        .child(Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx))))
+                                        .child(preview)
+                                        .child(history_alternative)
+                                        .when_some(alternative,|row,button|row.child(button))
+                                })
+                            )))
+                            .child(self.history_part_buttons(id,part_rows,cx))
                             );
                         }
                         if self.dot_pane == DotPane::Runtime {

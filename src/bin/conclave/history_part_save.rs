@@ -787,9 +787,8 @@ impl View {
             });
         }).detach();
     }
-    pub(super) fn history_part_buttons(&self, id: Id, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self
-            .data
+    pub(super) fn history_part_rows(&self, id: Id) -> Vec<(Id, &str, &RemoteAttachment)> {
+        self.data
             .messages(id)
             .iter()
             .rev()
@@ -809,10 +808,18 @@ impl View {
                                 .as_deref()
                                 .is_some_and(conclave::dot::valid_id)
                     })
-                    .map(move |a| (m.id, remote, a))
+                    .map(move |a| (m.id, remote.as_str(), a))
             })
             .take(32)
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    pub(super) fn history_part_buttons(
+        &self,
+        id: Id,
+        rows: Vec<(Id, &str, &RemoteAttachment)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         v_flex().when(!rows.is_empty(),|p|p.gap_1()
             .child(div().text_xs().child("Observed attachment parts without a file ID. A fresh exact attachment URL is required."))
             .child(div().id("history-part-save-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.into_iter().map(|(local,remote,attachment)|{
