@@ -237,8 +237,8 @@ impl View {
         let enabled = paint.is_some_and(|p| p.enabled) && painted.is_some();
         let known = node.file_id.is_some();
         Button::new(SharedString::from(format!("lib-{}-save-{}", if known {"known"} else {"url"}, node.id)))
-            .label(format!("Save {}…", node.title))
-            .accessibility_label(format!("Save {}library file {}", if known {""} else {"URL-only "}, node.title))
+            .small().outline().label("Save…")
+            .accessibility_label(format!("Save {}library file {} ({})", if known {""} else {"URL-only "}, node.title,node.id))
             .tooltip("Choose a new local file and review the exact node. Nothing downloaded before confirmation.")
             .disabled(!enabled)
             .on_click(cx.listener(move |v, _, w, cx| {
@@ -748,6 +748,339 @@ mod tests {
     #[::core::prelude::v1::test]
     fn native_known_library_review_and_stale_save_fences() {
         run_exercise(true);
+    }
+    #[::core::prelude::v1::test]
+    fn native_library_nodes_keep_exact_actions_in_roster_rows() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .name("library-node-rows".into())
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let mut cx = gpui_kit::TestAppContext::build(
+                        gpui_kit::TestDispatcher::new(0),
+                        Some("library-node-rows"),
+                    );
+                    exercise_node_rows(&mut cx, width, height);
+                    cx.quit();
+                    cx.run_until_parked();
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise_node_rows(cx: &mut gpui_kit::TestAppContext, width: f32, height: f32) {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut state = Snapshot::default();
+        let mut account = Account::new(
+            "Mixed Library fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        account.set_dot_account_id("fixture-workspace").unwrap();
+        let id = account.id;
+        state.add_account(account.clone()).unwrap();
+        store.save(&state).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        // 25 items, duplicate visible titles, deliberately interleaved types.
+        let mut rows = vec![
+            json!({"node_id":"page_fixture","title":"Same title","node_type":"page"}),
+            json!({"node_id":"known_fixture","file_id":"file_known_fixture","title":"Same title","node_type":"file"}),
+        ];
+        rows.push(json!({"node_id":"libfile_page_fixture","title":"Same title","node_type":"page","account_id":"fixture-workspace","download_url":"https://files.oaiusercontent.com/synthetic-only"}));
+        for i in 0..21 {
+            rows.push(json!({"node_id":format!("unknown_fixture_{i}"),"title":format!("Unknown {i}"),"node_type":"unknown"}));
+        }
+        rows.push(json!({"node_id":"libfile_row_fixture","title":"Same title","node_type":"file","account_id":"fixture-workspace","download_url":"https://files.oaiusercontent.com/synthetic-only"}));
+        let roster = || {
+            conclave::dot::delete_library_roster_for_desktop_fixture(
+                &account,
+                SECRET,
+                &json!({"items":rows}),
+            )
+            .unwrap()
+        };
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        cx.update(gpui_kit::init);
+        cx.update(|app| Theme::change(ThemeMode::Light, None, app));
+        let opening = cx.update(move |app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                app,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, state, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                // Never navigate with a credential. Any accidental confirm is
+                // intercepted by existing synthetic transport seams.
+                v.navigate(Selection::Account(id), w, cx);
+                assert!(v.open_inspector_pane(id, DotPane::Library, w, cx));
+                v.inspector = true;
+                v.credentials.set(id, SECRET.into()).unwrap();
+                v.dot_library_observed = Some(roster());
+                v.library_url_test_transport = Some(DATA.to_vec());
+                v.remote_preview_test_transport = Some(("text/plain".into(), DATA.to_vec()));
+                v.dot_delete_fixture =
+                    Some(super::super::dot_delete_ui::DeleteUiFixture::default());
+                cx.notify();
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // Reach the nested stock scroll host, then use only pointer-wheel
+        // input to place the desired button center inside both clip bounds.
+        let reach = |w: &mut Window, button: &str, app: &mut App| {
+            for _ in 0..40 {
+                w.render_frame(app);
+                let outer = w.find("workbench-scroll").bounds();
+                let list = w.find("dot-library-nodes").bounds();
+                let item = w.find(SharedString::from(button.to_owned()));
+                let center = item.bounds().center();
+                let top = outer.origin.y.max(px(0.));
+                let bottom = (outer.origin.y + outer.size.height).min(w.viewport_size().height);
+                let list_top = list.origin.y.max(top);
+                let list_bottom = (list.origin.y + list.size.height).min(bottom);
+                if item.visible() && center.y > list_top + px(2.) && center.y < list_bottom - px(2.)
+                {
+                    return;
+                }
+                if list.origin.y < top || list.origin.y + list.size.height > bottom {
+                    let delta = ((top + bottom) / 2. - list.center().y).clamp(px(-150.), px(150.));
+                    let position = point(outer.origin.x + px(2.), (top + bottom) / 2.);
+                    let modifiers = w.modifiers();
+                    w.dispatch_event(
+                        MouseMoveEvent {
+                            position,
+                            pressed_button: None,
+                            modifiers,
+                        }
+                        .to_platform_input(),
+                        app,
+                    );
+                    w.dispatch_event(
+                        ScrollEvent {
+                            position,
+                            delta: ScrollDelta::Pixels(point(px(0.), delta)),
+                            modifiers,
+                            ..Default::default()
+                        }
+                        .to_platform_input(),
+                        app,
+                    );
+                } else {
+                    let delta = (list.center().y - center.y).clamp(px(-220.), px(220.));
+                    w.scroll(
+                        "dot-library-nodes",
+                        ScrollDelta::Pixels(point(px(0.), delta)),
+                        app,
+                    );
+                }
+            }
+            panic!("Library row action center not reachable: {button}");
+        };
+        let assert_idle = |app: &App| {
+            let v = view.read(app);
+            assert!(
+                v.library_url_picker.is_none()
+                    && v.library_url_review_dialog.is_none()
+                    && v.library_url_worker.is_none()
+                    && v.library_url_test_pending.is_none()
+            );
+            assert!(
+                v.remote_preview_review.is_none()
+                    && v.remote_preview_worker.is_none()
+                    && v.busy.is_empty()
+            );
+            assert!(v.dot_watch.is_none() && v.dot_live.is_none());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        };
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            let page = w.find("dot-library-node-page_fixture").bounds();
+            let known = w.find("dot-library-node-known_fixture").bounds();
+            let unknown = w.find("dot-library-node-unknown_fixture_0").bounds();
+            let url = w.find("dot-library-node-libfile_row_fixture").bounds();
+            assert!(
+                page.origin.y < known.origin.y
+                    && known.origin.y < unknown.origin.y
+                    && unknown.origin.y < url.origin.y
+            );
+            assert!(w.try_find("dot-library-file-buttons").is_none());
+            assert!(
+                w.within("dot-library-node-libfile_page_fixture")
+                    .try_find("review-delete-page-libfile_page_fixture")
+                    .is_some()
+            );
+            assert!(
+                w.within("dot-library-node-libfile_page_fixture")
+                    .try_find("lib-url-save-libfile_page_fixture")
+                    .is_none()
+            );
+            assert!(
+                w.within("dot-library-node-page_fixture")
+                    .try_find("review-delete-page-page_fixture")
+                    .is_some()
+            );
+            assert!(
+                w.within("dot-library-node-page_fixture")
+                    .try_find("lib-known-save-known_fixture")
+                    .is_none()
+            );
+            assert!(
+                w.within("dot-library-node-known_fixture")
+                    .try_find("lib-known-save-known_fixture")
+                    .is_some()
+            );
+            assert!(
+                w.within("dot-library-node-known_fixture")
+                    .try_find("library-file-preview-known_fixture")
+                    .is_some()
+            );
+            assert!(
+                w.within("dot-library-node-libfile_row_fixture")
+                    .try_find("lib-url-save-libfile_row_fixture")
+                    .is_some()
+            );
+            assert!(
+                w.within("dot-library-node-libfile_row_fixture")
+                    .try_find("library-url-preview-libfile_row_fixture")
+                    .is_some()
+            );
+            assert!(
+                w.within("dot-library-node-unknown_fixture_0")
+                    .try_find("review-delete-page-unknown_fixture_0")
+                    .is_none()
+            );
+            assert_idle(app);
+        })
+        .unwrap();
+        for (node, button, known) in [
+            ("known_fixture", "lib-known-save-known_fixture", true),
+            (
+                "libfile_row_fixture",
+                "lib-url-save-libfile_row_fixture",
+                false,
+            ),
+        ] {
+            let output = dir.path().join(format!("{node}.txt"));
+            cx.update_window(window, |_, w, app| {
+                reach(w, button, app);
+                assert_ne!(
+                    w.find(SharedString::from(button.to_owned())).disabled(),
+                    Some(true)
+                );
+                w.within(SharedString::from(format!("dot-library-node-{node}")))
+                    .click(SharedString::from(button.to_owned()), app);
+                let v = view.read(app);
+                assert_eq!(v.library_url_picker.as_ref().unwrap().scope.node.id, node);
+                assert!(v.busy.is_empty() && v.library_url_test_pending.is_none());
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(cx.did_prompt_for_new_path());
+            cx.simulate_new_path_selection(|_| Some(output.clone()));
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                assert!(w.find("library-url-save-dialog").visible());
+                let v = view.read(app);
+                let d = v.library_url_review_dialog.as_ref().unwrap();
+                assert_eq!(d.scope.node.id, node);
+                assert_eq!(d.scope.node.title, "Same title");
+                assert_eq!(d.destination.path(), output.as_path());
+                assert_eq!(matches!(&d.target, LibrarySaveTarget::Known(_)), known);
+                assert!(
+                    v.library_url_test_pending.is_none() && v.busy.is_empty() && !output.exists()
+                );
+                w.click("library-url-save-cancel", app);
+            })
+            .unwrap();
+            cx.dispatcher
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.update(|app| assert_idle(app));
+            assert!(!output.exists());
+        }
+        for (node, button, url_only) in [
+            ("known_fixture", "library-file-preview-known_fixture", false),
+            (
+                "libfile_row_fixture",
+                "library-url-preview-libfile_row_fixture",
+                true,
+            ),
+        ] {
+            cx.update_window(window, |_, w, app| {
+                reach(w, button, app);
+                assert_ne!(
+                    w.find(SharedString::from(button.to_owned())).disabled(),
+                    Some(true)
+                );
+                w.within(SharedString::from(format!("dot-library-node-{node}")))
+                    .click(SharedString::from(button.to_owned()), app);
+                let v = view.read(app);
+                assert_eq!(v.library_preview_fixture_node(), Some((node, url_only)));
+                assert!(v.remote_preview_worker.is_none() && v.busy.is_empty());
+                w.render_frame(app);
+                assert!(w.find("remote-preview-review").visible());
+                w.click("remote-preview-cancel", app);
+            })
+            .unwrap();
+            cx.dispatcher
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.update(|app| assert_idle(app));
+        }
+        // Exact old paint witness cannot authorize same IDs in a fresh roster.
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let old = v
+                    .library_url_scope(id, &v.dot_library_observed.as_ref().unwrap().items[1])
+                    .unwrap();
+                v.dot_library_observed = Some(roster());
+                v.choose_library_url_output(&old, w, cx);
+                assert!(v.library_url_picker.is_none());
+                cx.notify();
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.did_prompt_for_new_path());
+        cx.update_window(window, |_, w, app| {
+            let button = "review-delete-page-page_fixture";
+            reach(w, button, app);
+            w.within("dot-library-node-page_fixture").click(button, app);
+            let v = view.read(app);
+            assert_eq!(v.library_delete_fixture_target(), Some("page_fixture"));
+            assert!(v.dot_delete_draft.is_none() && v.busy.contains_key(&id));
+            assert!(v.dot_watch.is_none() && v.dot_live.is_none());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        })
+        .unwrap();
     }
     fn run_exercise(known: bool) {
         std::thread::Builder::new()

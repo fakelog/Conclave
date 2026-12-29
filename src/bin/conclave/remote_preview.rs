@@ -198,6 +198,14 @@ impl View {
             && self.selected_export_dialog.is_none()
             && self.data.require_direct_owner(id).is_ok()
     }
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn library_preview_fixture_node(&self) -> Option<(&str, bool)> {
+        match &self.remote_preview_review.as_ref()?.pin.source {
+            Source::Library { node, .. } => Some((&node.id, false)),
+            Source::LibraryUrlOnly { node, .. } => Some((&node.id, true)),
+            _ => None,
+        }
+    }
     fn remote_preview_account(&self, id: Id, pane: DotPane) -> Option<(&Account, Id)> {
         if !self.remote_preview_route(id, pane) {
             return None;
@@ -523,6 +531,7 @@ impl View {
             &node.title,
             cx,
         )
+        .accessibility_label(format!("Review preview {} ({})", node.title, node.id))
     }
     pub(super) fn library_url_preview_button(
         &self,
@@ -545,6 +554,7 @@ impl View {
             &node.title,
             cx,
         )
+        .accessibility_label(format!("Review preview {} ({})", node.title, node.id))
     }
     fn remote_preview_button(
         &self,
