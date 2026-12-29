@@ -487,6 +487,22 @@ const NEAR_TAIL: Pixels = px(120.);
 fn eager_near_tail(scroll: &ScrollHandle) -> bool {
     scroll.max_offset().y + scroll.offset().y < NEAR_TAIL
 }
+// One layout sample, not a message/history snapshot. The eager scroll
+// handle's max offset changes for same-ID body growth, wrapping and resize
+// even when the typed item map is identical.
+#[derive(Clone, Copy, PartialEq)]
+struct EagerLayout {
+    extent: Pixels,
+    viewport: Size<Pixels>,
+}
+impl EagerLayout {
+    fn capture(scroll: &ScrollHandle) -> Self {
+        Self {
+            extent: scroll.max_offset().y,
+            viewport: scroll.bounds().size,
+        }
+    }
+}
 fn virtual_near_tail(state: &ListState) -> bool {
     state
         .item_count()
@@ -561,6 +577,28 @@ impl View {
             }
         }
     }
+    fn reconcile_eager_tail_layout(
+        &mut self,
+        pin: &GroupLatestPin,
+        measured: EagerLayout,
+        offset: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        if !pin.current(self)
+            || self.virtual_group.is_some()
+            || !self.group_eager_follow
+            || self.group_scroll_request.is_some()
+            || EagerLayout::capture(&self.group_find_scroll) != measured
+            || self.group_find_scroll.offset().y != offset
+            || measured.extent + offset <= px(1.)
+        {
+            return;
+        }
+        // A genuine extent/viewport change is the only reason this callback
+        // exists. Ordinary movement near the tail never schedules this snap.
+        self.group_find_scroll.scroll_to_bottom();
+        cx.notify();
+    }
     pub(super) fn group_follow_view(
         &self,
         room: Id,
@@ -605,6 +643,39 @@ impl View {
             .min_h_0()
             .min_w_0()
             .child(list)
+            .when(following && virtual_list.is_none(), |viewport| {
+                let scroll = self.group_find_scroll.clone();
+                // As with the direct short-list affordance, the measurement
+                // canvas follows the list's prepaint. Track geometry changes
+                // even when the enclosing View isn't rendered anew. No
+                // draw/hitbox and no mutation of View during layout.
+                let previous = std::cell::Cell::new(EagerLayout::capture(&scroll));
+                let weak = owner.clone();
+                let paint_pin = pin.clone();
+                viewport.child(
+                    canvas(
+                        move |_, w, app| {
+                            let measured = EagerLayout::capture(&scroll);
+                            let changed = previous.replace(measured) != measured;
+                            let offset = scroll.offset().y;
+                            if changed && measured.extent + offset > px(1.) {
+                                let weak = weak.clone();
+                                let pin = paint_pin.clone();
+                                w.defer(app, move |_, app| {
+                                    let _ = weak.update(app, |v, cx| {
+                                        v.reconcile_eager_tail_layout(&pin, measured, offset, cx)
+                                    });
+                                });
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size(px(1.)),
+                )
+            })
             .when(!following, |viewport| {
                 viewport.child(
                     div()
@@ -861,6 +932,54 @@ mod follow_tests {
         })
         .unwrap();
         app.run_until_parked();
+        if count == 40 {
+            let before = app.update(|cx| EagerLayout::capture(&view.read(cx).group_find_scroll));
+            app.update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    let row = v.data.rooms[0].messages.last_mut().unwrap();
+                    assert_eq!(row.id, last);
+                    row.text
+                        .push_str(&"\nSame identity, growing visible content".repeat(20));
+                    cx.notify();
+                });
+                w.render_frame(cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+            let grown = app
+                .update_window(window, |_, w, cx| {
+                    w.render_frame(cx);
+                    let v = view.read(cx);
+                    assert!(v.virtual_group.is_none() && v.group_is_following(group));
+                    let measured = EagerLayout::capture(&v.group_find_scroll);
+                    assert!(measured.extent > before.extent + NEAR_TAIL);
+                    assert!(measured.extent + v.group_find_scroll.offset().y <= px(1.));
+                    assert!(w.find(row(last)).visible());
+                    assert!(w.try_find("group-jump-latest").is_none());
+                    measured
+                })
+                .unwrap();
+            app.update_window(window, |_, w, cx| {
+                // Headless platform resize records bounds; invoke the public
+                // bounds-changed test seam just as a compositor callback would.
+                w.resize(size(px(1024.), px(768.)));
+                w.bounds_changed(cx);
+                w.render_frame(cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.viewport_size(), size(px(1024.), px(768.)));
+                let v = view.read(cx);
+                let measured = EagerLayout::capture(&v.group_find_scroll);
+                assert_ne!(measured.viewport, grown.viewport);
+                assert!(v.group_is_following(group));
+                assert!(measured.extent + v.group_find_scroll.offset().y <= px(1.));
+                assert!(w.find(row(last)).visible());
+            })
+            .unwrap();
+        }
         // Crossing the eager threshold while still following should keep the
         // appended latest row visible in the new virtual viewport.
         if count == VIRTUAL_GROUP_THRESHOLD && !cross_away {
@@ -900,6 +1019,31 @@ mod follow_tests {
                 top(view.read(cx)).unwrap()
             })
             .unwrap();
+        if count == 40 {
+            let before = app.update(|cx| view.read(cx).group_find_scroll.offset().y);
+            app.update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    v.data.rooms[0]
+                        .messages
+                        .last_mut()
+                        .unwrap()
+                        .text
+                        .push_str(&"\nMore local content".repeat(12));
+                    cx.notify();
+                });
+                w.render_frame(cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(!view.read(cx).group_is_following(group));
+                assert_eq!(view.read(cx).group_find_scroll.offset().y, before);
+                assert!(w.find("group-jump-latest").visible());
+                assert_eq!(top(view.read(cx)), Some(anchor));
+            })
+            .unwrap();
+        }
         let new = app
             .update_window(window, |_, w, cx| {
                 let id = view.update(cx, |v, cx| {
