@@ -52,6 +52,12 @@ impl RowPin {
         self.scope.dialog
     }
 }
+#[derive(PartialEq, Eq)]
+pub(super) struct EditorPin {
+    scope: LibraryScope,
+    revision: Id,
+    fields: [SharedString; 5],
+}
 pub(super) struct DeleteReview {
     id: Id,
     row: Rc<RowPin>,
@@ -131,6 +137,44 @@ impl View {
             category: self.prompt_category_filter.clone(),
             route,
         })
+    }
+    pub(super) fn prompt_editor_fields(&self, cx: &App) -> [SharedString; 5] {
+        [
+            self.prompt_title.read(cx).value(),
+            self.prompt_description.read(cx).value(),
+            self.prompt_alias.read(cx).value(),
+            self.prompt_category.read(cx).value(),
+            self.prompt_body.read(cx).value(),
+        ]
+    }
+    pub(super) fn prompt_editor_pin(&self, cx: &App) -> Option<EditorPin> {
+        self.prompt_editor_open.then_some(())?;
+        Some(EditorPin {
+            scope: self.prompt_library_scope(cx)?,
+            revision: self.prompt_editor_revision,
+            fields: self.prompt_editor_fields(cx),
+        })
+    }
+    pub(super) fn prompt_editor_current(&self, pin: &EditorPin, cx: &App) -> bool {
+        self.prompt_editor_pin(cx).as_ref() == Some(pin)
+    }
+    pub(super) fn prompt_editor_changed(&mut self, force: bool, cx: &mut Context<Self>) {
+        let fields = self.prompt_editor_fields(cx);
+        if force || fields != self.prompt_editor_observed {
+            self.prompt_editor_observed = fields;
+            self.prompt_editor_revision = Id::new_v4();
+        }
+        cx.notify();
+    }
+    pub(super) fn prompt_cancel_editor(
+        &mut self,
+        pin: &EditorPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prompt_editor_current(pin, cx) {
+            self.prompt_reset(w, cx);
+        }
     }
     /// Also used for the existing editor's original-template revision guard.
     pub(super) fn prompt_row_scope_current(&self, pin: &RowPin, cx: &App) -> bool {

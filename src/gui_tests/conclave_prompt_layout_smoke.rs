@@ -154,6 +154,56 @@ fn exercise(w: u32, h: u32) {
     .unwrap();
     shot(&mut cx, handle, "list", w, h);
     cx.update_window(handle, |_, window, cx| {
+        // Duplicate opens a new editable form; no persistence or composer update.
+        window.click(button("prompt-duplicate", first), cx);
+        assert!(view.read(cx).prompt_editor_open && view.read(cx).prompt_edit.is_none());
+        assert_eq!(
+            view.read(cx).prompt_title.read(cx).value().as_ref(),
+            "Rollout checklist (copy)"
+        );
+        assert_eq!(
+            view.read(cx).prompt_alias.read(cx).value().as_ref(),
+            "review-copy"
+        );
+        assert_eq!(
+            view.read(cx).prompt_body.read(cx).value().as_ref(),
+            original.body
+        );
+        assert_eq!(
+            view.read(cx).prompt_description.read(cx).value().as_ref(),
+            original.description.as_deref().unwrap()
+        );
+        assert_eq!(
+            view.read(cx).prompt_category.read(cx).value().as_ref(),
+            original.category.as_deref().unwrap()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        let old = view.read(cx).prompt_editor_pin(cx).unwrap();
+        reveal(window, "prompt-reset-local", cx);
+        window.click("prompt-reset-local", cx);
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        window.click(button("prompt-duplicate", first), cx);
+        view.update(cx, |v, cx| {
+            v.prompt_save(&old, window, cx);
+            v.prompt_cancel_editor(&old, window, cx);
+            assert!(v.prompt_editor_open);
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        });
+        window.render_frame(cx);
+        window.click("prompt-editor-alias", cx);
+        window.press("ctrl-a", cx);
+        window.input("review", cx);
+        reveal(window, "prompt-save-local", cx);
+        window.click("prompt-save-local", cx);
+        assert!(view.read(cx).prompt_editor_open);
+        assert!(window.find("prompt-editor-error").visible());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        window.click("prompt-editor-alias", cx);
+        window.press("ctrl-a", cx);
+        window.input("review-copy", cx);
+        reveal(window, "prompt-reset-local", cx);
+        window.click("prompt-reset-local", cx);
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
         window.click("prompt-new-local", cx);
         assert!(view.read(cx).prompt_editor_open && view.read(cx).prompt_edit.is_none());
         assert!(window.try_find("prompt-library-list").is_none());
@@ -225,6 +275,24 @@ fn exercise(w: u32, h: u32) {
             "Saved title"
         );
         assert!(window.try_find("prompt-library-editor").is_none());
+        let source = view.read(cx).data.prompts.get(first).unwrap().clone();
+        window.click(button("prompt-duplicate", first), cx);
+        reveal(window, "prompt-save-local", cx);
+        window.click("prompt-save-local", cx);
+        assert!(!view.read(cx).prompt_editor_open);
+        let copy = view
+            .read(cx)
+            .data
+            .prompts
+            .search("Saved title (copy)")
+            .unwrap();
+        assert_eq!(copy.len(), 1);
+        assert_ne!(copy[0].id, first);
+        assert!(!copy[0].pinned);
+        assert_eq!(copy[0].usage_count, 0);
+        assert_eq!(copy[0].draft.body, source.draft.body);
+        assert_eq!(view.read(cx).data.prompts.get(first).unwrap(), &source);
+        assert!(view.read(cx).composer.read(cx).value().is_empty());
         window.click(button("prompt-insert", first), cx);
         assert!(window.find("prompt-variable-form").visible());
         assert!(window.try_find("prompt-library-list").is_none());
@@ -820,7 +888,8 @@ fn exercise_prompt_row_actions() {
                 .unwrap();
             v.store.save(&v.data).unwrap();
             let before = std::fs::read(v.store.path()).unwrap();
-            v.prompt_save(w, cx);
+            let editor_pin = v.prompt_editor_pin(cx).unwrap();
+            v.prompt_save(&editor_pin, w, cx);
             assert!(v.prompt_editor_open);
             assert_eq!(
                 v.data.prompts.get(second).unwrap().draft.body,

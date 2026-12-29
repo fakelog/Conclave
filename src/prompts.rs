@@ -115,6 +115,46 @@ impl PromptLibrary {
             .find(|t| t.id == id)
             .ok_or(Error::NotFound)
     }
+    /// Prepare an editable new template, following BotArk's duplicate suffix
+    /// convention. No template or usage metadata is changed until create.
+    pub fn duplicate_draft(&self, expected: &PromptTemplate) -> Result<PromptDraft> {
+        if self.get(expected.id)? != expected {
+            return Err(Error::Conflict);
+        }
+        if self.templates.len() >= MAX_TEMPLATES {
+            return Err(Error::Limit);
+        }
+        let mut draft = expected.draft.clone();
+        const TITLE_SUFFIX: &str = " (copy)";
+        let title: String = draft
+            .title
+            .chars()
+            .take(120 - TITLE_SUFFIX.chars().count())
+            .collect();
+        draft.title = format!("{}{TITLE_SUFFIX}", title.trim_end());
+        if let Some(source) = &draft.trigger {
+            let taken: BTreeSet<_> = self
+                .templates
+                .iter()
+                .filter_map(|t| t.draft.trigger.as_deref())
+                .collect();
+            draft.trigger = (1..=999).find_map(|n| {
+                let suffix = if n == 1 {
+                    "-copy".to_owned()
+                } else {
+                    format!("-copy-{n}")
+                };
+                let stem: String = source.chars().take(64 - suffix.chars().count()).collect();
+                let candidate = format!("{stem}{suffix}");
+                (!taken.contains(candidate.as_str())).then_some(candidate)
+            });
+            if draft.trigger.is_none() {
+                return Err(Error::Limit);
+            }
+        }
+        draft.validate()?;
+        Ok(draft)
+    }
     pub fn create(&mut self, draft: PromptDraft, now: u64) -> Result<Id> {
         draft.validate()?;
         if self.templates.len() >= MAX_TEMPLATES {
@@ -749,3 +789,66 @@ pub use transfer::{
     MAX_PROMPT_JSON_BYTES, PromptExportReview, PromptExportSummary, PromptImportReview,
     PromptImportSummary,
 };
+
+#[cfg(test)]
+mod duplicate_tests {
+    use super::*;
+    #[test]
+    fn duplicate_is_literal_bounded_and_new_only_on_create() {
+        let mut library = PromptLibrary::default();
+        let draft = PromptDraft::new(
+            &"界".repeat(120),
+            "{{clipboard}} literal",
+            Some("description".into()),
+            Some("category".into()),
+            Some("界".repeat(64)),
+        )
+        .unwrap();
+        let id = library.create(draft.clone(), 1).unwrap();
+        library.pin(id, true, 2).unwrap();
+        let original = library.get(id).unwrap().clone();
+        let first = library.duplicate_draft(&original).unwrap();
+        assert_eq!(first.title.chars().count(), 120);
+        assert!(first.title.ends_with(" (copy)"));
+        assert_eq!(first.trigger.as_ref().unwrap().chars().count(), 64);
+        assert!(first.trigger.as_ref().unwrap().ends_with("-copy"));
+        assert_eq!(first.body, draft.body);
+        assert_eq!(first.description, draft.description);
+        assert_eq!(first.category, draft.category);
+        assert_eq!(library.templates.len(), 1);
+        let new_id = library.create(first, 3).unwrap();
+        let new = library.get(new_id).unwrap();
+        assert_ne!(new_id, id);
+        assert!(!new.pinned);
+        assert_eq!(new.usage_count, 0);
+        assert_eq!(new.created_at_ms, 3);
+        let second = library.duplicate_draft(&original).unwrap();
+        assert!(second.trigger.as_ref().unwrap().ends_with("-copy-2"));
+        assert_eq!(library.get(id).unwrap(), &original);
+        library.pin(id, false, 4).unwrap();
+        assert!(library.duplicate_draft(&original).is_err());
+        let fresh = library.get(id).unwrap().clone();
+        while library.templates.len() < MAX_TEMPLATES {
+            library
+                .create(
+                    PromptDraft::new("Other", "Body", None, None, None).unwrap(),
+                    5,
+                )
+                .unwrap();
+        }
+        assert!(matches!(library.duplicate_draft(&fresh), Err(Error::Limit)));
+    }
+    #[test]
+    fn duplicate_without_alias_remains_without_alias() {
+        let mut library = PromptLibrary::default();
+        let id = library
+            .create(
+                PromptDraft::new("Original", "Body", None, None, None).unwrap(),
+                1,
+            )
+            .unwrap();
+        let copy = library.duplicate_draft(library.get(id).unwrap()).unwrap();
+        assert_eq!(copy.title, "Original (copy)");
+        assert!(copy.trigger.is_none());
+    }
+}

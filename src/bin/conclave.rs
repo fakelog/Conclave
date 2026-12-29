@@ -2026,6 +2026,8 @@ struct View {
     prompt_edit: Option<Id>,
     prompt_edit_pin: Option<std::rc::Rc<prompt_actions::RowPin>>,
     prompt_editor_open: bool,
+    prompt_editor_revision: Id,
+    prompt_editor_observed: [SharedString; 5],
     prompt_editor_error: Option<String>,
     prompt_category_filter: Option<String>,
     prompt_delete_review: Option<prompt_actions::DeleteReview>,
@@ -2467,7 +2469,31 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional category"));
         let prompt_body = cx
             .new(|cx| TextareaState::new(window, cx).placeholder("Plain-text prompt (no secrets)"));
-        cx.observe(&prompt_body, |_, _, cx| cx.notify()).detach();
+        for field in [
+            &prompt_title,
+            &prompt_description,
+            &prompt_alias,
+            &prompt_category,
+        ] {
+            cx.observe(field, |this, _, cx| this.prompt_editor_changed(false, cx))
+                .detach();
+            cx.subscribe(field, |this, _, event, cx| {
+                if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                    this.prompt_editor_changed(true, cx);
+                }
+            })
+            .detach();
+        }
+        cx.observe(&prompt_body, |this, _, cx| {
+            this.prompt_editor_changed(false, cx)
+        })
+        .detach();
+        cx.subscribe(&prompt_body, |this, _, event, cx| {
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.prompt_editor_changed(true, cx);
+            }
+        })
+        .detach();
         let schedule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Schedule name"));
         cx.observe(&schedule_name, |this, _, cx| {
             this.schedule_name_edit_form_changed(cx);
@@ -2980,6 +3006,8 @@ impl View {
             prompt_edit: None,
             prompt_edit_pin: None,
             prompt_editor_open: false,
+            prompt_editor_revision: Id::new_v4(),
+            prompt_editor_observed: Default::default(),
             prompt_editor_error: None,
             prompt_category_filter: None,
             prompt_delete_review: None,
@@ -14161,6 +14189,7 @@ impl View {
         self.prompt_edit = None;
         self.prompt_edit_pin = None;
         self.prompt_editor_open = false;
+        self.prompt_editor_revision = Id::new_v4();
         self.prompt_editor_error = None;
         self.prompt_delete_review = None;
         self.prompt_title.update(cx, |i, cx| i.set_value("", w, cx));
@@ -14173,7 +14202,11 @@ impl View {
         cx.notify();
     }
     fn prompt_begin_new(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.prompt_tool_scope_ok(cx) {
+        if !self.prompt_tool_scope_ok(cx)
+            || self.prompt_editor_open
+            || self.prompt_fill.is_some()
+            || self.prompt_transfer.is_some()
+        {
             return;
         }
         self.prompt_fill = None;
@@ -14230,6 +14263,7 @@ impl View {
             self.prompt_edit = Some(pin.template().id);
             self.prompt_edit_pin = Some(pin.clone());
             self.prompt_editor_open = true;
+            self.prompt_editor_revision = Id::new_v4();
             self.prompt_editor_error = None;
             self.prompt_delete_review = None;
             self.prompt_fill = None;
@@ -14250,8 +14284,48 @@ impl View {
             cx.notify();
         }
     }
-    fn prompt_save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.prompt_editor_open || !self.prompt_tool_scope_ok(cx) {
+    fn prompt_begin_duplicate(
+        &mut self,
+        pin: &prompt_actions::RowPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.prompt_row_action_current(pin, cx) {
+            self.status = "Prompt row changed; select it again.".into();
+            cx.notify();
+            return;
+        }
+        let draft = match self.data.prompts.duplicate_draft(pin.template()) {
+            Ok(draft) => draft,
+            Err(e) => {
+                self.status = format!("Cannot duplicate prompt: {e}.");
+                cx.notify();
+                return;
+            }
+        };
+        self.prompt_begin_new(w, cx);
+        self.prompt_title
+            .update(cx, |i, cx| i.set_value(draft.title, w, cx));
+        self.prompt_description.update(cx, |i, cx| {
+            i.set_value(draft.description.unwrap_or_default(), w, cx)
+        });
+        self.prompt_alias.update(cx, |i, cx| {
+            i.set_value(draft.trigger.unwrap_or_default(), w, cx)
+        });
+        self.prompt_category.update(cx, |i, cx| {
+            i.set_value(draft.category.unwrap_or_default(), w, cx)
+        });
+        self.prompt_body
+            .update(cx, |i, cx| i.set_value(draft.body, w, cx));
+        cx.notify();
+    }
+    fn prompt_save(
+        &mut self,
+        pin: &prompt_actions::EditorPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.prompt_editor_current(pin, cx) {
             return;
         }
         let result = (|| -> conclave::Result<()> {
@@ -15128,6 +15202,8 @@ impl View {
                     .test_support().into_any_element();
         }
         if self.prompt_editor_open {
+            let editor_pin = self.prompt_editor_pin(cx).map(std::rc::Rc::new);
+            let cancel_pin = editor_pin.clone();
             let body = self.prompt_body.read(cx).value();
             let variables = match prompt_variables::Template::parse(&body) {
                 Ok(parsed) if !parsed.names.is_empty() => {
@@ -15298,7 +15374,12 @@ impl View {
                         .child(
                             Button::new("prompt-reset-local")
                                 .label("Cancel")
-                                .on_click(cx.listener(|this, _, w, cx| this.prompt_reset(w, cx))),
+                                .disabled(cancel_pin.is_none())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if let Some(pin) = cancel_pin.as_deref() {
+                                        this.prompt_cancel_editor(pin, w, cx)
+                                    }
+                                })),
                         )
                         .child(
                             Button::new("prompt-save-local")
@@ -15308,7 +15389,12 @@ impl View {
                                 } else {
                                     "Save template"
                                 })
-                                .on_click(cx.listener(|this, _, w, cx| this.prompt_save(w, cx))),
+                                .disabled(editor_pin.is_none())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if let Some(pin) = editor_pin.as_deref() {
+                                        this.prompt_save(pin, w, cx)
+                                    }
+                                })),
                         ),
                 )
                 .test_support()
@@ -15378,7 +15464,7 @@ impl View {
             .child(div().id("prompt-library-results").rounded_lg().border_1().border_color(cx.theme().border).max_h(px(320.)).overflow_y_scroll().test_support().child(v_flex().when(rows.is_empty(),|p|p.child(div().p_3().text_sm().text_color(cx.theme().muted_foreground).child("No matching templates"))).children(rows.into_iter().map(|t|{
                 let id=t.id;let pinned=t.pinned;
                 let row_pin=library_scope.as_ref().map(|scope|std::rc::Rc::new(prompt_actions::RowPin::new(scope.clone(),t)));
-                let insert_pin=row_pin.clone();let edit_pin=row_pin.clone();let pin_pin=row_pin.clone();let delete_pin=row_pin.clone();
+                let insert_pin=row_pin.clone();let edit_pin=row_pin.clone();let duplicate_pin=row_pin.clone();let pin_pin=row_pin.clone();let delete_pin=row_pin.clone();
                 let delete_review=self.prompt_delete_review.as_ref().filter(|review|row_pin.as_ref().is_some_and(|row|review.matches_row(row))).map(|review|review.id());
                 let detail=[t.draft.trigger.as_ref().map(|s|format!("/{s}")),t.draft.category.clone(),t.draft.description.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                 h_flex().id(SharedString::from(format!("prompt-row-{id}"))).items_center().gap_1().p_2().border_b_1().border_color(cx.theme().border).flex_wrap()
@@ -15387,6 +15473,7 @@ impl View {
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(if detail.is_empty(){t.draft.body.chars().take(120).collect::<String>()}else{detail})))
                     .child(Button::new(SharedString::from(format!("prompt-insert-{id}"))).small().label(if matches!(self.selection,Selection::Account(_)) && prompt_variables::Template::parse(&t.draft.body).is_ok_and(|p|p.needs_review) {"Fill / review"}else{"Copy into draft"}).tooltip("Insert only into empty local draft; never send").disabled(self.app_settings_open || self.adding || self.room_creating || !matches!(self.selection,Selection::Account(_) | Selection::Room(_)) || self.group_management || self.dot_image.is_some() || self.generic_files_pending(cx) || self.native.has_draft(cx) || !self.composer.read(cx).value().is_empty() || self.prompt_fill.is_some() || insert_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=insert_pin.as_deref(){this.prompt_insert(pin,w,cx)})))
                     .child(Button::new(SharedString::from(format!("prompt-edit-{id}"))).small().label("Edit").disabled(edit_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=edit_pin.as_ref(){this.prompt_begin_edit(pin,w,cx)})))
+                    .child(Button::new(SharedString::from(format!("prompt-duplicate-{id}"))).small().label("Duplicate").disabled(duplicate_pin.is_none()).on_click(cx.listener(move |this,_,w,cx|if let Some(pin)=duplicate_pin.as_deref(){this.prompt_begin_duplicate(pin,w,cx)})))
                     .child(Button::new(SharedString::from(format!("prompt-pin-{id}"))).small().label(if pinned{"Unpin"}else{"Pin"}).disabled(pin_pin.is_none()).on_click(cx.listener(move |this,_,_,cx|if let Some(pin)=pin_pin.as_deref(){this.prompt_pin_row(pin,!pinned,cx)})))
                     .when(delete_review.is_none(),|row|row.child(Button::new(SharedString::from(format!("prompt-delete-{id}"))).small().label("Delete").disabled(delete_pin.is_none()).on_click(cx.listener(move|this,_,_,cx|if let Some(pin)=delete_pin.as_ref(){this.begin_prompt_delete(pin,cx)}))))
                     .when_some(delete_review,|row,review_id|row.child(Button::new(SharedString::from(format!("prompt-delete-confirm-{id}"))).small().label("Confirm deletion").accessibility_label(format!("Delete template {}",t.draft.title)).on_click(cx.listener(move|this,_,_,cx|this.confirm_prompt_delete(review_id,cx))))
