@@ -12309,6 +12309,7 @@ impl View {
         {
             return;
         }
+        self.pause_group_follow_for_retained(room);
         if more {
             let limit = self.room_history_limits.entry(member).or_insert(0);
             *limit = (*limit + 20).min(200);

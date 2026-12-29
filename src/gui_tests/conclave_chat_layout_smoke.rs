@@ -306,29 +306,65 @@ fn exercise(w: u32, h: u32, mode: ThemeMode) {
         // Group conversations now open at the latest public rows. At the
         // compact viewport the collapsed retained section can be above the
         // visible area; deliberately scroll upward to inspect it locally.
-        let expand = button("expand-group-history", rid);
-        for _ in 0..8 {
-            window.render_frame(cx);
-            if window
-                .try_find(expand.clone())
-                .is_some_and(|control| control.visible())
-            {
-                break;
+        // A clipped element may intersect the viewport but its pointer
+        // center is outside. Reach the actual click target, not just any
+        // visible fragment of the older retained section.
+        let reveal = |window: &mut gpui_kit::Window,
+                      cx: &mut gpui_kit::App,
+                      target: SharedString,
+                      delta: f32| {
+            for _ in 0..8 {
+                window.render_frame(cx);
+                if let Some(control) = window
+                    .try_find(target.clone())
+                    .filter(|control| control.visible())
+                {
+                    let area = window.find("messages").bounds();
+                    let center = control.bounds().center();
+                    if center.y > area.origin.y && center.y < area.origin.y + area.size.height {
+                        return;
+                    }
+                }
+                window.scroll(
+                    "messages",
+                    gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(delta))),
+                    cx,
+                );
             }
-            window.scroll(
-                "messages",
-                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(180.))),
-                cx,
+            window.render_frame(cx);
+            let area = window.find("messages").bounds();
+            let control = window.find(target);
+            assert!(control.visible());
+            let center = control.bounds().center();
+            assert!(
+                center.y > area.origin.y && center.y < area.origin.y + area.size.height,
+                "retained target center clipped: {center:?}, {area:?}"
             );
-        }
-        assert!(window.find(expand.clone()).visible());
+        };
+        let expand = button("expand-group-history", rid);
+        reveal(window, cx, expand.clone(), 180.);
         window.click(expand, cx);
-        assert!(
-            window
-                .try_find(button("group-retained-row", old_id))
-                .is_some()
+        assert_eq!(
+            view.read(cx).room_history_limits.get(&rid),
+            Some(&20),
+            "actual Expand click not delivered"
         );
-        window.click(button("collapse-group-history", rid), cx);
+        assert!(
+            !view.read(cx).group_eager_follow,
+            "explicit retained-history reading must pause follow"
+        );
+        window.render_frame(cx);
+        let retained = button("group-retained-row", old_id);
+        reveal(window, cx, retained.clone(), -120.);
+        assert!(window.find(retained).visible());
+        let collapse = button("collapse-group-history", rid);
+        reveal(window, cx, collapse.clone(), 180.);
+        window.click(collapse, cx);
+        assert!(
+            !view.read(cx).room_history_limits.contains_key(&rid),
+            "actual Collapse click not delivered"
+        );
+        window.render_frame(cx);
         assert!(
             window
                 .try_find(button("group-retained-row", old_id))

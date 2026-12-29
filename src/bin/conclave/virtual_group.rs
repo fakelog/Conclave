@@ -512,6 +512,20 @@ fn virtual_near_tail(state: &ListState) -> bool {
 }
 
 impl View {
+    /// An explicit retained-history expansion is a local reading intent,
+    /// even when the short viewport was within the near-tail threshold.
+    /// Do not let the increased height snap back to the public tail.
+    pub(super) fn pause_group_follow_for_retained(&mut self, room: Id) {
+        if self.selection != Selection::Room(room) {
+            return;
+        }
+        self.group_scroll_intent = Id::new_v4();
+        self.group_scroll_request = None;
+        self.group_eager_follow = false;
+        if let Some(timeline) = self.virtual_group.as_ref().filter(|t| t.group() == room) {
+            timeline.state.set_follow_mode(FollowMode::Normal);
+        }
+    }
     fn group_is_following(&self, room: Id) -> bool {
         self.virtual_group
             .as_ref()
