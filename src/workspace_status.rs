@@ -87,6 +87,37 @@ pub fn upcoming_schedules(state: &Snapshot, now: u64) -> Vec<UpcomingSchedule<'_
         })
         .collect()
 }
+/// Latest eligible exact *local* delivery-review row in the currently
+/// visible Direct Dot transcript. Uses the existing Workspace delivery
+/// counts' predicate, excluding redacted remote-deleted rows. No transport,
+/// account switching, acknowledgment, retry or persisted state.
+pub fn latest_direct_delivery_jump(state: &Snapshot, id: Id) -> Option<crate::search::JumpKey> {
+    let active = state
+        .active_account(id, crate::active_route::RouteUse::Direct)
+        .ok()?;
+    let account = active.account();
+    if account.provider != crate::Provider::Dot
+        || state
+            .accounts
+            .iter()
+            .any(|other| crate::room_dispatch_fence::dot_alias(account, other))
+    {
+        return None;
+    }
+    let mut deletion = None;
+    let row = state.messages(id).iter().rev().find(|row| {
+        row.role == Role::User
+            && (row.delivery == Delivery::Failed
+                || (row.delivery == Delivery::Unknown && row.outbox_reviewed_at_ms.is_none()))
+            && row.remote_id.as_deref().is_none_or(|remote| {
+                !deletion
+                    .get_or_insert_with(|| state.dot_direct_deletion_index(id))
+                    .contains(remote)
+            })
+    })?;
+    crate::search::JumpKey::capture(state, crate::search::Source::Account(id), row.id)
+}
+
 fn owner(state: &Snapshot, id: Id) -> Target {
     match state.room_owner(id) {
         Ok(RoomOwner::Direct) => Target::Account(id),
@@ -296,6 +327,161 @@ mod tests {
         assert_eq!(actual.active_routes, expected.active_routes);
         assert_eq!(actual.attention_records, expected.attention_records);
         actual
+    }
+
+    #[test]
+    fn latest_direct_delivery_jump_is_exact_current_visible_and_read_only() {
+        use crate::{
+            Credentials, Store,
+            account_lifecycle::{LifecycleReview, LifecycleState},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut state = Snapshot::default();
+        let mut account =
+            Account::new("Direct", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        let id = account.id;
+        state.add_account(account.clone()).unwrap();
+        let mut row = |role, delivery, text: &str, remote: Option<&str>, reviewed| {
+            let mut row = Message::new(role, text.into(), None, delivery).unwrap();
+            row.remote_id = remote.map(str::to_owned);
+            row.outbox_reviewed_at_ms = reviewed;
+            let key = row.id;
+            state.append(id, row).unwrap();
+            key
+        };
+        let failed = row(Role::User, Delivery::Failed, "old failed", None, None);
+        let unknown = row(
+            Role::User,
+            Delivery::Unknown,
+            "latest unknown",
+            Some("fixture-unknown"),
+            None,
+        );
+        row(
+            Role::User,
+            Delivery::Unknown,
+            "reviewed later",
+            None,
+            Some(1),
+        );
+        row(
+            Role::Assistant,
+            Delivery::Accepted,
+            "unrelated reply",
+            None,
+            None,
+        );
+        row(Role::User, Delivery::Accepted, "accepted later", None, None);
+        state.validate().unwrap();
+        store.save(&state).unwrap();
+        let baseline = serde_json::to_vec(&state).unwrap();
+        let key = latest_direct_delivery_jump(&state, id).unwrap();
+        assert_eq!(key.message(), unknown);
+        assert_eq!(key.source(), &crate::search::Source::Account(id));
+        assert!(key.current(&state));
+        assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+        assert_eq!(
+            serde_json::to_vec(&store.load().unwrap()).unwrap(),
+            baseline
+        );
+        let mut changed = state.clone();
+        let new = Message::new(Role::User, "new failure".into(), None, Delivery::Failed).unwrap();
+        let new_id = new.id;
+        changed.append(id, new).unwrap();
+        assert_eq!(
+            latest_direct_delivery_jump(&changed, id).unwrap().message(),
+            new_id
+        );
+        assert_ne!(latest_direct_delivery_jump(&changed, id), Some(key.clone()));
+        let mut changed = state.clone();
+        changed
+            .conversations
+            .get_mut(&id)
+            .unwrap()
+            .messages
+            .iter_mut()
+            .find(|r| r.id == unknown)
+            .unwrap()
+            .outbox_reviewed_at_ms = Some(2);
+        assert_eq!(
+            latest_direct_delivery_jump(&changed, id).unwrap().message(),
+            failed
+        );
+        assert!(!key.current(&changed));
+        let mut changed = state.clone();
+        let tombstone = crate::dot_tombstone::RemoteTombstone::from_wire(
+            &account,
+            &serde_json::json!({
+                "id":"fixture-unknown","room_id":"fixture-room","deleted_at":"2026-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        changed.dot_tombstones.insert(&account, tombstone).unwrap();
+        assert_eq!(
+            latest_direct_delivery_jump(&changed, id).unwrap().message(),
+            failed
+        );
+        assert!(!key.current(&changed));
+        let mut changed = state.clone();
+        let mut alias = account.clone();
+        alias.id = Id::new_v4();
+        alias.name = "Alias".into();
+        changed.add_account(alias).unwrap();
+        assert!(latest_direct_delivery_jump(&changed, id).is_none());
+        let mut changed = state.clone();
+        changed
+            .create_owned_room("Group", vec![id], RoomMode::Manual)
+            .unwrap();
+        assert!(latest_direct_delivery_jump(&changed, id).is_none());
+        let mut changed = state.clone();
+        let archived = Store::new(dir.path().join("archive.json")).lock().unwrap();
+        archived.save(&changed).unwrap();
+        for target in [LifecycleState::Archived, LifecycleState::Active] {
+            let keys = Credentials::default();
+            let review =
+                LifecycleReview::prepare(&changed, &keys, id, target, &Default::default()).unwrap();
+            let approval = review.id();
+            archived
+                .confirm_account_lifecycle(
+                    &mut changed,
+                    &keys,
+                    review,
+                    approval,
+                    &Default::default(),
+                )
+                .unwrap();
+            assert_ne!(latest_direct_delivery_jump(&changed, id), Some(key.clone()));
+            if target == LifecycleState::Archived {
+                assert!(latest_direct_delivery_jump(&changed, id).is_none());
+            }
+        }
+        assert_eq!(
+            latest_direct_delivery_jump(&changed, id).unwrap().message(),
+            unknown
+        );
+        let mut changed = state.clone();
+        let other = Account::new(
+            "Non-Dot",
+            Provider::OpenAiCompatible,
+            Provider::OpenAiCompatible.default_url(),
+            "fixture",
+        )
+        .unwrap();
+        let oid = other.id;
+        changed.add_account(other).unwrap();
+        changed
+            .append(
+                oid,
+                Message::new(Role::User, "failed other".into(), None, Delivery::Failed).unwrap(),
+            )
+            .unwrap();
+        assert!(latest_direct_delivery_jump(&changed, oid).is_none());
     }
 
     #[test]
