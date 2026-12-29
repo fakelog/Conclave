@@ -135,6 +135,8 @@ mod history_part_save;
 mod library_url_save;
 #[path = "conclave/manual_history.rs"]
 mod manual_history;
+#[path = "conclave/media_paint_rows.rs"]
+mod media_paint_rows;
 #[path = "conclave/member_actions.rs"]
 mod member_actions;
 #[path = "conclave/older_history.rs"]
@@ -17122,10 +17124,15 @@ impl View {
                         if self.dot_pane == DotPane::Media {
                             // Presence comes from the same bounded observed rows as the
                             // download actions, independent of transient authorization.
+                            let projected =
+                                conclave::dot_media_rows::observed_media_rows(&self.data, id);
+                            let media_paint = media_paint_rows::MediaPaintRows::capture(
+                                &self.data, id, &projected,
+                            );
                             let conclave::dot_media_rows::MediaRows {
                                 known: known_rows,
                                 parts: part_rows,
-                            } = conclave::dot_media_rows::observed_media_rows(&self.data, id);
+                            } = projected;
                             let received_download_visible = !known_rows.is_empty()
                                 || !part_rows.is_empty()
                                 || self.room_file_save_active()
@@ -17256,17 +17263,17 @@ impl View {
                             .child(div().text_xs().child("All Save actions use the system chooser. Review the exact source and new destination before downloading. No overwrite or auto-open."))
                             .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
                                 known_rows.into_iter().enumerate().map(|(n,(remote,file,att,local_message))|{
-                                    let alternative=conclave::dot::account_file_id(file).then(||self.account_file_save_button(id,local_message,remote,file,att,cx));
-                                    let preview=self.room_file_preview_button(id,local_message,remote,file,att,cx);
-                                    let history_alternative=self.history_file_save_button(id,local_message,remote,att,cx);
+                                    let alternative=conclave::dot::account_file_id(file).then(||self.account_file_save_button(id,(remote,file,att,local_message),media_paint.as_ref(),cx));
+                                    let preview=self.room_file_preview_button(id,(remote,file,att,local_message),media_paint.as_ref(),cx);
+                                    let history_alternative=self.history_file_save_button(id,local_message,remote,att,media_paint.as_ref(),cx);
                                     v_flex().gap_1()
-                                        .child(self.room_file_save_button(n,id,local_message,remote,file,att,cx))
+                                        .child(self.room_file_save_button(n,id,(remote,file,att,local_message),media_paint.as_ref(),cx))
                                         .child(preview)
                                         .child(history_alternative)
                                         .when_some(alternative,|row,button|row.child(button))
                                 })
                             )))
-                            .child(self.history_part_buttons(id,part_rows,cx))
+                            .child(self.history_part_buttons(id,part_rows,media_paint.as_ref(),cx))
                             );
                         }
                         if self.dot_pane == DotPane::Runtime {

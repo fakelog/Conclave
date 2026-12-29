@@ -1,5 +1,6 @@
 //! Local reviewed Save for typed part-only and known-file attachments. An exact fresh history
 //! proof is required, with no URL persistence or file-ID fallback.
+use super::media_paint_rows::{MediaPaintRows, observed_row};
 use super::*;
 use conclave::{
     active_route::{RouteUse, WorkerRoutePin},
@@ -311,6 +312,16 @@ impl View {
         remote: &str,
         source: (SourceKind, &RemoteAttachment),
     ) -> Option<PartScope> {
+        self.history_part_paint_scope(id, local_message, remote, source, None)
+    }
+    fn history_part_paint_scope(
+        &self,
+        id: Id,
+        local_message: Id,
+        remote: &str,
+        source: (SourceKind, &RemoteAttachment),
+        paint: Option<&MediaPaintRows<'_>>,
+    ) -> Option<PartScope> {
         let (kind, attachment) = source;
         if !self.history_part_route(id)
             || !kind
@@ -337,14 +348,8 @@ impl View {
         {
             return None;
         }
-        let mut rows = self
-            .data
-            .messages(id)
-            .iter()
-            .filter(|m| m.remote_id.as_deref() == Some(remote));
-        let row = rows.next()?;
-        if rows.next().is_some()
-            || row.id != local_message
+        let row = observed_row(&self.data, id, None, remote, paint)?;
+        if row.id != local_message
             || row.delivery != Delivery::Accepted
             || row.member.is_some()
             || !matches!(row.role, Role::User | Role::Assistant)
@@ -891,13 +896,14 @@ impl View {
         &self,
         id: Id,
         rows: Vec<(Id, &str, &RemoteAttachment)>,
+        paint: Option<&MediaPaintRows<'_>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         v_flex().when(!rows.is_empty(),|p|p.gap_1()
             .child(div().text_xs().child("Observed attachment parts without a file ID. A fresh exact attachment URL is required."))
             .child(div().id("history-part-save-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.into_iter().map(|(local,remote,attachment)|{
                 let part=attachment.attachment_id.as_deref().unwrap();
-                let painted=self.history_part_scope(id,local,remote,(SourceKind::Part,attachment));
+                let painted=self.history_part_paint_scope(id,local,remote,(SourceKind::Part,attachment),paint);
                 Button::new(SharedString::from(format!("history-part-save-{local}-{part}"))).small().outline()
                     .label(format!("Save history attachment: {}…",attachment.name.as_deref().unwrap_or(part)))
                     .tooltip("Choose a new local file, then review a fresh latest-history URL for this exact part. No fallback.")
@@ -911,9 +917,11 @@ impl View {
         local: Id,
         remote: &str,
         attachment: &RemoteAttachment,
+        paint: Option<&MediaPaintRows<'_>>,
         cx: &mut Context<Self>,
     ) -> Button {
-        let painted = self.history_part_scope(id, local, remote, (SourceKind::File, attachment));
+        let painted =
+            self.history_part_paint_scope(id, local, remote, (SourceKind::File, attachment), paint);
         let file = attachment.file_id.as_deref().unwrap_or("unavailable");
         Button::new(SharedString::from(format!("history-file-save-{local}-{file}"))).small().outline()
             .label("Save via fresh history…")
@@ -2320,5 +2328,37 @@ mod tests {
         assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
         cx.quit();
         cx.run_until_parked();
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+impl View {
+    pub(crate) fn media_test_history_equivalence(
+        &self,
+        id: Id,
+        rows: &conclave::dot_media_rows::MediaRows<'_>,
+        paint: Option<&MediaPaintRows<'_>>,
+    ) -> (usize, usize) {
+        let mut result = (0, 0);
+        for (local, remote, source) in rows
+            .known
+            .iter()
+            .map(|&(remote, _, attachment, local)| (local, remote, (SourceKind::File, attachment)))
+            .chain(rows.parts.iter().map(|&(local, remote, attachment)| {
+                (local, remote, (SourceKind::Part, attachment))
+            }))
+        {
+            let fresh = self.history_part_scope(id, local, remote, source);
+            let rendered = self.history_part_paint_scope(id, local, remote, source, paint);
+            assert!(fresh == rendered, "history scope differs for {remote}");
+            result.0 += usize::from(rendered.is_some());
+            result.1 += usize::from(
+                self.history_part_review.is_none()
+                    && rendered
+                        .as_ref()
+                        .is_some_and(|scope| self.history_part_scope_idle(scope)),
+            );
+        }
+        result
     }
 }

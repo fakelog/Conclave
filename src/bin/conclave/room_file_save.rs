@@ -55,6 +55,17 @@ impl View {
         file: &str,
         attachment: &RemoteAttachment,
     ) -> Option<Scope> {
+        self.room_file_save_paint_scope(id, local, remote, file, attachment, None)
+    }
+    fn room_file_save_paint_scope(
+        &self,
+        id: Id,
+        local: Id,
+        remote: &str,
+        file: &str,
+        attachment: &RemoteAttachment,
+        paint: Option<&MediaPaintRows<'_>>,
+    ) -> Option<Scope> {
         if !self.remote_preview_route(id, DotPane::Media)
             || self.saved_document.is_some()
             || self.mixed_attachment_active()
@@ -83,7 +94,8 @@ impl View {
                 generation,
                 route_generation: self.profile_switch_route_generation,
                 settings_generation: self.app_settings_scope_generation,
-                source: self.remote_room_file_source(id, local, remote, file, attachment, false)?,
+                source: self
+                    .remote_room_file_source(id, local, remote, file, attachment, false, paint)?,
             },
             lifecycle: self.data.account_lifecycle_revision(id).ok()?,
         })
@@ -137,18 +149,16 @@ impl View {
             && conclave::room_dispatch_fence::require_direct_write_idle(&self.data, id).is_ok()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn room_file_save_button(
         &self,
         n: usize,
         id: Id,
-        local: Id,
-        remote: &str,
-        file: &str,
-        attachment: &RemoteAttachment,
+        row: conclave::dot_media_rows::KnownRow<'_>,
+        paint: Option<&MediaPaintRows<'_>>,
         cx: &mut Context<Self>,
     ) -> Button {
-        let scope = self.room_file_save_scope(id, local, remote, file, attachment);
+        let (remote, file, attachment, local) = row;
+        let scope = self.room_file_save_paint_scope(id, local, remote, file, attachment, paint);
         Button::new(SharedString::from(format!("dot-download-{n}")))
             .label(format!("Save {}…", attachment.name.as_deref().unwrap_or("attachment")))
             .accessibility_label(format!("Save room attachment {} ({file})",attachment.name.as_deref().unwrap_or(file)))
@@ -1010,5 +1020,45 @@ mod tests {
         });
         assert!(!late.exists());
         idle(cx);
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+impl View {
+    pub(crate) fn media_test_room_equivalence(
+        &self,
+        id: Id,
+        rows: &conclave::dot_media_rows::MediaRows<'_>,
+        paint: Option<&MediaPaintRows<'_>>,
+    ) -> (usize, usize) {
+        let mut result = (0, 0);
+        for &(remote, file, attachment, local) in &rows.known {
+            let fresh = self.room_file_save_scope(id, local, remote, file, attachment);
+            let rendered =
+                self.room_file_save_paint_scope(id, local, remote, file, attachment, paint);
+            assert!(fresh == rendered, "room scope differs for {remote}/{file}");
+            result.0 += usize::from(rendered.is_some());
+            result.1 += usize::from(
+                rendered.is_some() && !self.room_file_save_active() && self.room_file_save_idle(id),
+            );
+        }
+        result
+    }
+
+    pub(crate) fn media_test_hold_room_picker(&mut self, id: Id) {
+        let media = conclave::dot_media_rows::observed_media_rows(&self.data, id);
+        let (remote, file, att, local) = media.known[0];
+        let scope = self
+            .room_file_save_scope(id, local, remote, file, att)
+            .unwrap();
+        self.room_file_save_picker = Some(RoomFileSavePicker {
+            token: Id::new_v4(),
+            scope,
+        });
+    }
+    pub(crate) fn media_test_room_picker_current(&self) -> bool {
+        self.room_file_save_picker
+            .as_ref()
+            .is_some_and(|picker| self.room_file_save_current(&picker.scope))
     }
 }

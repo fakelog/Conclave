@@ -1,5 +1,6 @@
 //! Explicit room-file, canonical Library-file and typed URL-only Library
 //! preview. No output path, alternate lookup or automatic fetch.
+use super::media_paint_rows::{MediaPaintRows, observed_row};
 use super::*;
 use conclave::{
     active_route::{RouteUse, WorkerRoutePin},
@@ -236,11 +237,12 @@ impl View {
         file: &str,
         attachment: &RemoteAttachment,
     ) -> Option<Source> {
-        self.remote_room_file_source(id, local, remote, file, attachment, true)
+        self.remote_room_file_source(id, local, remote, file, attachment, true, None)
     }
     /// Ordinary room-file Save predates the Accepted-only Preview operation.
     /// Retain its exact observed-row eligibility, without relaxing Preview.
     /// Its endpoint addresses the file ID, not the distinct part ID.
+    #[allow(clippy::too_many_arguments)]
     fn remote_room_file_source(
         &self,
         id: Id,
@@ -249,16 +251,11 @@ impl View {
         file: &str,
         attachment: &RemoteAttachment,
         accepted_only: bool,
+        paint: Option<&MediaPaintRows<'_>>,
     ) -> Option<Source> {
         self.data.dot_download_target(id, remote, file).ok()?;
-        let mut rows = self
-            .data
-            .messages(id)
-            .iter()
-            .filter(|r| r.id == local && r.remote_id.as_deref() == Some(remote));
-        let row = rows.next()?;
-        if rows.next().is_some()
-            || (accepted_only && row.delivery != Delivery::Accepted)
+        let row = observed_row(&self.data, id, Some(local), remote, paint)?;
+        if (accepted_only && row.delivery != Delivery::Accepted)
             || !matches!(row.role, Role::User | Role::Assistant)
             || attachment.file_id.as_deref() != Some(file)
             || !row.dot_attachments.contains(attachment)
@@ -295,13 +292,28 @@ impl View {
         file: &str,
         attachment: &RemoteAttachment,
     ) -> Option<PreviewPin> {
+        self.room_preview_paint_pin(id, local, remote, file, attachment, None)
+    }
+    fn room_preview_paint_pin(
+        &self,
+        id: Id,
+        local: Id,
+        remote: &str,
+        file: &str,
+        attachment: &RemoteAttachment,
+        paint: Option<&MediaPaintRows<'_>>,
+    ) -> Option<PreviewPin> {
         let (account, generation) = self.remote_preview_account(id, DotPane::Media)?;
         Some(PreviewPin {
             account: account.clone(),
             generation,
             route_generation: self.profile_switch_route_generation,
             settings_generation: self.app_settings_scope_generation,
-            source: self.remote_room_preview_source(id, local, remote, file, attachment)?,
+            source: if paint.is_some() {
+                self.remote_room_file_source(id, local, remote, file, attachment, true, paint)?
+            } else {
+                self.remote_room_preview_source(id, local, remote, file, attachment)?
+            },
         })
     }
     /// A local transition from direct chat to the already existing Media
@@ -496,14 +508,13 @@ impl View {
     pub(super) fn room_file_preview_button(
         &self,
         id: Id,
-        local: Id,
-        remote: &str,
-        file: &str,
-        attachment: &RemoteAttachment,
+        row: conclave::dot_media_rows::KnownRow<'_>,
+        paint: Option<&MediaPaintRows<'_>>,
         cx: &mut Context<Self>,
     ) -> Button {
+        let (remote, file, attachment, local) = row;
         self.remote_preview_button(
-            self.remote_room_preview_pin(id, local, remote, file, attachment),
+            self.room_preview_paint_pin(id, local, remote, file, attachment, paint),
             format!("room-file-preview-{local}-{file}"),
             id,
             attachment.name.as_deref().unwrap_or(file),
@@ -1994,5 +2005,32 @@ mod tests {
             assert!(!dir.path().join("report.md").exists());
         })
         .unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+impl View {
+    pub(crate) fn media_test_preview_equivalence(
+        &self,
+        id: Id,
+        rows: &conclave::dot_media_rows::MediaRows<'_>,
+        paint: Option<&MediaPaintRows<'_>>,
+    ) -> (usize, usize) {
+        let mut result = (0, 0);
+        for &(remote, file, attachment, local) in &rows.known {
+            let fresh = self.remote_room_preview_pin(id, local, remote, file, attachment);
+            let rendered = self.room_preview_paint_pin(id, local, remote, file, attachment, paint);
+            assert!(
+                fresh == rendered,
+                "preview scope differs for {remote}/{file}"
+            );
+            result.0 += usize::from(rendered.is_some());
+            result.1 += usize::from(
+                rendered.is_some()
+                    && self.remote_preview_review.is_none()
+                    && self.remote_preview_idle(id),
+            );
+        }
+        result
     }
 }

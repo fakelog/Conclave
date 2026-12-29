@@ -1,5 +1,6 @@
 //! Explicit alternative for BotArk-style account file IDs linked to a direct
 //! Dot message. Never an automatic fallback from the ordinary room-file route.
+use super::media_paint_rows::{MediaPaintRows, observed_row};
 use super::*;
 use conclave::{
     active_route::{RouteUse, WorkerRoutePin},
@@ -91,6 +92,17 @@ impl View {
         file: &str,
         attachment: &RemoteAttachment,
     ) -> Option<AccountFileScope> {
+        self.account_file_paint_scope(id, local_message, remote, file, attachment, None)
+    }
+    fn account_file_paint_scope(
+        &self,
+        id: Id,
+        local_message: Id,
+        remote: &str,
+        file: &str,
+        attachment: &RemoteAttachment,
+        paint: Option<&MediaPaintRows<'_>>,
+    ) -> Option<AccountFileScope> {
         if !self.account_file_route(id)
             || !conclave::dot::account_file_id(file)
             || attachment.file_id.as_deref() != Some(file)
@@ -114,14 +126,8 @@ impl View {
             return None;
         }
         self.data.dot_download_target(id, remote, file).ok()?;
-        let mut rows = self
-            .data
-            .messages(id)
-            .iter()
-            .filter(|m| m.id == local_message && m.remote_id.as_deref() == Some(remote));
-        let row = rows.next()?;
-        if rows.next().is_some()
-            || row.delivery != Delivery::Accepted
+        let row = observed_row(&self.data, id, Some(local_message), remote, paint)?;
+        if row.delivery != Delivery::Accepted
             || !matches!(row.role, Role::User | Role::Assistant)
             || !row.dot_attachments.contains(attachment)
             || row
@@ -187,13 +193,13 @@ impl View {
     pub(super) fn account_file_save_button(
         &self,
         id: Id,
-        local_message: Id,
-        remote: &str,
-        file: &str,
-        attachment: &RemoteAttachment,
+        row: conclave::dot_media_rows::KnownRow<'_>,
+        paint: Option<&MediaPaintRows<'_>>,
         cx: &mut Context<Self>,
     ) -> Button {
-        let painted = self.account_file_scope(id, local_message, remote, file, attachment);
+        let (remote, file, attachment, local_message) = row;
+        let painted =
+            self.account_file_paint_scope(id, local_message, remote, file, attachment, paint);
         Button::new(SharedString::from(format!("dot-account-file-{local_message}-{file}")))
             .small().outline().label("Save via account-file…")
             .tooltip("Alternative for generic file IDs. Fresh exact message required; no automatic fallback.")
@@ -983,5 +989,36 @@ mod tests {
         })
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), DATA);
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+impl View {
+    pub(crate) fn media_test_account_equivalence(
+        &self,
+        id: Id,
+        rows: &conclave::dot_media_rows::MediaRows<'_>,
+        paint: Option<&MediaPaintRows<'_>>,
+    ) -> (usize, usize) {
+        let mut result = (0, 0);
+        for &(remote, file, attachment, local) in &rows.known {
+            if !conclave::dot::account_file_id(file) {
+                continue;
+            }
+            let fresh = self.account_file_scope(id, local, remote, file, attachment);
+            let rendered =
+                self.account_file_paint_scope(id, local, remote, file, attachment, paint);
+            assert!(
+                fresh == rendered,
+                "account scope differs for {remote}/{file}"
+            );
+            result.0 += usize::from(rendered.is_some());
+            result.1 += usize::from(
+                rendered.is_some()
+                    && !self.account_file_save_active()
+                    && self.account_file_idle(id),
+            );
+        }
+        result
     }
 }
