@@ -3066,3 +3066,182 @@ fn exercise_eight_attachment_chips(width: f32, height: f32) {
         "Eight reviewed chips {width}x{height}: actual last card scrolled/reached/removed, retained seven exact grants and caption, old review invalidated."
     );
 }
+
+#[test]
+fn native_received_download_section_keeps_upload_first_and_retains_output_draft() {
+    std::thread::Builder::new()
+        .name("conclave-received-download-composition".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            for (width, height) in [(1440., 900.), (1024., 768.)] {
+                exercise_received_download_section(width, height);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_received_download_section(width: f32, height: f32) {
+    use conclave::{Delivery, Message, Role, dot::RemoteAttachment};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut account = Account::new(
+        "Received attachment fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some("received-fixture-profile".into());
+    account.remote_room = Some("received-fixture-room".into());
+    let id = account.id;
+    let mut data = Snapshot::default();
+    data.add_account(account.clone()).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(store.path()).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let window = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let row = |remote: &str, file: Option<&str>, part: &str| {
+        let mut message = Message::new(
+            Role::Assistant,
+            "Synthetic observed attachment".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        message.remote_id = Some(remote.into());
+        message.dot_attachments = vec![RemoteAttachment {
+            attachment_id: Some(part.into()),
+            file_id: file.map(str::to_owned),
+            name: Some("fixture.txt".into()),
+            mime_type: Some("text/plain".into()),
+        }];
+        message
+    };
+    let part = row("received-part", None, "fixture-part");
+    let part_action = SharedString::from(format!("history-part-save-{}-fixture-part", part.id));
+    let known = row("received-known", Some("file_fixture"), "known-part");
+    let known_alternative =
+        SharedString::from(format!("dot-account-file-{}-file_fixture", known.id));
+    let known_history = SharedString::from(format!("history-file-save-{}-file_fixture", known.id));
+    let output = dir.path().join("unused-output.txt");
+    cx.update_window(window, |_, w, app| {
+        view.update(app, |v, cx| {
+            v.navigate(Selection::Account(id), w, cx);
+            assert!(v.open_inspector_pane(id, DotPane::Media, w, cx));
+            v.inspector = true;
+            cx.notify();
+        });
+        w.render_frame(app);
+        assert!(w.find("dot-files-choose").visible());
+        assert!(w.find("dot-files-review").visible());
+        assert!(w.try_find("dot-received-download-heading").is_none());
+        assert!(w.try_find("dot-received-download-path").is_none());
+        assert!(w.try_find("dot-download-0").is_none());
+        // Part-only rows must keep the whole received section available even
+        // without credentials, an output path or a known-file ID.
+        view.update(app, |v, cx| {
+            v.data.append(id, part).unwrap();
+            cx.notify();
+        });
+        w.render_frame(app);
+        assert!(w.try_find(part_action.clone()).is_some());
+        assert_eq!(w.find(part_action.clone()).disabled(), Some(true));
+        assert!(w.try_find("dot-download-0").is_none());
+        assert!(
+            w.find("dot-received-download-heading").bounds().origin.y
+                > w.find("dot-prepare-image").bounds().origin.y
+        );
+        crate::reveal_inspector_section(w, "dot-received-download-path", app);
+        assert!(w.find("dot-received-download-path").visible());
+        // Known ID keeps its original ordinary + fresh-history/account routes.
+        view.update(app, |v, cx| {
+            v.data.append(id, known).unwrap();
+            v.data
+                .merge_dot_page(
+                    id,
+                    conclave::dot::tombstone_page_for_desktop_fixture(&account, "received-part")
+                        .unwrap(),
+                )
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(app);
+        assert!(w.try_find(part_action).is_none());
+        assert!(w.try_find("dot-download-0").is_some());
+        assert!(w.try_find(known_alternative).is_some());
+        assert!(w.try_find(known_history).is_some());
+        crate::reveal_inspector_section(w, "dot-download-0", app);
+        assert!(w.find("dot-download-0").visible());
+        // A pre-existing output draft must not disappear merely because the
+        // final observed attachment has been tombstoned.
+        view.update(app, |v, cx| {
+            v.dot_download_path.update(cx, |input, cx| {
+                input.set_value(output.to_str().unwrap(), w, cx)
+            });
+            v.data
+                .merge_dot_page(
+                    id,
+                    conclave::dot::tombstone_page_for_desktop_fixture(&account, "received-known")
+                        .unwrap(),
+                )
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(app);
+        assert!(w.try_find("dot-received-download-heading").is_some());
+        assert!(w.try_find("dot-received-download-path").is_some());
+        assert!(w.try_find("dot-download-0").is_none());
+        assert_eq!(
+            view.read(app).dot_download_path.read(app).value().as_ref(),
+            output.to_str().unwrap()
+        );
+        view.update(app, |v, cx| {
+            v.dot_download_path
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            cx.notify();
+        });
+        w.render_frame(app);
+        assert!(w.try_find("dot-received-download-heading").is_none());
+        assert!(w.try_find("dot-received-download-path").is_none());
+        assert!(w.try_find("dot-files-choose").is_some());
+        let v = view.read(app);
+        assert!(v.busy.is_empty());
+        assert!(v.dot_watch.is_none() && v.dot_live.is_none());
+        assert!(!output.exists());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+    })
+    .unwrap();
+}
