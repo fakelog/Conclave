@@ -132,13 +132,7 @@ jobs:
             --gui target/debug/conclave --cli target/debug/conclavectl \
             --arch x86_64 --appdir "$smoke/Conclave.AppDir"
           python3 packaging/linux/smoke_pdf_worker.py "$smoke/Conclave.AppDir/usr/bin/conclave"
-          mkdir -m 700 "$smoke/home" "$smoke/config" "$smoke/data" "$smoke/cache" "$smoke/state" "$smoke/runtime"
-          env -i PATH=/usr/bin:/bin HOME="$smoke/home" \
-            XDG_CONFIG_HOME="$smoke/config" XDG_DATA_HOME="$smoke/data" \
-            XDG_CACHE_HOME="$smoke/cache" XDG_STATE_HOME="$smoke/state" \
-            XDG_RUNTIME_DIR="$smoke/runtime" \
-            "$smoke/Conclave.AppDir/AppRun" --cli status > "$smoke/status.json"
-          python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == {"accounts":0,"rooms":0,"messages":0}' "$smoke/status.json"
+          python3 packaging/linux/smoke_workspace_cli.py "$smoke/Conclave.AppDir"
       - name: Validate combined native AppDir and unavailable audio
         if: runner.os == 'Linux'
         shell: bash
