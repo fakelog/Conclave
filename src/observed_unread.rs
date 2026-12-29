@@ -3,22 +3,23 @@
 use crate::{
     Account, Credentials, Delivery, Id, Message, Provider, Role, Snapshot, active_route::RouteUse,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 const MAX_ROUTES: usize = 512;
 const MAX_ROWS_PER_ROUTE: usize = 256;
 
-fn visible_assistant(state: &Snapshot, account: Id, row: &Message) -> bool {
+fn visible_assistant(deleted: impl Fn(&str) -> bool, room: Option<&str>, row: &Message) -> bool {
     row.role == Role::Assistant
         && row.member.is_none()
         && row.delivery == Delivery::Accepted
-        && row.remote_id.as_deref().is_some_and(|remote| {
-            crate::dot::valid_id(remote) && state.dot_message_deleted_at(account, remote).is_none()
-        })
-        && state
-            .account(account)
-            .ok()
-            .and_then(|a| a.remote_room.as_deref())
+        && row
+            .remote_id
+            .as_deref()
+            .is_some_and(|remote| crate::dot::valid_id(remote) && !deleted(remote))
+        && room
             .and_then(|room| crate::dot_observation::verified_created_at_ns(row, room))
             .is_some()
         && !row
@@ -57,19 +58,35 @@ pub(crate) fn fresh_live_dot_message_ids(
         .filter_map(|m| m.remote_id.as_deref())
         .collect();
     let known_local: BTreeSet<_> = before.messages(id).iter().map(|m| m.id).collect();
+    // Lazily reuse one exact deletion projection from each immutable snapshot.
+    // Compare freshness/known IDs before the verified-row hash, particularly
+    // for a live merge that repeats an already retained full transcript.
+    let before_deleted = OnceCell::new();
+    let after_deleted = OnceCell::new();
+    let room = account.remote_room.as_deref();
     after
         .messages(id)
         .iter()
         .filter(|m| {
-            visible_assistant(after, id, m)
-                && m.created_at_ms >= started_ms
+            m.created_at_ms >= started_ms
                 && m.created_at_ms <= now_ms
                 && now_ms.saturating_sub(m.created_at_ms) <= 60_000
                 && !known_local.contains(&m.id)
                 && m.remote_id.as_deref().is_some_and(|remote| {
                     !known_remote.contains(remote)
-                        && before.dot_message_deleted_at(id, remote).is_none()
+                        && !before_deleted
+                            .get_or_init(|| before.dot_direct_deletion_index(id))
+                            .contains(remote)
                 })
+                && visible_assistant(
+                    |remote| {
+                        after_deleted
+                            .get_or_init(|| after.dot_direct_deletion_index(id))
+                            .contains(remote)
+                    },
+                    room,
+                    m,
+                )
         })
         .map(|m| m.id)
         .collect()
@@ -129,13 +146,35 @@ impl RouteMarkers {
             && credentials.generation(self.account.id) == Some(self.generation)
     }
     fn visible_rows(&self, state: &Snapshot) -> BTreeMap<Id, String> {
+        let deleted = OnceCell::new();
+        let room = state
+            .account(self.account.id)
+            .ok()
+            .and_then(|a| a.remote_room.as_deref());
         state
             .messages(self.account.id)
             .iter()
             .filter_map(|row| {
                 let expected = self.rows.get(&row.id)?;
                 (row.remote_id.as_ref() == Some(expected)
-                    && visible_assistant(state, self.account.id, row))
+                    && visible_assistant(
+                        |remote| {
+                            if self.rows.len() <= 1 {
+                                // One marker cannot amortize building a set.
+                                state
+                                    .dot_message_deleted_at(self.account.id, remote)
+                                    .is_some()
+                            } else {
+                                deleted
+                                    .get_or_init(|| {
+                                        state.dot_direct_deletion_index(self.account.id)
+                                    })
+                                    .contains(remote)
+                            }
+                        },
+                        room,
+                        row,
+                    ))
                 .then(|| (row.id, expected.clone()))
             })
             .collect()
@@ -266,6 +305,86 @@ impl ObservedUnread {
 mod tests {
     use super::*;
     use crate::RoomMode;
+
+    // Exact previous linear predicates retained only as a differential test oracle.
+    fn legacy_visible_assistant(state: &Snapshot, account: Id, row: &Message) -> bool {
+        row.role == Role::Assistant
+            && row.member.is_none()
+            && row.delivery == Delivery::Accepted
+            && row.remote_id.as_deref().is_some_and(|remote| {
+                crate::dot::valid_id(remote)
+                    && state.dot_message_deleted_at(account, remote).is_none()
+            })
+            && state
+                .account(account)
+                .ok()
+                .and_then(|a| a.remote_room.as_deref())
+                .and_then(|room| crate::dot_observation::verified_created_at_ns(row, room))
+                .is_some()
+            && !row
+                .dot_observation
+                .as_ref()
+                .is_some_and(|o| o.elicitation.is_some())
+    }
+
+    fn legacy_fresh_live_dot_message_ids(
+        before: &Snapshot,
+        after: &Snapshot,
+        id: Id,
+        started_ms: u64,
+        now_ms: u64,
+    ) -> Vec<Id> {
+        if started_ms == 0 || now_ms < started_ms {
+            return vec![];
+        }
+        let Ok(route) = before.active_account(id, RouteUse::Direct) else {
+            return vec![];
+        };
+        let account = route.account();
+        if account.provider != Provider::Dot
+            || account.remote_profile.is_none()
+            || account.remote_room.is_none()
+            || after.active_account_for(account, RouteUse::Direct).is_err()
+        {
+            return vec![];
+        }
+        let known_remote: BTreeSet<_> = before
+            .messages(id)
+            .iter()
+            .filter_map(|m| m.remote_id.as_deref())
+            .collect();
+        let known_local: BTreeSet<_> = before.messages(id).iter().map(|m| m.id).collect();
+        after
+            .messages(id)
+            .iter()
+            .filter(|m| {
+                legacy_visible_assistant(after, id, m)
+                    && m.created_at_ms >= started_ms
+                    && m.created_at_ms <= now_ms
+                    && now_ms.saturating_sub(m.created_at_ms) <= 60_000
+                    && !known_local.contains(&m.id)
+                    && m.remote_id.as_deref().is_some_and(|remote| {
+                        !known_remote.contains(remote)
+                            && before.dot_message_deleted_at(id, remote).is_none()
+                    })
+            })
+            .map(|m| m.id)
+            .collect()
+    }
+
+    fn legacy_visible_rows(route: &RouteMarkers, state: &Snapshot) -> BTreeMap<Id, String> {
+        state
+            .messages(route.account.id)
+            .iter()
+            .filter_map(|row| {
+                let expected = route.rows.get(&row.id)?;
+                (row.remote_id.as_ref() == Some(expected)
+                    && legacy_visible_assistant(state, route.account.id, row))
+                .then(|| (row.id, expected.clone()))
+            })
+            .collect()
+    }
+
     fn fixture() -> (Snapshot, Account, Credentials) {
         let mut state = Snapshot::default();
         let mut a =
@@ -311,6 +430,274 @@ mod tests {
                 now_ms: 100_100,
                 window_inactive: inactive,
             },
+        );
+    }
+    fn insert_deletion(state: &mut Snapshot, a: &Account, remote: &str) {
+        let tombstone = crate::dot_tombstone::RemoteTombstone::from_wire(
+            a,
+            &serde_json::json!({
+                "id":remote,"room_id":a.remote_room,"deleted_at":"2026-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        state.dot_tombstones.insert(a, tombstone).unwrap();
+    }
+
+    #[test]
+    fn indexed_observation_matches_linear_oracle_with_mixed_exact_scope_evidence() {
+        let (mut before, a, credentials) = fixture();
+        let known = row("known", 99_999, Role::Assistant, Delivery::Accepted);
+        before.append(a.id, known.clone()).unwrap();
+        let mut after = before.clone();
+        // Evaluate independent tombstone sets; a deleted identity on either
+        // snapshot must exclude a fresh observation. Other route scopes don't.
+        insert_deletion(&mut before, &a, "before-deleted");
+        insert_deletion(&mut after, &a, "after-deleted");
+        let mut other_route = a.clone();
+        other_route.remote_room = Some("old-room".into());
+        insert_deletion(&mut after, &other_route, "fresh");
+        let fresh = row("fresh", 100_020, Role::Assistant, Delivery::Accepted);
+        let at_start = row("at-start", 100_000, Role::Assistant, Delivery::Accepted);
+        let at_end = row("at-end", 100_100, Role::Assistant, Delivery::Accepted);
+        let expected = vec![fresh.id, at_start.id, at_end.id];
+        let mut unproven = row("unproven", 100_020, Role::Assistant, Delivery::Accepted);
+        unproven.dot_observation = None;
+        let mut wrong_room = row("wrong-room", 100_020, Role::Assistant, Delivery::Accepted);
+        crate::dot_observation::record_verified_created_at(
+            &mut wrong_room,
+            "other-room",
+            100_020_000_000,
+        )
+        .unwrap();
+        let mut wrong_member = row("wrong-member", 100_020, Role::Assistant, Delivery::Accepted);
+        wrong_member.member = Some(a.id);
+        let mut elicitation = row("elicitation", 100_020, Role::Assistant, Delivery::Accepted);
+        elicitation.dot_observation.as_mut().unwrap().elicitation =
+            Some(crate::dot_elicitation::PassiveElicitation::Cleared);
+        let mut missing_remote = row(
+            "missing-remote",
+            100_020,
+            Role::Assistant,
+            Delivery::Accepted,
+        );
+        missing_remote.remote_id = None;
+        let mut invalid_remote = row(
+            "valid-before-edit",
+            100_020,
+            Role::Assistant,
+            Delivery::Accepted,
+        );
+        invalid_remote.remote_id = Some("invalid remote".into());
+        let mut changed_date = row("changed-date", 100_020, Role::Assistant, Delivery::Accepted);
+        changed_date.created_at_ms += 1;
+        let mut reused_local = row("edited-local", 100_020, Role::Assistant, Delivery::Accepted);
+        reused_local.id = known.id;
+        // Include intentionally malformed rows to compare the exact local
+        // predicate, not to make such a snapshot persistable.
+        after.conversations.get_mut(&a.id).unwrap().messages = vec![
+            reused_local,
+            fresh,
+            row("known", 100_020, Role::Assistant, Delivery::Accepted),
+            row(
+                "before-deleted",
+                100_020,
+                Role::Assistant,
+                Delivery::Accepted,
+            ),
+            row(
+                "after-deleted",
+                100_020,
+                Role::Assistant,
+                Delivery::Accepted,
+            ),
+            row("old", 99_999, Role::Assistant, Delivery::Accepted),
+            row("future", 100_101, Role::Assistant, Delivery::Accepted),
+            row("user", 100_020, Role::User, Delivery::Accepted),
+            row("failed", 100_020, Role::Assistant, Delivery::Failed),
+            row("zero", 0, Role::Assistant, Delivery::Accepted),
+            unproven,
+            wrong_room,
+            wrong_member,
+            elicitation,
+            missing_remote,
+            invalid_remote,
+            changed_date,
+            at_start,
+            at_end,
+        ];
+        for (start, now) in [
+            (100_000, 100_100),
+            (0, 100_100),
+            (100_101, 100_100),
+            (1, 100_100),
+            (100_020, 100_020),
+        ] {
+            let result = fresh_live_dot_message_ids(&before, &after, a.id, start, now);
+            assert_eq!(
+                result,
+                legacy_fresh_live_dot_message_ids(&before, &after, a.id, start, now)
+            );
+        }
+        assert_eq!(
+            fresh_live_dot_message_ids(&before, &after, a.id, 100_000, 100_100),
+            expected
+        );
+        before.local_settings.dot_live_notifications = true;
+        assert!(crate::local_settings::fresh_live_dot_reply(
+            &before, &after, a.id, 100_000, 100_100
+        ));
+        let mut markers = ObservedUnread::default();
+        observe(&mut markers, &before, &after, &a, &credentials, true);
+        assert_eq!(
+            markers.summary(&after, &credentials, a.id).unwrap().count,
+            expected.len()
+        );
+        // A deliberately overinclusive row map independently verifies the
+        // read-pin projection against the predecessor's visible-row oracle.
+        let route = RouteMarkers {
+            account: a.clone(),
+            generation: credentials.generation(a.id).unwrap(),
+            revision: Id::new_v4(),
+            rows: after
+                .messages(a.id)
+                .iter()
+                .filter_map(|m| Some((m.id, m.remote_id.clone()?)))
+                .collect(),
+            limit_reached: false,
+        };
+        assert_eq!(
+            route.visible_rows(&after),
+            legacy_visible_rows(&route, &after)
+        );
+        assert!(
+            !route
+                .visible_rows(&after)
+                .values()
+                .any(|v| v == "after-deleted")
+        );
+        assert!(route.visible_rows(&after).values().any(|v| v == "fresh"));
+        let mut changed_route = after.clone();
+        changed_route.account_mut(a.id).unwrap().remote_room = Some("different-room".into());
+        assert_eq!(
+            fresh_live_dot_message_ids(&before, &changed_route, a.id, 100_000, 100_100),
+            legacy_fresh_live_dot_message_ids(&before, &changed_route, a.id, 100_000, 100_100)
+        );
+        assert_eq!(
+            route.visible_rows(&changed_route),
+            legacy_visible_rows(&route, &changed_route)
+        );
+        let mut grouped = before.clone();
+        grouped
+            .create_owned_room("new owner", vec![a.id], RoomMode::Manual)
+            .unwrap();
+        assert_eq!(
+            fresh_live_dot_message_ids(&grouped, &after, a.id, 100_000, 100_100),
+            legacy_fresh_live_dot_message_ids(&grouped, &after, a.id, 100_000, 100_100)
+        );
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic timing fixture; not a CI performance assertion"]
+    fn benchmark_indexed_observation_against_linear_oracle() {
+        use std::{hint::black_box, time::Instant};
+        let (mut state, a, credentials) = fixture();
+        state.conversations.insert(
+            a.id,
+            crate::Conversation {
+                account: a.id,
+                messages: (0..10_000)
+                    .map(|i| {
+                        row(
+                            &format!("existing-{i}"),
+                            100_020,
+                            Role::Assistant,
+                            Delivery::Accepted,
+                        )
+                    })
+                    .collect(),
+            },
+        );
+        for i in 0..4096 {
+            insert_deletion(&mut state, &a, &format!("deleted-other-{i}"));
+        }
+        state.validate().unwrap();
+        let mut route = RouteMarkers {
+            account: a.clone(),
+            generation: credentials.generation(a.id).unwrap(),
+            revision: Id::new_v4(),
+            rows: state
+                .messages(a.id)
+                .iter()
+                .take(MAX_ROWS_PER_ROUTE)
+                .map(|m| (m.id, m.remote_id.clone().unwrap()))
+                .collect(),
+            limit_reached: false,
+        };
+        let old_fresh = || {
+            legacy_fresh_live_dot_message_ids(
+                black_box(&state),
+                black_box(&state),
+                a.id,
+                100_000,
+                100_100,
+            )
+        };
+        let new_fresh = || {
+            fresh_live_dot_message_ids(black_box(&state), black_box(&state), a.id, 100_000, 100_100)
+        };
+        assert!(old_fresh().is_empty());
+        assert_eq!(old_fresh(), new_fresh());
+        assert_eq!(
+            route.visible_rows(&state),
+            legacy_visible_rows(&route, &state)
+        );
+        fn paired<T: PartialEq + std::fmt::Debug>(
+            name: &str,
+            old: impl Fn() -> T,
+            new: impl Fn() -> T,
+        ) {
+            assert_eq!(old(), new()); // untimed warm-up
+            let mut baseline = Vec::new();
+            let mut indexed = Vec::new();
+            for i in 0..7 {
+                let run = |f: &dyn Fn() -> T| {
+                    let start = Instant::now();
+                    black_box(f());
+                    start.elapsed().as_secs_f64() * 1000.0
+                };
+                if i % 2 == 0 {
+                    baseline.push(run(&old));
+                    indexed.push(run(&new));
+                } else {
+                    indexed.push(run(&new));
+                    baseline.push(run(&old));
+                }
+            }
+            baseline.sort_by(f64::total_cmp);
+            indexed.sort_by(f64::total_cmp);
+            eprintln!(
+                "{name}: old {:.3} ms [{:.3}–{:.3}], index {:.3} ms [{:.3}–{:.3}]",
+                baseline[3], baseline[0], baseline[6], indexed[3], indexed[0], indexed[6]
+            );
+        }
+        paired(
+            "freshness 10k existing, 4096 unrelated tombstones",
+            old_fresh,
+            new_fresh,
+        );
+        paired(
+            "read projection 256 tracked, 10k history, 4096 unrelated tombstones",
+            || legacy_visible_rows(black_box(&route), black_box(&state)),
+            || black_box(&route).visible_rows(black_box(&state)),
+        );
+        // Common sparse badge on the same large transcript. The single-row
+        // path should not pay for building an entire deletion set.
+        route.rows.retain(|id, _| *id == state.messages(a.id)[0].id);
+        paired(
+            "read projection 1 tracked, 10k history, 4096 unrelated tombstones",
+            || legacy_visible_rows(black_box(&route), black_box(&state)),
+            || black_box(&route).visible_rows(black_box(&state)),
         );
     }
     #[test]
