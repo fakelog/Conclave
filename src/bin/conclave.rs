@@ -181,6 +181,8 @@ mod schedule_paused_run;
 mod schedule_retarget;
 #[path = "conclave/schedule_row_action.rs"]
 mod schedule_row_action;
+#[path = "conclave/search_jump.rs"]
+mod search_jump;
 #[path = "conclave/selected_export.rs"]
 mod selected_export;
 #[path = "conclave/short_direct_jump.rs"]
@@ -250,6 +252,11 @@ enum Selection {
     Search,
     Schedules,
     Slack,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavigationMode {
+    Normal,
+    LocalHistory,
 }
 // A Dot receipt establishes user-message delivery only. It cannot prove
 // completion or authorize a bot-to-bot relay, even in autonomous mode.
@@ -2016,6 +2023,10 @@ struct View {
     #[cfg(test)]
     virtual_direct_disabled: bool,
     search_results: conclave::search::Results,
+    search_revision: Id,
+    search_query_observed: SharedString,
+    search_result_query: Option<SharedString>,
+    search_direct_reveal: Option<search_jump::DirectReveal>,
     search_open: Option<(conclave::search::Source, Id)>,
     search_busy: bool,
     command_palette: Option<(
@@ -2552,6 +2563,16 @@ impl View {
 
         let search_query = cx
             .new(|cx| InputState::new(window, cx).placeholder("Find text, sender or conversation"));
+        cx.observe(&search_query, |this, _, cx| {
+            this.search_query_changed(false, cx)
+        })
+        .detach();
+        cx.subscribe(&search_query, |this, _, event, cx| {
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.search_query_changed(true, cx);
+            }
+        })
+        .detach();
         let artifact_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search artifact summaries"));
         cx.observe(&artifact_query, |_, _, cx| cx.notify()).detach();
@@ -3000,6 +3021,10 @@ impl View {
             #[cfg(test)]
             virtual_direct_disabled: false,
             search_results: Default::default(),
+            search_revision: Id::new_v4(),
+            search_query_observed: Default::default(),
+            search_result_query: None,
+            search_direct_reveal: None,
             search_open: None,
             search_busy: false,
             command_palette: None,
@@ -10424,6 +10449,16 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.navigate_inner_with_mode(selection, management, NavigationMode::Normal, w, cx);
+    }
+    fn navigate_inner_with_mode(
+        &mut self,
+        selection: Selection,
+        management: bool,
+        mode: NavigationMode,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Internal callers must not bypass the same lifecycle admission as
         // sidebar/palette navigation. Reject before dismissing current drafts.
         if let Selection::Account(id) = selection {
@@ -10482,6 +10517,7 @@ impl View {
             self.group_goal_expanded = None;
             self.virtual_direct = None;
             self.virtual_direct_request = None;
+            self.search_direct_reveal = None;
 
             self.native.reset(w, cx);
             self.edit_proxy.update(cx, |i, cx| i.set_value("", w, cx));
@@ -10570,8 +10606,8 @@ impl View {
             self.dot_outbox_review = None;
             self.group_forward = None;
             self.group_recipients = None;
-            self.set_group_watch(match selection {
-                Selection::Room(id) => Some((id, 0, 0, Id::new_v4())),
+            self.set_group_watch(match (mode, selection) {
+                (NavigationMode::Normal, Selection::Room(id)) => Some((id, 0, 0, Id::new_v4())),
                 _ => None,
             });
         }
@@ -10752,8 +10788,14 @@ impl View {
         if self.search_busy {
             return;
         }
-        let query = self.search_query.read(cx).value().to_string();
+        let query = self.search_query.read(cx).value();
         let snapshot = self.data.clone();
+        self.search_revision = Id::new_v4();
+        let revision = self.search_revision;
+        let navigation = self.profile_switch_route_generation;
+        self.search_query_observed = query.clone();
+        self.search_result_query = None;
+        let worker_query = query.clone();
         self.search_busy = true;
         self.search_open = None;
         self.search_results = Default::default();
@@ -10761,11 +10803,19 @@ impl View {
         cx.notify();
         let task = cx
             .background_executor()
-            .spawn(async move { conclave::search::search(&snapshot, &query, 100) });
+            .spawn(async move { conclave::search::search(&snapshot, &worker_query, 100) });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.search_busy = false;
+                if this.search_revision != revision
+                    || this.search_query.read(cx).value() != query
+                    || this.selection != Selection::Search
+                    || this.profile_switch_route_generation != navigation
+                {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(mut results) => {
                         let before = results.hits.len();
@@ -10789,6 +10839,7 @@ impl View {
                                 ""
                             }
                         );
+                        this.search_result_query = Some(query);
                         this.search_results = results;
                     }
                     Err(e) => this.status = e.to_string(),
@@ -10819,7 +10870,13 @@ impl View {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.search_query)))
+                    .child(
+                        div()
+                            .id("global-search-query")
+                            .flex_1()
+                            .child(Input::new(&self.search_query))
+                            .test_support(),
+                    )
                     .child(
                         Button::new("run-search")
                             .label("Search")
@@ -10885,6 +10942,7 @@ impl View {
                             |(index, hit)| {
                                 let source = hit.source.clone();
                                 let id = hit.message;
+                                let jump_pin = self.search_jump_pin(hit,cx);
                                 let archived = matches!(&source, conclave::search::Source::Account(id) if self.data.is_account_archived(*id));
                                 v_flex()
                                     .gap_1()
@@ -10910,6 +10968,13 @@ impl View {
                                             }),
                                         ),
                                     )
+                                    .when_some(jump_pin, |row,pin| row.child(
+                                        Button::new(SharedString::from(format!("search-jump-{index}")))
+                                            .small()
+                                            .label("Open in conversation")
+                                            .tooltip("Reveal this exact local message without starting observation")
+                                            .on_click(cx.listener(move |this,_,w,cx|{this.open_search_jump(&pin,w,cx);}))
+                                    ))
                             },
                         )),
                 ),
@@ -13378,8 +13443,14 @@ impl View {
             }
             self.direct_eager_map = None;
             self.virtual_direct_request = None;
+            self.search_direct_reveal = None;
             return;
         };
+        let local_reveal = self
+            .search_direct_reveal
+            .take()
+            .filter(|pin| pin.current(self, account.id))
+            .map(|pin| pin.message());
         let messages = self.data.messages(account.id);
         let search = self
             .direct_search
@@ -13391,6 +13462,7 @@ impl View {
         let current = search.and_then(|pin| pin.selected);
         let filter = search.is_some_and(|pin| pin.filter) && !query.trim().is_empty();
         if messages.len() <= virtual_direct::VIRTUAL_THRESHOLD {
+            let local_index = local_reveal.and_then(|id| messages.iter().position(|m| m.id == id));
             if self.virtual_direct.take().is_some() {
                 self.reset_direct_scroll();
             }
@@ -13400,6 +13472,9 @@ impl View {
             self.virtual_direct_request = None;
             self.direct_eager_map =
                 virtual_direct::EagerMap::capture(self, &account, &query, filter);
+            if let Some(index) = local_index {
+                self.direct_search_scroll.scroll_to_item(index);
+            }
             return;
         }
         let eager_anchor = self
@@ -13417,7 +13492,8 @@ impl View {
         let request = self
             .virtual_direct_request
             .take()
-            .filter(|_| search.is_some());
+            .filter(|_| search.is_some())
+            .or(local_reveal.map(virtual_direct::ScrollRequest::Message));
         let projection = virtual_direct::DirectProjection::new(
             &self.data,
             messages,

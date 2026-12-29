@@ -24,6 +24,92 @@ pub struct Hit {
     pub sender: String,
     pub timestamp: u64,
     pub snippet: String,
+    #[serde(skip)]
+    pub jump: Option<JumpKey>,
+}
+/// Local-only reveal identity. Excluded from the serialized search result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpKey {
+    source: Source,
+    message: Id,
+    route: [u8; 32],
+    revision: [u8; 32],
+}
+fn digest(value: &impl Serialize) -> Option<[u8; 32]> {
+    let bytes = serde_json::to_vec(value).ok()?;
+    ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .try_into()
+        .ok()
+}
+fn jump_route(snapshot: &Snapshot, source: &Source) -> Option<[u8; 32]> {
+    use crate::active_route::RouteUse;
+    match *source {
+        Source::Account(id) => {
+            let account = snapshot
+                .active_account(id, RouteUse::Direct)
+                .ok()?
+                .account();
+            // Account serialization already includes the selected local session;
+            // bind it explicitly as well to document the exact current conversation.
+            digest(&(
+                account,
+                account.local_session,
+                snapshot.account_lifecycle_revision(id).ok()?,
+            ))
+        }
+        Source::Room(id) => {
+            let mut rooms = snapshot.rooms.iter().filter(|r| r.id == id);
+            let room = rooms.next()?;
+            if rooms.next().is_some() {
+                return None;
+            }
+            let members = room
+                .members
+                .iter()
+                .map(|member| {
+                    let account = snapshot
+                        .active_account(*member, RouteUse::Group(id))
+                        .ok()?
+                        .account();
+                    Some((
+                        account,
+                        room.member_epoch(*member).ok()?,
+                        snapshot.account_lifecycle_revision(*member).ok()?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            digest(&(id, &room.name, room.mode, &members))
+        }
+        Source::Archived(_) => None,
+    }
+}
+impl JumpKey {
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+    pub fn message(&self) -> Id {
+        self.message
+    }
+    pub fn current(&self, snapshot: &Snapshot) -> bool {
+        if jump_route(snapshot, &self.source) != Some(self.route) {
+            return false;
+        }
+        let messages = match self.source {
+            Source::Account(id) => snapshot.messages(id),
+            Source::Room(id) => match snapshot.rooms.iter().find(|r| r.id == id) {
+                Some(r) => &r.messages,
+                None => return false,
+            },
+            Source::Archived(_) => return false,
+        };
+        let mut rows = messages.iter().filter(|m| m.id == self.message);
+        rows.next().is_some_and(|m| {
+            rows.next().is_none()
+                && !deleted(snapshot, &self.source, m)
+                && digest(m) == Some(self.revision)
+        })
+    }
 }
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Results {
@@ -108,6 +194,7 @@ pub fn search(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results>
     let mut total = 0usize;
     let mut scan_limited = false;
     let mut visit = |source: Source, title: &str, messages: &[Message]| {
+        let route = jump_route(snapshot, &source);
         for m in messages {
             if deleted(snapshot, &source, m) {
                 continue;
@@ -147,6 +234,14 @@ pub fn search(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results>
                 sender: sender.into(),
                 timestamp: m.created_at_ms,
                 snippet: snippet(&m.text, &flat_needle),
+                jump: route.and_then(|route| {
+                    Some(JumpKey {
+                        source: source.clone(),
+                        message: m.id,
+                        route,
+                        revision: digest(m)?,
+                    })
+                }),
             };
             top.insert(key, hit);
             if top.len() > limit {
@@ -191,6 +286,144 @@ pub fn search(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results>
 mod tests {
     use super::*;
     use crate::{Account, Conversation, Delivery, Provider, Room, RoomMode};
+    #[test]
+    fn jump_keys_only_current_exact_public_or_direct() {
+        use crate::{
+            Credentials, Store,
+            account_lifecycle::{LifecycleReview, LifecycleState},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut state = Snapshot::default();
+        let mut direct =
+            Account::new("direct", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        direct.remote_profile = Some("test-profile".into());
+        direct.remote_room = Some("test-room".into());
+        let member =
+            Account::new("member", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let saved = Account::new(
+            "saved",
+            Provider::OpenAiCompatible,
+            Provider::OpenAiCompatible.default_url(),
+            "test",
+        )
+        .unwrap();
+        let (d, m, a) = (direct.id, member.id, saved.id);
+        for account in [direct.clone(), member, saved] {
+            state.add_account(account).unwrap();
+        }
+        let make = |text: &str| {
+            Message::new(Role::Assistant, text.into(), None, Delivery::Accepted).unwrap()
+        };
+        let mut row = make("needle direct");
+        row.remote_id = Some("remote-row".into());
+        let direct_row = state.append(d, row.clone()).unwrap();
+        let private = state.append(m, make("needle retained private")).unwrap();
+        let saved_row = state.append(a, make("needle saved")).unwrap();
+        state.create_local_session(a, "Other").unwrap();
+        let group = state
+            .create_owned_room("group", vec![m], RoomMode::Manual)
+            .unwrap();
+        let public =
+            Message::new(Role::User, "needle public".into(), None, Delivery::Accepted).unwrap();
+        let public_id = public.id;
+        state.rooms[0].messages.push(public);
+        store.save(&state).unwrap();
+        let hits = search(&state, "needle", 100).unwrap();
+        let hit = |id| hits.hits.iter().find(|h| h.message == id).unwrap();
+        let direct_key = hit(direct_row).jump.as_ref().unwrap();
+        let public_key = hit(public_id).jump.as_ref().unwrap();
+        assert!(direct_key.current(&state) && public_key.current(&state));
+        assert!(hit(private).jump.is_none() && hit(saved_row).jump.is_none());
+        assert!(
+            !serde_json::to_string(hit(direct_row))
+                .unwrap()
+                .contains("jump")
+        );
+        let mut changed = state.clone();
+        changed.conversations.get_mut(&d).unwrap().messages[0]
+            .text
+            .push_str(" changed");
+        assert!(!direct_key.current(&changed));
+        changed = state.clone();
+        let tombstone = crate::dot_tombstone::RemoteTombstone::from_wire(
+            &direct,
+            &serde_json::json!({
+                "room_id":"test-room","id":"remote-row","deleted_at":"2026-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        changed.dot_tombstones.insert(&direct, tombstone).unwrap();
+        assert!(!direct_key.current(&changed));
+        changed = state.clone();
+        changed.add_owned_member(group, d).unwrap();
+        assert!(!direct_key.current(&changed) && !public_key.current(&changed));
+        let credentials = Credentials::default();
+        let protected = std::collections::BTreeSet::new();
+        let review = LifecycleReview::prepare(
+            &state,
+            &credentials,
+            d,
+            LifecycleState::Archived,
+            &protected,
+        )
+        .unwrap();
+        let approval = review.id();
+        store
+            .confirm_account_lifecycle(&mut state, &credentials, review, approval, &protected)
+            .unwrap();
+        assert!(!direct_key.current(&state));
+        assert!(
+            search(&state, "needle", 100)
+                .unwrap()
+                .hits
+                .iter()
+                .find(|h| h.message == direct_row)
+                .unwrap()
+                .jump
+                .is_none()
+        );
+        let review =
+            LifecycleReview::prepare(&state, &credentials, d, LifecycleState::Active, &protected)
+                .unwrap();
+        let approval = review.id();
+        store
+            .confirm_account_lifecycle(&mut state, &credentials, review, approval, &protected)
+            .unwrap();
+        assert!(!direct_key.current(&state));
+    }
+    #[test]
+    fn jump_key_never_rebinds_same_uuid_in_another_local_session() {
+        let mut state = Snapshot::default();
+        let a = Account::new(
+            "local",
+            Provider::OpenAiCompatible,
+            Provider::OpenAiCompatible.default_url(),
+            "test",
+        )
+        .unwrap();
+        let id = a.id;
+        state.add_account(a).unwrap();
+        let row = Message::new(
+            Role::Assistant,
+            "needle current".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        state.append(id, row.clone()).unwrap();
+        let key = search(&state, "needle", 100).unwrap().hits[0]
+            .jump
+            .clone()
+            .unwrap();
+        assert!(key.current(&state));
+        state.create_local_session(id, "New").unwrap();
+        state.append(id, row).unwrap();
+        assert!(!key.current(&state));
+    }
     #[test]
     fn local_search_scopes_orders_limits_and_resolves() {
         let mut state = Snapshot::default();

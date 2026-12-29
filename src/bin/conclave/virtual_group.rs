@@ -11,10 +11,11 @@ use gpui_kit::{FollowMode, ListAlignment, ListState, list};
 use group_transcript_rows::{GroupAttachmentIndex, GroupPublicPaint, GroupRowActions};
 use std::rc::Rc;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum GroupReveal {
     Find(Id),
     Goal,
+    Search(conclave::search::JumpKey),
 }
 pub(super) struct GroupScrollRequest {
     room: Id,
@@ -34,9 +35,15 @@ impl GroupScrollRequest {
             && view.saved_document.is_none()
             && view.profile_switch_route_generation == self.navigation
             && view.app_settings_scope_generation == self.settings
-            && match self.cause {
-                GroupReveal::Find(session) => view.group_find_current_session(self.room, session),
+            && match &self.cause {
+                GroupReveal::Find(session) => view.group_find_current_session(self.room, *session),
                 GroupReveal::Goal => view.workbench_page == WorkbenchPage::Chat,
+                GroupReveal::Search(key) => {
+                    view.workbench_page == WorkbenchPage::Chat
+                        && key.source() == &conclave::search::Source::Room(self.room)
+                        && key.message() == self.message
+                        && key.current(&view.data)
+                }
             }
     }
 }
