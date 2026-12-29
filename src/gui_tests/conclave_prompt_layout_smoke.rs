@@ -200,7 +200,9 @@ fn exercise(w: u32, h: u32) {
         view.update(cx, |v, cx| {
             v.prompt_save(&old, window, cx);
             v.prompt_cancel_editor(&old, window, cx);
+            v.prompt_insert_editor_token(&old, "{{clipboard}}", window, cx);
             assert!(v.prompt_editor_open);
+            assert_eq!(v.prompt_body.read(cx).value().as_ref(), original.body);
             assert_eq!(std::fs::read(&path).unwrap(), baseline);
         });
         window.render_frame(cx);
@@ -212,7 +214,9 @@ fn exercise(w: u32, h: u32) {
         view.update(cx, |v, cx| {
             v.prompt_save(&before_edit, window, cx);
             v.prompt_cancel_editor(&before_edit, window, cx);
+            v.prompt_insert_editor_token(&before_edit, "{{cursor}}", window, cx);
             assert!(v.prompt_editor_open);
+            assert_eq!(v.prompt_body.read(cx).value().as_ref(), original.body);
             assert_eq!(v.prompt_alias.read(cx).value().as_ref(), "review");
             assert_eq!(std::fs::read(&path).unwrap(), baseline);
         });

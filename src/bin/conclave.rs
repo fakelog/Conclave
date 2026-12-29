@@ -14230,8 +14230,14 @@ impl View {
         self.prompt_title.update(cx, |i, cx| i.focus(w, cx));
         cx.notify();
     }
-    fn prompt_insert_editor_token(&mut self, token: &str, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.prompt_editor_open || !self.prompt_tool_scope_ok(cx) {
+    fn prompt_insert_editor_token(
+        &mut self,
+        pin: &prompt_actions::EditorPin,
+        token: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.prompt_editor_current(pin, cx) {
             return;
         }
         let field = self.prompt_body.read(cx);
@@ -15331,15 +15337,19 @@ impl View {
                             .into_iter()
                             .map(|name| {
                                 let token = format!("{{{{{name}}}}}");
+                                let token_pin = editor_pin.clone();
                                 Button::new(SharedString::from(format!(
                                     "prompt-editor-token-{name}"
                                 )))
                                 .small()
                                 .ghost()
                                 .label(token.clone())
+                                .disabled(token_pin.is_none())
                                 .on_click(cx.listener(
                                     move |this, _, w, cx| {
-                                        this.prompt_insert_editor_token(&token, w, cx)
+                                        if let Some(pin) = token_pin.as_deref() {
+                                            this.prompt_insert_editor_token(pin, &token, w, cx)
+                                        }
                                     },
                                 ))
                             }),
