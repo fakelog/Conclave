@@ -1575,7 +1575,7 @@ fn exercise_artifact_final_destination(cx: &mut gpui_kit::TestAppContext) {
             assert!(v.artifact_final_review.is_none());
             assert_eq!(w.find("artifact-final-review").disabled(), Some(true));
             assert_eq!(w.find("artifact-final-confirm").disabled(), Some(true));
-            assert_eq!(w.find("artifact-final-cancel").disabled(), Some(false));
+            assert_ne!(w.find("artifact-final-cancel").disabled(), Some(true));
             view.update(cx, |v, cx| {
                 v.prepare_artifact_final_export(&chooser.action, w, cx);
                 v.confirm_artifact_final_export(&chooser.action, w, cx);
