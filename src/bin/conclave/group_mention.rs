@@ -484,7 +484,7 @@ mod tests {
     }
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     fn exercise(width: f32, height: f32) {
-        use gpui_kit::test::TestWindowExt;
+        use gpui_kit::{EntityInputHandler as _, test::TestWindowExt};
         use std::{cell::RefCell, rc::Rc};
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
@@ -669,6 +669,62 @@ mod tests {
                 "ordinary text\n"
             );
 
+            // Only focused, unmodified ordinary composer actions may
+            // consume a current list; neither IME nor multi-cursor editing
+            // nor an unrelated focus/modal can use a held completion.
+            view.update(cx, |v, cx| set_draft(v, w, cx, "@Be"));
+            w.render_frame(cx);
+            w.press("ctrl-enter", cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), "@Be");
+            let held = view.read(cx).mention_keyboard.paint_scope().unwrap();
+            view.update(cx, |v, cx| {
+                v.shortcut_focus.focus(w, cx);
+                assert!(!v.keyboard_mention(&held, MentionKey::Insert, w, cx));
+                v.composer.read(cx).focus_handle(cx).focus(w, cx);
+            });
+            let cover = w.open_dialog(cx, |d, _, _| {
+                d.title("Synthetic cover")
+                    .child(div().child("No completion"))
+            });
+            w.render_frame(cx);
+            view.update(cx, |v, cx| {
+                assert!(!v.keyboard_mention(&held, MentionKey::Insert, w, cx));
+                assert_eq!(v.composer.read(cx).value().as_ref(), "@Be");
+            });
+            w.close_dialog_by_id(cover, cx);
+            view.update(cx, |v, cx| set_draft(v, w, cx, "@"));
+            w.render_frame(cx);
+            let held_ime = view.read(cx).mention_keyboard.paint_scope().unwrap();
+            view.update(cx, |v, cx| {
+                v.composer.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "Be", Some(2..2), w, cx);
+                    assert!(input.is_composing());
+                });
+                assert!(!v.keyboard_mention(&held_ime, MentionKey::Insert, w, cx));
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("composer-mention-suggestions").is_none());
+            w.press("down", cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), "@Be");
+            view.update(cx, |v, cx| {
+                v.composer.update(cx, |input, cx| input.unmark_text(w, cx));
+                set_draft(v, w, cx, "@Be");
+            });
+            w.render_frame(cx);
+            let held_multi = view.read(cx).mention_keyboard.paint_scope().unwrap();
+            view.update(cx, |v, cx| {
+                v.composer.update(cx, |input, cx| {
+                    input.set_selections(vec![(0..0, false), (3..3, false)], cx)
+                });
+                assert_eq!(v.composer.read(cx).selections().len(), 2);
+                assert!(!v.keyboard_mention(&held_multi, MentionKey::Insert, w, cx));
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("composer-mention-suggestions").is_none());
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), "@Be");
+
             let raw = "До (@Агстарый), после";
             let caret = "До (@Аг".len();
             view.update(cx, |v, cx| {
@@ -684,6 +740,7 @@ mod tests {
             assert!(w.find(button(unicode)).visible());
             assert!(w.try_find(button(same)).is_none() && w.try_find(button(collision)).is_none());
             let stale = view.read(cx).composer_mention_pin(cx).unwrap();
+            let stale_keys = view.read(cx).mention_keyboard.paint_scope().unwrap();
             let exact = choices(&view.read(cx).data, group, &stale.query.query)
                 .pop()
                 .unwrap();
@@ -692,6 +749,7 @@ mod tests {
                 v.composer.update(cx, |input, cx| {
                     input.set_selections(vec![(0..0, false)], cx)
                 });
+                assert!(!v.keyboard_mention(&stale_keys, MentionKey::Insert, w, cx));
                 v.select_mention(&stale, &exact, w, cx);
                 assert_eq!(v.composer.read(cx).value().as_ref(), raw);
                 v.composer.update(cx, |input, cx| {
@@ -702,6 +760,7 @@ mod tests {
                 v.data.remove_owned_member(group, unicode).unwrap();
                 v.data.add_owned_member(group, unicode).unwrap();
                 assert_ne!(v.data.rooms[0].member_epoch(unicode).unwrap(), old);
+                assert!(!v.keyboard_mention(&stale_keys, MentionKey::Insert, w, cx));
                 v.select_mention(&stale, &exact, w, cx);
                 assert_eq!(v.composer.read(cx).value().as_ref(), raw);
                 v.data = original;
@@ -709,6 +768,7 @@ mod tests {
                 v.credentials
                     .set(unicode, "synthetic-never-used".into())
                     .unwrap();
+                assert!(!v.keyboard_mention(&stale_keys, MentionKey::Insert, w, cx));
                 v.select_mention(&stale, &exact, w, cx);
                 assert_eq!(v.composer.read(cx).value().as_ref(), raw);
                 v.credentials.remove(unicode);
