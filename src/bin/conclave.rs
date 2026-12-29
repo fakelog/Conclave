@@ -183,6 +183,8 @@ mod schedule_row_action;
 mod selected_export;
 #[path = "conclave/short_direct_jump.rs"]
 mod short_direct_jump;
+#[path = "conclave/sidebar_keyboard.rs"]
+mod sidebar_keyboard;
 #[path = "conclave/sidebar_preview.rs"]
 mod sidebar_preview;
 #[path = "conclave/signed_files.rs"]
@@ -1938,6 +1940,7 @@ struct View {
     advanced_navigation: bool,
     sidebar_collapsed: bool,
     sidebar_toggle_focus: FocusHandle,
+    sidebar_keyboard: sidebar_keyboard::Keyboard,
     adding: bool,
     add_dialog: Option<gpui_kit::component::dialog::DialogId>,
     add_origin: Option<account_create::AddOrigin>,
@@ -2921,6 +2924,7 @@ impl View {
             advanced_navigation: false,
             sidebar_collapsed: false,
             sidebar_toggle_focus: cx.focus_handle(),
+            sidebar_keyboard: sidebar_keyboard::Keyboard::default(),
             adding: false,
             add_dialog: None,
             add_origin: None,
@@ -11018,6 +11022,10 @@ impl View {
             .on_click(
                 cx.listener(move |this, _, w, cx| this.navigate(Selection::Account(id), w, cx)),
             )
+            .map(|button| {
+                self.sidebar_keyboard
+                    .button(sidebar_keyboard::Row::Account(id), button, cx)
+            })
     }
     fn collapsed_room_button(&self, r: &conclave::Room, cx: &mut Context<Self>) -> Button {
         let id = r.id;
@@ -11039,6 +11047,10 @@ impl View {
                 cx,
             ))
             .on_click(cx.listener(move |this, _, w, cx| this.navigate(Selection::Room(id), w, cx)))
+            .map(|button| {
+                self.sidebar_keyboard
+                    .button(sidebar_keyboard::Row::Room(id), button, cx)
+            })
     }
     fn pinned_room_tile(&self, r: &conclave::Room, cx: &mut Context<Self>) -> Button {
         let id = r.id;
@@ -11084,22 +11096,28 @@ impl View {
                     ),
             )
             .on_click(cx.listener(move |this, _, w, cx| this.navigate(Selection::Room(id), w, cx)))
+            .map(|button| {
+                self.sidebar_keyboard
+                    .button(sidebar_keyboard::Row::Room(id), button, cx)
+            })
     }
     // Keep the established sidebar hit frames separate from Button's
     // semantic icon scale. Sizable custom pixels also enlarge the glyph;
     // stock Small content stays compact without reducing the click target.
-    fn collapsed_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn collapsed_sidebar(
+        &self,
+        roster: sidebar_keyboard::Roster<'_>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         use gpui_kit::component::IconName;
-        let (pinned_rooms, rooms): (Vec<_>, Vec<_>) = self
-            .data
-            .rooms
-            .iter()
-            .partition(|r| self.data.is_room_pinned(r.id));
-        let (pinned_direct, direct_accounts): (Vec<_>, Vec<_>) = self
-            .data
-            .direct_display_roster()
-            .into_iter()
-            .partition(|row| row.pinned());
+        let sidebar_keyboard::Roster {
+            pinned: pinned_direct,
+            pinned_rooms,
+            regular,
+            rooms,
+            ..
+        } = roster;
+        let direct_accounts = regular.into_iter().flat_map(|section| section.rows);
         v_flex()
             .id("sidebar-collapsed-rail")
             .test_support()
@@ -11140,6 +11158,7 @@ impl View {
                     .child(
                         v_flex()
                             .id("sidebar-direct-list")
+                            .track_scroll(self.sidebar_keyboard.direct_scroll(true))
                             .test_support()
                             .w_full()
                             .min_h_0()
@@ -11166,6 +11185,7 @@ impl View {
                         rail.child(
                             v_flex()
                                 .id("sidebar-group-list")
+                                .track_scroll(self.sidebar_keyboard.group_scroll(true))
                                 .test_support()
                                 .w_full()
                                 .min_h_0()
@@ -11298,22 +11318,24 @@ impl View {
         cx.notify();
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let roster = sidebar_keyboard::Roster::capture(&self.data, self.sidebar_collapsed);
+        self.sidebar_keyboard
+            .sync(&roster, self.sidebar_collapsed, cx);
         if self.sidebar_collapsed {
-            return self.collapsed_sidebar(cx).into_any_element();
+            return self.collapsed_sidebar(roster, cx).into_any_element();
         }
         use gpui_kit::component::{
             Icon, IconName,
             avatar::{Avatar, AvatarGroup},
         };
-        let accounts = self.data.direct_display_roster();
-        let (pinned_rooms, rooms): (Vec<_>, Vec<_>) = self
-            .data
-            .rooms
-            .iter()
-            .partition(|r| self.data.is_room_pinned(r.id));
-        let direct_count = accounts.len();
-        let (pinned, accounts): (Vec<_>, Vec<_>) =
-            accounts.into_iter().partition(|row| row.pinned());
+        let sidebar_keyboard::Roster {
+            pinned,
+            pinned_rooms,
+            regular,
+            rooms,
+            named,
+        } = roster;
+        let direct_count = pinned.len() + regular.iter().map(|s| s.rows.len()).sum::<usize>();
         // BotArk BotList.tsx: pinned local bots, then pinned groups; no
         // duplicated regular row or hidden grid when every bot is grouped.
         enum PinnedTile<'a> {
@@ -11435,24 +11457,20 @@ impl View {
                 .on_click(
                     cx.listener(move |this, _, w, cx| this.navigate(Selection::Account(id), w, cx)),
                 )
+                .map(|button| {
+                    self.sidebar_keyboard
+                        .button(sidebar_keyboard::Row::Account(id), button, cx)
+                })
                 .into_any_element()
         };
         let sections = self.data.local_sections();
-        let regular_rows: Vec<AnyElement> = if sections.sections().is_empty() {
-            // Untouched/default workspaces retain the original flat tree.
-            accounts
+        let regular_rows: Vec<AnyElement> = if !named {
+            regular
                 .into_iter()
+                .flat_map(|section| section.rows)
                 .map(|a| render_regular(a, cx))
                 .collect()
         } else {
-            let mut by_section =
-                BTreeMap::<Option<Id>, Vec<conclave::DirectDisplayAccount<'_>>>::new();
-            for a in accounts {
-                let section = sections
-                    .assigned_section(a.account().id)
-                    .filter(|id| sections.section(*id).is_some());
-                by_section.entry(section).or_default().push(a);
-            }
             let mut rows = Vec::new();
             let mut render_section =
                 |id: Option<Id>,
@@ -11543,7 +11561,15 @@ impl View {
                     };
                     // The existing sidebar list still owns scrolling. A closed
                     // section retains only its heading, never hidden row widgets.
-                    v_flex()
+                    let keys = std::iter::once(None)
+                        .chain(
+                            accounts
+                                .iter()
+                                .map(|a| Some(sidebar_keyboard::Row::Account(a.account().id))),
+                        )
+                        .collect();
+                    self.sidebar_keyboard
+                        .measure(v_flex(), keys)
                         .id(SharedString::from(element_id))
                         .role(gpui_kit::Role::Group)
                         .aria_label(format!("Local section: {name}"))
@@ -11555,30 +11581,16 @@ impl View {
                         })
                         .into_any_element()
                 };
-            if let Some(accounts) = by_section.remove(&None) {
-                rows.push(render_section(None, "Bots", false, accounts));
-            }
-            for section in sections.sections() {
-                if let Some(mut accounts) = by_section.remove(&Some(section.id())) {
-                    // Only already-visible regular rows are reordered. The
-                    // persistent order also includes hidden/pinned preferences,
-                    // without giving them a second direct sidebar route.
-                    if let Ok(order) = self.data.local_section_account_order(section.id()) {
-                        let ranks: BTreeMap<_, _> = order
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, id)| (id, i))
-                            .collect();
-                        accounts.sort_by_key(|a| {
-                            ranks.get(&a.account().id).copied().unwrap_or(usize::MAX)
-                        });
-                    }
+            for section in regular {
+                if let Some(named) = section.section {
                     rows.push(render_section(
-                        Some(section.id()),
-                        section.name(),
-                        section.collapsed(),
-                        accounts,
+                        Some(named.id()),
+                        named.name(),
+                        named.collapsed(),
+                        section.rows,
                     ));
+                } else {
+                    rows.push(render_section(None, "Bots", false, section.rows));
                 }
             }
             rows
@@ -11615,10 +11627,11 @@ impl View {
                 .child(self.live_runs_button(false,cx))
                 .child(v_flex().min_h_0().flex_1()
                     .when(direct_count==0&&pinned_tiles.is_empty(),|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No direct chats")))
-                    .when(direct_count>0||!pinned_tiles.is_empty(),|s|s.child(v_flex().id("sidebar-direct-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
+                    .when(direct_count>0||!pinned_tiles.is_empty(),|s|s.child(v_flex().id("sidebar-direct-list").track_scroll(self.sidebar_keyboard.direct_scroll(false)).flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
                         .when(!pinned_tiles.is_empty(),|list|list.child(v_flex().id("sidebar-pinned-grid").test_support().gap_1().pb_2()
                             .children(pinned_tiles.chunks(columns).map(|row|{
-                                h_flex().gap_1().items_center()
+                                let keys=row.iter().map(|tile|Some(match tile{PinnedTile::Account(a)=>sidebar_keyboard::Row::Account(a.id),PinnedTile::Room(r)=>sidebar_keyboard::Row::Room(r.id)})).collect();
+                                self.sidebar_keyboard.measure(h_flex(),keys).gap_1().items_center()
                                     .children(row.iter().map(|tile|match tile{
                                         PinnedTile::Room(room)=>self.pinned_room_tile(room,cx),
                                         PinnedTile::Account(a)=>{
@@ -11632,6 +11645,7 @@ impl View {
                                                 .child(self.unread_avatar(id, Avatar::new().name(a.name.clone()).with_size(px(48.)),99,cx))
                                                 .child(div().w_full().min_w_0().text_center().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(a.name.clone())))
                                             .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Account(id),w,cx)))
+                                            .map(|button|self.sidebar_keyboard.button(sidebar_keyboard::Row::Account(id),button,cx))
                                         }
                                     }))
                                     .children((row.len()..columns).map(|_|div().flex_1().min_w_0()))
@@ -11651,7 +11665,7 @@ impl View {
                                 this.stop_dot_watch();this.discard_dot_credential_draft(w,cx);this.leave_app_settings(w,cx);this.room_creating=true;this.room_members.clear();this.adding=false;cx.notify();
                             }))))
                     .when(group_count==0,|s|s.child(div().text_xs().text_color(cx.theme().muted_foreground).child(if pinned_rooms.is_empty(){"No group chats"}else{"All group chats pinned"})))
-                    .when(group_count>0,|s|s.child(v_flex().id("sidebar-group-list").flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
+                    .when(group_count>0,|s|s.child(v_flex().id("sidebar-group-list").track_scroll(self.sidebar_keyboard.group_scroll(false)).flex_1().min_h(px(40.)).overflow_y_scroll().gap_0()
                         .children(rooms.into_iter().map(|r|{
                             let id=r.id;
                             let selected=self.selection==Selection::Room(id);
@@ -11678,6 +11692,7 @@ impl View {
                                         .child(div().text_xs().text_color(muted).truncate().child(secondary.clone().test_text(secondary))))
                                     .when_some(self.group_unread_summary(id),|row,summary|row.child(self.group_unread_tag(id,summary,false))))
                                 .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Room(id),w,cx)))
+                                .map(|button|self.sidebar_keyboard.button(sidebar_keyboard::Row::Room(id),button,cx))
                         })).test_support()))))
             .child(v_flex().flex_shrink_0().gap_1().px_2().py_2().border_t_1().border_color(cx.theme().sidebar_border)
                 .when(self.advanced_navigation,|footer|footer
