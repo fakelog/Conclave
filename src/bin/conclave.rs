@@ -2725,10 +2725,10 @@ impl View {
         .detach();
         // BotArk's Ctrl/Cmd+Enter queues a follow-up. Here it is strictly
         // the existing local-only queue, never a remote send or auto-drain.
-        // The GPUI textarea emits secondary PressEnter without inserting
-        // a newline; ordinary Enter and Shift+Enter keep their edit behavior.
-        cx.subscribe_in(&composer, window, |this, input, event, window, cx| {
-            use gpui_kit::component::{WindowExt as _, input::InputEvent};
+        // The composer action capture handles secondary Enter synchronously.
+        // Input events remain for local edit/focus bookkeeping only.
+        cx.subscribe_in(&composer, window, |this, _, event, _, cx| {
+            use gpui_kit::component::input::InputEvent;
             if matches!(event, InputEvent::Change) {
                 this.dot_starter_draft_revision = Id::new_v4();
                 this.mention_keyboard.reset();
@@ -2741,29 +2741,6 @@ impl View {
             if matches!(event, InputEvent::Blur) {
                 this.slash_keyboard.reset();
                 cx.notify();
-            }
-            if !matches!(
-                event,
-                InputEvent::PressEnter {
-                    secondary: true,
-                    shift: false
-                }
-            ) {
-                return;
-            }
-            let state = input.read(cx);
-            if state.is_composing()
-                || !state.focus_handle(cx).is_focused(window)
-                || window.has_active_dialog(cx)
-                || window.has_active_sheet(cx)
-            {
-                return;
-            }
-            if let Selection::Account(id) = this.selection
-                && !this.has_matching_slash_suggestions(cx)
-                && this.unsent_disabled_reason(id, cx).is_none()
-            {
-                this.enqueue_unsent(id, window, cx);
             }
         })
         .detach();
@@ -14115,11 +14092,11 @@ impl View {
                                 if this.keyboard_mention(&scope,MentionKey::Insert,w,cx){cx.stop_propagation();}
                             }))
                     })
-                    .capture_action(cx.listener(|this,action:&gpui_kit::component::input::Enter,w,cx|{
-                        if this.suppress_slash_secondary(action,w,cx){
+                    .when(!room, |panel| panel.capture_action(cx.listener(move|this,action:&gpui_kit::component::input::Enter,w,cx|{
+                        if this.keyboard_queue_unsent(id,action,w,cx){
                             cx.stop_propagation();
                         }
-                    }))
+                    })))
                     .when_some(self.slash_keyboard.paint_scope(),|panel,scope|{
                         use gpui_kit::component::input::{MoveUp,MoveDown,Enter,IndentInline,Escape};
                         use prompt_slash::SlashKey;

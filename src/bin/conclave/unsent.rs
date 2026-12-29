@@ -2,7 +2,7 @@
 //! to the existing adapter. There is deliberately no timer/automatic drain.
 use super::*;
 use conclave::dot_unsent::{QueueMove, QueueReview};
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::{ActiveTheme, WindowExt as _};
 
 #[derive(Default)]
 pub(super) struct UnsentUi {
@@ -66,31 +66,80 @@ impl View {
         }
         None
     }
+    /// The stock input emits PressEnter through deferred effects, without
+    /// the original text or target. Admit and persist only the exact
+    /// current local draft at the typed composer action, before later edits
+    /// or navigation can change its meaning. Never send or start a worker.
+    pub(super) fn keyboard_queue_unsent(
+        &mut self,
+        id: Id,
+        action: &gpui_kit::component::input::Enter,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // This typed binding, not the separate platform modifier snapshot,
+        // establishes the existing Ctrl/Cmd+Enter gesture.
+        if !action.secondary
+            || action.shift
+            || self.selection != Selection::Account(id)
+            || w.default_prevented()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+            || !self.composer.read(cx).focus_handle(cx).is_focused(w)
+            || self.composer.read(cx).is_composing()
+        {
+            return false;
+        }
+        // Preserve the current slash negative guard, including disabled
+        // matching rows and a matching token not yet painted.
+        if self.has_matching_slash_suggestions(cx) {
+            return true;
+        }
+        if self.workbench_page != WorkbenchPage::Chat
+            || self.saved_document.is_some()
+            || self.direct_reader.is_some()
+            || self.unsent_disabled_reason(id, cx).is_some()
+        {
+            return false;
+        }
+        self.enqueue_unsent_current(id, w, cx)
+    }
+
     pub(super) fn enqueue_unsent(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        self.enqueue_unsent_current(id, w, cx);
+    }
+    fn enqueue_unsent_current(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.restored_draft_send_ok(cx) {
-            return;
+            return false;
         }
         if let Some(reason) = self.unsent_disabled_reason(id, cx) {
             self.status = reason.into();
             cx.notify();
-            return;
+            return false;
         }
         let text = self.composer.read(cx).value().to_string();
-        match self
-            .store
-            .enqueue_dot_unsent(&mut self.data, id, &self.credentials, text)
-        {
-            Ok(_) => {
-                self.unsent_ui.open = true;
-                self.unsent_ui.review = None;
-                self.unsent_ui.cancel = None;
-                self.restored_draft = None;
-                self.composer.update(cx, |s, cx| s.set_value("", w, cx));
-                self.status = "Queued locally • nothing sent".into();
-            }
-            Err(e) => self.status = format!("Queue blocked: {e}"),
-        }
+        let queued =
+            match self
+                .store
+                .enqueue_dot_unsent(&mut self.data, id, &self.credentials, text)
+            {
+                Ok(_) => {
+                    self.unsent_ui.open = true;
+                    self.unsent_ui.review = None;
+                    self.unsent_ui.cancel = None;
+                    self.restored_draft = None;
+                    self.composer.update(cx, |s, cx| s.set_value("", w, cx));
+                    self.status = "Queued locally • nothing sent".into();
+                    true
+                }
+                Err(e) => {
+                    self.status = format!("Queue blocked: {e}");
+                    false
+                }
+            };
         cx.notify();
+        queued
     }
     pub(super) fn unsent_alias_lease(&self, id: Id) -> bool {
         self.data.account(id).is_ok_and(|a| {
