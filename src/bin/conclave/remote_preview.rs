@@ -10,6 +10,11 @@ use conclave::{
     download_preview::{SavedMediaScope, SavedPreview},
 };
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
+#[path = "room_file_save.rs"]
+mod room_file_save;
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+pub(crate) use room_file_save::RoomFileSaveTestCompletion;
+pub(crate) use room_file_save::{RoomFileSavePicker, RoomFileSaveReview, RoomFileSaveWorker};
 
 #[derive(Clone, PartialEq, Eq)]
 enum Source {
@@ -222,6 +227,20 @@ impl View {
         file: &str,
         attachment: &RemoteAttachment,
     ) -> Option<Source> {
+        self.remote_room_file_source(id, local, remote, file, attachment, true)
+    }
+    /// Ordinary room-file Save predates the Accepted-only Preview operation.
+    /// Retain its exact observed-row eligibility, without relaxing Preview.
+    /// Its endpoint addresses the file ID, not the distinct part ID.
+    fn remote_room_file_source(
+        &self,
+        id: Id,
+        local: Id,
+        remote: &str,
+        file: &str,
+        attachment: &RemoteAttachment,
+        accepted_only: bool,
+    ) -> Option<Source> {
         self.data.dot_download_target(id, remote, file).ok()?;
         let mut rows = self
             .data
@@ -230,7 +249,7 @@ impl View {
             .filter(|r| r.id == local && r.remote_id.as_deref() == Some(remote));
         let row = rows.next()?;
         if rows.next().is_some()
-            || row.delivery != Delivery::Accepted
+            || (accepted_only && row.delivery != Delivery::Accepted)
             || !matches!(row.role, Role::User | Role::Assistant)
             || attachment.file_id.as_deref() != Some(file)
             || !row.dot_attachments.contains(attachment)
@@ -240,13 +259,14 @@ impl View {
                 .filter(|att| att.file_id.as_deref() == Some(file))
                 .count()
                 != 1
-            || attachment.attachment_id.as_ref().is_some_and(|part| {
-                row.dot_attachments
-                    .iter()
-                    .filter(|att| att.attachment_id.as_ref() == Some(part))
-                    .count()
-                    != 1
-            })
+            || (accepted_only
+                && attachment.attachment_id.as_ref().is_some_and(|part| {
+                    row.dot_attachments
+                        .iter()
+                        .filter(|att| att.attachment_id.as_ref() == Some(part))
+                        .count()
+                        != 1
+                }))
         {
             return None;
         }
@@ -456,6 +476,7 @@ impl View {
     }
     fn remote_preview_idle(&self, id: Id) -> bool {
         self.remote_preview_worker.is_none()
+            && !self.room_file_save_active()
             && self.saved_document.is_none()
             && !self.outbound_session_busy(id, false)
             && self.account_file_worker.is_none()
@@ -669,6 +690,7 @@ impl View {
         }
     }
     pub(super) fn cancel_remote_preview_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_room_file_save_scope(w, cx);
         if let Some((h, id)) = self
             .remote_preview_review
             .as_ref()
@@ -692,6 +714,7 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_room_file_save_scope(w, cx);
         if let Some((h, id)) = self
             .remote_preview_review
             .as_ref()

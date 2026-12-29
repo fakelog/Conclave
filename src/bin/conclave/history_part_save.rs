@@ -282,6 +282,7 @@ impl View {
     }
     fn history_part_idle(&self, id: Id) -> bool {
         self.history_save_picker.is_none()
+            && !self.room_file_save_active()
             && self.history_part_worker.is_none()
             && self.account_file_worker.is_none()
             && self.library_url_worker.is_none()

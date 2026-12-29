@@ -326,6 +326,9 @@ impl View {
         if self.dot_picker_request.is_some() {
             return Some("Finish the system chooser or ignore its result in Conclave.");
         }
+        if self.room_file_save_active() {
+            return Some("Finish the current room-file save first.");
+        }
         if (self.generic_files_pending(cx) || self.dot_image.is_some())
             && self.attachment_append_pin(id, cx).is_none()
         {

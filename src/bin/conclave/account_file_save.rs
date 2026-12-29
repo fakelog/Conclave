@@ -140,6 +140,7 @@ impl View {
     }
     fn account_file_idle(&self, id: Id) -> bool {
         self.account_file_worker.is_none()
+            && !self.room_file_save_active()
             && self.history_part_review.is_none()
             && self.history_part_worker.is_none()
             && !self.outbound_session_busy(id, false)

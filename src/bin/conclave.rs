@@ -2270,6 +2270,13 @@ struct View {
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     history_part_fixture_pending: Option<history_part_save::PartTestCompletion>,
     account_file_worker: Option<account_file_save::AccountFileWorker>,
+    room_file_save_picker: Option<remote_preview::RoomFileSavePicker>,
+    room_file_save_review: Option<remote_preview::RoomFileSaveReview>,
+    room_file_save_worker: Option<remote_preview::RoomFileSaveWorker>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    room_file_save_test_transport: Option<Vec<u8>>,
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    room_file_save_test_pending: Option<remote_preview::RoomFileSaveTestCompletion>,
     remote_preview_review: Option<remote_preview::RemotePreviewReview>,
     remote_preview_worker: Option<remote_preview::RemotePreviewWorker>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -3274,6 +3281,13 @@ impl View {
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
             history_part_fixture_pending: None,
             account_file_worker: None,
+            room_file_save_picker: None,
+            room_file_save_review: None,
+            room_file_save_worker: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            room_file_save_test_transport: None,
+            #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+            room_file_save_test_pending: None,
             remote_preview_review: None,
             remote_preview_worker: None,
             #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -6579,146 +6593,6 @@ impl View {
             ),
         };
         cx.notify();
-    }
-    fn download_dot_file(&mut self, id: Id, message: String, file: String, cx: &mut Context<Self>) {
-        if self.account_file_review.is_some()
-            || self.remote_preview_review.is_some()
-            || self.selection != Selection::Account(id)
-            || self.proxy_locked(id)
-            || self.vault_busy
-            || self.busy.contains_key(&id)
-        {
-            return;
-        }
-        let Ok(pin) = conclave::active_route::WorkerRoutePin::capture(
-            &self.data,
-            &self.credentials,
-            id,
-            conclave::active_route::RouteUse::Direct,
-        ) else {
-            return;
-        };
-        if self.data.dot_message_deleted_at(id, &message).is_some() {
-            self.status = "Remote message deleted; attachment download unavailable.".into();
-            cx.notify();
-            return;
-        }
-        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
-            self.status = "Enter session credential first".into();
-            cx.notify();
-            return;
-        };
-        let target = match self.data.dot_download_target(id, &message, &file) {
-            Ok(t) => t,
-            Err(e) => {
-                self.status = e.to_string();
-                cx.notify();
-                return;
-            }
-        };
-        #[cfg(target_os = "linux")]
-        let media_scope = target
-            .capture_media_scope(&self.data, &self.credentials)
-            .ok();
-        let raw = self.dot_download_path.read(cx).value().to_string();
-        if raw.trim().is_empty() {
-            self.status = "Enter the exact new output file path".into();
-            cx.notify();
-            return;
-        }
-        let path = std::path::PathBuf::from(raw.trim());
-        let destination = match conclave::export::PinnedOutput::prepare(&path) {
-            Ok(destination) => destination,
-            Err(e) => {
-                self.status = e.to_string();
-                cx.notify();
-                return;
-            }
-        };
-        self.busy.insert(id, pin.cancellation());
-        self.dot_saved_preview = None;
-        self.status =
-            "Downloading selected observed Dot file; never opening it automatically…".into();
-        cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            let result = pin.adapter().and_then(|adapter| {
-                adapter.dot_download(
-                    pin.account(),
-                    Some(secret.as_str()),
-                    &target,
-                    &pin.cancellation(),
-                )
-            });
-            (pin, result)
-        });
-        cx.spawn(async move |weak, cx| {
-            let (pin, result) = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                let Some(current) =
-                    pin.retire_callback(&this.data, &this.credentials, &mut this.busy)
-                else {
-                    return;
-                };
-                let expected = pin.account().clone();
-                let result = current.and(result).and_then(|download| {
-                    if this.data.dot_download_target(id, &message, &file).is_err() {
-                        return Err(Error::Conflict);
-                    }
-                    #[cfg(target_os = "linux")]
-                    let preview = save_with_media_candidate(&download, &destination, media_scope)?;
-                    #[cfg(not(target_os = "linux"))]
-                    let preview = download.save_pinned_with_preview(&destination)?;
-                    Ok((
-                        download.receipt().bytes,
-                        download.receipt().sha256.clone(),
-                        preview,
-                    ))
-                });
-                this.status = match result {
-                    Ok((bytes, sha, preview)) => {
-                        if this.selection == Selection::Account(id)
-                            && this
-                                .data
-                                .active_account_for(
-                                    &expected,
-                                    conclave::active_route::RouteUse::Direct,
-                                )
-                                .is_ok()
-                            && this.dot_pane == DotPane::Media
-                            && !this.vault_busy
-                        {
-                            #[cfg(target_os = "linux")]
-                            let preview = preview.filter(|snapshot| match snapshot {
-                                conclave::download_preview::SavedPreview::Audio(audio) => audio
-                                    .matches_current(
-                                        &this.data,
-                                        &this.credentials,
-                                        conclave::download_preview::SavedMediaPane::Media,
-                                    ),
-                                #[cfg(all(
-                                    feature = "pdf-preview",
-                                    target_os = "linux",
-                                    target_arch = "x86_64"
-                                ))]
-                                conclave::download_preview::SavedPreview::Pdf(pdf) => pdf
-                                    .matches_current(
-                                        &this.data,
-                                        &this.credentials,
-                                        conclave::download_preview::SavedPdfPane::Media,
-                                    ),
-                                _ => true,
-                            });
-                            this.dot_saved_preview =
-                                preview.map(|snapshot| DotSavedPreview::new(expected, snapshot));
-                        }
-                        format!("Saved new file: {bytes} bytes • SHA-256 {sha}")
-                    }
-                    Err(e) => format!("Download not confirmed: {e}"),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
     }
     // An invalidated picker keeps only an empty-path marker until Discard
     // clears its rows. Never fall back to manual-root mode for those rows.
@@ -17288,6 +17162,7 @@ impl View {
                             let received_download_visible = !known_rows.is_empty()
                                 || !part_rows.is_empty()
                                 || !self.dot_download_path.read(cx).value().is_empty()
+                                || self.room_file_save_active()
                                 || self.account_file_review.is_some()
                                 || self.account_file_worker.is_some()
                                 || self.history_part_review.is_some()
@@ -17414,15 +17289,14 @@ impl View {
                             .when(received_download_visible, |panel| panel
                             .child(div().id("dot-received-download-heading").text_sm().child("Download observed room attachments").test_support())
                             .child(div().id("dot-received-download-path").child(Input::new(&self.dot_download_path)).test_support())
-                            .child(div().text_xs().child("Choose an exact new output filename, then click the observed file below. No overwrite or auto-open."))
+                            .child(div().text_xs().child("Save opens the system chooser. Enter a new output path only for the separate fresh-history or account-file alternatives. No overwrite or auto-open."))
                             .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
                                 known_rows.into_iter().enumerate().map(|(n,(remote,file,att,local_message))|{
                                     let alternative=conclave::dot::account_file_id(file).then(||self.account_file_save_button(id,local_message,remote,file,att,cx));
                                     let preview=self.room_file_preview_button(id,local_message,remote,file,att,cx);
                                     let history_alternative=self.history_file_save_button(id,local_message,remote,att,cx);
-                                    let remote=remote.clone();let file=file.clone();
                                     v_flex().gap_1()
-                                        .child(Button::new(SharedString::from(format!("dot-download-{n}"))).label(format!("Save {} ({})",att.name.as_deref().unwrap_or("attachment"),file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_file(id,remote.clone(),file.clone(),cx))))
+                                        .child(self.room_file_save_button(n,id,local_message,remote,file,att,cx))
                                         .child(preview)
                                         .child(history_alternative)
                                         .when_some(alternative,|row,button|row.child(button))
