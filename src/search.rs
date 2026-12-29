@@ -239,6 +239,65 @@ pub fn resolve<'a>(snapshot: &'a Snapshot, source: &Source, message: Id) -> Opti
         .iter()
         .find(|m| m.id == message && !deleted(snapshot, source, m))
 }
+// Short sources retain the exact singleton predicate: building a full
+// index for just one/few remote rows costs more than direct lookup.
+// The cutoffs are conservative measured controls (not a global cache).
+enum SearchDeletion<'a> {
+    Legacy,
+    None,
+    Direct(crate::dot_tombstone::DirectDeletionIndex<'a>),
+    Group(std::collections::BTreeSet<Id>),
+}
+
+impl<'a> SearchDeletion<'a> {
+    fn new(snapshot: &'a Snapshot, source: &Source, messages: &[Message]) -> Self {
+        if messages.is_empty() || snapshot.dot_tombstones.is_empty() {
+            return Self::None;
+        }
+        match *source {
+            Source::Account(id) => {
+                match messages
+                    .iter()
+                    .filter(|m| m.remote_id.is_some())
+                    .take(10)
+                    .count()
+                {
+                    0 => Self::None,
+                    10 => Self::Direct(snapshot.dot_direct_deletion_index(id)),
+                    _ => Self::Legacy,
+                }
+            }
+            Source::Room(id) => {
+                // Use the same first matching room as the old deletion
+                // predicate, including malformed duplicate room IDs.
+                match snapshot.rooms.iter().find(|r| r.id == id) {
+                    Some(room) if room.projection_provenance.is_empty() => Self::None,
+                    Some(room)
+                        if messages.len() >= 100 && room.projection_provenance.len() >= 100 =>
+                    {
+                        Self::Group(snapshot.dot_group_deleted_rows(id))
+                    }
+                    Some(_) => Self::Legacy,
+                    None => Self::None,
+                }
+            }
+            Source::Archived(_) => Self::None,
+        }
+    }
+
+    fn contains(&self, snapshot: &Snapshot, source: &Source, message: &Message) -> bool {
+        match self {
+            Self::Legacy => deleted(snapshot, source, message),
+            Self::None => false,
+            Self::Direct(index) => message
+                .remote_id
+                .as_deref()
+                .is_some_and(|remote| index.contains(remote)),
+            Self::Group(rows) => rows.contains(&message.id),
+        }
+    }
+}
+
 pub fn search(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results> {
     let trimmed = query.trim();
     if trimmed.is_empty()
@@ -260,9 +319,12 @@ pub fn search(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results>
     let mut total = 0usize;
     let mut scan_limited = false;
     let mut visit = |source: Source, title: &str, messages: &[Message]| {
-        let route = jump_route(snapshot, &source);
+        // A route digest is only needed for a hit admitted to the bounded
+        // top set. Cache even None for this immutable source visit.
+        let mut route = None;
+        let deletion = SearchDeletion::new(snapshot, &source, messages);
         for m in messages {
-            if deleted(snapshot, &source, m) {
+            if deletion.contains(snapshot, &source, m) {
                 continue;
             }
             bytes = bytes.saturating_add(m.text.len() + 64);
@@ -300,14 +362,16 @@ pub fn search(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results>
                 sender: sender.into(),
                 timestamp: m.created_at_ms,
                 snippet: snippet(&m.text, &flat_needle),
-                jump: route.and_then(|route| {
-                    Some(JumpKey {
-                        source: source.clone(),
-                        message: m.id,
-                        route,
-                        revision: digest(m)?,
-                    })
-                }),
+                jump: (*route.get_or_insert_with(|| jump_route(snapshot, &source))).and_then(
+                    |route| {
+                        Some(JumpKey {
+                            source: source.clone(),
+                            message: m.id,
+                            route,
+                            revision: digest(m)?,
+                        })
+                    },
+                ),
             };
             top.insert(key, hit);
             if top.len() > limit {
@@ -856,5 +920,360 @@ mod tests {
                 single[4] / bulk[4]
             );
         }
+    }
+
+    fn search_legacy(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results> {
+        let trimmed = query.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > MAX_QUERY
+            || limit == 0
+            || limit > MAX_RESULTS
+        {
+            return Err(Error::Invalid("search query or result limit"));
+        }
+        let needle = lower(trimmed);
+        let flat_needle = lower(&trimmed.split_whitespace().collect::<Vec<_>>().join(" "));
+        let names: BTreeMap<_, _> = snapshot
+            .accounts
+            .iter()
+            .map(|a| (a.id, a.name.as_str()))
+            .collect();
+        let mut top = BTreeMap::new();
+        let mut bytes = 0usize;
+        let mut total = 0usize;
+        let mut scan_limited = false;
+        let mut visit = |source: Source, title: &str, messages: &[Message]| {
+            let route = jump_route(snapshot, &source);
+            for m in messages {
+                if deleted(snapshot, &source, m) {
+                    continue;
+                }
+                bytes = bytes.saturating_add(m.text.len() + 64);
+                if bytes > MAX_SCAN {
+                    scan_limited = true;
+                    break;
+                }
+                let sender = match m.role {
+                    Role::User => "You",
+                    Role::System => "System",
+                    Role::Assistant => m
+                        .member
+                        .and_then(|id| names.get(&id).copied())
+                        .unwrap_or("Assistant"),
+                };
+                if !lower(&m.text).contains(&needle)
+                    && !lower(sender).contains(&needle)
+                    && !lower(title).contains(&needle)
+                {
+                    continue;
+                }
+                total += 1;
+                let key = (m.created_at_ms, source.clone(), m.id);
+                if top.len() >= limit
+                    && top
+                        .first_key_value()
+                        .is_some_and(|(lowest, _)| *lowest >= key)
+                {
+                    continue;
+                }
+                let hit = Hit {
+                    source: source.clone(),
+                    message: m.id,
+                    title: title.into(),
+                    sender: sender.into(),
+                    timestamp: m.created_at_ms,
+                    snippet: snippet(&m.text, &flat_needle),
+                    jump: route.and_then(|route| {
+                        Some(JumpKey {
+                            source: source.clone(),
+                            message: m.id,
+                            route,
+                            revision: digest(m)?,
+                        })
+                    }),
+                };
+                top.insert(key, hit);
+                if top.len() > limit {
+                    top.pop_first();
+                }
+            }
+        };
+        for (id, c) in &snapshot.conversations {
+            let name = names.get(id).copied().unwrap_or("Account");
+            let title = snapshot
+                .local_title(*id)
+                .map_or_else(|_| name.to_owned(), |chat| format!("{name} • {chat}"));
+            visit(Source::Account(*id), &title, &c.messages);
+        }
+        for r in &snapshot.rooms {
+            visit(Source::Room(r.id), &r.name, &r.messages);
+        }
+        for (key, c) in &snapshot.saved_sessions {
+            let name = names.get(&c.account).copied().unwrap_or("Account");
+            let chat = if *key == crate::sessions::key(c.account, None) {
+                "Default chat"
+            } else {
+                snapshot
+                    .local_sessions
+                    .iter()
+                    .find(|r| {
+                        r.account == c.account
+                            && crate::sessions::key(c.account, Some(r.id)) == *key
+                    })
+                    .map_or("archived session", |r| r.title.as_str())
+            };
+            let title = format!("{name} • {chat}");
+            visit(Source::Archived(key.clone()), &title, &c.messages);
+        }
+        Ok(Results {
+            hits: top.into_values().rev().collect(),
+            total,
+            scan_limited,
+        })
+    }
+    fn scan_account(i: usize) -> Account {
+        let mut a = Account::new(
+            &format!("Synthetic account {i}"),
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.remote_profile = Some(format!("profile-{i}"));
+        a.remote_room = Some(format!("room-{i}"));
+        a
+    }
+    fn scan_message(role: Role, i: usize, member: Option<Id>, remote: Option<String>) -> Message {
+        let text = if i % 100 == 0 {
+            format!("needle row {i}")
+        } else {
+            format!("ordinary text row {i}")
+        };
+        let mut row = Message::new(role, text, member, Delivery::Accepted).unwrap();
+        row.created_at_ms = (i + 1) as u64;
+        row.remote_id = remote;
+        row
+    }
+    fn tombstones_fixture(state: &mut Snapshot, a: &Account, matching: usize, count: usize) {
+        for n in 0..count {
+            // First matching IDs deliberately intermix retained deleted rows
+            // and matching/nonmatching search text; remaining rows are
+            // older observations absent from the current local history.
+            let id = if n < matching {
+                format!("visible-{}", n * 80)
+            } else {
+                format!("prior-{n}")
+            };
+            let row=crate::dot_tombstone::RemoteTombstone::from_wire(a,&serde_json::json!({
+                "room_id":a.remote_room.as_deref().unwrap(),"id":id,"deleted_at":"2026-01-01T00:00:00Z"
+            })).unwrap().unwrap();
+            state.dot_tombstones.insert(a, row).unwrap();
+        }
+    }
+    fn scan_direct(rows: usize, tombstones: usize) -> Snapshot {
+        let mut state = Snapshot::default();
+        let a = scan_account(0);
+        state.add_account(a.clone()).unwrap();
+        state.conversations.insert(
+            a.id,
+            Conversation {
+                account: a.id,
+                messages: (0..rows)
+                    .map(|i| scan_message(Role::Assistant, i, None, Some(format!("visible-{i}"))))
+                    .collect(),
+            },
+        );
+        tombstones_fixture(&mut state, &a, (rows / 80).min(tombstones), tombstones);
+        state.validate().unwrap();
+        state
+    }
+    fn scan_group_rows(rows: usize) -> Snapshot {
+        let mut state = Snapshot::default();
+        let accounts = (0..8).map(scan_account).collect::<Vec<_>>();
+        for a in &accounts {
+            state.add_account(a.clone()).unwrap();
+        }
+        state
+            .create_owned_room(
+                "Synthetic group",
+                accounts.iter().map(|a| a.id).collect(),
+                RoomMode::Manual,
+            )
+            .unwrap();
+        for i in 0..rows {
+            let a = &accounts[i % accounts.len()];
+            let remote = Some(format!("visible-{}", i / accounts.len()));
+            let source = scan_message(Role::Assistant, i, None, remote.clone());
+            let mut public = scan_message(Role::Assistant, i, Some(a.id), remote);
+            public.created_at_ms = source.created_at_ms;
+            let epoch = state.rooms[0].member_epoch(a.id).unwrap();
+            let stamp =
+                crate::room_projected_provenance::ProjectionProvenance::new(a, epoch, &source)
+                    .unwrap();
+            state.rooms[0]
+                .projection_provenance
+                .insert(public.id, stamp);
+            state.rooms[0].messages.push(public);
+            state
+                .conversations
+                .entry(a.id)
+                .or_insert_with(|| Conversation {
+                    account: a.id,
+                    messages: Vec::new(),
+                })
+                .messages
+                .push(source);
+        }
+        // Two exact member scopes at the global maximum.
+        tombstones_fixture(&mut state, &accounts[0], 15, 4096);
+        tombstones_fixture(&mut state, &accounts[1], 15, 4096);
+        state.validate().unwrap();
+        crate::room_projected_provenance::validate_persisted_contents(&state).unwrap();
+        state
+    }
+    fn scan_no_hits_groups() -> Snapshot {
+        let mut state = Snapshot::default();
+        let accounts = (0..512).map(scan_account).collect::<Vec<_>>();
+        for a in &accounts {
+            state.add_account(a.clone()).unwrap();
+        }
+        for (i, member_accounts) in accounts.chunks(32).enumerate() {
+            state
+                .create_owned_room(
+                    &format!("Synthetic group {i}"),
+                    member_accounts.iter().map(|a| a.id).collect(),
+                    RoomMode::Manual,
+                )
+                .unwrap();
+            state.rooms.last_mut().unwrap().messages.push(
+                Message::new(
+                    Role::User,
+                    "ordinary group row".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            );
+        }
+        state.validate().unwrap();
+        state
+    }
+    fn assert_search_same(expected: &Results, actual: &Results) {
+        assert_eq!(
+            serde_json::to_vec(expected).unwrap(),
+            serde_json::to_vec(actual).unwrap()
+        );
+        assert_eq!(
+            expected
+                .hits
+                .iter()
+                .map(|h| h.jump.as_ref())
+                .collect::<Vec<_>>(),
+            actual
+                .hits
+                .iter()
+                .map(|h| h.jump.as_ref())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn search_scan_preserves_exact_legacy_hits_and_keys() {
+        for state in [
+            scan_direct(1, 8),
+            scan_direct(10, 8),
+            scan_direct(100, 8),
+            scan_direct(100, 0),
+            scan_group_rows(10),
+            scan_group_rows(100),
+            scan_no_hits_groups(),
+        ] {
+            for query in [" needle ", "ordinary", "Synthetic", "Assistant", "absent"] {
+                for limit in [1, 17, 100] {
+                    assert_search_same(
+                        &search_legacy(&state, query, limit).unwrap(),
+                        &search(&state, query, limit).unwrap(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_scan_preserves_historical_provenance_duplicate_room_and_archived() {
+        let mut state = scan_group_rows(100);
+        let group = state.rooms[0].id;
+        let account = state.accounts[0].clone();
+        // Same remote identity in multiple member scopes is not one deletion.
+        let first = state.rooms[0].messages[0].clone();
+        let third = state.rooms[0].messages[2].clone();
+        assert_eq!(first.remote_id, third.remote_id);
+        assert!(deleted(&state, &Source::Room(group), &first));
+        assert!(!deleted(&state, &Source::Room(group), &third));
+        // Direct route changes do not reinterpret durable historical public stamps.
+        state.accounts[0].remote_profile = Some("changed-profile".into());
+        state.accounts[0].remote_room = Some("changed-room".into());
+        assert!(deleted(&state, &Source::Room(group), &first));
+        let mut archived = first.clone();
+        archived.id = Id::new_v4();
+        state.saved_sessions.insert(
+            format!("{}:local", account.id),
+            Conversation {
+                account: account.id,
+                messages: vec![archived.clone()],
+            },
+        );
+        // Two malformed rooms share one source ID; the old predicate still
+        // uses first-room provenance, while no jump route is authorized.
+        let mut duplicate = state.rooms[0].clone();
+        duplicate.projection_provenance.clear();
+        duplicate.name = "duplicate".into();
+        duplicate.messages[0].text = "unique duplicate needle".into();
+        state.rooms.push(duplicate);
+        for query in ["needle", "ordinary", "duplicate", "Synthetic"] {
+            let old = search_legacy(&state, query, 100).unwrap();
+            let new = search(&state, query, 100).unwrap();
+            assert_search_same(&old, &new);
+            assert!(
+                new.hits
+                    .iter()
+                    .filter(|h| h.source == Source::Room(group))
+                    .all(|h| h.jump.is_none())
+            );
+        }
+        let results = search(&state, "needle", 100).unwrap();
+        assert!(
+            results
+                .hits
+                .iter()
+                .any(|h| h.message == archived.id && h.jump.is_none())
+        );
+        assert!(
+            !results
+                .hits
+                .iter()
+                .any(|h| h.source == Source::Room(group) && h.message == first.id)
+        );
+    }
+
+    #[test]
+    fn search_scan_preserves_exact_max_scan_truncation() {
+        let mut state = scan_direct(264, 1);
+        let account = state.accounts[0].id;
+        let rows = &mut state.conversations.get_mut(&account).unwrap().messages;
+        // True production cap; deleted first row must not consume byte budget.
+        for row in rows.iter_mut() {
+            row.text = "x".repeat(crate::MAX_TEXT);
+        }
+        // (MAX_TEXT + 64) * 255 < MAX_SCAN, next live row crosses cap.
+        rows[255].text = "needle admitted at boundary".into();
+        rows[256].text = "needle still admitted".into();
+        rows[259].text = "needle must not be scanned".into();
+        let old = search_legacy(&state, "needle", 100).unwrap();
+        let new = search(&state, "needle", 100).unwrap();
+        assert!(old.scan_limited);
+        assert_eq!(old.total, 2);
+        assert_search_same(&old, &new);
+        assert!(new.hits.iter().all(|h| !h.snippet.contains("must not")));
     }
 }
