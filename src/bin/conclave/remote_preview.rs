@@ -879,9 +879,9 @@ mod tests {
             "",
         )
         .unwrap();
+        account.set_dot_account_id("fixture-workspace").unwrap();
         account.remote_profile = Some("fixture-profile".into());
         account.remote_room = Some("fixture-room".into());
-        account.set_dot_account_id("fixture-workspace").unwrap();
         let aid = account.id;
         data.add_account(account.clone()).unwrap();
         store.save(&data).unwrap();
