@@ -205,15 +205,25 @@ pub fn direct_labels(state: &Snapshot, id: Id) -> BTreeMap<Id, ReplyDisplay> {
     {
         return BTreeMap::new();
     }
+    // Keep both source and quote-target deletions scoped to the exact
+    // current account/room. A long transcript needs only one immutable
+    // tombstone scan, rather than rebuilding that scope for every row.
+    let deleted = state.dot_direct_deletion_index(id);
+    labels_for_current_room(messages, room, |remote| deleted.contains(remote))
+}
+
+fn labels_for_current_room(
+    messages: &[crate::Message],
+    room: &str,
+    deleted: impl Fn(&str) -> bool,
+) -> BTreeMap<Id, ReplyDisplay> {
     let mut local = BTreeMap::<ReplyKey, Option<usize>>::new();
     let mut keys = vec![None; messages.len()];
     for (index, message) in messages.iter().enumerate() {
         let Some(remote) = message.remote_id.as_deref().filter(|r| valid_id(r)) else {
             continue;
         };
-        if message.delivery != Delivery::Accepted
-            || message.role == Role::System
-            || state.dot_message_deleted_at(id, remote).is_some()
+        if message.delivery != Delivery::Accepted || message.role == Role::System || deleted(remote)
         {
             continue;
         }
@@ -331,6 +341,173 @@ mod tests {
         s.append(a.id, m).unwrap();
         local
     }
+    fn old_predicate_labels(state: &Snapshot, account: &Account) -> BTreeMap<Id, ReplyDisplay> {
+        labels_for_current_room(
+            state.messages(account.id),
+            account.remote_room.as_deref().unwrap(),
+            |remote| state.dot_message_deleted_at(account.id, remote).is_some(),
+        )
+    }
+
+    fn tombstone(account: &Account, room: &str, remote: &str) -> Value {
+        json!({"scope":{
+            "account":account.id,
+            "profile":account.remote_profile,
+            "room":room,
+            "workspace":account.dot_account_id
+        },"remote_id":remote,"deleted_at_ms":1})
+    }
+
+    fn dense_fixture(n: usize, tombstones: usize) -> (Snapshot, Account, Id) {
+        let (mut state, account) = state();
+        let mut messages = Vec::with_capacity(n);
+        for i in 0..n {
+            let remote = format!("fixture-{i}");
+            let mut m = Message::new(
+                Role::Assistant,
+                format!("Local row {i}"),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            m.remote_id = Some(remote.clone());
+            if i == n - 1 {
+                m.dot_observation = crate::dot_observation::parse(
+                    &json!({}),
+                    None,
+                    None,
+                    parse(
+                        &json!({"reply_to":{"message_id":"fixture-0"}}),
+                        "room",
+                        &remote,
+                    ),
+                )
+                .unwrap();
+            }
+            messages.push(m);
+        }
+        let reply = messages.last().unwrap().id;
+        state.conversations.insert(
+            account.id,
+            crate::Conversation {
+                account: account.id,
+                messages,
+            },
+        );
+        let rows: Vec<_> = (0..tombstones)
+            .map(|n| tombstone(&account, "room", &format!("irrelevant-{n}")))
+            .collect();
+        state.dot_tombstones = serde_json::from_value(json!({"rows":rows})).unwrap();
+        state.validate().unwrap();
+        assert!((serde_json::to_vec(&state).unwrap().len() as u64) < crate::store::MAX_STORE_BYTES);
+        (state, account, reply)
+    }
+
+    #[test]
+    fn reply_label_index_matches_old_scope_for_dense_history_and_deleted_rows() {
+        let (mut state, account, reply) = dense_fixture(512, 512);
+        let compare = |s: &Snapshot| {
+            let labels = direct_labels(s, account.id);
+            assert_eq!(labels, old_predicate_labels(s, &account));
+            labels
+        };
+        assert_eq!(
+            compare(&state).get(&reply),
+            Some(&ReplyDisplay::Resolved {
+                kind: ReplyKind::Direct,
+                snippet: "Local row 0".into(),
+            })
+        );
+        let root = row(
+            &mut state,
+            &account,
+            "root-reply",
+            "Root",
+            json!({
+                "reply_to":{"message_id":"fixture-2"},"reply_root_message_id":"fixture-1"
+            }),
+        );
+        let cycle_a = row(
+            &mut state,
+            &account,
+            "cycle-a",
+            "A",
+            json!({"reply_to":{"message_id":"cycle-b"}}),
+        );
+        let cycle_b = row(
+            &mut state,
+            &account,
+            "cycle-b",
+            "B",
+            json!({"reply_to":{"message_id":"cycle-a"}}),
+        );
+        assert!(matches!(
+            compare(&state).get(&root),
+            Some(ReplyDisplay::Resolved { .. })
+        ));
+        assert_eq!(
+            compare(&state).get(&cycle_a),
+            Some(&ReplyDisplay::Unresolved)
+        );
+        assert_eq!(
+            compare(&state).get(&cycle_b),
+            Some(&ReplyDisplay::Unresolved)
+        );
+
+        // A same remote ID in a historical, noncurrent room does not delete
+        // the current quote target. Exact current source and root do.
+        state.dot_tombstones = serde_json::from_value(json!({"rows":[
+            tombstone(&account,"other-room","fixture-0"),
+            tombstone(&account,"room","fixture-1"),
+            tombstone(&account,"room","cycle-a"),
+        ]}))
+        .unwrap();
+        state.validate().unwrap();
+        let labels = compare(&state);
+        assert!(matches!(
+            labels.get(&reply),
+            Some(ReplyDisplay::Resolved { .. })
+        ));
+        assert_eq!(labels.get(&root), Some(&ReplyDisplay::Unresolved));
+        assert!(!labels.contains_key(&cycle_a));
+        assert_eq!(labels.get(&cycle_b), Some(&ReplyDisplay::Unresolved));
+
+        let mut target_deleted = state.clone();
+        target_deleted.dot_tombstones = serde_json::from_value(json!({"rows":[
+            tombstone(&account,"room","fixture-0"),
+            tombstone(&account,"room","root-reply"),
+        ]}))
+        .unwrap();
+        let labels = compare(&target_deleted);
+        assert_eq!(labels.get(&reply), Some(&ReplyDisplay::Unresolved));
+        assert!(!labels.contains_key(&root));
+
+        let mut duplicate = state.clone();
+        row(
+            &mut duplicate,
+            &account,
+            "fixture-0",
+            "duplicate",
+            json!({}),
+        );
+        assert_eq!(
+            compare(&duplicate).get(&reply),
+            Some(&ReplyDisplay::Unresolved)
+        );
+
+        // No reply metadata at all must still return before indexing.
+        let mut no_replies = state;
+        for message in &mut no_replies
+            .conversations
+            .get_mut(&account.id)
+            .unwrap()
+            .messages
+        {
+            message.dot_observation = None;
+        }
+        assert!(direct_labels(&no_replies, account.id).is_empty());
+    }
+
     #[test]
     fn reply_parse_never_retains_raw_unobserved_id_or_quote() {
         for v in [
