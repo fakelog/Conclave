@@ -498,11 +498,10 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
                     .contains("chosen.txt | text/plain")
             );
             assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
-            let edited = v
-                .dot_files_input
-                .read(cx)
-                .value()
-                .replace("chosen.txt | text/plain", "renamed.log | text/plain");
+            let edited = v.dot_files_input.read(cx).value().replace(
+                "chosen.txt | text/plain",
+                "renamed.log | application/octet-stream",
+            );
             v.dot_files_input
                 .update(cx, |i, cx| i.set_value(edited, w, cx));
             v.composer
@@ -547,6 +546,25 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
             assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
             v.choose_dot_files(id, w, cx);
             raw
+        })
+        .unwrap();
+    // Six additional paths plus three existing exceed the same eight-file
+    // cap. The entire attempted append is rejected; no path grant changes.
+    cx.simulate_path_prompt_response(|_| {
+        Some(
+            (0..6)
+                .map(|i| dir.path().join(format!("over-{i}.txt")))
+                .collect(),
+        )
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, all);
+            assert_eq!(v.dot_files_input.read(cx).value(), combined);
+            assert!(v.status.contains("No files added"));
+            assert!(v.dot_files.is_none() && v.busy.is_empty());
+            v.choose_dot_files(id, w, cx);
         })
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
@@ -597,10 +615,51 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
     cx.simulate_path_prompt_response(|_| Some(vec![invalidated.clone()]));
     cx.run_until_parked();
     window
+        .update(cx, |v, _, cx| {
+            assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, all);
+            assert_eq!(v.dot_files_input.read(cx).value(), combined);
+            assert!(v.dot_files.is_none() && v.busy.is_empty());
+            assert!(!path.exists() && !second.exists() && !appended.exists());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+        })
+        .unwrap();
+    // Materialize only exact chosen synthetic paths after all selections.
+    // The existing explicit Prepare reads them as one ordered local review.
+    std::fs::create_dir_all(appended.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"first exact").unwrap();
+    std::fs::write(&second, b"a,b").unwrap();
+    std::fs::write(&appended, b"{}").unwrap();
+    window
+        .update(cx, |v, _, cx| v.prepare_dot_files(id, cx))
+        .unwrap();
+    cx.run_until_parked();
+    window
         .update(cx, |v, w, cx| {
             assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, all);
             assert_eq!(v.dot_files_input.read(cx).value(), combined);
             assert_eq!(v.composer.read(cx).value().as_ref(), "kept caption");
+            let review = v.dot_files.as_ref().unwrap();
+            assert_eq!(review.prompt, "kept caption");
+            assert_eq!(review.selection, combined.as_ref());
+            assert_eq!(
+                review
+                    .journal
+                    .files
+                    .iter()
+                    .map(|f| (f.name.as_str(), f.mime_type.as_str(), f.bytes))
+                    .collect::<Vec<_>>(),
+                vec![
+                    ("renamed.log", "application/octet-stream", 11),
+                    ("table.csv", "text/csv", 3),
+                    ("extra.json", "application/json", 2)
+                ]
+            );
+            assert!(v.attachment_append_pin(id, cx).is_none());
+            assert!(v.attachment_choose_reason(id, cx).is_some());
+            v.choose_dot_files(id, w, cx);
+            assert!(v.dot_picker_request.is_none());
+            assert!(v.dot_files.is_some() && v.busy.is_empty());
+            assert!(v.data.messages(id).is_empty());
             assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
             v.composer.update(cx, |i, cx| i.set_value("", w, cx));
             // Revoking a picker grant must not reinterpret the existing
