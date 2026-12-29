@@ -1,7 +1,7 @@
 //! Exact group-transcript reply actions. No relay, implicit final classification
 //! or full-transcript fallback; share only by an explicit local clipboard/file.
 use super::*;
-use conclave::artifact_gallery::{self as gallery, FinalExportReview, GroupReplyPin, Key, Source};
+use conclave::artifact_gallery::{self as gallery, FinalExportReview, GroupReplyPin, Key};
 use gpui_kit::component::{ActiveTheme, WindowExt as _, dialog::DialogId};
 
 /// One exact, session-only presentation of a reviewed group forward.
@@ -253,12 +253,63 @@ impl ForwardOpenPin {
     }
 }
 
+/// A painted public reply and current group view. Local export does not
+/// require credentials or reinterpret a former public author as current.
+#[derive(Clone)]
+struct GroupFinalScope {
+    source: GroupReplyPin,
+    navigation: Id,
+    settings: Id,
+}
+impl GroupFinalScope {
+    fn new(view: &View, source: GroupReplyPin) -> Self {
+        Self {
+            source,
+            navigation: view.profile_switch_route_generation,
+            settings: view.app_settings_scope_generation,
+        }
+    }
+    fn current_key(&self, view: &View) -> Option<Key> {
+        if !view.group_reply_route_ok(self.source.group())
+            || self.navigation != view.profile_switch_route_generation
+            || self.settings != view.app_settings_scope_generation
+        {
+            return None;
+        }
+        self.source.final_key(&view.data)
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+struct GroupFinalActionPin {
+    handle: DialogId,
+    generation: Id,
+    path: String,
+}
 pub(super) struct GroupFinalDialog {
     handle: DialogId,
+    scope: GroupFinalScope,
     key: Key,
     path: Entity<InputState>,
+    path_value: String,
+    generation: Id,
+    chooser: Option<GroupFinalActionPin>,
+    chooser_status: Option<&'static str>,
     review: Option<FinalExportReview>,
     error: Option<String>,
+}
+impl GroupFinalDialog {
+    fn action_pin(&self, cx: &App) -> GroupFinalActionPin {
+        GroupFinalActionPin {
+            handle: self.handle,
+            generation: self.generation,
+            path: self.path.read(cx).value().to_string(),
+        }
+    }
+    fn retire_actions(&mut self) {
+        self.generation = Id::new_v4();
+        self.chooser = None;
+        self.review = None;
+    }
 }
 /// BotArk RoomView onMentionReply prepares the composer; use exact
 /// UUID recipient chips instead of a possibly ambiguous display-name alias.
@@ -626,6 +677,7 @@ impl View {
                     .on_click(actions.listener(move |v,_,w,cx|if let Some(pin)=opening.as_ref(){v.prepare_painted_group_forward(pin,w,cx)}))
             }))
             .when(final_deliverable, |p| {
+                let scope = GroupFinalScope::new(self, pin);
                 p.child(
                     Button::new(SharedString::from(format!("group-export-final-{id}")))
                         .small()
@@ -633,16 +685,22 @@ impl View {
                         .label("Export Markdown")
                         .tooltip("Save only this final to a new local Markdown file")
                         .on_click(
-                            actions.listener(move |v, _, w, cx| v.open_group_final_export(&pin, w, cx)),
+                            actions.listener(move |v, _, w, cx| v.open_group_final_export(&scope, w, cx)),
                         ),
                 )
             })
     }
-    fn group_final_key_ok(&self, key: &Key) -> bool {
-        let Source::Group(group) = key.source else {
-            return false;
-        };
-        self.group_reply_route_ok(group) && gallery::can_export_group_final(&self.data, key)
+    fn group_final_scope_current(&self, handle: DialogId) -> bool {
+        self.group_final_dialog.as_ref().is_some_and(|d| {
+            d.handle == handle && d.scope.current_key(self).as_ref() == Some(&d.key)
+        })
+    }
+    fn group_final_action_current(&self, pin: &GroupFinalActionPin, cx: &App) -> bool {
+        self.group_final_scope_current(pin.handle)
+            && self
+                .group_final_dialog
+                .as_ref()
+                .is_some_and(|d| d.action_pin(cx) == *pin)
     }
     fn group_final_matches(&self, handle: DialogId) -> bool {
         self.group_final_dialog
@@ -657,14 +715,14 @@ impl View {
     }
     fn open_group_final_export(
         &mut self,
-        pin: &GroupReplyPin,
+        scope: &GroupFinalScope,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.group_final_dialog.is_some() || !self.group_reply_route_ok(pin.group()) {
+        if self.group_final_dialog.is_some() || w.has_active_dialog(cx) || w.has_active_sheet(cx) {
             return;
         }
-        let Some(key) = pin.final_key(&self.data) else {
+        let Some(key) = scope.current_key(self) else {
             self.status =
                 "Final answer changed or is not classified as a final; nothing exported".into();
             cx.notify();
@@ -676,12 +734,14 @@ impl View {
                 .group_final_dialog
                 .as_mut()
                 .filter(|d| d.path.entity_id() == observed.entity_id())
-                && d.review.as_ref().is_some_and(|r| {
-                    r.summary().destination.to_str() != Some(d.path.read(cx).value().as_ref())
-                })
             {
-                d.review = None;
-                d.error = None;
+                let value = d.path.read(cx).value().to_string();
+                if value != d.path_value {
+                    d.path_value = value;
+                    d.retire_actions();
+                    d.error = None;
+                    d.chooser_status = None;
+                }
             }
             cx.notify();
         })
@@ -715,49 +775,58 @@ impl View {
                     v.group_final_body(cx).into_any_element()
                 })
             });
-            let footer =
-                weak.upgrade().map(|entity| {
-                    entity.update(app, |v, cx| {
-                        if !v.group_final_matches(handle) {
-                            return div().into_any_element();
-                        }
-                        let d = v.group_final_dialog.as_ref().unwrap();
-                        let available = v.group_final_key_ok(&d.key);
-                        let reviewed = available
-                            && d.review.as_ref().is_some_and(|r| {
-                                r.summary().destination.to_str()
-                                    == Some(d.path.read(cx).value().as_ref())
-                            });
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(Button::new("group-final-cancel").label("Cancel").on_click(
-                                cx.listener(move |v, _, w, cx| {
-                                    if v.group_final_matches(handle) {
-                                        v.close_group_final_dialog(w, cx);
+            let footer = weak.upgrade().map(|entity| {
+                entity.update(app, |v, cx| {
+                    if !v.group_final_matches(handle) {
+                        return div().into_any_element();
+                    }
+                    let d = v.group_final_dialog.as_ref().unwrap();
+                    let available = v.group_final_scope_current(handle);
+                    let pin = d.action_pin(cx);
+                    let review_pin = pin.clone();
+                    let pending = d.chooser.is_some();
+                    let approval = d
+                        .review
+                        .as_ref()
+                        .filter(|r| {
+                            available
+                                && !pending
+                                && r.summary().destination.to_str() == Some(pin.path.as_str())
+                        })
+                        .map(|r| r.summary().approval_sha256.clone());
+                    let reviewed = approval.is_some();
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(Button::new("group-final-cancel").label("Cancel").on_click(
+                            cx.listener(move |v, _, w, cx| {
+                                if v.group_final_matches(handle) {
+                                    v.close_group_final_dialog(w, cx);
+                                }
+                            }),
+                        ))
+                        .child(
+                            Button::new("group-final-review")
+                                .label("Review Markdown")
+                                .disabled(!available || pending || reviewed)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.review_group_final(&review_pin, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("group-final-confirm")
+                                .primary()
+                                .label("Save reviewed final")
+                                .disabled(!reviewed)
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    if let Some(approval) = &approval {
+                                        v.confirm_group_final(&pin, approval, w, cx)
                                     }
-                                }),
-                            ))
-                            .child(
-                                Button::new("group-final-review")
-                                    .label("Review Markdown")
-                                    .disabled(!available || reviewed)
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        v.review_group_final(handle, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("group-final-confirm")
-                                    .primary()
-                                    .label("Save reviewed final")
-                                    .disabled(!reviewed)
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.confirm_group_final(handle, w, cx)
-                                    })),
-                            )
-                            .into_any_element()
-                    })
-                });
+                                })),
+                        )
+                        .into_any_element()
+                })
+            });
             let on_close = weak.clone();
             dialog
                 .title("Export this final answer")
@@ -777,8 +846,13 @@ impl View {
         handle_cell.set(Some(handle));
         self.group_final_dialog = Some(GroupFinalDialog {
             handle,
+            scope: scope.clone(),
             key,
             path,
+            path_value: String::new(),
+            generation: Id::new_v4(),
+            chooser: None,
+            chooser_status: None,
             review: None,
             error: None,
         });
@@ -792,10 +866,25 @@ impl View {
         let Some(d) = self.group_final_dialog.as_ref() else {
             return p;
         };
+        let current = self.group_final_scope_current(d.handle);
+        let pin = d.action_pin(cx);
+        let pending = d.chooser.is_some();
         p=p.child(div().text_sm().child("Only the selected final answer will be saved. No other messages, retained private history, attachments or remote sharing."))
-            .child(div().id("group-final-path").test_support().child(Input::new(&d.path)));
-        if !self.group_final_key_ok(&d.key) {
+            .child(h_flex().min_w_0().gap_2().items_center()
+                .child(div().id("group-final-path").flex_1().min_w_0().test_support().child(Input::new(&d.path)))
+                .child(Button::new("group-final-choose-destination").small()
+                    .label(if pending {"Choosing…"} else {"Choose…"}).disabled(!current || pending)
+                    .on_click(cx.listener(move |v,_,w,cx| v.choose_group_final_destination(&pin,w,cx)))));
+        if !current {
             return p.child(div().text_sm().child("The selected group or answer changed. Close this review and select the answer again."));
+        }
+        if let Some(status) = d.chooser_status {
+            p = p.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(status),
+            );
         }
         if let Some(review) = &d.review {
             let summary = review.summary();
@@ -833,57 +922,174 @@ impl View {
         }
         p
     }
-    fn review_group_final(&mut self, handle: DialogId, cx: &mut Context<Self>) {
-        if !self.group_final_matches(handle) {
+    fn choose_group_final_destination(
+        &mut self,
+        pin: &GroupFinalActionPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.group_final_action_current(pin, cx) {
+            return;
+        }
+        let d = self.group_final_dialog.as_mut().unwrap();
+        if d.chooser.is_some() {
+            return;
+        }
+        // Retire the prior destination review. Selection only fills the
+        // path; no review, file operation or provider access happens here.
+        d.retire_actions();
+        d.path_value = pin.path.clone();
+        d.error = None;
+        let Some(dirs) = directories::BaseDirs::new() else {
+            d.chooser_status =
+                Some("No local home directory for the system Save chooser. Nothing saved.");
+            cx.notify();
+            return;
+        };
+        let pending = d.action_pin(cx);
+        d.chooser = Some(pending.clone());
+        d.chooser_status = Some("Choose a new local Markdown file. Nothing saved.");
+        let response = cx.prompt_for_new_path(dirs.home_dir(), Some("reply.md"));
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = match response.await {
+                Ok(Ok(path)) => Ok(path),
+                _ => Err(()),
+            };
+            let _ = weak.update_in(cx, |v, w, cx| {
+                v.finish_group_final_destination(&pending, result, w, cx)
+            });
+        })
+        .detach();
+    }
+    fn finish_group_final_destination(
+        &mut self,
+        pin: &GroupFinalActionPin,
+        result: std::result::Result<Option<std::path::PathBuf>, ()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .group_final_dialog
+            .as_ref()
+            .is_some_and(|d| d.chooser.as_ref() == Some(pin))
+        {
+            return;
+        }
+        let current = self.group_final_action_current(pin, cx);
+        let d = self.group_final_dialog.as_mut().unwrap();
+        d.retire_actions();
+        if !current {
+            d.chooser_status = Some("Group, answer or destination changed. Nothing saved.");
+            cx.notify();
+            return;
+        }
+        d.chooser_status = Some(match result {
+            Ok(Some(path)) => {
+                use std::path::Component;
+                let value = path.to_str().filter(|raw| {
+                    path.is_absolute()
+                        && raw.len() <= 4096
+                        && !raw.chars().any(char::is_control)
+                        && path.file_name().is_some()
+                        && path.extension().and_then(|s| s.to_str()) == Some("md")
+                        && !path.components().any(|c| {
+                            matches!(
+                                c,
+                                Component::ParentDir | Component::CurDir | Component::Prefix(_)
+                            )
+                        })
+                });
+                if let Some(value) = value {
+                    d.path.update(cx, |i, cx| i.set_value(value, w, cx));
+                    if d.path.read(cx).value().as_ref() == value {
+                        d.path_value = value.to_owned();
+                        "Destination selected. Review Markdown before saving."
+                    } else {
+                        d.path.update(cx, |i, cx| i.set_value(&pin.path, w, cx));
+                        d.path_value = d.path.read(cx).value().to_string();
+                        "Choose a path that can be represented exactly. Nothing saved."
+                    }
+                } else {
+                    "Choose a new absolute Markdown (.md) path. Nothing saved."
+                }
+            }
+            Ok(None) => "Save chooser cancelled. Nothing saved.",
+            Err(()) => {
+                #[cfg(target_os = "linux")]
+                {
+                    "System Save chooser unavailable. Check XDG desktop portal FileChooser support. Nothing saved."
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "System Save chooser unavailable. Nothing saved."
+                }
+            }
+        });
+        cx.notify();
+    }
+    fn review_group_final(&mut self, pin: &GroupFinalActionPin, cx: &mut Context<Self>) {
+        if !self.group_final_action_current(pin, cx)
+            || self
+                .group_final_dialog
+                .as_ref()
+                .is_some_and(|d| d.chooser.is_some())
+        {
             return;
         }
         let d = self.group_final_dialog.as_ref().unwrap();
-        let result = if self.group_final_key_ok(&d.key) {
-            let path = std::path::PathBuf::from(d.path.read(cx).value().as_ref());
-            FinalExportReview::prepare(&self.data, &d.key, &path)
-        } else {
-            Err(Error::Conflict)
-        };
+        let result =
+            FinalExportReview::prepare(&self.data, &d.key, std::path::Path::new(&pin.path));
         let d = self.group_final_dialog.as_mut().unwrap();
+        d.retire_actions();
+        d.path_value = pin.path.clone();
+        d.chooser_status = None;
         match result {
             Ok(review) => {
                 d.review = Some(review);
                 d.error = None;
             }
-            Err(e) => {
-                d.review = None;
-                d.error = Some(format!("Cannot review final: {e}"));
-            }
+            Err(e) => d.error = Some(format!("Cannot review final: {e}")),
         }
         cx.notify();
     }
-    fn confirm_group_final(&mut self, handle: DialogId, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.group_final_matches(handle) {
+    fn confirm_group_final(
+        &mut self,
+        pin: &GroupFinalActionPin,
+        approval: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The handle-only action could consume a replacement review in the
+        // same dialog. Match the rendered approval before taking anything.
+        if !self.group_final_dialog.as_ref().is_some_and(|d| {
+            d.handle == pin.handle
+                && d.generation == pin.generation
+                && d.review
+                    .as_ref()
+                    .is_some_and(|r| r.summary().approval_sha256 == approval)
+        }) {
             return;
         }
-        let result = (|| -> conclave::Result<()> {
-            let d = self.group_final_dialog.as_ref().ok_or(Error::Conflict)?;
-            if !self.group_final_key_ok(&d.key) {
-                return Err(Error::Conflict);
-            }
-            let d = self.group_final_dialog.as_mut().ok_or(Error::Conflict)?;
-            let review = d.review.take().ok_or(Error::Conflict)?;
-            if review.summary().destination.to_str() != Some(d.path.read(cx).value().as_ref()) {
-                return Err(Error::Conflict);
-            }
-            let approved = review.summary().approval_sha256.clone();
-            review.confirm(&self.data, &d.key, &approved)
-        })();
+        let current = self.group_final_action_current(pin, cx);
+        let d = self.group_final_dialog.as_mut().unwrap();
+        let review = d.review.take().unwrap();
+        let result = if current
+            && d.chooser.is_none()
+            && review.summary().destination.to_str() == Some(pin.path.as_str())
+        {
+            review.confirm(&self.data, &d.key, approval)
+        } else {
+            Err(Error::Conflict)
+        };
+        d.retire_actions();
         match result {
             Ok(()) => {
                 self.status = "Saved this final answer to a new local Markdown file".into();
                 self.close_group_final_dialog(w, cx);
             }
             Err(e) => {
-                if let Some(d) = self.group_final_dialog.as_mut() {
-                    d.review = None;
-                    d.error = Some(format!("Final not saved: {e}. Review again."));
-                }
+                d.error = Some(format!("Final not saved: {e}. Review again."));
                 cx.notify();
             }
         }
@@ -898,6 +1104,378 @@ mod tests {
         test::TestWindowExt,
     };
     use std::{cell::RefCell, rc::Rc};
+    #[::core::prelude::v1::test]
+    fn native_group_final_system_save_chooser_exact_public_scope() {
+        std::thread::Builder::new()
+            .name("group-final-save-chooser-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let dispatcher = gpui_kit::TestDispatcher::new(0);
+                let mut cx =
+                    gpui_kit::TestAppContext::build(dispatcher, Some("group-final-save-chooser"));
+                exercise_group_final_chooser(&mut cx);
+                cx.run_until_parked();
+                cx.quit();
+                cx.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise_group_final_chooser(cx: &mut gpui_kit::TestAppContext) {
+        use std::path::PathBuf;
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("workspace.json");
+        let output = dir.path().join("approved.md");
+        let stale = dir.path().join("stale.md");
+        let edited = dir.path().join("edited.md");
+        let store = Store::new(state_path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut ids = Vec::new();
+        for suffix in ["one", "two"] {
+            let mut a =
+                Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("fixture-profile-{suffix}"));
+            a.remote_room = Some(format!("fixture-room-{suffix}"));
+            ids.push(a.id);
+            data.add_account(a).unwrap();
+        }
+        let (author, other) = (ids[0], ids[1]);
+        data.append(
+            author,
+            Message::new(
+                Role::Assistant,
+                "PRIVATE RETAINED HISTORY".into(),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let group = data
+            .create_owned_room("Fixture public group", ids, RoomMode::Manual)
+            .unwrap();
+        let mut contribution = Message::new(
+            Role::Assistant,
+            "OTHER PUBLIC CONTRIBUTION".into(),
+            Some(author),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        contribution.final_deliverable = false;
+        let row = Message::new(
+            Role::Assistant,
+            "[FINAL] selected public answer Ω".into(),
+            Some(author),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        let final_id = row.id;
+        assert!(row.final_deliverable);
+        data.rooms[0].messages.extend([contribution, row]);
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&state_path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        let view = cell.borrow_mut().take().unwrap();
+        drop(opening);
+        let open_group = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    v.navigate(Selection::Room(group), w, cx);
+                    v.set_group_watch(None);
+                    cx.notify();
+                });
+                w.render_frame(app);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let open = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                w.click(
+                    SharedString::from(format!("group-export-final-{final_id}")),
+                    app,
+                );
+                w.render_frame(app);
+                assert!(w.find("group-final-dialog-body").visible());
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let close = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                w.click("group-final-cancel", app);
+                assert!(view.read(app).group_final_dialog.is_none());
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let choose = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                assert!(w.find("group-final-choose-destination").visible());
+                w.click("group-final-choose-destination", app);
+                assert!(
+                    view.read(app)
+                        .group_final_dialog
+                        .as_ref()
+                        .unwrap()
+                        .chooser
+                        .is_some()
+                );
+                w.render_frame(app);
+                for control in [
+                    "group-final-choose-destination",
+                    "group-final-review",
+                    "group-final-confirm",
+                ] {
+                    assert_eq!(w.find(control).disabled(), Some(true));
+                }
+            })
+            .unwrap();
+            assert!(cx.did_prompt_for_new_path());
+        };
+        let answer = |cx: &mut gpui_kit::TestAppContext, path: Option<PathBuf>| {
+            cx.simulate_new_path_selection(|_| path);
+            cx.run_until_parked();
+        };
+        let empty = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|app| {
+                let v = view.read(app);
+                let d = v.group_final_dialog.as_ref().unwrap();
+                assert!(
+                    d.chooser.is_none()
+                        && d.review.is_none()
+                        && d.path.read(app).value().is_empty()
+                );
+                assert!(!output.exists() && !stale.exists() && !edited.exists());
+                assert_eq!(std::fs::read(&state_path).unwrap(), baseline);
+                assert!(
+                    v.credentials.is_empty()
+                        && v.busy.is_empty()
+                        && v.group_watch.is_none()
+                        && v.dot_watch.is_none()
+                        && v.dot_live.is_none()
+                );
+            })
+        };
+        open_group(cx);
+        open(cx);
+        choose(cx);
+        answer(cx, None);
+        empty(cx);
+        cx.update(|app| {
+            assert!(
+                view.read(app)
+                    .group_final_dialog
+                    .as_ref()
+                    .unwrap()
+                    .chooser_status
+                    .unwrap()
+                    .contains("cancelled")
+            )
+        });
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let pin = v
+                    .group_final_dialog
+                    .as_ref()
+                    .unwrap()
+                    .chooser
+                    .clone()
+                    .unwrap();
+                v.finish_group_final_destination(&pin, Err(()), w, cx);
+                assert!(
+                    v.group_final_dialog
+                        .as_ref()
+                        .unwrap()
+                        .chooser_status
+                        .unwrap()
+                        .contains("FileChooser support")
+                );
+            });
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        empty(cx);
+        choose(cx);
+        answer(cx, Some(PathBuf::from("relative.md")));
+        empty(cx);
+        choose(cx);
+        for value in [edited.to_str().unwrap(), ""] {
+            cx.update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    v.group_final_dialog
+                        .as_ref()
+                        .unwrap()
+                        .path
+                        .update(cx, |i, cx| i.set_value(value, w, cx))
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        answer(cx, Some(stale.clone()));
+        empty(cx);
+        choose(cx);
+        close(cx);
+        open(cx);
+        answer(cx, Some(stale.clone()));
+        empty(cx);
+        // Settings route ABA without replacing the group dialog.
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.open_app_settings(w, cx);
+                v.leave_app_settings(w, cx);
+                cx.notify();
+            })
+        })
+        .unwrap();
+        answer(cx, Some(stale.clone()));
+        empty(cx);
+        close(cx);
+        open(cx);
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| v.navigate(Selection::Workspace, w, cx))
+        })
+        .unwrap();
+        open_group(cx);
+        open(cx);
+        answer(cx, Some(stale.clone()));
+        empty(cx);
+        // Same roster and public UUID after remove/re-add, but a new member
+        // epoch. The old reply scope cannot authorize a chooser result.
+        choose(cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                let before = v.data.rooms[0].member_epoch(other).unwrap();
+                v.data.remove_owned_member(group, other).unwrap();
+                v.data.add_owned_member(group, other).unwrap();
+                assert_eq!(v.data.rooms[0].members, vec![author, other]);
+                assert_ne!(before, v.data.rooms[0].member_epoch(other).unwrap());
+                cx.notify();
+            })
+        });
+        answer(cx, Some(stale.clone()));
+        empty(cx);
+        close(cx);
+        open(cx);
+        // Same public UUID with changed text is not the reviewed source.
+        choose(cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                let row = v.data.rooms[0]
+                    .messages
+                    .iter_mut()
+                    .find(|r| r.id == final_id)
+                    .unwrap();
+                row.text.push_str(" changed");
+                cx.notify();
+            })
+        });
+        answer(cx, Some(stale.clone()));
+        empty(cx);
+        close(cx);
+        open(cx);
+        choose(cx);
+        answer(cx, Some(output.clone()));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            let d = view.read(app).group_final_dialog.as_ref().unwrap();
+            assert_eq!(d.path.read(app).value().as_ref(), output.to_str().unwrap());
+            assert!(d.review.is_none() && !output.exists());
+            assert_eq!(w.find("group-final-confirm").disabled(), Some(true));
+            w.click("group-final-review", app);
+            w.render_frame(app);
+            let (pin, approval) = {
+                let d = view.read(app).group_final_dialog.as_ref().unwrap();
+                (
+                    d.action_pin(app),
+                    d.review.as_ref().unwrap().summary().approval_sha256.clone(),
+                )
+            };
+            // No stale confirmation after a changed public source.
+            view.update(app, |v, cx| {
+                let row = v.data.rooms[0]
+                    .messages
+                    .iter_mut()
+                    .find(|r| r.id == final_id)
+                    .unwrap();
+                row.text.push_str(" again");
+                v.confirm_group_final(&pin, &approval, w, cx);
+            });
+            assert!(!output.exists());
+            assert!(
+                view.read(app)
+                    .group_final_dialog
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .is_none()
+            );
+        })
+        .unwrap();
+        close(cx);
+        open(cx);
+        choose(cx);
+        answer(cx, Some(output.clone()));
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            w.click("group-final-review", app);
+            w.render_frame(app);
+            let preview = view
+                .read(app)
+                .group_final_dialog
+                .as_ref()
+                .unwrap()
+                .review
+                .as_ref()
+                .unwrap()
+                .markdown()
+                .to_owned();
+            assert_eq!(
+                preview,
+                "# Fixture public group\n\nselected public answer Ω changed again\n"
+            );
+            assert!(!preview.contains("PRIVATE") && !preview.contains("OTHER PUBLIC"));
+            assert!(!output.exists());
+            w.click("group-final-confirm", app);
+            assert_eq!(std::fs::read_to_string(&output).unwrap(), preview);
+            assert!(view.read(app).group_final_dialog.is_none());
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&state_path).unwrap(), baseline);
+        assert!(!edited.exists() && !stale.exists());
+    }
+
     #[::core::prelude::v1::test]
     fn native_group_reply_copy_final_export_exact_row() {
         std::thread::Builder::new()
@@ -1060,6 +1638,10 @@ mod tests {
                 "# Fixture Group\n\nexact selected answer Ω\nsecond line\n"
             );
             assert!(!stale_path.exists());
+            let (old_pin, old_approval) = (
+                d.action_pin(cx),
+                d.review.as_ref().unwrap().summary().approval_sha256.clone(),
+            );
             v.update(cx, |v, cx| {
                 let input = v.group_final_dialog.as_ref().unwrap().path.clone();
                 input.update(cx, |i, cx| i.set_value(output.to_str().unwrap(), w, cx));
@@ -1067,12 +1649,27 @@ mod tests {
             });
             w.render_frame(cx);
             assert_eq!(w.find("group-final-confirm").disabled(), Some(true));
-            let id = v.read(cx).group_final_dialog.as_ref().unwrap().handle;
-            v.update(cx, |v, cx| v.confirm_group_final(id, w, cx));
+            v.update(cx, |v, cx| {
+                v.confirm_group_final(&old_pin, &old_approval, w, cx)
+            });
             assert!(!output.exists() && !stale_path.exists());
             w.render_frame(cx);
             w.click("group-final-review", cx);
             assert_ne!(w.find("group-final-confirm").disabled(), Some(true));
+            // Same handle, new exact review. Earlier painted action must
+            // not consume the new plan or write its new destination.
+            v.update(cx, |v, cx| {
+                v.confirm_group_final(&old_pin, &old_approval, w, cx)
+            });
+            assert!(
+                v.read(cx)
+                    .group_final_dialog
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .is_some()
+            );
+            assert!(!output.exists() && !stale_path.exists());
             w.click("group-final-confirm", cx);
         })
         .unwrap();
