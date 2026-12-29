@@ -128,6 +128,119 @@ impl Evidence {
         }))
     }
 }
+/// Per-operation evidence for one immutable Snapshot. Cache the complete
+/// scope (not merely the local UUID or epoch ID); malformed alternative
+/// scopes must still run their original exact ownership check. No cached
+/// result can survive a membership, source, route or tombstone mutation.
+struct MembershipEvidence<'a> {
+    state: &'a Snapshot,
+    scopes: BTreeMap<Id, (Scope, bool)>,
+    counts: BTreeMap<Id, usize>,
+    deleted: BTreeMap<Id, crate::dot_tombstone::DirectDeletionIndex<'a>>,
+}
+impl<'a> MembershipEvidence<'a> {
+    fn new(state: &'a Snapshot, entries: &[Candidate]) -> Self {
+        let mut counts = BTreeMap::new();
+        for entry in entries {
+            *counts.entry(entry.scope.member).or_insert(0) += 1;
+        }
+        Self {
+            state,
+            scopes: BTreeMap::new(),
+            counts,
+            deleted: BTreeMap::new(),
+        }
+    }
+    fn current_and_undeleted(&mut self, entry: &Candidate) -> bool {
+        let member = entry.scope.member;
+        let current = match self.scopes.get(&member) {
+            Some((scope, current)) if *scope == entry.scope => *current,
+            _ => {
+                let current = entry.scope.current(self.state);
+                self.scopes.insert(member, (entry.scope.clone(), current));
+                current
+            }
+        };
+        if !current {
+            return false;
+        }
+        if self.counts.get(&member).copied().unwrap_or(0) <= 1 {
+            // One query doesn't amortize a deletion index.
+            self.state
+                .dot_message_deleted_at(member, &entry.remote_id)
+                .is_none()
+        } else {
+            !self
+                .deleted
+                .entry(member)
+                .or_insert_with(|| self.state.dot_direct_deletion_index(member))
+                .contains(&entry.remote_id)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SourceEvidence<'a> {
+    Missing,
+    Unique(&'a Message),
+    Ambiguous,
+}
+struct MemberSources<'a, 'b> {
+    requested: BTreeMap<&'b str, SourceEvidence<'a>>,
+    resolved: bool,
+}
+/// Only the IDs requested by this ledger are indexed. A duplicate remote
+/// ID that nobody queried cannot become a new validation failure, and a
+/// requested duplicate is reported at its original position in the ledger.
+struct PendingSources<'a, 'b> {
+    state: &'a Snapshot,
+    by_member: BTreeMap<Id, MemberSources<'a, 'b>>,
+}
+impl<'a, 'b> PendingSources<'a, 'b> {
+    fn new(state: &'a Snapshot, entries: &'b [Candidate]) -> Self {
+        let mut by_member = BTreeMap::<Id, MemberSources<'a, 'b>>::new();
+        for entry in entries {
+            by_member
+                .entry(entry.scope.member)
+                .or_insert_with(|| MemberSources {
+                    requested: BTreeMap::new(),
+                    resolved: false,
+                })
+                .requested
+                .insert(entry.remote_id.as_str(), SourceEvidence::Missing);
+        }
+        Self { state, by_member }
+    }
+    fn source_for(&mut self, member: Id, remote: &str) -> Result<Option<&'a Message>> {
+        let sources = self.by_member.get_mut(&member).ok_or(Error::Conflict)?;
+        if sources.requested.len() <= 1 {
+            return source_for(self.state, member, remote);
+        }
+        if !sources.resolved {
+            for row in self.state.messages(member) {
+                if let Some(evidence) = row
+                    .remote_id
+                    .as_deref()
+                    .and_then(|id| sources.requested.get_mut(id))
+                {
+                    *evidence = match evidence {
+                        SourceEvidence::Missing => SourceEvidence::Unique(row),
+                        SourceEvidence::Unique(_) | SourceEvidence::Ambiguous => {
+                            SourceEvidence::Ambiguous
+                        }
+                    };
+                }
+            }
+            sources.resolved = true;
+        }
+        match sources.requested.get(remote).ok_or(Error::Conflict)? {
+            SourceEvidence::Missing => Ok(None),
+            SourceEvidence::Unique(row) => Ok(Some(*row)),
+            SourceEvidence::Ambiguous => Err(Error::Conflict),
+        }
+    }
+}
+
 impl PendingObservationLedger {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -175,25 +288,22 @@ impl PendingObservationLedger {
     pub fn reconcile_membership(&mut self, state: &Snapshot) -> Result<usize> {
         self.validate()?;
         let before = self.entries.len();
-        self.entries.retain(|e| {
-            e.scope.current(state)
-                && state
-                    .dot_message_deleted_at(e.scope.member, &e.remote_id)
-                    .is_none()
-        });
+        let mut evidence = MembershipEvidence::new(state, &self.entries);
+        self.entries
+            .retain(|entry| evidence.current_and_undeleted(entry));
         Ok(before - self.entries.len())
     }
     pub fn validate_for_snapshot(&self, state: &Snapshot) -> Result<()> {
         self.validate()?;
+        let mut evidence = MembershipEvidence::new(state, &self.entries);
+        let mut sources = PendingSources::new(state, &self.entries);
         for e in &self.entries {
-            if !e.scope.current(state)
-                || state
-                    .dot_message_deleted_at(e.scope.member, &e.remote_id)
-                    .is_some()
-            {
+            if !evidence.current_and_undeleted(e) {
                 return Err(Error::Conflict);
             }
-            let source = source_for(state, e.scope.member, &e.remote_id)?.ok_or(Error::Conflict)?;
+            let source = sources
+                .source_for(e.scope.member, &e.remote_id)?
+                .ok_or(Error::Conflict)?;
             if source.id != e.source_id || !eligible(source) {
                 return Err(Error::Conflict);
             }
@@ -471,6 +581,37 @@ fn promote(state: &mut Snapshot, scope: &Scope, source: &Message) -> Result<usiz
 mod tests {
     use super::*;
     use crate::{Room, RoomMode};
+
+    // Exact previous linear evidence traversal, only for differential tests.
+    fn legacy_reconcile(ledger: &mut PendingObservationLedger, state: &Snapshot) -> Result<usize> {
+        ledger.validate()?;
+        let before = ledger.entries.len();
+        ledger.entries.retain(|e| {
+            e.scope.current(state)
+                && state
+                    .dot_message_deleted_at(e.scope.member, &e.remote_id)
+                    .is_none()
+        });
+        Ok(before - ledger.entries.len())
+    }
+    fn legacy_validate(ledger: &PendingObservationLedger, state: &Snapshot) -> Result<()> {
+        ledger.validate()?;
+        for e in &ledger.entries {
+            if !e.scope.current(state)
+                || state
+                    .dot_message_deleted_at(e.scope.member, &e.remote_id)
+                    .is_some()
+            {
+                return Err(Error::Conflict);
+            }
+            let source = source_for(state, e.scope.member, &e.remote_id)?.ok_or(Error::Conflict)?;
+            if source.id != e.source_id || !eligible(source) {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
+    }
+
     fn fixture() -> (Snapshot, Id, Id) {
         let mut s = Snapshot::default();
         let mut a =
@@ -508,6 +649,285 @@ mod tests {
             },
         }
     }
+    fn insert_deletion(state: &mut Snapshot, account: &Account, remote: &str) {
+        let marker = crate::dot_tombstone::RemoteTombstone::from_wire(
+            account,
+            &serde_json::json!({"id":remote,"room_id":account.remote_room,"deleted_at":"2026-01-01T00:00:00Z"}),
+        ).unwrap().unwrap();
+        state.dot_tombstones.insert(account, marker).unwrap();
+    }
+    fn candidate(scope: &Scope, row: &Message) -> Candidate {
+        Candidate {
+            scope: scope.clone(),
+            remote_id: row.remote_id.clone().unwrap(),
+            source_id: row.id,
+            first_observed_ms: scope.epoch.joined_at_ms,
+        }
+    }
+    fn equivalent(ledger: &PendingObservationLedger, state: &Snapshot) {
+        let show = |result: Result<()>| result.map_err(|e| format!("{e:?}"));
+        assert_eq!(
+            show(ledger.validate_for_snapshot(state)),
+            show(legacy_validate(ledger, state))
+        );
+        let (mut old, mut new) = (ledger.clone(), ledger.clone());
+        assert_eq!(old.entries, new.entries);
+        assert_eq!(
+            legacy_reconcile(&mut old, state).map_err(|e| format!("{e:?}")),
+            new.reconcile_membership(state)
+                .map_err(|e| format!("{e:?}"))
+        );
+        assert_eq!(old, new);
+    }
+    #[test]
+    fn indexed_pending_evidence_matches_linear_scope_and_source_ambiguity() {
+        let (mut state, member, owner) = fixture();
+        let (scope, _) = Scope::capture(&state, member, owner).unwrap();
+        let account = state.account(member).unwrap().clone();
+        let rows = [msg("first", 0), msg("second", 99), msg("third", 100)];
+        let ledger = PendingObservationLedger {
+            entries: rows.iter().map(|m| candidate(&scope, m)).collect(),
+        };
+        for row in rows {
+            state.append(member, row).unwrap();
+        }
+        // A duplicate that isn't requested must not taint otherwise unique
+        // evidence; the old source_for only considered its requested ID.
+        state.append(member, msg("unrelated-duplicate", 0)).unwrap();
+        state.append(member, msg("unrelated-duplicate", 0)).unwrap();
+        let mut historical = account.clone();
+        historical.remote_room = Some("old-room".into());
+        insert_deletion(&mut state, &historical, "first");
+        equivalent(&ledger, &state);
+        assert!(ledger.validate_for_snapshot(&state).is_ok());
+
+        let mut changed = ledger.clone();
+        // Same member and epoch ID, distinct exact route. Interleave invalid
+        // scope between valid ones: neither cached result may cover another.
+        changed.entries[1].scope.profile = "different-profile".into();
+        equivalent(&changed, &state);
+        assert!(changed.validate_for_snapshot(&state).is_err());
+        assert_eq!(changed.reconcile_membership(&state).unwrap(), 1);
+        assert_eq!(
+            changed.entries,
+            vec![ledger.entries[0].clone(), ledger.entries[2].clone()]
+        );
+        let mut changed = ledger.clone();
+        changed.entries[1].scope.epoch.joined_at_ms -= 1;
+        equivalent(&changed, &state);
+        assert!(changed.validate_for_snapshot(&state).is_err());
+
+        let mut deleted = state.clone();
+        insert_deletion(&mut deleted, &account, "second");
+        equivalent(&ledger, &deleted);
+        let mut reconciled = ledger.clone();
+        assert_eq!(reconciled.reconcile_membership(&deleted).unwrap(), 1);
+        assert_eq!(
+            reconciled.entries,
+            vec![ledger.entries[0].clone(), ledger.entries[2].clone()]
+        );
+        assert!(reconciled.validate_for_snapshot(&deleted).is_ok());
+        // An actual requested duplicate must still fail validation, not
+        // resolve to first/last. Reconcile is membership-only as before.
+        let mut ambiguous = state.clone();
+        ambiguous.append(member, msg("second", 0)).unwrap();
+        equivalent(&ledger, &ambiguous);
+        assert!(ledger.validate_for_snapshot(&ambiguous).is_err());
+        assert_eq!(ledger.clone().reconcile_membership(&ambiguous).unwrap(), 0);
+        for kind in 0..4 {
+            let mut invalid = state.clone();
+            let rows = &mut invalid.conversations.get_mut(&member).unwrap().messages;
+            match kind {
+                0 => {
+                    rows.remove(1);
+                }
+                1 => rows[1].id = Id::new_v4(),
+                2 => rows[1].role = Role::User,
+                _ => rows[1].delivery = Delivery::Unknown,
+            }
+            equivalent(&ledger, &invalid);
+            assert!(ledger.validate_for_snapshot(&invalid).is_err());
+        }
+        let mut rejoined = state.clone();
+        rejoined.rooms[0].member_epochs.get_mut(&member).unwrap().id = Id::new_v4();
+        equivalent(&ledger, &rejoined);
+        assert_eq!(ledger.clone().reconcile_membership(&rejoined).unwrap(), 3);
+        let mut duplicate_owner = state.clone();
+        duplicate_owner
+            .rooms
+            .push(Room::new("duplicate owner", vec![member], RoomMode::Manual).unwrap());
+        equivalent(&ledger, &duplicate_owner);
+        assert_eq!(
+            ledger
+                .clone()
+                .reconcile_membership(&duplicate_owner)
+                .unwrap(),
+            3
+        );
+        let mut malformed = ledger.clone();
+        malformed.entries.push(malformed.entries[0].clone());
+        equivalent(&malformed, &state);
+        assert!(malformed.validate_for_snapshot(&state).is_err());
+        let singleton = PendingObservationLedger {
+            entries: vec![ledger.entries[0].clone()],
+        };
+        equivalent(&singleton, &state);
+        equivalent(&singleton, &ambiguous);
+    }
+
+    fn bulk_fixture(
+        members: usize,
+        sources: usize,
+        candidates: usize,
+        tombstones: usize,
+    ) -> Snapshot {
+        let mut state = Snapshot::default();
+        let mut roster = Vec::new();
+        for i in 0..members {
+            let mut account = Account::new(
+                &format!("member-{i}"),
+                Provider::Dot,
+                Provider::Dot.default_url(),
+                "",
+            )
+            .unwrap();
+            account.remote_profile = Some(format!("profile-{i}"));
+            account.remote_room = Some(format!("room-{i}"));
+            state.add_account(account.clone()).unwrap();
+            roster.push(account);
+        }
+        let room = Room::new(
+            "bulk fixture",
+            roster.iter().map(|a| a.id).collect(),
+            RoomMode::Manual,
+        )
+        .unwrap();
+        let owner = room.id;
+        state.rooms.push(room);
+        let mut ledger = PendingObservationLedger::default();
+        for account in roster {
+            let (scope, _) = Scope::capture(&state, account.id, owner).unwrap();
+            let rows: Vec<_> = (0..sources)
+                .map(|i| msg(&format!("source-{i}"), 0))
+                .collect();
+            ledger
+                .entries
+                .extend(rows.iter().take(candidates).map(|m| candidate(&scope, m)));
+            state.conversations.insert(
+                account.id,
+                crate::Conversation {
+                    account: account.id,
+                    messages: rows,
+                },
+            );
+            for i in 0..tombstones {
+                insert_deletion(&mut state, &account, &format!("deleted-other-{i}"));
+            }
+        }
+        state.group_pending = ledger;
+        state.validate().unwrap();
+        state
+    }
+    fn store_roundtrip(state: &Snapshot) -> u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(state).unwrap();
+        let bytes = std::fs::metadata(store.path()).unwrap().len();
+        assert!(bytes <= crate::store::MAX_STORE_BYTES);
+        let reopened = store.load().unwrap();
+        assert_eq!(reopened.group_pending, state.group_pending);
+        assert_eq!(
+            serde_json::to_value(reopened).unwrap(),
+            serde_json::to_value(state).unwrap()
+        );
+        bytes
+    }
+    #[test]
+    fn indexed_pending_ledger_roundtrips_through_store_save_and_load() {
+        let state = bulk_fixture(2, 128, 16, 32);
+        equivalent(&state.group_pending, &state);
+        assert!(store_roundtrip(&state) > 0);
+    }
+    #[test]
+    #[ignore = "explicit synthetic timing fixture; not a CI performance assertion"]
+    fn benchmark_indexed_pending_evidence_against_linear_oracle() {
+        use std::{hint::black_box, time::Instant};
+        let state = bulk_fixture(8, 2_000, 512, 512);
+        let ledger = &state.group_pending;
+        assert_eq!(ledger.len(), MAX_PENDING_GLOBAL);
+        equivalent(ledger, &state);
+        let bytes = store_roundtrip(&state);
+        eprintln!(
+            "8 x 2k canonical rows, 4096 pending, 4096 unrelated tombstones: actual Store bytes {bytes}"
+        );
+        fn paired(name: &str, mut old: impl FnMut() -> f64, mut new: impl FnMut() -> f64) {
+            old();
+            new(); // untimed warm-up samples
+            let (mut baseline, mut indexed) = (Vec::new(), Vec::new());
+            for i in 0..7 {
+                if i % 2 == 0 {
+                    baseline.push(old());
+                    indexed.push(new());
+                } else {
+                    indexed.push(new());
+                    baseline.push(old());
+                }
+            }
+            baseline.sort_by(f64::total_cmp);
+            indexed.sort_by(f64::total_cmp);
+            eprintln!(
+                "{name}: old {:.3} ms [{:.3}–{:.3}], index {:.3} ms [{:.3}–{:.3}]",
+                baseline[3], baseline[0], baseline[6], indexed[3], indexed[0], indexed[6]
+            );
+        }
+        let timed = |f: &dyn Fn()| {
+            let start = Instant::now();
+            f();
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        paired(
+            "ledger validate",
+            || timed(&|| legacy_validate(black_box(ledger), black_box(&state)).unwrap()),
+            || {
+                timed(&|| {
+                    black_box(ledger)
+                        .validate_for_snapshot(black_box(&state))
+                        .unwrap()
+                })
+            },
+        );
+        let reconcile = |f: &dyn Fn(&mut PendingObservationLedger, &Snapshot) -> Result<usize>| {
+            let mut copy = ledger.clone(); // exclude cloning from both timings
+            let start = Instant::now();
+            assert_eq!(
+                black_box(f(black_box(&mut copy), black_box(&state))).unwrap(),
+                0
+            );
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        paired(
+            "ledger reconcile",
+            || reconcile(&legacy_reconcile),
+            || reconcile(&PendingObservationLedger::reconcile_membership),
+        );
+        let sparse = PendingObservationLedger {
+            entries: vec![ledger.entries[0].clone()],
+        };
+        paired(
+            "single pending validation",
+            || timed(&|| legacy_validate(black_box(&sparse), black_box(&state)).unwrap()),
+            || {
+                timed(&|| {
+                    black_box(&sparse)
+                        .validate_for_snapshot(black_box(&state))
+                        .unwrap()
+                })
+            },
+        );
+    }
+
     #[test]
     fn refresh_hint_leaves_group_source_projection_and_pending_ledger_untouched() {
         let (mut state, member, owner) = fixture();
