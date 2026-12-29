@@ -385,6 +385,46 @@ mod tests {
                 assert!(!v.data.is_room_pinned(room));
                 v.data.rooms[0].member_epochs.insert(member, previous);
                 v.sidebar_pin_dismiss(epoch.opening);
+                // Actual local Archive -> Restore on an isolated sibling
+                // fixture, not the displayed workspace. Same UUID and Account
+                // still cannot revive its formerly painted menu action.
+                let lifecycle = v
+                    .sidebar_pin_open(&v.sidebar_pin_capture(Row::Account(b)).unwrap(), w, cx)
+                    .unwrap();
+                let old_data = v.data.clone();
+                let fixture_store = Store::new(dir.path().join("lifecycle-fixture.json"))
+                    .lock()
+                    .unwrap();
+                let mut changed = old_data.clone();
+                fixture_store.save(&changed).unwrap();
+                for target in [
+                    conclave::account_lifecycle::LifecycleState::Archived,
+                    conclave::account_lifecycle::LifecycleState::Active,
+                ] {
+                    let review = conclave::account_lifecycle::LifecycleReview::prepare(
+                        &changed,
+                        &v.credentials,
+                        b,
+                        target,
+                        &BTreeSet::new(),
+                    )
+                    .unwrap();
+                    let approval = review.id();
+                    fixture_store
+                        .confirm_account_lifecycle(
+                            &mut changed,
+                            &v.credentials,
+                            review,
+                            approval,
+                            &BTreeSet::new(),
+                        )
+                        .unwrap();
+                    v.data = changed.clone();
+                    v.sidebar_pin_apply(&lifecycle, w, cx);
+                    assert!(!v.data.is_account_pinned(b));
+                }
+                v.data = old_data;
+                v.sidebar_pin_dismiss(lifecycle.opening);
             });
             w.click("sidebar-collapse", cx);
             w.render_frame(cx);
