@@ -37,9 +37,29 @@ pub(super) struct GroupFind {
     reveal: bool,
 }
 
+/// One synchronous View::render's results, never retained by View or
+/// captured by an action. A later action always searches current data.
+pub(super) struct GroupFindPaint {
+    room: Id,
+    session: Id,
+    query: String,
+    hits: Vec<Id>,
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+thread_local! {
+    // Actual frame witness: (all group_hits calls, completed sync passes).
+    static GROUP_FIND_PAINT_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Match the visible text (including classified final body, not its hidden
 /// protocol prefix), never deleted rows or retained per-account history.
 fn group_hits(data: &Snapshot, room: Id, query: &str) -> Vec<Id> {
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    GROUP_FIND_PAINT_COUNTS.with(|counts| {
+        let (calls, syncs) = counts.get();
+        counts.set((calls + 1, syncs));
+    });
     conclave::search::group_find_hits(data, room, query)
 }
 
@@ -198,15 +218,14 @@ impl View {
     /// order at render time. The scroll owner has one extra direct child
     /// per nonempty retained-private-history section. They are excluded from
     /// matching but their real geometry must be counted to reveal the public row.
-    pub(super) fn sync_group_find(&mut self, cx: &mut Context<Self>) {
-        let Some(find) = self.group_find.as_ref() else {
-            return;
-        };
+    pub(super) fn sync_group_find(&mut self, cx: &mut Context<Self>) -> Option<GroupFindPaint> {
+        let find = self.group_find.as_ref()?;
         let room = find.scope.room;
         if !self.group_find_route_ok(room) || !find.scope.current(&self.data) {
             self.group_find = None;
-            return;
+            return None;
         }
+        let session = find.session;
         let query = self.group_find_query.read(cx).value().to_string();
         let hits = group_hits(&self.data, room, &query);
         let selected = if query == find.query {
@@ -219,11 +238,21 @@ impl View {
         if reveal && let Some(id) = selected {
             self.request_group_reveal(room, id, virtual_group::GroupReveal::Find(find.session));
         }
-        if let Some(find) = self.group_find.as_mut() {
-            find.query = query;
-            find.selected = selected;
-            find.reveal = false;
-        }
+        let find = self.group_find.as_mut()?;
+        find.query = query.clone();
+        find.selected = selected;
+        find.reveal = false;
+        #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+        GROUP_FIND_PAINT_COUNTS.with(|counts| {
+            let (calls, syncs) = counts.get();
+            counts.set((calls, syncs + 1));
+        });
+        Some(GroupFindPaint {
+            room,
+            session,
+            query,
+            hits,
+        })
     }
     pub(super) fn group_find_selected(&self, room: Id) -> Option<Id> {
         self.group_find
@@ -268,13 +297,30 @@ impl View {
                 })),
         )
     }
-    pub(super) fn group_find_panel(&self, room: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn group_find_panel(
+        &self,
+        room: Id,
+        paint: Option<&GroupFindPaint>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let find = self
             .group_find
             .as_ref()
             .filter(|f| self.group_find_current_session(room, f.session))?;
         let session = find.session;
-        let hits = group_hits(&self.data, room, &find.query);
+        // The scope check above is still authoritative. Only this render's
+        // exact room/session/query may borrow its already-computed matches.
+        let hits = paint
+            .filter(|p| {
+                p.room == room
+                    && p.session == session
+                    && p.query == find.query
+                    && self.group_find_query.read(cx).value().as_ref() == p.query
+            })
+            .map_or_else(
+                || std::borrow::Cow::Owned(group_hits(&self.data, room, &find.query)),
+                |p| std::borrow::Cow::Borrowed(p.hits.as_slice()),
+            );
         let current = find
             .selected
             .and_then(|id| hits.iter().position(|m| *m == id));
@@ -660,6 +706,31 @@ mod tests {
             assert_eq!(view.read(cx).group_find_selected(room), Some(first));
             assert!(texts(w).iter().any(|x| x.visible() && x.text() == "1 / 2"));
             assert!(w.find(node(first)).visible());
+            // An unchanged-query repaint has one fresh match scan per
+            // synchronous Find sync, not another scan for the count label.
+            view.update(cx, |_, cx| cx.notify());
+            GROUP_FIND_PAINT_COUNTS.with(|counts| counts.set((0, 0)));
+            w.render_frame(cx);
+            let (calls, syncs) = GROUP_FIND_PAINT_COUNTS.with(std::cell::Cell::get);
+            assert!(syncs > 0, "missing actual Find render");
+            assert_eq!(calls, syncs, "duplicate matching scan in one frame");
+            // Same UUID / same query but locally refreshed text must be
+            // reflected immediately. There is no cross-frame result cache.
+            let original = view.update(cx, |v, cx| {
+                let row = &mut v.data.rooms[0].messages[0];
+                let before = std::mem::replace(&mut row.text, "needle refreshed row".into());
+                cx.notify();
+                before
+            });
+            w.render_frame(cx);
+            assert!(texts(w).iter().any(|x| x.visible() && x.text() == "2 / 3"));
+            assert_eq!(view.read(cx).group_find_selected(room), Some(first));
+            view.update(cx, |v, cx| {
+                v.data.rooms[0].messages[0].text = original;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(texts(w).iter().any(|x| x.visible() && x.text() == "1 / 2"));
             w.click("group-search-next", cx);
             w.render_frame(cx);
             assert_eq!(view.read(cx).group_find_selected(room), Some(last));

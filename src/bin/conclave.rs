@@ -13796,6 +13796,7 @@ impl View {
         id: Id,
         messages: &[Message],
         room: bool,
+        group_find_paint: Option<&group_find::GroupFindPaint>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         use gpui_kit::assets::IconName;
@@ -14052,7 +14053,7 @@ impl View {
                     .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
                     .test_support()
             ))
-            .when(room, |p|p.when_some(self.group_find_panel(id,cx),|p,find|p.child(find)))
+            .when(room, |p|p.when_some(self.group_find_panel(id,group_find_paint,cx),|p,find|p.child(find)))
             .when(room, |p|p.when_some(self.group_goal_strip(id,cx),|p,strip|p.child(strip)))
             .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone(),copy_action.clone()).into_any_element()}else if let Some(timeline)=virtual_group {self.group_follow_view(id,timeline.render(cx.weak_entity()),cx)}else{
                 let list = v_flex()
@@ -17919,7 +17920,6 @@ impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.reconcile_account_notes(window, cx);
         self.reconcile_account_facts(window, cx);
-        self.sync_group_find(cx);
         self.reconcile_goal_editor_scope();
         self.reconcile_page_editor_scope();
         self.reconcile_profile_create_scope();
@@ -18058,7 +18058,6 @@ impl Render for View {
             self.search_open = None;
         }
         self.sync_virtual_direct(cx);
-        self.sync_virtual_group();
         self.prune_direct_articles(cx);
         self.invalidate_direct_reader(window, cx);
         self.invalidate_selected_export(window, cx);
@@ -18083,6 +18082,12 @@ impl Render for View {
                 .is_err(),
             _ => false,
         };
+        // All model/view reconciliations above are finished. Group viewport
+        // sync has no App/Context and changes only local scroll/projection
+        // state; the frame-local matches stay exact for the immutable chat
+        // and Find panel composed immediately below.
+        let group_find_paint = self.sync_group_find(cx);
+        self.sync_virtual_group();
         let center = if self.app_settings_open {
             self.app_settings_view(workbench_narrow, cx)
                 .into_any_element()
@@ -18136,13 +18141,20 @@ impl Render for View {
                         self.native_view(id, a, cx).into_any_element()
                     }
                     Ok(a) => self
-                        .chat(a.name.clone(), id, self.data.messages(id), false, cx)
+                        .chat(a.name.clone(), id, self.data.messages(id), false, None, cx)
                         .into_any_element(),
                     Err(_) => self.dashboard(workbench_narrow, cx).into_any_element(),
                 },
                 Selection::Room(id) => match self.data.rooms.iter().find(|r| r.id == id) {
                     Some(r) => self
-                        .chat(r.name.clone(), id, &r.messages, true, cx)
+                        .chat(
+                            r.name.clone(),
+                            id,
+                            &r.messages,
+                            true,
+                            group_find_paint.as_ref(),
+                            cx,
+                        )
                         .into_any_element(),
                     None => self.dashboard(workbench_narrow, cx).into_any_element(),
                 },
