@@ -1407,6 +1407,7 @@ impl GroupNextTurnPin {
 /// search. Match only the currently selected account's visible transcript.
 struct DirectTranscriptSearch {
     account: Account,
+    session: Id,
     last_query: String,
     selected: Option<Id>,
     filter: bool,
@@ -13204,6 +13205,7 @@ impl View {
                 .update(cx, |input, cx| input.set_value("", w, cx));
             self.direct_search = Some(DirectTranscriptSearch {
                 account,
+                session: Id::new_v4(),
                 last_query: String::new(),
                 selected: None,
                 filter: false,
@@ -13783,7 +13785,7 @@ impl View {
                     .child(h_flex().flex_1().min_w(action_min_width).justify_end().gap_1()
                     .when(is_dot,|bar|bar.child(self.manual_history_button(id,manual_history::ManualHistoryAction::Header,Button::new("refresh-room").icon(IconName::RefreshCw).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Refresh room history").accessibility_label("Refresh room history"),cx)))
                     .child(self.transcript_export_button(id,room,cx))
-                    .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(if search.is_some(){"Close find"}else{"Find"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
+                    .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(if search.is_some(){"Close find (Esc)"}else{"Find (Ctrl+F)"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
                     .when(room, |bar| {
                         bar.when_some(self.group_find_button(id,cx),|p,button|p.child(button)).child(
                             Button::new("group-members-workbench")
@@ -13854,10 +13856,17 @@ impl View {
             ))
             .when_some(search,|panel,pin|panel.child(
                 h_flex().id("direct-transcript-search").flex_shrink_0().gap_1().px_4().py_2().border_b_1().border_color(cx.theme().border)
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.direct_search_query)))
+                    .child(div().flex_1().min_w_0()
+                        .capture_action(cx.listener({let session=pin.session; move|this,action:&gpui_kit::component::input::Enter,w,cx|{
+                            if !action.secondary && this.keyboard_direct_find_action(id,session,Some(if action.shift{-1}else{1}),w,cx){cx.stop_propagation();}
+                        }}))
+                        .capture_action(cx.listener({let session=pin.session; move|this,_:&gpui_kit::component::input::Escape,w,cx|{
+                            if this.keyboard_direct_find_action(id,session,None,w,cx){cx.stop_propagation();}
+                        }}))
+                        .child(Input::new(&self.direct_search_query).aria_label("Find in conversation").accessibility_id("conclave.direct.find.query")))
                     .child(div().id("direct-search-count").text_xs().child(format!("{} / {}",current_index.map_or(0,|i|i+1),hits.len())).test_support())
-                    .child(Button::new("direct-search-prev").small().label("Previous").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(-1,w,cx))))
-                    .child(Button::new("direct-search-next").small().label("Next").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(1,w,cx))))
+                    .child(Button::new("direct-search-prev").small().label("Previous").tooltip("Previous match (Shift+Enter)").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(-1,w,cx))))
+                    .child(Button::new("direct-search-next").small().label("Next").tooltip("Next match (Enter)").disabled(current.is_none()).on_click(cx.listener(|this,_,w,cx|this.step_direct_search(1,w,cx))))
                     .child(Button::new("direct-search-filter").small().label(if pin.filter{"Show all"}else{"Matches only"}).when(pin.filter,|b|b.primary()).on_click(cx.listener(|this,_,_,cx|this.toggle_direct_search_filter(cx))))
                     .child(Button::new("direct-search-clear").small().label("Clear").on_click(cx.listener(|this,_,w,cx|{this.direct_search_query.update(cx,|input,cx|input.set_value("",w,cx));this.direct_search_query.read(cx).focus_handle(cx).focus(w,cx);this.direct_search_changed(cx);})))
                     .test_support()

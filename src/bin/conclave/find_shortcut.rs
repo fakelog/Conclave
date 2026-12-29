@@ -4,19 +4,53 @@ use super::*;
 use gpui_kit::component::WindowExt as _;
 
 impl View {
-    pub(super) fn keyboard_find_transcript(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if w.has_active_dialog(cx)
-            || w.has_active_sheet(cx)
-            || self.app_settings_open
-            || self.adding
-            || self.room_creating
-            || self.group_management
-            || self.workbench_tool.is_some()
-            || self.command_palette.is_some()
-            || self.saved_document.is_some()
-            || self.direct_reader.is_some()
-            || self.vault_busy
+    pub(super) fn keyboard_find_available(&self, w: &mut Window, cx: &mut App) -> bool {
+        !w.has_active_dialog(cx)
+            && !w.has_active_sheet(cx)
+            && !self.app_settings_open
+            && !self.adding
+            && !self.room_creating
+            && !self.group_management
+            && self.workbench_tool.is_none()
+            && self.command_palette.is_none()
+            && self.saved_document.is_none()
+            && self.direct_reader.is_none()
+            && !self.vault_busy
+    }
+    /// Called only by the painted direct query's stock action capture.
+    /// A false return leaves the original Input action available (including
+    /// IME cancellation); an old query cannot close or step a new session.
+    pub(super) fn keyboard_direct_find_action(
+        &mut self,
+        id: Id,
+        session: Id,
+        step: Option<i32>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.keyboard_find_available(w, cx)
+            || !self.direct_search.as_ref().is_some_and(|find| {
+                find.session == session
+                    && find.account.id == id
+                    && self.direct_search_account() == Some(&find.account)
+                    && (find.account.provider != Provider::Dot || self.dot_pane != DotPane::Native)
+            })
         {
+            return false;
+        }
+        let query = self.direct_search_query.read(cx);
+        if query.is_composing() || !query.focus_handle(cx).is_focused(w) {
+            return false;
+        }
+        match step {
+            Some(direction @ (-1 | 1)) => self.step_direct_search(direction, w, cx),
+            None => self.toggle_direct_search(id, w, cx),
+            _ => return false,
+        }
+        true
+    }
+    pub(super) fn keyboard_find_transcript(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.keyboard_find_available(w, cx) {
             return;
         }
         match self.selection {
@@ -62,7 +96,7 @@ impl View {
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 mod tests {
     use super::*;
-    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{EntityInputHandler, test::TestWindowExt};
     use std::{cell::RefCell, rc::Rc};
 
     #[::core::prelude::v1::test]
@@ -242,6 +276,27 @@ mod tests {
                 view.read(app).direct_search.as_ref().unwrap().selected,
                 Some(direct_hits[1])
             );
+            // Actual stock query Enter actions wrap in both directions,
+            // without using the composer submit/queue gesture.
+            w.press("enter", app);
+            w.render_frame(app);
+            assert_eq!(
+                view.read(app).direct_search.as_ref().unwrap().selected,
+                Some(direct_hits[0])
+            );
+            w.press("shift-enter", app);
+            w.render_frame(app);
+            assert_eq!(
+                view.read(app).direct_search.as_ref().unwrap().selected,
+                Some(direct_hits[1])
+            );
+            w.press("ctrl-enter", app);
+            w.render_frame(app);
+            assert_eq!(
+                view.read(app).direct_search.as_ref().unwrap().selected,
+                Some(direct_hits[1])
+            );
+            assert!(view.read(app).data.dot_unsent.is_empty());
             // Same key from the search Input refocuses/selects the query,
             // leaves current match, and does not toggle it closed.
             w.press("ctrl-f", app);
@@ -263,7 +318,74 @@ mod tests {
                 v.composer.read(app).value().as_ref(),
                 "preserve direct composer draft"
             );
-            w.click("direct-search-toggle", app);
+            let old_session = v.direct_search.as_ref().unwrap().session;
+            // Escape outside the exact query keeps Find and the draft.
+            view.update(app, |v, cx| {
+                v.composer.read(cx).focus_handle(cx).focus(w, cx)
+            });
+            w.press("escape", app);
+            w.render_frame(app);
+            assert_eq!(
+                view.read(app).direct_search.as_ref().unwrap().selected,
+                Some(direct_hits[1])
+            );
+            w.press("ctrl-f", app);
+            w.render_frame(app);
+            // Keep identical literal query text but mark it as an IME
+            // composition. Enter must not step; the first Escape belongs
+            // to the stock Input IME, not the Find close action.
+            view.update(app, |v, cx| {
+                v.direct_search_query.update(cx, |i, cx| {
+                    i.replace_and_mark_text_in_range(Some(0..6), "needle", Some(0..6), w, cx);
+                    assert!(i.is_composing());
+                });
+                cx.notify();
+            });
+            w.render_frame(app);
+            w.press("enter", app);
+            w.render_frame(app);
+            assert_eq!(
+                view.read(app).direct_search.as_ref().unwrap().selected,
+                Some(direct_hits[1])
+            );
+            w.press("escape", app);
+            w.render_frame(app);
+            assert!(view.read(app).direct_search.is_some());
+            assert!(!view.read(app).direct_search_query.read(app).is_composing());
+            w.press("escape", app);
+            w.render_frame(app);
+            assert!(view.read(app).direct_search.is_none());
+            assert!(
+                view.read(app)
+                    .direct_search_query
+                    .read(app)
+                    .value()
+                    .is_empty()
+            );
+            assert!(
+                view.read(app)
+                    .composer
+                    .read(app)
+                    .focus_handle(app)
+                    .is_focused(w)
+            );
+            assert_eq!(
+                view.read(app).composer.read(app).value().as_ref(),
+                "preserve direct composer draft"
+            );
+            // Reopen the same exact account; a callback painted for the
+            // previous Find session cannot step/close the replacement.
+            w.press("ctrl-f", app);
+            w.render_frame(app);
+            w.input("needle", app);
+            w.render_frame(app);
+            view.update(app, |v, cx| {
+                assert_ne!(v.direct_search.as_ref().unwrap().session, old_session);
+                assert!(!v.keyboard_direct_find_action(direct, old_session, Some(1), w, cx));
+                assert!(!v.keyboard_direct_find_action(direct, old_session, None, w, cx));
+                assert!(v.direct_search.is_some());
+            });
+            w.press("escape", app);
             w.render_frame(app);
             assert!(view.read(app).direct_search.is_none());
             // Explicitly clear only our synthetic local draft. Stock
@@ -354,6 +476,27 @@ mod tests {
             );
             assert!(w.find(node(group_hits[1])).visible());
             assert!(w.try_find(node(private)).is_none());
+            w.press("enter", app);
+            w.render_frame(app);
+            assert_eq!(
+                view.read(app).group_find_selected(group),
+                Some(group_hits[0])
+            );
+            assert!(w.find(node(group_hits[0])).visible());
+            w.press("shift-enter", app);
+            w.render_frame(app);
+            assert_eq!(
+                view.read(app).group_find_selected(group),
+                Some(group_hits[1])
+            );
+            assert!(w.find(node(group_hits[1])).visible());
+            w.press("ctrl-enter", app);
+            w.render_frame(app);
+            assert_eq!(
+                view.read(app).group_find_selected(group),
+                Some(group_hits[1])
+            );
+            assert!(w.try_find(node(private)).is_none());
             w.press("ctrl-f", app);
             w.render_frame(app);
             let v = view.read(app);
@@ -370,6 +513,15 @@ mod tests {
                 v.credentials.is_empty()
                     && v.busy.is_empty()
                     && v.group_observation_leases.is_empty()
+            );
+            w.press("escape", app);
+            w.render_frame(app);
+            let v = view.read(app);
+            assert!(v.group_find.is_none() && v.group_find_query.read(app).value().is_empty());
+            assert!(v.composer.read(app).focus_handle(app).is_focused(w));
+            assert_eq!(
+                v.composer.read(app).value().as_ref(),
+                "preserve group composer draft"
             );
             assert_eq!(std::fs::read(&path).unwrap(), baseline);
         })

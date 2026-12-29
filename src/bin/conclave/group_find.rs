@@ -151,6 +151,31 @@ impl View {
             self.toggle_group_find(scope, None, w, cx);
         }
     }
+    fn keyboard_group_find_action(
+        &mut self,
+        room: Id,
+        session: Id,
+        step: Option<i32>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.keyboard_find_available(w, cx)
+            || !self.group_find_current_session(room, session)
+            || !self.group_forward_action_visible(room, w, cx)
+        {
+            return false;
+        }
+        let query = self.group_find_query.read(cx);
+        if query.is_composing() || !query.focus_handle(cx).is_focused(w) {
+            return false;
+        }
+        match step {
+            Some(direction @ (-1 | 1)) => self.step_group_find(room, session, direction, w, cx),
+            None => self.close_group_find(room, session, w, cx),
+            _ => return false,
+        }
+        true
+    }
     fn step_group_find(
         &mut self,
         room: Id,
@@ -287,11 +312,36 @@ impl View {
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&self.group_find_query)
-                            .aria_label("Find in group conversation")
-                            .accessibility_id("conclave.group.find.query"),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .capture_action(cx.listener(
+                            move |v, action: &gpui_kit::component::input::Enter, w, cx| {
+                                if !action.secondary
+                                    && v.keyboard_group_find_action(
+                                        room,
+                                        session,
+                                        Some(if action.shift { -1 } else { 1 }),
+                                        w,
+                                        cx,
+                                    )
+                                {
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .capture_action(cx.listener(
+                            move |v, _: &gpui_kit::component::input::Escape, w, cx| {
+                                if v.keyboard_group_find_action(room, session, None, w, cx) {
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .child(
+                            Input::new(&self.group_find_query)
+                                .aria_label("Find in group conversation")
+                                .accessibility_id("conclave.group.find.query"),
+                        ),
                 )
                 .child(
                     div()
@@ -304,6 +354,7 @@ impl View {
                     Button::new("group-search-prev")
                         .small()
                         .label("Previous")
+                        .tooltip("Previous match (Shift+Enter)")
                         .disabled(current.is_none())
                         .on_click(cx.listener(move |v, _, w, cx| {
                             v.step_group_find(room, session, -1, w, cx)
@@ -313,6 +364,7 @@ impl View {
                     Button::new("group-search-next")
                         .small()
                         .label("Next")
+                        .tooltip("Next match (Enter)")
                         .disabled(current.is_none())
                         .on_click(cx.listener(move |v, _, w, cx| {
                             v.step_group_find(room, session, 1, w, cx)
@@ -322,6 +374,7 @@ impl View {
                     Button::new("group-search-close")
                         .small()
                         .label("Close")
+                        .tooltip("Close find (Esc)")
                         .on_click(
                             cx.listener(move |v, _, w, cx| {
                                 v.close_group_find(room, session, w, cx)
