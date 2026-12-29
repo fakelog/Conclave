@@ -3,6 +3,10 @@
 use super::*;
 use gpui_kit::component::WindowExt as _;
 
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+#[path = "clipboard_image_tests.rs"]
+mod clipboard_tests;
+
 #[derive(Clone, PartialEq, Eq)]
 enum ImageSource {
     /// One sanitized local paste, never a filesystem capability.
