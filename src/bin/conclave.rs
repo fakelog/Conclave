@@ -17122,30 +17122,10 @@ impl View {
                         if self.dot_pane == DotPane::Media {
                             // Presence comes from the same bounded observed rows as the
                             // download actions, independent of transient authorization.
-                            let known_rows = self
-                                .data
-                                .messages(id)
-                                .iter()
-                                .rev()
-                                .filter_map(|m| {
-                                    m.remote_id
-                                        .as_ref()
-                                        .filter(|remote| {
-                                            self.data.dot_message_deleted_at(id, remote).is_none()
-                                        })
-                                        .map(|remote| (remote, m))
-                                })
-                                .flat_map(|(remote, m)| {
-                                    m.dot_attachments.iter().filter_map(move |att| {
-                                        att.file_id
-                                            .as_ref()
-                                            .filter(|file| conclave::dot::valid_id(file))
-                                            .map(|file| (remote, file, att, m.id))
-                                    })
-                                })
-                                .take(32)
-                                .collect::<Vec<_>>();
-                            let part_rows = self.history_part_rows(id);
+                            let conclave::dot_media_rows::MediaRows {
+                                known: known_rows,
+                                parts: part_rows,
+                            } = conclave::dot_media_rows::observed_media_rows(&self.data, id);
                             let received_download_visible = !known_rows.is_empty()
                                 || !part_rows.is_empty()
                                 || self.room_file_save_active()

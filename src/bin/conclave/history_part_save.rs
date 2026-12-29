@@ -887,33 +887,6 @@ impl View {
             }
         }
     }
-    pub(super) fn history_part_rows(&self, id: Id) -> Vec<(Id, &str, &RemoteAttachment)> {
-        self.data
-            .messages(id)
-            .iter()
-            .rev()
-            .filter(|m| m.delivery == Delivery::Accepted && m.member.is_none())
-            .filter_map(|m| {
-                m.remote_id
-                    .as_ref()
-                    .filter(|r| self.data.dot_message_deleted_at(id, r).is_none())
-                    .map(|remote| (m, remote))
-            })
-            .flat_map(|(m, remote)| {
-                m.dot_attachments
-                    .iter()
-                    .filter(|a| {
-                        a.file_id.is_none()
-                            && a.attachment_id
-                                .as_deref()
-                                .is_some_and(conclave::dot::valid_id)
-                    })
-                    .map(move |a| (m.id, remote.as_str(), a))
-            })
-            .take(32)
-            .collect()
-    }
-
     pub(super) fn history_part_buttons(
         &self,
         id: Id,

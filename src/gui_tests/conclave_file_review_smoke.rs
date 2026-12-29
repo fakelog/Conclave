@@ -3152,7 +3152,24 @@ fn exercise_received_download_section(width: f32, height: f32) {
     };
     let part = row("received-part", None, "fixture-part");
     let part_action = SharedString::from(format!("history-part-save-{}-fixture-part", part.id));
-    let known = row("received-known", Some("file_fixture"), "known-part");
+    let mut known = row("received-known", Some("file_fixture"), "known-part");
+    known.dot_attachments.push(RemoteAttachment {
+        attachment_id: Some("opaque-part".into()),
+        file_id: Some("CalpicoFile_fixture".into()),
+        name: Some("opaque.txt".into()),
+        mime_type: Some("text/plain".into()),
+    });
+    known.dot_attachments.push(RemoteAttachment {
+        attachment_id: Some("extra-part".into()),
+        file_id: None,
+        name: Some("mixed-part.txt".into()),
+        mime_type: Some("text/plain".into()),
+    });
+    let extra_part = SharedString::from(format!("history-part-save-{}-extra-part", known.id));
+    let opaque_history = SharedString::from(format!(
+        "history-file-save-{}-CalpicoFile_fixture",
+        known.id
+    ));
     let known_alternative =
         SharedString::from(format!("dot-account-file-{}-file_fixture", known.id));
     let known_history = SharedString::from(format!("history-file-save-{}-file_fixture", known.id));
@@ -3185,9 +3202,28 @@ fn exercise_received_download_section(width: f32, height: f32) {
                 > w.find("dot-prepare-image").bounds().origin.y
         );
         assert!(w.try_find("dot-received-download-path").is_none());
-        // Known ID keeps its original ordinary + fresh-history/account routes.
+        // A mixed receive projection must paint both independently ordered
+        // lists together, even without a credential (no route admission).
         view.update(app, |v, cx| {
             v.data.append(id, known).unwrap();
+            cx.notify();
+        });
+        w.render_frame(app);
+        assert_eq!(w.find("dot-download-0").label(), Some("Save fixture.txt…"));
+        assert_eq!(w.find("dot-download-1").label(), Some("Save opaque.txt…"));
+        assert!(w.try_find("dot-download-2").is_none());
+        assert!(w.try_find(known_alternative.clone()).is_some());
+        assert!(w.try_find(known_history.clone()).is_some());
+        assert!(w.try_find(opaque_history.clone()).is_some());
+        assert!(
+            w.find(extra_part.clone()).bounds().origin.y
+                < w.find(part_action.clone()).bounds().origin.y
+        );
+        assert_eq!(w.find(extra_part.clone()).disabled(), Some(true));
+        assert_eq!(w.find(part_action.clone()).disabled(), Some(true));
+        // Tombstoning the older part must not remove any newer known or part
+        // controls from the independent receive projection.
+        view.update(app, |v, cx| {
             v.data
                 .merge_dot_page(
                     id,
@@ -3202,6 +3238,8 @@ fn exercise_received_download_section(width: f32, height: f32) {
         assert!(w.try_find("dot-download-0").is_some());
         assert!(w.try_find(known_alternative).is_some());
         assert!(w.try_find(known_history).is_some());
+        assert!(w.try_find(opaque_history).is_some());
+        assert!(w.try_find(extra_part).is_some());
         crate::reveal_inspector_section(w, "dot-download-0", app);
         assert!(w.find("dot-download-0").visible());
         // Removing the final received row hides the empty download section

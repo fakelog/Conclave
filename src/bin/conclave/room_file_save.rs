@@ -718,7 +718,12 @@ mod tests {
                     )
                     .is_none()
                 );
-                assert_eq!(v.history_part_rows(id).len(), 1);
+                assert_eq!(
+                    conclave::dot_media_rows::observed_media_rows(&v.data, id)
+                        .parts
+                        .len(),
+                    1
+                );
                 assert!(v.room_file_save_idle(id));
                 let busy = Arc::new(AtomicBool::new(false));
                 v.busy.insert(alias_id, busy);
