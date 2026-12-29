@@ -24,6 +24,7 @@ struct Pin {
 struct Action {
     pin: Pin,
     opening: Id,
+    rename: Option<room_rename::SidebarRoomRenamePin>,
 }
 
 impl View {
@@ -108,9 +109,14 @@ impl View {
         }
         let opening = Id::new_v4();
         self.sidebar_pin_menu_open = Some(opening);
+        let rename = match pin.row {
+            Row::Room(id) => self.sidebar_room_rename_pin(id, opening, cx),
+            Row::Account(_) => None,
+        };
         Some(Action {
             pin: pin.clone(),
             opening,
+            rename,
         })
     }
     fn sidebar_pin_dismiss(&mut self, opening: Id) {
@@ -140,6 +146,16 @@ impl View {
             Err(e) => format!("Pin not changed: {e}"),
         };
         cx.notify();
+    }
+    fn sidebar_rename_apply(&mut self, action: &Action, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_pin_menu_open != Some(action.opening)
+            || !self.sidebar_pin_current(&action.pin, w, cx)
+        {
+            return;
+        }
+        if let Some(rename) = &action.rename {
+            self.open_sidebar_room_rename(rename, w, cx);
+        }
     }
     pub(super) fn sidebar_pin_menu(
         &self,
@@ -179,16 +195,33 @@ impl View {
                 })
                 .detach();
                 let action_owner = owner.clone();
-                menu.item(
+                let pin_action = action.clone();
+                let mut menu = menu.item(
                     PopupMenuItem::new(if action.pin.pinned { "Unpin" } else { "Pin" }).on_click(
                         move |_, w, cx| {
                             if let Some(entity) = action_owner.upgrade() {
-                                entity
-                                    .update(cx, |view, cx| view.sidebar_pin_apply(&action, w, cx));
+                                entity.update(cx, |view, cx| {
+                                    view.sidebar_pin_apply(&pin_action, w, cx)
+                                });
                             }
                         },
                     ),
-                )
+                );
+                if matches!(action.pin.row, Row::Room(_)) {
+                    let action_owner = owner.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Rename")
+                            .disabled(action.rename.is_none())
+                            .on_click(move |_, w, cx| {
+                                if let Some(entity) = action_owner.upgrade() {
+                                    entity.update(cx, |view, cx| {
+                                        view.sidebar_rename_apply(&action, w, cx)
+                                    });
+                                }
+                            }),
+                    );
+                }
+                menu
             })
             .occlude(true)
             .into_any_element()
