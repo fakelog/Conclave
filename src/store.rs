@@ -93,28 +93,7 @@ impl Store {
             )
             .map_err(|_| Error::Local)?
             .into();
-            Self::check_regular_at(&directory, &name)?;
-            let lock_name = self.lock_name()?;
-            Self::check_regular_at(&directory, &lock_name)?;
-            let lease: fs::File = at::openat(
-                &directory,
-                &lock_name,
-                OFlags::RDWR
-                    | OFlags::CREATE
-                    | OFlags::NOFOLLOW
-                    | OFlags::CLOEXEC
-                    | OFlags::NONBLOCK,
-                Mode::RUSR | Mode::WUSR,
-            )
-            .map_err(|_| Error::Local)?
-            .into();
-            if !lease.metadata().map_err(|_| Error::Local)?.is_file() {
-                return Err(Error::Local);
-            }
-            lease.try_lock().map_err(|_| Error::WorkspaceLocked)?;
-            self.lease = Some(lease);
-            self.directory = Some(directory);
-            self.require_lock()?;
+            self.lock_linux_directory(directory)?;
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -145,6 +124,62 @@ impl Store {
         }
         Ok(self)
     }
+    // Acquire the sibling vault under the current workspace directory, never
+    // by re-resolving a stale workspace pathname on Linux. Try-lock is
+    // immediate; the returned Store can be moved into the worker which owns
+    // the whole read/merge/write session. Its own persistent sidecar remains
+    // independent from the metadata workspace sidecar.
+    pub fn lock_vault_sibling(&self) -> Result<Self> {
+        self.require_lock()?;
+        let path = self.path.with_file_name("credentials.vault");
+        if path == self.path
+            || self.path.file_name() == Some(std::ffi::OsStr::new("credentials.vault.dotpool-lock"))
+        {
+            return Err(Error::Conflict);
+        }
+        #[cfg(target_os = "linux")]
+        let sibling = {
+            let mut sibling = Self::new(path);
+            let directory = self
+                .directory
+                .as_ref()
+                .ok_or(Error::WorkspaceLocked)?
+                .try_clone()
+                .map_err(|_| Error::Local)?;
+            sibling.lock_linux_directory(directory)?;
+            sibling
+        };
+        #[cfg(not(target_os = "linux"))]
+        let sibling = Self::new(path).lock()?;
+        self.require_lock()?;
+        sibling.require_lock()?;
+        Ok(sibling)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lock_linux_directory(&mut self, directory: fs::File) -> Result<()> {
+        let name = self.path.file_name().ok_or(Error::Local)?;
+        Self::check_regular_at(&directory, name)?;
+        let lock_name = self.lock_name()?;
+        Self::check_regular_at(&directory, &lock_name)?;
+        let lease: fs::File = at::openat(
+            &directory,
+            &lock_name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| Error::Local)?
+        .into();
+        if !lease.metadata().map_err(|_| Error::Local)?.is_file() {
+            return Err(Error::Local);
+        }
+        lease.try_lock().map_err(|_| Error::WorkspaceLocked)?;
+        self.lease = Some(lease);
+        self.directory = Some(directory);
+        self.require_lock()?;
+        Ok(())
+    }
+
     pub(crate) fn require_lock(&self) -> Result<()> {
         let lease = self.lease.as_ref().ok_or(Error::WorkspaceLocked)?;
         #[cfg(target_os = "linux")]
@@ -188,7 +223,9 @@ impl Store {
     pub fn path(&self) -> &Path {
         &self.path
     }
-    pub fn load(&self) -> Result<Snapshot> {
+    // Crate-private shared byte I/O for another local format (encrypted
+    // vault). No credential serialization, size policy or parsing here.
+    pub(crate) fn read_locked_bytes(&self, max: u64) -> Result<Option<Vec<u8>>> {
         self.require_lock()?;
         #[cfg(target_os = "linux")]
         let opened = {
@@ -208,7 +245,10 @@ impl Store {
         let opened = fs::File::open(&self.path);
         let mut f = match opened {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Snapshot::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.require_lock()?;
+                return Ok(None);
+            }
             Err(_) => return Err(Error::Local),
         };
         if !f.metadata().map_err(|_| Error::Local)?.is_file() {
@@ -216,12 +256,20 @@ impl Store {
         }
         let mut b = Vec::new();
         (&mut f)
-            .take(MAX_STORE_BYTES + 1)
+            .take(max.checked_add(1).ok_or(Error::Limit)?)
             .read_to_end(&mut b)
             .map_err(|_| Error::Local)?;
-        if b.len() as u64 > MAX_STORE_BYTES {
+        if b.len() as u64 > max {
             return Err(Error::Limit);
         }
+        self.require_lock()?;
+        Ok(Some(b))
+    }
+
+    pub fn load(&self) -> Result<Snapshot> {
+        let Some(b) = self.read_locked_bytes(MAX_STORE_BYTES)? else {
+            return Ok(Snapshot::default());
+        };
         let mut s: Snapshot = serde_json::from_slice(&b).map_err(|_| Error::Local)?;
         s.validate()?;
         crate::room_projected_provenance::validate_persisted_contents(&s)?;
@@ -316,9 +364,14 @@ impl Store {
         if b.len() as u64 > MAX_STORE_BYTES {
             return Err(Error::Limit);
         }
+        self.replace_locked_bytes(&b)
+    }
+
+    pub(crate) fn replace_locked_bytes(&self, bytes: &[u8]) -> Result<()> {
+        self.require_lock()?;
         #[cfg(target_os = "linux")]
         {
-            self.save_linux(&b)
+            self.save_linux(bytes)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -338,7 +391,7 @@ impl Store {
                     options.mode(0o600);
                 }
                 let mut f = options.open(&tmp).map_err(|_| Error::Local)?;
-                f.write_all(&b)
+                f.write_all(bytes)
                     .and_then(|_| f.sync_all())
                     .map_err(|_| Error::Local)?;
                 drop(f);
@@ -581,6 +634,85 @@ mod tests {
         fs::remove_file(&lock_path).unwrap();
         symlink(root.path().join("old-lock"), &lock_path).unwrap();
         assert!(Store::new(path).lock().is_err());
+    }
+
+    #[test]
+    fn locked_sibling_has_distinct_lease_and_bounded_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Store::new(root.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let vault = workspace.lock_vault_sibling().unwrap();
+        assert_eq!(
+            vault.path(),
+            root.path()
+                .canonicalize()
+                .unwrap()
+                .join("credentials.vault")
+        );
+        assert!(matches!(
+            workspace.lock_vault_sibling(),
+            Err(Error::WorkspaceLocked)
+        ));
+        assert!(matches!(vault.lock_vault_sibling(), Err(Error::Conflict)));
+        assert!(vault.read_locked_bytes(4).unwrap().is_none());
+        vault.replace_locked_bytes(b"test").unwrap();
+        assert_eq!(
+            vault.read_locked_bytes(4).unwrap().as_deref(),
+            Some(b"test".as_slice())
+        );
+        assert!(matches!(vault.read_locked_bytes(3), Err(Error::Limit)));
+        assert!(matches!(
+            Store::new(vault.path().to_owned()).read_locked_bytes(4),
+            Err(Error::WorkspaceLocked)
+        ));
+        assert!(
+            Store::new(vault.path().to_owned())
+                .replace_locked_bytes(b"bad")
+                .is_err()
+        );
+        assert_eq!(
+            vault.read_locked_bytes(4).unwrap().as_deref(),
+            Some(b"test".as_slice())
+        );
+        workspace.save(&Snapshot::default()).unwrap();
+        drop(vault);
+        let vault = workspace.lock_vault_sibling().unwrap();
+        assert_eq!(
+            vault.read_locked_bytes(4).unwrap().as_deref(),
+            Some(b"test".as_slice())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vault_sibling_before_and_after_parent_move_never_uses_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let live = root.path().join("live");
+        let backup = root.path().join("backup");
+        let path = live.join("workspace.json");
+        let a = Store::new(path.clone()).lock().unwrap();
+        let a_vault = a.lock_vault_sibling().unwrap();
+        a_vault.replace_locked_bytes(b"old").unwrap();
+        fs::rename(&live, &backup).unwrap();
+        assert!(a.lock_vault_sibling().is_err());
+        assert!(!live.exists());
+        assert!(a_vault.read_locked_bytes(32).is_err());
+        assert!(a_vault.replace_locked_bytes(b"stale").is_err());
+        let b = Store::new(path).lock().unwrap();
+        let b_vault = b.lock_vault_sibling().unwrap();
+        b_vault.replace_locked_bytes(b"new").unwrap();
+        assert!(a.lock_vault_sibling().is_err());
+        assert!(a_vault.read_locked_bytes(32).is_err());
+        assert!(a_vault.replace_locked_bytes(b"stale").is_err());
+        assert_eq!(
+            b_vault.read_locked_bytes(32).unwrap().as_deref(),
+            Some(b"new".as_slice())
+        );
+        assert_eq!(fs::read(backup.join("credentials.vault")).unwrap(), b"old");
+        assert_eq!(fs::read(live.join("credentials.vault")).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&backup).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(&live).unwrap().count(), 3);
     }
 
     #[test]
