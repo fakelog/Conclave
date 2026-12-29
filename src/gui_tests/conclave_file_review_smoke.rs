@@ -721,20 +721,26 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
     image::RgbImage::from_pixel(3, 2, image::Rgb([50, 100, 150]))
         .save(&image_path)
         .unwrap();
-    window
-        .update(cx, |v, _, cx| v.prepare_dot_image(other, cx))
+    let old_preview = window
+        .update(cx, |v, w, cx| {
+            let pin = v.image_prepare_pin(other, cx).unwrap();
+            v.prepare_dot_image(&pin, w, cx);
+            pin
+        })
         .unwrap();
     cx.run_until_parked();
     window
-        .update(cx, |v, _, cx| {
+        .update(cx, |v, w, cx| {
             let receipt = v.dot_image.as_ref().unwrap().image.receipt();
             assert_eq!((receipt.width, receipt.height), (3, 2));
             assert!(v.status.contains("No upload"));
             v.invalidate_picker_grant(Some(other));
             assert!(v.picked_image().unwrap().paths.is_empty() && v.dot_image.is_none());
-            v.prepare_dot_image(other, cx);
+            assert!(v.image_prepare_pin(other, cx).is_none());
+            let status = v.status.clone();
+            v.prepare_dot_image(&old_preview, w, cx);
             assert!(v.busy.is_empty() && v.dot_image.is_none());
-            assert!(v.status.contains("grant invalidated"));
+            assert_eq!(v.status, status); // obsolete action cannot alter current grant or feedback
             assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
         })
         .unwrap();

@@ -86,6 +86,8 @@ mod group_mention;
 mod group_reply;
 #[path = "conclave/group_text_reference.rs"]
 mod group_text_reference;
+#[path = "conclave/image_review.rs"]
+mod image_review;
 #[path = "conclave/mcp_import_dialog.rs"]
 mod mcp_import_dialog;
 #[path = "conclave/mcp_remove_dialog.rs"]
@@ -725,6 +727,7 @@ struct DotEmptyHistoryPin {
 }
 struct DotImageDraft {
     target: Account,
+    source: image_review::ImageSourcePin,
     image: Arc<conclave::attachment::PreparedImage>,
     preview: Arc<Image>,
 }
@@ -2191,6 +2194,7 @@ struct View {
     dot_primary_observed: Option<(Id, conclave::dot_primary::PrimaryObservation)>,
     dot_primary_pending: Option<(Account, Id, Arc<AtomicBool>)>,
     dot_image: Option<DotImageDraft>,
+    dot_image_source_revision: Id,
     dot_reply_draft: Option<conclave::dot_reply_send::ReplyDraft>,
     dot_reply_blocked: bool,
     dot_reply_review: Option<Id>,
@@ -2754,6 +2758,17 @@ impl View {
         .detach();
         let workspace_file =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
+        for input in [&workspace_root, &workspace_file] {
+            cx.subscribe(input, |this, _, event, cx| {
+                if matches!(event, gpui_kit::component::input::InputEvent::Change)
+                    && this.picked_image().is_none()
+                {
+                    this.dot_image_source_revision = Id::new_v4();
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let workspace_line_range =
             cx.new(|cx| InputState::new(window, cx).placeholder("1-80 (optional)"));
         let workspace_directory =
@@ -3179,6 +3194,7 @@ impl View {
             dot_primary_observed: None,
             dot_primary_pending: None,
             dot_image: None,
+            dot_image_source_revision: Id::new_v4(),
             dot_reply_draft: None,
             dot_reply_blocked: false,
             dot_reply_review: None,
@@ -6622,6 +6638,7 @@ impl View {
             self.dot_files_selection_revision = Id::new_v4();
             self.dot_files = None;
             if picked.image {
+                self.dot_image_source_revision = Id::new_v4();
                 self.dot_image = None;
             }
         }
@@ -6659,6 +6676,7 @@ impl View {
         self.attachment_metadata_open = None;
         self.dot_files_selection_revision = Id::new_v4();
         if self.picked_image().is_some() {
+            self.dot_image_source_revision = Id::new_v4();
             self.dot_image = None;
         }
         self.picked_dot_files = None;
@@ -6796,6 +6814,7 @@ impl View {
                             "Files chosen. Review exact names, MIME and bytes before sending; nothing uploaded.".into()
                         }
                         Ok(PickedDotSelection::Image(picked))=>{
+                            this.dot_image_source_revision=Id::new_v4();
                             this.picked_dot_files=Some(picked);
                             "Image chosen. Preview the sanitized image explicitly before sending; nothing read or uploaded.".into()
                         }
@@ -7012,77 +7031,53 @@ impl View {
             });
         }).detach();
     }
-    fn prepare_dot_image(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.mixed_attachment_active() {
+    fn prepare_dot_image(
+        &mut self,
+        expected: &image_review::ImagePreparePin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = expected.account.id;
+        if !Self::image_review_window_clear(w, cx)
+            || self.proxy_locked(id)
+            || self.image_prepare_pin(id, cx).as_ref() != Some(expected)
+        {
             return;
         }
-        if self.data.require_direct_owner(id).is_err() {
-            self.status = "Only a direct Dot chat can prepare an image.".into();
-            cx.notify();
-            return;
-        }
-        if self.nonimage_generic_files_pending(cx) {
-            self.status = "Discard generic file selection first; images and generic files use separate sends.".into();
-            cx.notify();
-            return;
-        }
-        if self.selection != Selection::Account(id) || self.proxy_locked(id) {
-            return;
-        }
-        let Ok(a) = self.data.account(id).cloned() else {
+        let Ok(worker) = conclave::active_route::WorkerRoutePin::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Direct,
+        ) else {
             return;
         };
-        if a.provider != Provider::Dot || a.remote_profile.is_none() || a.remote_room.is_none() {
-            self.status = "Select Dot profile first".into();
-            cx.notify();
-            return;
-        }
-        let root = std::path::PathBuf::from(self.workspace_root.read(cx).value().to_string());
-        let picked = self.picked_image().cloned();
-        let file = if let Some(picked) = &picked {
-            if picked.target != a || picked.paths.len() != 1 {
-                self.status = "Chosen image grant invalidated. Discard and choose again.".into();
-                cx.notify();
-                return;
-            }
-            picked.paths[0].clone()
-        } else {
-            std::path::PathBuf::from(self.workspace_file.read(cx).value().to_string())
-        };
-        let expected_picker = picked.clone();
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = worker.cancellation();
         self.busy.insert(id, flag.clone());
         self.dot_image = None;
         self.status = "Preparing local image preview; no upload…".into();
         cx.notify();
+        let source = expected.source.clone();
+        let expected = expected.clone();
         let task = cx.background_executor().spawn(async move {
-            if let Some(picked) = picked {
-                conclave::attachment::PreparedImage::open_picker_selection(
-                    &file,
-                    &picked.paths[0],
-                    true,
-                )
-            } else {
-                let scope = conclave::workspace::Scope::new(&[root])?;
-                conclave::attachment::PreparedImage::open(&scope, &file, true)
+            if flag.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
             }
+            source.open()
         });
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(w, async move |weak, cx| {
             let res = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                this.busy.remove(&id);
-                if flag.load(Ordering::Acquire)
-                    || this.selection != Selection::Account(id)
-                    || this
-                        .data
-                        .active_account_for(&a, conclave::active_route::RouteUse::Direct)
-                        .is_err()
-                    || expected_picker.as_ref().is_some_and(|p| {
-                        !this.picked_image().is_some_and(|current| {
-                            current.target == p.target && current.paths == p.paths
-                        })
-                    })
-                    || this.nonimage_generic_files_pending(cx)
+            let _ = weak.update_in(cx, |this, w, cx| {
+                let Some(current) =
+                    worker.retire_callback(&this.data, &this.credentials, &mut this.busy)
+                else {
+                    return; // never retire or alter a replacement worker
+                };
+                if current.is_err()
+                    || !Self::image_review_window_clear(w, cx)
+                    || this.proxy_locked(id)
+                    || this.dot_image.is_some()
+                    || this.image_prepare_pin(id, cx).as_ref() != Some(&expected)
                 {
                     cx.notify();
                     return;
@@ -7092,7 +7087,8 @@ impl View {
                         let preview =
                             Arc::new(Image::from_bytes(ImageFormat::Png, image.png().to_vec()));
                         this.dot_image = Some(DotImageDraft {
-                            target: a,
+                            target: expected.account,
+                            source: expected.source,
                             image: Arc::new(image),
                             preview,
                         });
@@ -7105,7 +7101,20 @@ impl View {
         })
         .detach();
     }
-    fn send_dot_image(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+    fn send_dot_image(
+        &mut self,
+        review: &image_review::ImageSendPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = review.route.account.id;
+        if !Self::image_review_window_clear(w, cx)
+            || !self
+                .image_send_pin(id, cx)
+                .is_some_and(|current| review.matches(&current))
+        {
+            return;
+        }
         if self.mixed_attachment_active() {
             return;
         }
@@ -7175,11 +7184,21 @@ impl View {
             cx.notify();
             return;
         };
-        let text = self.composer.read(cx).value().to_string();
-        let image = d.image.clone();
+        #[cfg(test)]
+        assert!(
+            !self.reply_test_forbid_dispatch,
+            "fixture must not dispatch an image"
+        );
+        // The current paint must prove the exact immutable bytes and caption,
+        // not simply whichever preview happens to be present at activation.
+        let text = review.caption.to_string();
+        let image = review.image.clone();
         let prepared = (|| -> conclave::Result<Message> {
             image.confirm(&image.receipt().sha256)?;
             let message = Message::new_dot_image(&a, text, image.receipt().clone())?;
+            if message.dot_image_approval.as_ref() != Some(&review.approval) {
+                return Err(Error::Conflict);
+            }
             self.store
                 .claim_dot_image_message(&mut self.data, id, message.clone())?;
             Ok(message)
@@ -17298,21 +17317,23 @@ impl View {
                                 let label=picked.paths.first().map_or_else(||"Image grant invalidated; discard and choose again.".into(),|path|path.display().to_string());
                                 p.child(v_flex().gap_1()
                                 .child(div().id("dot-picker-image-path").text_xs().child(label.clone().test_text(label)).test_support())
-                                .child(Button::new("dot-picker-image-discard").label("Discard chosen image").disabled(self.proxy_locked(id)).on_click(cx.listener(|this,_,_,cx|{this.dot_image=None;this.picked_dot_files=None;this.status="Chosen image discarded; nothing uploaded.".into();cx.notify();}))))
+                                .child(Button::new("dot-picker-image-discard").label("Discard chosen image").disabled(self.proxy_locked(id)).on_click(cx.listener(|this,_,_,cx|{this.dot_image_source_revision=Id::new_v4();this.dot_image=None;this.picked_dot_files=None;this.status="Chosen image discarded; nothing uploaded.".into();cx.notify();}))))
                             })
                             .when(self.picked_image().is_none(),|p|p.child(Input::new(&self.workspace_file)))
                             .child(
+                                {let pin=self.image_prepare_pin(id,cx);
                                 Button::new("dot-prepare-image")
                                     .label("Preview image locally")
-                                    .disabled(self.proxy_locked(id) || a.remote_room.is_none() || self.nonimage_generic_files_pending(cx) || self.picked_image().is_some_and(|p|p.paths.len()!=1) || self.data.require_direct_owner(id).is_err())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.prepare_dot_image(id, cx)
-                                    })),
+                                    .disabled(pin.is_none() || self.proxy_locked(id))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        if let Some(pin)=pin.as_ref(){this.prepare_dot_image(pin,w,cx);}
+                                    }))},
                             )
                             .when_some(
                                 self.dot_image.as_ref().filter(|d| d.target == *a),
                                 |panel, d| {
                                     let receipt = d.image.receipt();
+                                    let send_pin=self.image_send_pin(id,cx);
                                     panel
                                         .child(
                                             img(d.preview.clone())
@@ -17334,24 +17355,26 @@ impl View {
                                             let display=if caption.is_empty() {"No caption (image only)".to_owned()} else if caption.trim().is_empty() {format!("Whitespace-only caption ({} bytes, kept verbatim)",caption.len())} else {caption.to_string()};
                                             div().id("dot-image-caption-review").max_h(px(76.)).flex_shrink_0().overflow_y_scroll().text_xs().child(display.clone().test_text(display)).test_support()
                                         })
-                                        .when_some(conclave::DotImageApproval::new(a,&self.composer.read(cx).value(),receipt).ok(),|p,approval|{
-                                            let digest=format!("Approval SHA-256: {}",approval.approval_sha256());
+                                        .when_some(send_pin.as_ref(),|p,pin|{
+                                            let digest=format!("Approval SHA-256: {}",pin.approval.approval_sha256());
                                             p.child(div().id("dot-image-approval-digest").text_xs().child(digest.clone().test_text(digest)).test_support())
                                         })
+                                        .when(send_pin.is_none(),|p|p.child(div().text_xs().child("Image source or review changed; review the current preview again before sending.")))
                                         .child(
                                             Button::new("dot-send-image")
                                                 .label(if self.composer.read(cx).value().is_empty() {"Send reviewed image only"} else {"Send reviewed image + caption"})
                                                 .primary()
-                                                .disabled(self.direct_dot_send_blocked(id)||!self.credentials.contains(id)||self.nonimage_generic_files_pending(cx)||self.composer.read(cx).value().len()>conclave::MAX_TEXT)
+                                                .disabled(send_pin.is_none()||self.direct_dot_send_blocked(id)||!self.credentials.contains(id))
                                                 .tooltip("Send the reviewed image and exact optional caption")
                                                 .on_click(cx.listener(move |this, _, w, cx| {
-                                                    this.send_dot_image(id, w, cx)
+                                                    if let Some(pin)=send_pin.as_ref(){this.send_dot_image(pin,w,cx);}
                                                 })),
                                         )
                                         .child(
                                             Button::new("dot-discard-image")
                                                 .label("Discard image preview")
                                                 .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.dot_image_source_revision=Id::new_v4();
                                                     this.dot_image = None;
                                                     cx.notify();
                                                 })),
@@ -17365,6 +17388,7 @@ impl View {
                                         Button::new("dot-discard-other")
                                             .label("Discard preview for previous target")
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dot_image_source_revision=Id::new_v4();
                                                 this.dot_image = None;
                                                 cx.notify();
                                             })),
@@ -18524,8 +18548,10 @@ mod desktop_smoke {
                         let mut view = View::new(store, data, window, cx);
                         view.selection = Selection::Account(id);
                         view.dots.insert(id, vec![profile]);
+                        let source = view.image_source_pin(&target, cx).unwrap();
                         view.dot_image = Some(DotImageDraft {
                             target,
+                            source,
                             image: Arc::new(image),
                             preview,
                         });

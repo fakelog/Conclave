@@ -2649,7 +2649,7 @@ fn exercise_session_text_drafts() {
             assert!(v.restored_draft_stale());
             v.send_account(a, w, cx);
             v.send_dot_files(a, w, cx);
-            v.send_dot_image(a, w, cx);
+            assert!(v.image_send_pin(a, cx).is_none());
             assert!(v.data.messages(a).is_empty());
             assert!(v.busy.is_empty());
         });

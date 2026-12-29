@@ -489,6 +489,7 @@ impl View {
                     .into()
             }
             Ok(PickedDotSelection::Image(picked)) => {
+                self.dot_image_source_revision = Id::new_v4();
                 self.picked_dot_files = Some(picked);
                 "Image dropped. Preview the sanitized image before sending; nothing read or uploaded.".into()
             }
@@ -571,6 +572,7 @@ impl View {
             // The chooser grant and its preview belong together.
             self.picked_dot_files = None;
         }
+        self.dot_image_source_revision = Id::new_v4();
         self.dot_image = None;
         // Do not erase an independently typed generic selection.
         self.status = "Chosen image removed. Nothing uploaded.".into();

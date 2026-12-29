@@ -170,12 +170,18 @@ fn reverse_direct_alias_gate_preserves_text_and_reviewed_media() {
                         gpui_kit::ImageFormat::Png,
                         image.png().to_vec(),
                     ));
+                    v.dot_pane = super::DotPane::Media;
+                    v.inspector = true;
+                    let source = v.image_source_pin(&b, cx).unwrap();
                     v.dot_image = Some(DotImageDraft {
                         target: b.clone(),
+                        source,
                         image: Arc::new(image),
                         preview,
                     });
-                    v.send_dot_image(b.id, w, cx);
+                    let pin = v.image_send_pin(b.id, cx).unwrap();
+                    v.status = "Synthetic before image send".into();
+                    v.send_dot_image(&pin, w, cx);
                     assert!(v.status.contains("alias operation"), "{}", v.status);
                     assert!(v.dot_image.is_some());
                     assert_eq!(v.composer.read(cx).value().as_ref(), "ordinary local draft");
