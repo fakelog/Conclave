@@ -741,6 +741,287 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
 }
 
 #[test]
+fn native_incremental_attachment_chooser_buttons() {
+    std::thread::Builder::new()
+        .name("incremental-chooser-buttons".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let dispatcher = gpui_kit::TestDispatcher::new(0);
+            let mut cx =
+                gpui_kit::TestAppContext::build(dispatcher, Some("incremental-chooser-buttons"));
+            exercise_incremental_attachment_chooser_buttons(&mut cx);
+            cx.run_until_parked();
+            cx.quit();
+            cx.run_until_parked();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_incremental_attachment_chooser_buttons(cx: &mut gpui_kit::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.txt");
+    let second = dir.path().join("second.json");
+    let late = dir.path().join("late.txt");
+    let photo = dir.path().join("photo.png");
+    let store = Store::new(dir.path().join("workspace.json"))
+        .lock()
+        .unwrap();
+    let mut data = Snapshot::default();
+    let mut a = Account::new(
+        "Chooser widget fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    a.remote_profile = Some("fixture-widget-profile".into());
+    a.remote_room = Some("fixture-widget-room".into());
+    let id = a.id;
+    data.add_account(a).unwrap();
+    store.save(&data).unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|cx| cx.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let click = |cx: &mut gpui_kit::TestAppContext, element: &'static str| {
+        cx.update_window(handle, |_, w, app| {
+            w.render_frame(app);
+            if element.starts_with("dot-files-") {
+                for _ in 0..40 {
+                    let e = w.find(element);
+                    let b = e.bounds();
+                    let area = w.find("workbench-scroll").bounds();
+                    if e.visible()
+                        && b.origin.y >= area.origin.y
+                        && b.origin.y + b.size.height <= area.origin.y + area.size.height
+                    {
+                        break;
+                    }
+                    let delta = if b.origin.y < area.origin.y {
+                        160.
+                    } else {
+                        -160.
+                    };
+                    w.scroll(
+                        "workbench-scroll",
+                        gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(delta))),
+                        app,
+                    );
+                    w.render_frame(app);
+                }
+            }
+            assert!(w.find(element).visible(), "{element}");
+            assert_ne!(w.find(element).disabled(), Some(true), "{element}");
+            w.click(element, app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| {
+            v.navigate(Selection::Account(id), w, cx);
+            v.credentials
+                .set(id, "synthetic-local-widget-only".into())
+                .unwrap();
+            v.dot_pane = DotPane::Chat;
+            v.inspector = false;
+            v.composer
+                .update(cx, |i, cx| i.set_value("Exact retained caption", w, cx));
+            cx.notify();
+        });
+        w.render_frame(app);
+        assert_ne!(w.find("chat-attach-image").disabled(), Some(true));
+        platform_composer_drop(w, app, vec![first.clone()]);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let original = cx.update(|app| {
+        let v = view.read(app);
+        assert!(!v.inspector && v.dot_pane == DotPane::Chat);
+        assert_eq!(
+            v.picked_dot_files.as_ref().unwrap().paths,
+            vec![first.clone()]
+        );
+        assert!(v.dot_files.is_none() && !first.exists());
+        v.dot_files_input.read(app).value()
+    });
+    // Real composer '+' callback captures a pin before the intentional pane
+    // change, then the picker captures a fresh pin after opening Media.
+    click(cx, "chat-attach-image");
+    assert!(cx.did_prompt_for_paths());
+    cx.update(|app| {
+        let v = view.read(app);
+        assert!(v.inspector && v.dot_pane == DotPane::Media);
+        assert!(v.dot_picker_request.is_some());
+    });
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && options.multiple);
+        assert_eq!(options.prompt.as_deref(), Some("Add more files"));
+        None
+    });
+    cx.run_until_parked();
+    cx.update(|app| {
+        let v = view.read(app);
+        assert_eq!(v.dot_files_input.read(app).value(), original);
+        assert_eq!(
+            v.picked_dot_files.as_ref().unwrap().paths,
+            vec![first.clone()]
+        );
+    });
+
+    // Actual Media Add button, chooser cancel button, and delayed platform
+    // response. The old path grant is never discarded by either cancel.
+    cx.update_window(handle, |_, w, app| {
+        w.render_frame(app);
+        assert_eq!(w.find("dot-files-choose").label(), Some("Add more files…"));
+    })
+    .unwrap();
+    click(cx, "dot-files-choose");
+    assert!(cx.did_prompt_for_paths());
+    cx.update_window(handle, |_, w, app| {
+        w.render_frame(app);
+        assert_eq!(w.find("chat-attach-image").disabled(), Some(true));
+        assert_eq!(w.find("dot-files-choose").disabled(), Some(true));
+        assert_eq!(
+            w.find("composer-attachments-discard").label(),
+            Some("Cancel chooser")
+        );
+    })
+    .unwrap();
+    click(cx, "composer-attachments-discard");
+    cx.update(|app| assert!(view.read(app).dot_picker_request.is_none()));
+    cx.simulate_path_prompt_response(|_| Some(vec![late.clone()]));
+    cx.run_until_parked();
+    cx.update(|app| {
+        let v = view.read(app);
+        assert_eq!(
+            v.picked_dot_files.as_ref().unwrap().paths,
+            vec![first.clone()]
+        );
+        assert_eq!(v.dot_files_input.read(app).value(), original);
+    });
+
+    click(cx, "dot-files-choose");
+    assert!(cx.did_prompt_for_paths());
+    click(cx, "dot-files-discard");
+    cx.simulate_path_prompt_response(|_| Some(vec![late.clone()]));
+    cx.run_until_parked();
+    cx.update(|app| assert_eq!(view.read(app).dot_files_input.read(app).value(), original));
+    click(cx, "dot-files-choose");
+    cx.simulate_path_prompt_response(|_| Some(vec![second.clone()]));
+    cx.run_until_parked();
+    cx.update(|app| {
+        let v = view.read(app);
+        assert_eq!(
+            v.picked_dot_files.as_ref().unwrap().paths,
+            vec![first.clone(), second.clone()]
+        );
+        assert!(
+            v.dot_files_input
+                .read(app)
+                .value()
+                .starts_with(original.as_ref())
+        );
+        assert_eq!(
+            v.composer.read(app).value().as_ref(),
+            "Exact retained caption"
+        );
+        assert!(v.dot_files.is_none() && v.busy.is_empty());
+        assert!(!first.exists() && !second.exists() && !late.exists());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+    });
+
+    // Reviewed, manually authored and single-image grants remain distinct:
+    // neither generic chooser button can replace or append to them.
+    std::fs::write(&first, b"first").unwrap();
+    std::fs::write(&second, b"{}").unwrap();
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| v.prepare_dot_files(id, cx));
+        w.render_frame(app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let disabled = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(handle, |_, w, app| {
+            w.render_frame(app);
+            assert_eq!(w.find("chat-attach-image").disabled(), Some(true));
+            assert_eq!(w.find("dot-files-choose").disabled(), Some(true));
+            assert!(view.read(app).dot_picker_request.is_none());
+        })
+        .unwrap();
+    };
+    cx.update(|app| assert!(view.read(app).dot_files.is_some()));
+    disabled(cx);
+    click(cx, "dot-files-discard");
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| {
+            v.dot_files_input.update(cx, |i, cx| {
+                i.set_value(
+                    format!("{} | manual.txt | text/plain", first.display()),
+                    w,
+                    cx,
+                )
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    disabled(cx);
+    click(cx, "dot-files-discard");
+    click(cx, "chat-attach-image");
+    cx.simulate_path_prompt_response(|_| Some(vec![photo.clone()]));
+    cx.run_until_parked();
+    cx.update(|app| {
+        assert_eq!(
+            view.read(app).picked_image().unwrap().paths,
+            vec![photo.clone()]
+        )
+    });
+    disabled(cx);
+    click(cx, "composer-remove-image");
+    click(cx, "chat-attach-image");
+    cx.simulate_path_prompt_response(|_| Some(vec![photo.clone(), first.clone()]));
+    cx.run_until_parked();
+    cx.update(|app| {
+        let v = view.read(app);
+        assert!(v.mixed_attachment_dialog.is_some());
+        assert!(v.attachment_choose_reason(id, app).is_some());
+        assert!(v.attachment_chooser_action_pin(id, app).is_none());
+        assert!(v.dot_files.is_none() && v.busy.is_empty());
+        assert!(v.data.messages(id).is_empty());
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+        assert!(!photo.exists() && !late.exists());
+    });
+}
+
+#[test]
 fn native_picker_image_preview_offscreen_window() {
     std::thread::Builder::new()
         .name("conclave-image-picker-wgpu".into())
