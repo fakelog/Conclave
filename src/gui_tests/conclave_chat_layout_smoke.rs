@@ -303,8 +303,26 @@ fn exercise(w: u32, h: u32, mode: ThemeMode) {
                 .try_find(button("group-retained-row", old_id))
                 .is_none()
         );
-        assert!(window.find(button("expand-group-history", rid)).visible());
-        window.click(button("expand-group-history", rid), cx);
+        // Group conversations now open at the latest public rows. At the
+        // compact viewport the collapsed retained section can be above the
+        // visible area; deliberately scroll upward to inspect it locally.
+        let expand = button("expand-group-history", rid);
+        for _ in 0..8 {
+            window.render_frame(cx);
+            if window
+                .try_find(expand.clone())
+                .is_some_and(|control| control.visible())
+            {
+                break;
+            }
+            window.scroll(
+                "messages",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(180.))),
+                cx,
+            );
+        }
+        assert!(window.find(expand.clone()).visible());
+        window.click(expand, cx);
         assert!(
             window
                 .try_find(button("group-retained-row", old_id))
