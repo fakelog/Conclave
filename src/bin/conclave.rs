@@ -12,6 +12,8 @@ mod account_install;
 mod app_settings;
 #[path = "conclave/details_shortcut.rs"]
 mod details_shortcut;
+#[path = "conclave/find_shortcut.rs"]
+mod find_shortcut;
 #[path = "conclave/dot_batch_dialog.rs"]
 mod dot_batch_dialog;
 #[path = "conclave/dot_delete_ui.rs"]
@@ -213,7 +215,7 @@ use std::{
     },
 };
 
-gpui_kit::actions!(conclave_nav, [OpenPalette, OpenSearch, ToggleDetails]);
+gpui_kit::actions!(conclave_nav, [OpenPalette, OpenSearch, ToggleDetails, FindTranscript]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
@@ -12874,6 +12876,8 @@ impl View {
         };
         let mut previous_direct = None;
         v_flex()
+            .id("conclave-transcript")
+            .key_context("ConclaveTranscript")
             .size_full()
             .min_h_0()
             .child(
@@ -16764,6 +16768,9 @@ impl Render for View {
             .on_action(
                 cx.listener(|this, _: &ToggleDetails, w, cx| this.keyboard_toggle_details(w, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &FindTranscript, w, cx| this.keyboard_find_transcript(w, cx)),
+            )
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -16866,6 +16873,14 @@ fn bind_navigation_keys(cx: &mut App) {
             OpenSearch,
             Some("Conclave"),
         ),
+    ]);
+    // GPUI's stock Input already binds Ctrl+F to its own text search.
+    // Override it only inside the ordinary conversation tree, not Settings,
+    // inspector editors, native/palette or other modal inputs.
+    let find = if mac { "cmd-f" } else { "ctrl-f" };
+    cx.bind_keys([
+        KeyBinding::new(find, FindTranscript, Some("Conclave && !Input")),
+        KeyBinding::new(find, FindTranscript, Some("ConclaveTranscript > Input")),
     ]);
     if !mac {
         cx.bind_keys([KeyBinding::new("ctrl-i", ToggleDetails, Some("Conclave"))]);

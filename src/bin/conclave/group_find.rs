@@ -125,6 +125,30 @@ impl View {
         }
         cx.notify();
     }
+    pub(super) fn keyboard_open_group_find(
+        &mut self,
+        room: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.group_find_route_ok(room) || !self.group_forward_action_visible(room, w, cx) {
+            return;
+        }
+        let Ok(scope) = GroupFindScope::capture(&self.data, room) else {
+            return;
+        };
+        if let Some(find) = self.group_find.as_ref() {
+            if find.scope != scope || !self.group_find_current_session(room, find.session) {
+                return;
+            }
+            self.group_find_query.read(cx).focus_handle(cx).focus(w, cx);
+            self.group_find_query
+                .update(cx, |input, cx| input.select_all(w, cx));
+            cx.notify();
+        } else {
+            self.toggle_group_find(scope, None, w, cx);
+        }
+    }
     fn step_group_find(
         &mut self,
         room: Id,
