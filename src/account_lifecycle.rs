@@ -4,8 +4,10 @@
 //! integration prerequisite; callers must prove all volatile work is idle.
 use crate::{
     Account, Credentials, Delivery, Error, Id, Provider, Result, Snapshot, Store,
-    account_archive_eligibility::require_archive_idle, dot_native_journal::NativeState,
-    room_dispatch_fence::dot_alias, schedule::Outcome,
+    account_archive_eligibility::{require_archive_idle, require_archive_idle_for},
+    dot_native_journal::NativeState,
+    room_dispatch_fence::dot_alias,
+    schedule::Outcome,
 };
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
@@ -82,6 +84,7 @@ pub(crate) fn validate_for_snapshot(state: &Snapshot) -> Result<()> {
     }
     let mut accounts = BTreeSet::new();
     let mut revisions = BTreeSet::new();
+    let mut archived = Vec::new();
     for record in &state.account_lifecycle {
         if record.account.is_nil()
             || record.revision.is_nil()
@@ -97,10 +100,10 @@ pub(crate) fn validate_for_snapshot(state: &Snapshot) -> Result<()> {
         if record.state == LifecycleState::Archived {
             // All known durable blockers are invariants, not only UI
             // checks. Store::load validates BEFORE restart recovery.
-            require_archive_idle(state, account, &BTreeSet::new())?;
+            archived.push(account);
         }
     }
-    Ok(())
+    require_archive_idle_for(state, &archived, &BTreeSet::new())
 }
 
 /// Bounded nonsecret counts shown in the explicit local review, not a
