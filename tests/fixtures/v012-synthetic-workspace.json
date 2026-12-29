@@ -1,0 +1,417 @@
+{
+  "schema": 1,
+  "accounts": [
+    {
+      "id": "ebeb717b-56b6-40bf-ab80-bedbd1c628ba",
+      "name": "direct",
+      "provider": "dot",
+      "base_url": "https://chatgpt.com/backend-api",
+      "model": "",
+      "remote_room": "fixture-room-direct",
+      "remote_profile": "fixture-profile-direct",
+      "dot_account_id": "fixture-workspace-direct",
+      "hermes_session": null,
+      "hark_project": null,
+      "grok_agent": null
+    },
+    {
+      "id": "6136b666-ed00-407c-af23-97cc2e10e899",
+      "name": "files",
+      "provider": "dot",
+      "base_url": "https://chatgpt.com/backend-api",
+      "model": "",
+      "remote_room": "fixture-room-files",
+      "remote_profile": "fixture-profile-files",
+      "dot_account_id": "fixture-workspace-files",
+      "hermes_session": null,
+      "hark_project": null,
+      "grok_agent": null
+    },
+    {
+      "id": "a92abdec-5a8a-4551-9d18-b168a6929bce",
+      "name": "native",
+      "provider": "dot",
+      "base_url": "https://chatgpt.com/backend-api",
+      "model": "",
+      "remote_room": "fixture-room-native",
+      "remote_profile": "fixture-profile-native",
+      "hermes_session": null,
+      "hark_project": null,
+      "grok_agent": null
+    },
+    {
+      "id": "1b8c20c7-36e7-4402-92e1-1e016c4b1334",
+      "name": "scheduled",
+      "provider": "dot",
+      "base_url": "https://chatgpt.com/backend-api",
+      "model": "",
+      "remote_room": "fixture-room-scheduled",
+      "remote_profile": "fixture-profile-scheduled",
+      "dot_account_id": "fixture-workspace-scheduled",
+      "hermes_session": null,
+      "hark_project": null,
+      "grok_agent": null
+    },
+    {
+      "id": "2e85d994-583b-44a1-b2ed-e0f3146f1574",
+      "name": "group-a",
+      "provider": "dot",
+      "base_url": "https://chatgpt.com/backend-api",
+      "model": "",
+      "remote_room": "fixture-room-group-a",
+      "remote_profile": "fixture-profile-group-a",
+      "dot_account_id": "fixture-workspace-group-a",
+      "hermes_session": null,
+      "hark_project": null,
+      "grok_agent": null
+    },
+    {
+      "id": "8b33e517-f77f-4384-97d7-bc28b7433f6d",
+      "name": "group-b",
+      "provider": "dot",
+      "base_url": "https://chatgpt.com/backend-api",
+      "model": "",
+      "remote_room": "fixture-room-group-b",
+      "remote_profile": "fixture-profile-group-b",
+      "dot_account_id": "fixture-workspace-group-b",
+      "hermes_session": null,
+      "hark_project": null,
+      "grok_agent": null
+    },
+    {
+      "id": "9b221ec0-8c16-46cd-89ef-2751018403c8",
+      "name": "api",
+      "provider": "open_ai_compatible",
+      "base_url": "http://127.0.0.1:8765",
+      "model": "fixture-model",
+      "remote_room": null,
+      "remote_profile": null,
+      "hermes_session": null,
+      "hark_project": null,
+      "grok_agent": null,
+      "local_session": "c673c24a-e9fa-48ca-a035-8d7c6383c428"
+    }
+  ],
+  "pinned_accounts": [
+    "ebeb717b-56b6-40bf-ab80-bedbd1c628ba"
+  ],
+  "local_sections": {
+    "revision": "6a7e891f-53af-44bf-80cd-68170d6ef4f2",
+    "sections": [
+      {
+        "id": "2ab192f8-d3e2-45ae-bbb7-085b49426338",
+        "name": "Synthetic named section"
+      }
+    ],
+    "assignments": [
+      {
+        "account": "ebeb717b-56b6-40bf-ab80-bedbd1c628ba",
+        "section": "2ab192f8-d3e2-45ae-bbb7-085b49426338"
+      },
+      {
+        "account": "2e85d994-583b-44a1-b2ed-e0f3146f1574",
+        "section": "2ab192f8-d3e2-45ae-bbb7-085b49426338"
+      }
+    ]
+  },
+  "conversations": {
+    "1b8c20c7-36e7-4402-92e1-1e016c4b1334": {
+      "account": "1b8c20c7-36e7-4402-92e1-1e016c4b1334",
+      "messages": [
+        {
+          "id": "f8c5658c-6b91-4d72-9001-f42d404547dc",
+          "role": "user",
+          "text": "synthetic scheduled prompt",
+          "created_at_ms": 1798539361354,
+          "delivery": "sending",
+          "member": null,
+          "remote_id": null,
+          "final_deliverable": false
+        }
+      ]
+    },
+    "2e85d994-583b-44a1-b2ed-e0f3146f1574": {
+      "account": "2e85d994-583b-44a1-b2ed-e0f3146f1574",
+      "messages": [
+        {
+          "id": "15d7fce1-fa7c-4ba3-815f-14c97290555c",
+          "role": "assistant",
+          "text": "synthetic retained private DM",
+          "created_at_ms": 1798539361328,
+          "delivery": "accepted",
+          "member": null,
+          "remote_id": null,
+          "final_deliverable": false
+        }
+      ]
+    },
+    "6136b666-ed00-407c-af23-97cc2e10e899": {
+      "account": "6136b666-ed00-407c-af23-97cc2e10e899",
+      "messages": [
+        {
+          "id": "b27894a3-42bd-4bd8-b5f1-8676858c2fc8",
+          "role": "user",
+          "text": "synthetic file caption",
+          "created_at_ms": 1798539361346,
+          "delivery": "sending",
+          "member": null,
+          "remote_id": null,
+          "final_deliverable": false,
+          "dot_file_upload": {
+            "account": "6136b666-ed00-407c-af23-97cc2e10e899",
+            "profile": "fixture-profile-files",
+            "room": "fixture-room-files",
+            "workspace": "fixture-workspace-files",
+            "files": [
+              {
+                "name": "fixture.txt",
+                "mime_type": "text/plain",
+                "bytes": 31,
+                "sha256": "d26196b049a61df54ff97f11cd2b11fd7bc2e5f057db175052c8f13527d67405"
+              }
+            ],
+            "approval_sha256": "a0f832b7545cfd2795a29f8a4d478083895564b3ab0828b7f77a8cc7eb6db6c2"
+          }
+        }
+      ]
+    },
+    "9b221ec0-8c16-46cd-89ef-2751018403c8": {
+      "account": "9b221ec0-8c16-46cd-89ef-2751018403c8",
+      "messages": [
+        {
+          "id": "468f8e1e-15c7-4654-8a6d-be91203889b8",
+          "role": "user",
+          "text": "synthetic current API transcript",
+          "created_at_ms": 1798539361328,
+          "delivery": "pending",
+          "member": null,
+          "remote_id": null,
+          "final_deliverable": false
+        }
+      ]
+    },
+    "ebeb717b-56b6-40bf-ab80-bedbd1c628ba": {
+      "account": "ebeb717b-56b6-40bf-ab80-bedbd1c628ba",
+      "messages": [
+        {
+          "id": "a94a9ba0-3cff-40c8-954c-2f8fd97ab59a",
+          "role": "user",
+          "text": "synthetic direct question",
+          "created_at_ms": 1798539361327,
+          "delivery": "accepted",
+          "member": null,
+          "remote_id": null,
+          "final_deliverable": false
+        },
+        {
+          "id": "bd42205b-ec67-4bbc-a5a9-b8ab28d44425",
+          "role": "assistant",
+          "text": "synthetic direct answer",
+          "created_at_ms": 1798539361327,
+          "delivery": "accepted",
+          "member": null,
+          "remote_id": null,
+          "final_deliverable": false
+        }
+      ]
+    }
+  },
+  "saved_sessions": {
+    "9b221ec0-8c16-46cd-89ef-2751018403c8:api:default": {
+      "account": "9b221ec0-8c16-46cd-89ef-2751018403c8",
+      "messages": [
+        {
+          "id": "d99c593f-7728-4aab-963b-94b73de3fad7",
+          "role": "assistant",
+          "text": "synthetic saved local transcript",
+          "created_at_ms": 1798539361327,
+          "delivery": "accepted",
+          "member": null,
+          "remote_id": null,
+          "final_deliverable": false
+        }
+      ]
+    }
+  },
+  "local_sessions": [
+    {
+      "account": "9b221ec0-8c16-46cd-89ef-2751018403c8",
+      "id": "c673c24a-e9fa-48ca-a035-8d7c6383c428",
+      "title": "Synthetic local session"
+    }
+  ],
+  "rooms": [
+    {
+      "id": "e0b9543b-afc0-4948-b52d-bb7203d6b51a",
+      "name": "Synthetic group",
+      "members": [
+        "2e85d994-583b-44a1-b2ed-e0f3146f1574",
+        "8b33e517-f77f-4384-97d7-bc28b7433f6d"
+      ],
+      "member_epochs": {
+        "2e85d994-583b-44a1-b2ed-e0f3146f1574": {
+          "id": "8b67c44c-cf93-4e51-af21-afa785647cea",
+          "joined_at_ms": 1798539361328
+        },
+        "8b33e517-f77f-4384-97d7-bc28b7433f6d": {
+          "id": "c0a5c000-812a-47c7-8c6a-cf66d079f934",
+          "joined_at_ms": 1798539361328
+        }
+      },
+      "mode": "manual",
+      "caps": {
+        "max_hops": 6,
+        "max_revisits": 3,
+        "allow_return": true,
+        "max_turns": 12
+      },
+      "messages": [
+        {
+          "id": "bc586aa9-0ce0-4ba4-9565-9a341284a013",
+          "role": "user",
+          "text": "synthetic completed group prompt",
+          "created_at_ms": 1798539361328,
+          "delivery": "accepted",
+          "member": null,
+          "remote_id": null,
+          "final_deliverable": false
+        },
+        {
+          "id": "1bae2439-c661-46fb-b03c-7756b7f04850",
+          "role": "assistant",
+          "text": "synthetic group response",
+          "created_at_ms": 1798539361328,
+          "delivery": "accepted",
+          "member": "2e85d994-583b-44a1-b2ed-e0f3146f1574",
+          "remote_id": null,
+          "final_deliverable": false
+        },
+        {
+          "id": "4831ab39-efb7-494b-9d3b-13e4b0ecdccf",
+          "role": "user",
+          "text": "synthetic pending group prompt",
+          "created_at_ms": 1798539361328,
+          "delivery": "accepted",
+          "member": null,
+          "remote_id": null,
+          "final_deliverable": false
+        }
+      ],
+      "queue": [
+        {
+          "id": "e9a66c36-1dbf-4251-b890-30b32a5f5bc6",
+          "member": "8b33e517-f77f-4384-97d7-bc28b7433f6d",
+          "prompt": "synthetic pending group prompt",
+          "depth": 0,
+          "invoked_by": null
+        }
+      ],
+      "active": {
+        "id": "040e70f4-6969-46c7-b53f-c5be6768a105",
+        "member": "2e85d994-583b-44a1-b2ed-e0f3146f1574",
+        "prompt": "synthetic pending group prompt",
+        "depth": 0,
+        "invoked_by": null
+      },
+      "turns": 0,
+      "visits": {},
+      "max_depth": 0,
+      "paused": null
+    }
+  ],
+  "pinned_rooms": [
+    "e0b9543b-afc0-4948-b52d-bb7203d6b51a"
+  ],
+  "mcp_servers": [],
+  "schedules": [
+    {
+      "id": "366ac2ce-12c8-4cef-8025-0c61c8733f0e",
+      "name": "Synthetic schedule",
+      "target": {
+        "id": "1b8c20c7-36e7-4402-92e1-1e016c4b1334",
+        "name": "scheduled",
+        "provider": "dot",
+        "base_url": "https://chatgpt.com/backend-api",
+        "model": "",
+        "remote_room": "fixture-room-scheduled",
+        "remote_profile": "fixture-profile-scheduled",
+        "dot_account_id": "fixture-workspace-scheduled",
+        "hermes_session": null,
+        "hark_project": null,
+        "grok_agent": null
+      },
+      "prompt": "synthetic scheduled prompt",
+      "repeat_minutes": 2,
+      "next_at_ms": null,
+      "history": [
+        {
+          "id": "f8c5658c-6b91-4d72-9001-f42d404547dc",
+          "slot_ms": 60100,
+          "finished_ms": null,
+          "outcome": "claimed"
+        }
+      ]
+    }
+  ],
+  "prompts": {
+    "templates": [
+      {
+        "id": "21069fa2-c963-4d05-8544-589d58a88e1e",
+        "draft": {
+          "title": "Synthetic template",
+          "body": "synthetic prompt body",
+          "trigger": "fixture"
+        },
+        "pinned": true,
+        "usage_count": 0,
+        "created_at_ms": 100,
+        "updated_at_ms": 101
+      }
+    ]
+  },
+  "native_journal": {
+    "records": [
+      {
+        "id": "22372ada-e157-434a-b37b-f592f7ce15df",
+        "account": "a92abdec-5a8a-4551-9d18-b168a6929bce",
+        "thread": "fixture-native-thread",
+        "mode": "existing_thread",
+        "model": "mock-model",
+        "effort": "medium",
+        "prompt": "synthetic native prompt",
+        "created_at_ms": 123,
+        "updated_at_ms": 123,
+        "state": "claimed",
+        "remote_turn_id": null,
+        "interrupt": "none",
+        "messages": [],
+        "tools": []
+      }
+    ]
+  },
+  "dot_unsent": {
+    "items": [
+      {
+        "id": "e04f38de-c64a-44e0-82ba-a3be854082e3",
+        "target": {
+          "id": "ebeb717b-56b6-40bf-ab80-bedbd1c628ba",
+          "name": "direct",
+          "provider": "dot",
+          "base_url": "https://chatgpt.com/backend-api",
+          "model": "",
+          "remote_room": "fixture-room-direct",
+          "remote_profile": "fixture-profile-direct",
+          "dot_account_id": "fixture-workspace-direct",
+          "hermes_session": null,
+          "hark_project": null,
+          "grok_agent": null
+        },
+        "text": "synthetic unsent draft",
+        "created_at_ms": 1798539361343,
+        "credential_generation": "af945fc0-1534-4939-9be1-b68874f6c691",
+        "revision": "48a2d5db-7e73-4094-b0dc-e74344164a48",
+        "route_invalidated": false
+      }
+    ]
+  }
+}
