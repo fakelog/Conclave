@@ -795,6 +795,23 @@ mod tests {
         account: &'a Account,
     }
     fn poll(s: &mut Snapshot, markers: &mut GroupObservedUnread, run: Run<'_>) {
+        assert!(!poll_notice(s, markers, run, None));
+    }
+    fn poll_notice(
+        s: &mut Snapshot,
+        markers: &mut GroupObservedUnread,
+        run: Run<'_>,
+        notice: Option<&GroupNoticePin>,
+    ) -> bool {
+        poll_notice_report(s, markers, run, notice, |_| {})
+    }
+    fn poll_notice_report(
+        s: &mut Snapshot,
+        markers: &mut GroupObservedUnread,
+        run: Run<'_>,
+        notice: Option<&GroupNoticePin>,
+        mutate_report: impl FnOnce(&mut CatchUpReport),
+    ) -> bool {
         let (scope, _) =
             GroupHistoryScope::capture(s, run.credentials, run.room, run.account.id, run.normal)
                 .unwrap();
@@ -825,7 +842,7 @@ mod tests {
         .unwrap();
         assert!(scan.accept(page).unwrap().is_none());
         let scan = scan.finish().unwrap();
-        let report = scan.report().clone();
+        let mut report = scan.report().clone();
         if run.force_gap {
             assert!(report.gaps.contains(&HistoryGap::MissingForwardCursor));
         }
@@ -833,19 +850,21 @@ mod tests {
         let before = s.clone();
         scan.merge_group(s, run.credentials, &scope, run.completed)
             .unwrap();
-        markers.complete_scan(
-            &before,
-            s,
-            run.credentials,
-            CompletedScan {
-                pin: &pin,
-                report: &report,
-                observed_ids: &ids,
-                sampled_ms: run.completed,
-                completed_ms: run.completed,
-                window_inactive: run.inactive,
-            },
-        );
+        mutate_report(&mut report);
+        let completed = CompletedScan {
+            pin: &pin,
+            report: &report,
+            observed_ids: &ids,
+            sampled_ms: run.completed,
+            completed_ms: run.completed,
+            window_inactive: run.inactive,
+        };
+        if notice.is_none() {
+            markers.complete_scan(&before, s, run.credentials, completed);
+            false
+        } else {
+            markers.complete_scan_with_notice(&before, s, run.credentials, completed, notice)
+        }
     }
     // Exact I575 single-row resolution as the differential oracle.
     fn old_current_source<'a>(
@@ -1508,6 +1527,311 @@ mod tests {
         );
         assert!(m.summary(&s, &c, g).is_none());
     }
+    #[test]
+    fn group_notice_requires_post_arm_scan_and_fresh_message_independent_of_focus() {
+        let (mut s, c, a, g, watch) = setup();
+        let mut m = GroupObservedUnread::default();
+        m.set_watch(Some((g, watch)));
+        let run = |started, completed, rows| Run {
+            room: g,
+            watch,
+            started,
+            completed,
+            rows,
+            normal: true,
+            inactive: true,
+            force_gap: false,
+            credentials: &c,
+            account: &a,
+        };
+        let pin = GroupNoticePin::capture(&s, &c, (g, watch), 100_025).unwrap();
+        assert!(pin.current(&s, &c, Some((g, watch))));
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(100_010, 100_020, vec![wire("baseline", 100_015)]),
+            Some(&pin)
+        ));
+        // A real fresh public row from a scan started before the arm remains
+        // eligible for the original unread marker, never for the notice.
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(100_021, 100_022, vec![]),
+            Some(&pin)
+        ));
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(100_023, 100_040, vec![wire("pre-arm-scan", 100_030)]),
+            Some(&pin)
+        ));
+        assert_eq!(m.summary(&s, &c, g).unwrap().count, 1);
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(100_050, 100_060, vec![wire("pre-arm-scan", 100_030)]),
+            Some(&pin)
+        ));
+        assert!(poll_notice(
+            &mut s,
+            &mut m,
+            Run {
+                inactive: false,
+                ..run(100_070, 100_080, vec![wire("fresh-focused", 100_075)])
+            },
+            Some(&pin)
+        ));
+        assert_eq!(m.summary(&s, &c, g).unwrap().count, 1);
+        // Timestamp exactly equal to a later arm is excluded even when
+        // strictly newer than the pre-existing normal scan baseline.
+        let later = GroupNoticePin::capture(&s, &c, (g, watch), 100_090).unwrap();
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(100_090, 100_100, vec![wire("equal-arm", 100_090)]),
+            Some(&later)
+        ));
+        assert_eq!(m.summary(&s, &c, g).unwrap().count, 2);
+        assert!(poll_notice(
+            &mut s,
+            &mut m,
+            run(100_110, 100_120, vec![wire("fresh-inactive", 100_115)]),
+            Some(&later)
+        ));
+        assert_eq!(m.summary(&s, &c, g).unwrap().count, 3);
+    }
+
+    #[test]
+    fn group_notice_first_or_gap_baseline_unknown_private_legacy_and_tombstone_are_not_fresh() {
+        let (mut s, c, a, g, watch) = setup();
+        let mut private = Message::new(
+            Role::Assistant,
+            "retained private".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        private.remote_id = Some("private-known".into());
+        private.created_at_ms = 99_999;
+        s.append(a.id, private).unwrap();
+        let mut legacy = Message::new(
+            Role::Assistant,
+            "legacy public".into(),
+            Some(a.id),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        legacy.remote_id = Some("legacy-known".into());
+        legacy.created_at_ms = 99_999;
+        s.rooms[0].messages.push(legacy);
+        s.validate().unwrap();
+        let mut m = GroupObservedUnread::default();
+        m.set_watch(Some((g, watch)));
+        let pin = GroupNoticePin::capture(&s, &c, (g, watch), 100_005).unwrap();
+        let run = |started, completed, rows| Run {
+            room: g,
+            watch,
+            started,
+            completed,
+            rows,
+            normal: true,
+            inactive: true,
+            force_gap: false,
+            credentials: &c,
+            account: &a,
+        };
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(100_010, 100_020, vec![wire("first-baseline", 100_015)]),
+            Some(&pin)
+        ));
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            Run {
+                force_gap: true,
+                ..run(100_030, 100_040, vec![wire("gap", 100_035)])
+            },
+            Some(&pin)
+        ));
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(100_050, 100_060, vec![wire("first-after-gap", 100_055)]),
+            Some(&pin)
+        ));
+        let mut unknown = wire("pending", 100_075);
+        unknown.as_object_mut().unwrap().remove("created_at");
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(100_070, 100_080, vec![unknown]),
+            Some(&pin)
+        ));
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(
+                100_090,
+                100_100,
+                vec![
+                    wire("pending", 100_095),
+                    wire("private-known", 100_095),
+                    wire("legacy-known", 100_095)
+                ]
+            ),
+            Some(&pin)
+        ));
+        assert!(m.summary(&s, &c, g).is_none());
+        assert!(poll_notice(
+            &mut s,
+            &mut m,
+            run(100_110, 100_120, vec![wire("genuine", 100_115)]),
+            Some(&pin)
+        ));
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(
+                100_130,
+                100_140,
+                vec![
+                    json!({"id":"genuine","room_id":"fixture-room","deleted_at":"1970-01-01T00:01:40.130Z"})
+                ]
+            ),
+            Some(&pin)
+        ));
+        assert!(m.summary(&s, &c, g).is_none());
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(100_150, 100_160, vec![wire("genuine", 100_155)]),
+            Some(&pin)
+        ));
+        assert!(m.summary(&s, &c, g).is_none());
+        // A fresh row older than 60s since completed poll is not evidence.
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(100_170, 170_200, vec![wire("too-old", 100_175)]),
+            Some(&pin)
+        ));
+        assert!(m.summary(&s, &c, g).is_none());
+        // A synthetic duplicate-report count attached to real verified fixture
+        // rows cannot qualify; the next complete scan is baseline only.
+        assert!(!poll_notice_report(
+            &mut s,
+            &mut m,
+            run(170_210, 170_220, vec![wire("duplicate-report", 170_215)]),
+            Some(&pin),
+            |report| report.duplicate_ids = 1
+        ));
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(
+                170_230,
+                170_240,
+                vec![wire("after-duplicate-baseline", 170_235)]
+            ),
+            Some(&pin)
+        ));
+        assert!(m.summary(&s, &c, g).is_none());
+        assert!(poll_notice(
+            &mut s,
+            &mut m,
+            run(
+                170_250,
+                170_260,
+                vec![wire("after-duplicate-fresh", 170_255)]
+            ),
+            Some(&pin)
+        ));
+    }
+
+    #[test]
+    fn group_notice_pin_exact_scope_and_unread_cap_independent() {
+        let (mut s, mut c, g, a, mut m) = indexed_fixture(512, 256);
+        let watch = Id::new_v4();
+        m.set_watch(Some((g, watch)));
+        let pin = GroupNoticePin::capture(&s, &c, (g, watch), 101_015).unwrap();
+        assert_eq!(pin.room(), g);
+        assert!(!pin.current(&s, &c, None));
+        assert!(!pin.current(&s, &c, Some((g, Id::new_v4()))));
+        let mut lifecycle = s.clone();
+        lifecycle.account_lifecycle = serde_json::from_value(
+            json!([{"account":a.id,"revision":Id::new_v4(),"state":"active"}]),
+        )
+        .unwrap();
+        lifecycle.validate().unwrap();
+        assert!(!pin.current(&lifecycle, &c, Some((g, watch))));
+        let mut epoch = s.clone();
+        epoch.rooms[0].member_epochs.get_mut(&a.id).unwrap().id = Id::new_v4();
+        assert!(!pin.current(&epoch, &c, Some((g, watch))));
+        let run = |started, completed, rows| Run {
+            room: g,
+            watch,
+            started,
+            completed,
+            rows,
+            normal: true,
+            inactive: true,
+            force_gap: false,
+            credentials: &c,
+            account: &a,
+        };
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(101_000, 101_010, vec![]),
+            Some(&pin)
+        ));
+        assert!(poll_notice(
+            &mut s,
+            &mut m,
+            run(101_020, 101_030, vec![wire("cap-fresh", 101_025)]),
+            Some(&pin)
+        ));
+        let summary = m.summary(&s, &c, g).unwrap();
+        assert_eq!(summary.count, 256);
+        assert!(summary.limit_reached);
+        c.set(a.id, "replacement-synthetic".into()).unwrap();
+        assert!(!pin.current(&s, &c, Some((g, watch))));
+        let run = |started, completed, rows| Run {
+            room: g,
+            watch,
+            started,
+            completed,
+            rows,
+            normal: true,
+            inactive: false,
+            force_gap: false,
+            credentials: &c,
+            account: &a,
+        };
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(101_040, 101_050, vec![]),
+            Some(&pin)
+        ));
+        assert!(!poll_notice(
+            &mut s,
+            &mut m,
+            run(101_060, 101_070, vec![wire("rekey-fresh", 101_065)]),
+            Some(&pin)
+        ));
+        let new = GroupNoticePin::capture(&s, &c, (g, watch), 101_075).unwrap();
+        assert!(poll_notice(
+            &mut s,
+            &mut m,
+            run(101_080, 101_090, vec![wire("new-scope-fresh", 101_085)]),
+            Some(&new)
+        ));
+    }
+
     #[test]
     fn legacy_frozen_group_remote_id_is_not_new_unread() {
         let (mut s, c, a, g, watch) = setup();
