@@ -35,7 +35,7 @@ Linux distribution uses AppImage, with an experimental manual Bundle build artif
 
 ## Data and credentials
 
-Conversations and settings are stored locally. Existing workspaces from earlier versions remain accessible; set `CONCLAVE_DATA_PATH` to select a different workspace. Credentials are session-only unless explicitly saved to the encrypted vault. Workspaces in the same directory share `credentials.vault`; use separate directories for independent or parallel installations, not just different JSON filenames. Back up the actual workspace directory, including the encrypted vault if present, before switching versions. Review a remote action before sending; an uncertain delivery is not automatically retried.
+Conversations and settings are stored locally. Existing workspaces from earlier versions remain accessible; set `CONCLAVE_DATA_PATH` to select a different workspace. Credentials are session-only unless explicitly saved to the encrypted vault. Workspaces in the same directory share `credentials.vault`; use separate directories for independent or parallel installations, not just different JSON filenames. Use the same absolute `CONCLAVE_DATA_PATH` when selecting a workspace in both the GUI and CLI; relative paths depend on the working directory. Before switching versions, close all Conclave and conclavectl processes using the workspace, then back up its actual directory, including the encrypted vault if present. Review a remote action before sending; an uncertain delivery is not automatically retried.
 
 The ChatGPT Dot integration is experimental. Local tests use synthetic fixtures rather than real accounts. This is not an official OpenAI application.
 
