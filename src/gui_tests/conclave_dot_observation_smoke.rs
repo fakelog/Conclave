@@ -103,6 +103,29 @@ fn node(message: Id, index: usize) -> SharedString {
 fn button(prefix: &str, id: Id) -> SharedString {
     SharedString::from(format!("{prefix}-{id}"))
 }
+// Fresh Direct navigation opens at the latest rows. Explicitly reveal
+// the exact older local fixture through the existing unfiltered Find path.
+fn reveal_old_row(
+    view: &Entity<View>,
+    account: Id,
+    target: Id,
+    query: &str,
+    w: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    view.update(cx, |v, cx| {
+        assert!(v.direct_search.is_none());
+        v.toggle_direct_search(account, w, cx);
+        v.direct_search_query
+            .update(cx, |input, cx| input.set_value(query.to_owned(), w, cx));
+        v.direct_search_changed(cx);
+        assert_eq!(v.direct_search.as_ref().unwrap().selected, Some(target));
+    });
+    w.render_frame(cx);
+    view.update(cx, |v, cx| v.toggle_direct_search(account, w, cx));
+    w.render_frame(cx);
+    assert!(w.find(button("chat-message", target)).visible());
+}
 fn exercise_observation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspace.json");
@@ -479,6 +502,7 @@ fn exercise_remote_deletion() {
         w.click(button("account", aid), cx);
         assert!(view.read(cx).virtual_direct.is_some());
         w.render_frame(cx);
+        reveal_old_row(&view, aid, mid, "Secret direct tombstone fixture", w, cx);
         assert!(w.find(button("chat-message", mid)).visible());
         assert!(w.try_find(button("dot-elicitation", mid)).is_some());
         assert!(w.try_find(button("direct-copy-message", mid)).is_some());
@@ -514,6 +538,7 @@ fn exercise_remote_deletion() {
                 cx.notify();
             });
             w.render_frame(cx);
+            assert!(w.find(button("chat-message", mid)).visible());
             let painted = texts(w);
             assert!(
                 painted
@@ -684,6 +709,7 @@ fn exercise_reply_quote() {
         w.set_view_retention(false);w.render_frame(cx);
         w.click(button("account",aid),cx);w.render_frame(cx);
         assert!(view.read(cx).virtual_direct.is_some());
+        reveal_old_row(&view, aid, source_id, "Visible assistant reply", w, cx);
         let reply=button("dot-reply",source_id);
         let card=w.find(reply.clone());
         assert!(card.visible()&&card.role().is_none()&&card.focused().is_none());
@@ -718,7 +744,9 @@ fn exercise_reply_quote() {
         view.update(cx,|v,cx|{v.data=removed;cx.notify();});
         for disabled in [false,true]{
             view.update(cx,|v,cx|{v.virtual_direct_disabled=disabled;cx.notify();});
-            w.render_frame(cx);assert!(w.try_find(reply.clone()).is_none());
+            w.render_frame(cx);
+            assert!(w.find(button("chat-message",source_id)).visible());
+            assert!(w.try_find(reply.clone()).is_none());
         }
         w.click(button("room",group),cx);w.render_frame(cx);
         assert!(w.find(button("chat-message",group_id)).visible());
@@ -818,6 +846,10 @@ fn exercise_reply_selection(width: f32, height: f32) {
         w.render_frame(cx);
         assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
         view.update(cx, |v, _| v.reply_test_forbid_dispatch = true);
+        if retained {
+            reveal_old_row(&view, aid, target, "Exact reply target preview", w, cx);
+        }
+        assert!(w.find(button("chat-message", target)).visible());
         let action = button("reply-to", target);
         assert!(w.try_find(action.clone()).is_none());
         // Local fake credential only. No enabled remote send is clicked.
@@ -870,6 +902,10 @@ fn exercise_reply_selection(width: f32, height: f32) {
             cx.notify();
         });
         w.render_frame(cx);
+        // The route ABA is a fresh navigation, not a retained reader anchor.
+        if retained {
+            reveal_old_row(&view, aid, target, "Exact reply target preview", w, cx);
+        }
         w.click(action.clone(), cx);
         w.render_frame(cx);
         assert_eq!(
