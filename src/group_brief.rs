@@ -18,8 +18,9 @@ pub fn prepare_group_brief(data: &Snapshot, group: Id) -> Result<String> {
         "Collaboration brief\nParticipant aliases (for replies, not delivery addresses):\n",
     );
     for member in &room.members {
-        data.require_group_owner(group, *member)?;
-        let account = data.account(*member)?;
+        let account = data
+            .active_account(*member, crate::active_route::RouteUse::Group(group))?
+            .account();
         let alias = group_address::group_alias(&account.name);
         let mention = format!("@{alias}");
         if alias.is_empty()

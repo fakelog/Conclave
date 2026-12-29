@@ -124,8 +124,18 @@ impl MemberActionPin {
         }
         let member = AccountPin::capture(view, member)?;
         if match action {
-            MemberAction::Add => view.data.require_direct_owner(member.account.id).is_err(),
-            MemberAction::Settings | MemberAction::History => view
+            MemberAction::Add => view
+                .data
+                .active_account_for(&member.account, conclave::active_route::RouteUse::Direct)
+                .is_err(),
+            MemberAction::Settings => view
+                .data
+                .active_account_for(
+                    &member.account,
+                    conclave::active_route::RouteUse::Group(room),
+                )
+                .is_err(),
+            MemberAction::History => view
                 .data
                 .require_group_owner(room, member.account.id)
                 .is_err(),

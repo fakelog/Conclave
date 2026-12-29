@@ -314,6 +314,33 @@ mod group_navigation_tests {
         assert!(data.rooms[0].messages.is_empty() && data.rooms[0].queue.is_empty());
     }
     #[test]
+    fn group_composer_active_gate_refuses_invalid_legacy_route_before_queueing() {
+        use super::{GroupRecipients, composer_group_targets};
+        let mut data = Snapshot::default();
+        let account =
+            Account::new("Fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        let id = account.id;
+        data.add_account(account.clone()).unwrap();
+        let room = data
+            .create_owned_room("Fixture group", vec![id], RoomMode::Manual)
+            .unwrap();
+        let mut chosen = GroupRecipients::capture(&data, room).unwrap();
+        chosen.toggle(id).unwrap();
+        assert_eq!(
+            composer_group_targets(&data, room, "literal", Some(&chosen)).unwrap(),
+            vec![id]
+        );
+
+        // An ambiguous UUID remains historical owner-readable but cannot
+        // receive a composer, mention, or queue authorization.
+        data.accounts.push(account);
+        assert!(data.require_group_owner(room, id).is_ok());
+        assert!(GroupRecipients::capture(&data, room).is_err());
+        assert!(composer_group_targets(&data, room, "literal", Some(&chosen)).is_err());
+        assert!(composer_group_targets(&data, room, "@Fixture", Some(&chosen)).is_err());
+        assert!(data.rooms[0].messages.is_empty() && data.rooms[0].queue.is_empty());
+    }
+    #[test]
     fn next_group_target_pin_rejects_changed_head_route_and_credential() {
         use super::GroupNextTurnPin;
         use conclave::{Credentials, Id};
@@ -1124,8 +1151,10 @@ impl GroupRecipients {
             .ok_or(Error::NotFound)?;
         let mut roster = BTreeMap::new();
         for member in &r.members {
-            data.require_group_owner(room, *member)?;
-            let account = data.account(*member)?.clone();
+            let account = data
+                .active_account(*member, conclave::active_route::RouteUse::Group(room))?
+                .account()
+                .clone();
             let epoch = r.member_epoch(*member)?;
             if roster.insert(*member, (account, epoch)).is_some() {
                 return Err(Error::Conflict);
@@ -1196,7 +1225,7 @@ fn composer_group_targets(
         return Err(Error::Invalid("choose group recipients or exact @aliases"));
     }
     for member in &selection.selected {
-        data.require_group_owner(room, *member)?;
+        data.active_account(*member, conclave::active_route::RouteUse::Group(room))?;
     }
     Ok(selection
         .order
@@ -7072,8 +7101,10 @@ impl View {
         .detach();
     }
     fn group_member_available(&self, id: Id) -> bool {
-        self.data.require_direct_owner(id).is_ok()
-            && self.data.account(id).is_ok_and(|a| {
+        self.data
+            .active_account(id, conclave::active_route::RouteUse::Direct)
+            .is_ok_and(|active| {
+                let a = active.account();
                 a.provider.supported()
                     && (!a.provider.asynchronous()
                         || (a.provider == Provider::Dot
@@ -7375,7 +7406,8 @@ impl View {
             let targets =
                 composer_group_targets(&self.data, id, &text, self.group_recipients.as_ref())?;
             for target in &targets {
-                self.data.require_group_owner(id, *target)?;
+                self.data
+                    .active_account(*target, conclave::active_route::RouteUse::Group(id))?;
                 if self.busy.contains_key(target) {
                     return Err(Error::Conflict);
                 }
@@ -9312,9 +9344,9 @@ impl View {
         v_flex().size_full().min_h_0().gap_3().p_4()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("Prompt schedules"))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Explicitly enabled schedules send only the saved prompt to the pinned account while Conclave runs. Missed slots skip; no retries. Calendar rules: daily@09:30Z, weekdays@09:30Z (Mon–Fri), weekly@mon@09:30Z; or use an explicit IANA zone, e.g. weekdays@09:30[Europe/Berlin]. Use once@2027-01-04T09:30:00+05:00 for an exact one-time instant, or cron@*/15 9-17 * * MON-FRI[Europe/Berlin] for five-field cron with explicit IANA zone (including [UTC]). First delay is ignored for typed rules. Weekdays skip weekends. Native Hermes sessions and rooms not yet supported."))
-            .when(self.schedule_timing_edit.is_none(),|v|v.child(div().id("schedule-targets").test_support().max_h(px(100.)).when(self.schedule_calendar.is_some(),|list|list.flex_shrink_0().max_h(px(40.))).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|conclave::schedule::can_schedule(a)&&self.data.require_direct_owner(a.id).is_ok()).map(|a|{
+            .when(self.schedule_timing_edit.is_none(),|v|v.child(div().id("schedule-targets").test_support().max_h(px(100.)).when(self.schedule_calendar.is_some(),|list|list.flex_shrink_0().max_h(px(40.))).overflow_y_scroll().child(v_flex().gap_1().children(self.data.accounts.iter().filter(|a|conclave::schedule::can_schedule(a)&&self.data.active_account_for(a,conclave::active_route::RouteUse::Direct).is_ok()).map(|a|{
                 let id=a.id;
-                Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{this.schedule_target=Some(id);this.schedule_create_review=None;this.schedule_calendar=None;cx.notify();}))
+                Button::new(SharedString::from(format!("schedule-target-{id}"))).label(a.name.clone()).when(self.schedule_target==Some(id),|b|b.primary()).on_click(cx.listener(move |this,_,_,cx|{if this.data.active_account(id,conclave::active_route::RouteUse::Direct).is_ok_and(|active|conclave::schedule::can_schedule(active.account())){this.schedule_target=Some(id);this.schedule_create_review=None;this.schedule_calendar=None;cx.notify();}}))
             }))))
             .child(Input::new(&self.schedule_name)))
             .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.schedule_delay))).child(div().flex_1().child(Input::new(&self.schedule_repeat))))
@@ -11178,7 +11210,11 @@ impl View {
             .data
             .accounts
             .iter()
-            .filter(|a| self.data.require_direct_owner(a.id).is_ok())
+            .filter(|a| {
+                self.data
+                    .active_account_for(a, conclave::active_route::RouteUse::Direct)
+                    .is_ok()
+            })
             .collect();
         let selected: Vec<_> = self
             .room_members
@@ -15448,7 +15484,7 @@ impl View {
                                 .child(div().id("group-private-history").max_h(px(220.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.into_iter().map(|m|div().id(SharedString::from(format!("group-private-row-{}",m.id))).text_xs().child(format!("{:?}: {}",m.role,m.text)).test_support()))).test_support())
                         })
                         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("ADD UNOWNED BOT"))
-                        .children(self.data.accounts.iter().filter(|a|self.data.require_direct_owner(a.id).is_ok()).map(|a|{
+                        .children(self.data.accounts.iter().filter(|a|self.data.active_account_for(a,conclave::active_route::RouteUse::Direct).is_ok()).map(|a|{
                             self.member_action_button(member_roster.as_ref(),a,MemberAction::Add,cx)
                         }));
         panel

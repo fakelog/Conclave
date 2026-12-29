@@ -108,7 +108,11 @@ impl View {
     fn quick_brief_choices(&self) -> Vec<BriefChoice> {
         let mut targets = Vec::new();
         let direct = self.data.accounts.iter().filter(|a| {
-            a.provider == Provider::Dot && self.data.require_direct_owner(a.id).is_ok()
+            a.provider == Provider::Dot
+                && self
+                    .data
+                    .active_account_for(a, conclave::active_route::RouteUse::Direct)
+                    .is_ok()
         });
         for (index, account) in direct.enumerate() {
             let target = DraftTarget::Direct(account.id);
