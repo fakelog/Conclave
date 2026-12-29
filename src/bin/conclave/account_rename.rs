@@ -1363,11 +1363,9 @@ mod sidebar_tests {
             let d = view.read(cx).rename_dialog.as_ref().unwrap();
             assert_eq!(d.input.read(cx).value().as_ref(), "Second reviewed label");
             assert!(d.review.is_none());
-            assert!(
-                !view
-                    .read(cx)
-                    .rename_painted_current(dialog, Some(&prior), w, cx)
-            );
+            view.update(cx, |v, cx| {
+                assert!(!v.rename_painted_current(dialog, Some(&prior), w, cx))
+            });
         })
         .unwrap();
         edit(&mut app, handle, "Second reviewed label");
