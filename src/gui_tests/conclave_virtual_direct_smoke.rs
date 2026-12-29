@@ -22,6 +22,25 @@ fn native_virtual_direct_long_transcript() {
 fn button(prefix: &str, id: Id) -> SharedString {
     SharedString::from(format!("{prefix}-{id}"))
 }
+/// Deliberately reveal an old local row through the existing Find route;
+/// fresh normal navigation now opens the latest ordinary Dot history.
+fn reveal_old_row(
+    view: &Entity<View>,
+    account: Id,
+    query: &str,
+    w: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    view.update(cx, |v, cx| {
+        v.toggle_direct_search(account, w, cx);
+        v.direct_search_query
+            .update(cx, |input, cx| input.set_value(query.to_owned(), w, cx));
+        v.direct_search_changed(cx);
+    });
+    w.render_frame(cx);
+    view.update(cx, |v, cx| v.toggle_direct_search(account, w, cx));
+    w.render_frame(cx);
+}
 fn exercise() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspace.json");
@@ -120,8 +139,21 @@ fn exercise() {
         w.render_frame(cx);
         w.click(button("account", aid), cx);
         assert!(view.read(cx).virtual_direct.is_some());
-        assert!(w.find(button("chat-message", ids[0])).visible());
+        assert!(w.find(button("chat-message", ids[999])).visible());
+        assert!(
+            view.read(cx)
+                .virtual_direct
+                .as_ref()
+                .unwrap()
+                .state()
+                .read(cx)
+                .is_following_tail()
+        );
         assert!(w.try_find(button("chat-message", ids[500])).is_none());
+        // Compare the same top-positioned content in the two benchmark
+        // renderers; the original timing scenario is not a startup assertion.
+        reveal_old_row(&view, aid, "Fixture row 0 ", w, cx);
+        assert!(w.find(button("chat-message", ids[0])).visible());
     })
     .unwrap();
     // Same history, same width, same forced owner render. Measure wall time,
@@ -352,7 +384,17 @@ fn exercise() {
         );
         w.click(button("account", aid), cx);
         assert!(view.read(cx).virtual_direct.is_some());
-        assert!(w.find(button("chat-message", prepended_id)).visible());
+        let latest = view.read(cx).data.messages(aid).last().unwrap().id;
+        assert!(w.find(button("chat-message", latest)).visible());
+        assert!(
+            view.read(cx)
+                .virtual_direct
+                .as_ref()
+                .unwrap()
+                .state()
+                .read(cx)
+                .is_following_tail()
+        );
         assert!(w.try_find(button("chat-message", other_id)).is_none());
         let old_state = view
             .read(cx)
@@ -521,6 +563,7 @@ fn exercise_semantic_colors() {
             w.render_frame(cx);
             w.click(button("account", aid), cx);
             w.render_frame(cx);
+            reveal_old_row(&view, aid, "Stock semantic user bubble fixture", w, cx);
             let timeline = view.read(cx).virtual_direct.as_ref().unwrap();
             (timeline.state().entity_id(), timeline.weak_messages())
         })
@@ -738,6 +781,7 @@ fn exercise_direct_chronology() {
             w.click(button("account", account), cx);
             w.render_frame(cx);
             assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+            reveal_old_row(&view, account, "chronology needle first", w, cx);
             assert_day(w, ids[0], "1970-01-02 UTC");
             assert!(w.find(button("chat-run-avatar", ids[0])).visible());
             assert!(w.try_find(button("chat-run-avatar", ids[1])).is_none());
@@ -933,6 +977,13 @@ fn exercise_short_direct_jump() {
     let stale = cx
         .update_window(handle, |_, w, cx| {
             w.render_frame(cx);
+            assert!(w.try_find("short-direct-jump-latest").is_none());
+            w.scroll(
+                "messages",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(1500.))),
+                cx,
+            );
+            w.render_frame(cx);
             let control = w.find("short-direct-jump-latest");
             assert!(control.visible());
             assert_eq!(control.role(), Some(gpui_kit::Role::Button));
@@ -1006,6 +1057,13 @@ fn exercise_short_direct_jump() {
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("short-direct-jump-latest").is_none());
+        w.scroll(
+            "messages",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(1500.))),
+            cx,
+        );
         w.render_frame(cx);
         assert!(w.find("short-direct-jump-latest").visible());
         view.update(cx, |v, cx| {
@@ -1161,6 +1219,7 @@ fn exercise_direct_copy() {
             w.click(button("account", account), cx);
             w.render_frame(cx);
             assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+            reveal_old_row(&view, account, "PRIVATE adjacent prompt", w, cx);
             let control = w.find(button("direct-copy-message", selected));
             assert!(control.visible());
             assert_eq!(control.role(), Some(gpui_kit::Role::Button));
@@ -1329,6 +1388,7 @@ fn exercise_tombstone_projection() {
         .update_window(window, |_, w, cx| {
             w.click(button("account", id), cx);
             w.render_frame(cx);
+            reveal_old_row(&view, id, "PRIVATE-DELETED-EXACT-FIXTURE", w, cx);
             assert!(w.find(button("chat-message", first)).visible());
             assert!(w.try_find(button("direct-copy-message", first)).is_some());
             let v = view.read(cx);
@@ -1609,13 +1669,11 @@ fn exercise_direct_eager_anchor() {
         w.click(button("account", aid), cx);
         w.render_frame(cx);
         let timeline = view.read(cx).virtual_direct.as_ref().unwrap();
-        let position = timeline.state().read(cx).logical_scroll_top();
-        assert_eq!(position.item_ix, 0);
-        assert_eq!(position.offset_in_item, px(0.));
+        assert!(timeline.state().read(cx).is_following_tail());
         assert!(
             w.find(button(
                 "chat-message",
-                view.read(cx).data.messages(aid)[0].id
+                view.read(cx).data.messages(aid).last().unwrap().id
             ))
             .visible()
         );
@@ -1842,8 +1900,8 @@ fn exercise_direct_settings_anchor() {
         assert_eq!(position.item_ix, 0);
         assert_eq!(position.offset_in_item, px(0.));
 
-        // A fresh navigation is not a return from Settings and starts at
-        // the first row even after another real positive intra-row scroll.
+        // A fresh navigation is not a return from Settings and opens the
+        // latest row even after another real positive intra-row scroll.
         view.update(cx, |v, cx| {
             v.virtual_direct
                 .as_ref()
@@ -1867,10 +1925,15 @@ fn exercise_direct_settings_anchor() {
         w.click(button("account", aid), cx);
         w.render_frame(cx);
         let timeline = view.read(cx).virtual_direct.as_ref().unwrap();
-        let position = timeline.state().read(cx).logical_scroll_top();
-        assert_eq!(position.item_ix, 0);
-        assert_eq!(position.offset_in_item, px(0.));
+        assert!(timeline.state().read(cx).is_following_tail());
         let v = view.read(cx);
+        assert!(
+            w.find(button(
+                "chat-message",
+                v.data.messages(aid).last().unwrap().id
+            ))
+            .visible()
+        );
         assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
         assert!(v.busy.is_empty() && v.dot_watch.is_none() && v.dot_live.is_none());
     })
