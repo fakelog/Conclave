@@ -334,6 +334,7 @@ impl MixedAttachment {
 pub struct MixedPreparedFiles {
     prepared: PreparedFiles,
     generation: Id,
+    lifecycle_revision: Option<Id>,
     caption: Zeroizing<String>,
 }
 /// Exact displayed caption, receipt order, affirmative send approval and
@@ -462,6 +463,7 @@ impl MixedPreparedFiles {
         Ok(Self {
             prepared,
             generation,
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
             caption: Zeroizing::new(caption.to_owned()),
         })
     }
@@ -483,6 +485,9 @@ impl MixedPreparedFiles {
         let account = &self.prepared.account;
         mixed_route(state, account.id, review.blocked).is_ok_and(|current| current == account)
             && credentials.generation(account.id) == Some(self.generation)
+            && state
+                .account_lifecycle_revision(account.id)
+                .is_ok_and(|revision| revision == self.lifecycle_revision)
             && review.caption == self.caption.as_str()
             && review.receipts == self.prepared.receipts
     }

@@ -12,6 +12,7 @@ pub struct SignedFilePrepared {
 struct SignedScope {
     account: Account,
     generation: Id,
+    lifecycle_revision: Option<Id>,
     aliases: Vec<Account>,
 }
 pub struct SignedFileReview<'a> {
@@ -55,11 +56,15 @@ impl SignedScope {
         Ok(Self {
             account: account.clone(),
             generation,
+            lifecycle_revision: state.account_lifecycle_revision(account.id)?,
             aliases: reply_file_aliases(state, account),
         })
     }
     fn identity_current(&self, state: &Snapshot, credentials: &Credentials) -> bool {
         credentials.generation(self.account.id) == Some(self.generation)
+            && state
+                .account_lifecycle_revision(self.account.id)
+                .is_ok_and(|revision| revision == self.lifecycle_revision)
             && state
                 .active_account_for(&self.account, crate::active_route::RouteUse::Direct)
                 .is_ok()
