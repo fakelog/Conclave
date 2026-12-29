@@ -5412,30 +5412,18 @@ impl View {
                         }
                     };
                     if merged.added > 0 || merged.updated > 0 {
-                        let notice = merged.added > 0
-                            && this.qualifies_live_dot_notice(&next, id, live_started_ms, cx);
-                        let one_shot = merged.added > 0
-                            && this.qualifies_one_shot_live_notice(&next, id, live_started_ms);
-                        this.store.save(&next)?;
-                        // This callback has verified the current authenticated
-                        // account, credential generation and exact live lease.
-                        // Only the already committed new assistant rows can
-                        // create session-local unread observations.
-                        this.observed_unread.observe_live(
-                            &this.data, &next, &this.credentials,
+                        // This callback already proved the exact current
+                        // authenticated account, credential and live lease.
+                        this.commit_live_observation(
+                            next, merged.added > 0,
                             conclave::observed_unread::Observation {
                                 account: &expected, generation,
                                 started_ms: live_started_ms,
                                 now_ms: conclave::now_ms(),
                                 window_inactive: cx.active_window().is_none(),
                             },
-                        );
-                        this.data = next;
-                        this.status = format!(
-                            "{}: room message observed (not turn completion)",
-                            mode.label()
-                        );
-                        this.request_live_dot_notice(notice, one_shot, cx);
+                            cx,
+                        )?;
                     }
                     if refresh_hint {
                         this.status=format!("{}: remote message change signal observed. Stop live, then explicitly refresh history; nothing fetched.",mode.label());

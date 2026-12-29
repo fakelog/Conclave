@@ -146,7 +146,10 @@ impl View {
             armed,
         })
     }
-    fn toggle_live_bell(&mut self, action: &BellAction, cx: &mut Context<Self>) {
+    fn toggle_live_bell(&mut self, action: &BellAction, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.keyboard_find_available(w, cx) {
+            return;
+        }
         let Some(current) = self.bell_action(action.pin.account.id) else {
             return;
         };
@@ -194,9 +197,9 @@ impl View {
             .accessibility_label(title)
             .aria_selected(armed)
             .disabled(action.is_none())
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, w, cx| {
                 if let Some(action) = &action {
-                    this.toggle_live_bell(action, cx);
+                    this.toggle_live_bell(action, w, cx);
                 }
             }))
     }
@@ -206,6 +209,7 @@ impl View {
         after: &Snapshot,
         id: Id,
         started_ms: u64,
+        now_ms: u64,
     ) -> bool {
         self.live_bell.as_ref().is_some_and(|armed| {
             self.live_bell_pin(id)
@@ -216,7 +220,7 @@ impl View {
                         after,
                         id,
                         lower.max(started_ms),
-                        conclave::now_ms(),
+                        now_ms,
                     )
                 })
         })
@@ -231,28 +235,69 @@ impl View {
         cx.active_window().is_none()
             && fresh_live_dot_reply(&self.data, after, id, started_ms, conclave::now_ms())
     }
+    /// Existing exact verified callback only. Save before changing the view,
+    /// unread markers or consuming either notification.
+    pub(super) fn commit_live_observation(
+        &mut self,
+        next: Snapshot,
+        added: bool,
+        observation: conclave::observed_unread::Observation<'_>,
+        cx: &mut Context<Self>,
+    ) -> conclave::Result<()> {
+        let id = observation.account.id;
+        let global = added && self.qualifies_live_dot_notice(&next, id, observation.started_ms, cx);
+        let one_shot = added
+            && self.qualifies_one_shot_live_notice(
+                &next,
+                id,
+                observation.started_ms,
+                observation.now_ms,
+            );
+        self.store.save(&next)?;
+        self.observed_unread
+            .observe_live(&self.data, &next, &self.credentials, observation);
+        self.data = next;
+        self.status = format!(
+            "{}: room message observed (not turn completion)",
+            self.dot_live_mode.label()
+        );
+        self.request_live_dot_notice(global, one_shot, cx);
+        Ok(())
+    }
     pub(super) fn request_live_dot_notice(&mut self, global: bool, one_shot: bool, cx: &App) {
         if one_shot {
             self.clear_live_bell();
         }
-        if cx.active_window().is_none()
-            && (one_shot || (global && self.data.local_settings.dot_live_notifications))
-        {
-            let now = std::time::Instant::now();
-            let allowed = if one_shot {
-                self.live_notice_gate.record_explicit(now);
-                true
-            } else {
-                self.live_notice_gate.claim(now)
-            };
-            if allowed {
-                cx.show_system_notification(desktop_notice(false));
-            }
-        }
+        emit_live_notice(
+            &mut self.live_notice_gate,
+            global && self.data.local_settings.dot_live_notifications,
+            one_shot,
+            cx,
+        );
         if one_shot {
             self.status =
                 "One-shot notice consumed by a new verified Dot message (not turn completion)."
                     .into();
+        }
+    }
+}
+
+fn emit_live_notice(
+    gate: &mut conclave::local_settings::LiveNoticeGate,
+    global: bool,
+    one_shot: bool,
+    cx: &App,
+) {
+    if cx.active_window().is_none() && (one_shot || global) {
+        let now = std::time::Instant::now();
+        let allowed = if one_shot {
+            gate.record_explicit(now);
+            true
+        } else {
+            gate.claim(now)
+        };
+        if allowed {
+            cx.show_system_notification(desktop_notice(false));
         }
     }
 }
@@ -262,15 +307,17 @@ mod tests {
     use super::*;
     #[::core::prelude::v1::test]
     fn live_bell_exact_pointer_and_stale_actions() {
-        std::thread::Builder::new()
-            .name("live-bell-fixture".into())
-            .stack_size(64 * 1024 * 1024)
-            .spawn(exercise_live_bell)
-            .unwrap()
-            .join()
-            .unwrap();
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .name(format!("live-bell-fixture-{width}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_live_bell(width, height))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
     }
-    fn exercise_live_bell() {
+    fn exercise_live_bell(width: f32, height: f32) {
         use gpui_kit::test::TestWindowExt;
         use std::{cell::RefCell, rc::Rc};
         let mut data = Snapshot::default();
@@ -286,7 +333,9 @@ mod tests {
         let id = account.id;
         data.add_account(account.clone()).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("workspace.json");
+        let live_dir = dir.path().join("live");
+        std::fs::create_dir(&live_dir).unwrap();
+        let path = live_dir.join("workspace.json");
         let store = Store::new(path.clone()).lock().unwrap();
         store.save(&data).unwrap();
         let original = std::fs::read(&path).unwrap();
@@ -304,7 +353,7 @@ mod tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Default::default(),
-                        size: size(px(1440.), px(900.)),
+                        size: size(px(width), px(height)),
                     })),
                     focus: false,
                     show: false,
@@ -337,6 +386,7 @@ mod tests {
             view.update(cx, |v, cx| {
                 v.dot_pane = DotPane::Chat;
                 v.workbench_page = WorkbenchPage::Chat;
+                v.inspector = true;
                 v.dot_live = Some((account.clone(), flag.clone()));
                 v.clear_live_bell();
                 cx.notify();
@@ -348,7 +398,7 @@ mod tests {
             w.render_frame(cx);
             assert!(view.read(cx).live_bell.is_some());
             assert!(!view.read(cx).data.local_settings.dot_live_notifications);
-            view.update(cx, |v, cx| v.toggle_live_bell(&old, cx));
+            view.update(cx, |v, cx| v.toggle_live_bell(&old, w, cx));
             assert!(view.read(cx).live_bell.is_some());
             w.click("dot-message-bell", cx);
             w.render_frame(cx);
@@ -356,21 +406,91 @@ mod tests {
             w.click("dot-message-bell", cx);
             w.render_frame(cx);
             assert!(view.read(cx).live_bell.is_some());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            // Exact synthetic verified rows, no network. Time is fixed relative
+            // to the injected arm time; the real commit path is used.
+            view.update(cx, |v,cx| {
+                let now=conclave::now_ms();
+                let armed=now-500;
+                let started=now-1000;
+                v.live_bell.as_mut().unwrap().armed_ms=armed;
+                let fixture=|remote:&str,stamp:u64| {
+                    let stamp=time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(stamp)*1_000_000).unwrap().format(&time::format_description::well_known::Rfc3339).unwrap();
+                    conclave::dot::verified_message_for_desktop_fixture(&account,&serde_json::json!({
+                        "id":remote,"room_id":account.remote_room,"account_user_id":"fixture-dot-member",
+                        "created_at":stamp,"text":"synthetic body"
+                    })).unwrap()
+                };
+                let generation=v.credentials.generation(id).unwrap();
+                let observation=||conclave::observed_unread::Observation {
+                    account:&account,generation,started_ms:started,now_ms:now,window_inactive:false,
+                };
+                for (remote,stamp) in [("old",armed-1),("same-ms",armed)] {
+                    let mut next=v.data.clone();
+                    next.append(id,fixture(remote,stamp)).unwrap();
+                    v.commit_live_observation(next,true,observation(),cx).unwrap();
+                    assert!(v.live_bell.is_some());
+                }
+                let mut deleted=v.data.clone();
+                deleted.append(id,fixture("deleted",armed+1)).unwrap();
+                deleted.merge_dot_page(id,conclave::dot::tombstone_page_for_desktop_fixture(&account,"deleted").unwrap()).unwrap();
+                v.commit_live_observation(deleted,true,observation(),cx).unwrap();
+                assert!(v.live_bell.is_some());
+                let mut fresh=v.data.clone();
+                fresh.append(id,fixture("new",armed+2)).unwrap();
+                let moved=dir.path().join("moved");
+                std::fs::rename(&live_dir,&moved).unwrap();
+                std::fs::create_dir(&live_dir).unwrap();
+                assert!(v.commit_live_observation(fresh.clone(),true,observation(),cx).is_err());
+                assert!(v.live_bell.is_some());
+                assert!(!v.data.messages(id).iter().any(|m|m.remote_id.as_deref()==Some("new")));
+                std::fs::remove_dir(&live_dir).unwrap();
+                std::fs::rename(&moved,&live_dir).unwrap();
+                v.commit_live_observation(fresh,true,observation(),cx).unwrap();
+                assert!(v.live_bell.is_none());
+                let current=v.bell_action(id).unwrap();
+                v.toggle_live_bell(&current,w,cx);
+                assert!(v.live_bell.is_some());
+                v.live_bell.as_mut().unwrap().armed_ms=armed;
+                let known=v.data.clone();
+                v.commit_live_observation(known,true,observation(),cx).unwrap();
+                assert!(v.live_bell.is_some());
+            });
             view.update(cx, |v, cx| {
                 let old = v.bell_action(id).unwrap();
                 flag.store(true, Ordering::Release);
                 v.reconcile_live_bell();
                 assert!(v.live_bell.is_none());
                 v.dot_live = Some((account, Arc::new(AtomicBool::new(false))));
-                v.toggle_live_bell(&old, cx);
+                v.toggle_live_bell(&old, w, cx);
                 assert!(v.live_bell.is_none());
                 v.dot_live = None;
                 cx.notify();
             });
             assert!(view.read(cx).dot_watch.is_none());
-            assert!(view.read(cx).data.messages(id).is_empty());
-            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert!(view.read(cx).data.messages(id).iter().any(|m|m.remote_id.as_deref()==Some("new")));
+            assert_ne!(std::fs::read(&path).unwrap(), original);
+        }).unwrap();
+    }
+    #[::core::prelude::v1::test]
+    fn one_shot_notice_backend_dedupes_global_and_bypasses_cooldown() {
+        let mut cx = gpui::TestAppContext::single();
+        let mut gate = conclave::local_settings::LiveNoticeGate::default();
+        cx.update(|app| {
+            assert!(app.active_window().is_none());
+            emit_live_notice(&mut gate, true, false, app);
+            emit_live_notice(&mut gate, true, true, app);
+            emit_live_notice(&mut gate, true, false, app);
         });
+        cx.add_empty_window().update(|window, app| {
+            window.activate_window();
+            assert!(app.active_window().is_some());
+            emit_live_notice(&mut gate, false, true, app);
+        });
+        assert_eq!(
+            cx.shown_system_notifications(),
+            vec![desktop_notice(false), desktop_notice(false)]
+        );
     }
     #[::core::prelude::v1::test]
     fn desktop_notice_backend_receives_generic_only() {
