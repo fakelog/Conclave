@@ -1,7 +1,7 @@
 //! Shared native-only durable turn boundary for CLI and GPUI.
 //! No transport or credentials in this module; no Calpico projection.
 use crate::{
-    Account, Delivery, Error, Id, Result, Snapshot, Store,
+    Account, Error, Id, Result, Snapshot, Store,
     active_route::RouteUse,
     dot_native::{NativeThreadTarget, NativeTurnEvent, NativeTurnObservation},
     dot_native_journal::{NativeClaim, NativeMode, NativeState},
@@ -39,23 +39,7 @@ impl Store {
         let a = spec.account;
         let target = NativeThreadTarget::new(a, spec.thread)?;
         scope(state, a, &target)?;
-        if state
-            .messages(a.id)
-            .iter()
-            .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
-            || state.saved_sessions.values().any(|c| {
-                c.account == a.id
-                    && c.messages
-                        .iter()
-                        .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
-            })
-            || state
-                .schedules
-                .iter()
-                .any(|s| s.target.id == a.id && s.pending())
-        {
-            return Err(Error::Conflict);
-        }
+        crate::room_dispatch_fence::require_direct_write_idle(state, a.id)?;
         let mut next = state.clone();
         let claim = next.native_journal.claim(
             a,

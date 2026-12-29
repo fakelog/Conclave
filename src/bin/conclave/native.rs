@@ -664,24 +664,7 @@ fn supported_account(state: &Snapshot, id: Id) -> conclave::Result<Account> {
     if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
         return Err(Error::Unsupported);
     }
-    if state.native_journal.active_account(id)
-        || state
-            .messages(id)
-            .iter()
-            .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
-        || state.saved_sessions.values().any(|c| {
-            c.account == id
-                && c.messages
-                    .iter()
-                    .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
-        })
-        || state
-            .schedules
-            .iter()
-            .any(|s| s.target.id == id && s.pending())
-    {
-        return Err(Error::Conflict);
-    }
+    conclave::room_dispatch_fence::require_direct_write_idle(state, id)?;
     Ok(a.clone())
 }
 fn reviewed_target(

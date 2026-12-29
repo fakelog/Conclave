@@ -2,7 +2,7 @@
 //! is committed before turn/start and after each observed event. No Calpico
 //! transcript, implicit thread creation/resume, retry, or credential storage.
 use crate::{
-    Account, Adapter, Delivery, Error, Id, Provider, Result, Snapshot, Store,
+    Account, Adapter, Error, Id, Provider, Result, Snapshot, Store,
     active_route::RouteUse,
     dot_native::{NativeThreadTarget, NativeTurnDraft, NativeTurnEvent, NativeTurnObservation},
     dot_native_journal::{NativeClaim, NativeMode},
@@ -40,24 +40,7 @@ fn account_for_native(state: &Snapshot, id: Id) -> Result<Account> {
     if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
         return Err(Error::Unsupported);
     }
-    if state.native_journal.active_account(id)
-        || state
-            .messages(id)
-            .iter()
-            .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
-        || state.saved_sessions.values().any(|c| {
-            c.account == id
-                && c.messages
-                    .iter()
-                    .any(|m| matches!(m.delivery, Delivery::Pending | Delivery::Sending))
-        })
-        || state
-            .schedules
-            .iter()
-            .any(|s| s.target.id == id && s.pending())
-    {
-        return Err(Error::Conflict);
-    }
+    crate::room_dispatch_fence::require_direct_write_idle(state, id)?;
     Ok(a.clone())
 }
 fn credential(active: &crate::active_route::ActiveAccount<'_>) -> Result<Zeroizing<String>> {
@@ -473,6 +456,176 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn native_claim_refuses_pending_remote_alias_without_blocking_own_completion() {
+        use crate::{Delivery, Message, Role, dot_native_commit::NativeClaimSpec};
+        let claim = |store: &Store, state: &mut Snapshot, account: &Account| {
+            store.claim_native_turn(
+                state,
+                NativeClaimSpec {
+                    account,
+                    thread: "fixture-native-thread",
+                    mode: NativeMode::ExistingThread,
+                    model: "fixture-model",
+                    effort: "medium",
+                    prompt: "synthetic local claim",
+                },
+                100,
+            )
+        };
+        for shared_profile in [true, false] {
+            let (_dir, store, mut state, id) = fixture();
+            let a = state.account(id).unwrap().clone();
+            let mut b = a.clone();
+            b.id = Id::new_v4();
+            b.name = "Alias".into();
+            if shared_profile {
+                b.remote_room = Some("other-room".into());
+            } else {
+                b.remote_profile = Some("other-profile".into());
+            }
+            let mut other = b.clone();
+            other.id = Id::new_v4();
+            other.name = "Independent".into();
+            other.remote_room = Some("independent-room".into());
+            other.remote_profile = Some("independent-profile".into());
+            state.add_account(b.clone()).unwrap();
+            state.add_account(other.clone()).unwrap();
+            state.validate().unwrap();
+            store.save(&state).unwrap();
+            let sending = Message::new(
+                Role::User,
+                "synthetic DM claim".into(),
+                None,
+                Delivery::Sending,
+            )
+            .unwrap();
+            let mid = sending.id;
+            store
+                .claim_dot_text_message(&mut state, id, sending)
+                .unwrap();
+            let refused = |state: &mut Snapshot| {
+                let before = serde_json::to_vec(state).unwrap();
+                let disk = std::fs::read(store.path()).unwrap();
+                assert!(matches!(claim(&store, state, &b), Err(Error::Conflict)));
+                assert!(matches!(
+                    account_for_native(state, b.id),
+                    Err(Error::Conflict)
+                ));
+                assert_eq!(serde_json::to_vec(state).unwrap(), before);
+                assert_eq!(std::fs::read(store.path()).unwrap(), disk);
+            };
+            // Reciprocal to the existing ordinary DM direct alias fence.
+            refused(&mut state);
+            // A distinct remote identity may still claim and interrupt.
+            let independent = claim(&store, &mut state, &other).unwrap();
+            let target = NativeThreadTarget::new(&other, "fixture-native-thread").unwrap();
+            store
+                .commit_native_event(
+                    &mut state,
+                    &other,
+                    independent.id(),
+                    &target,
+                    NativeTurnEvent::Accepted {
+                        turn_id: "fixture-turn".into(),
+                    },
+                    101,
+                )
+                .unwrap();
+            for (now, status) in [
+                (102, NativeInterruptStatus::RequestSent),
+                (103, NativeInterruptStatus::Acknowledged),
+                (104, NativeInterruptStatus::ConfirmedInterrupted),
+            ] {
+                store
+                    .commit_native_event(
+                        &mut state,
+                        &other,
+                        independent.id(),
+                        &target,
+                        NativeTurnEvent::InterruptStatus {
+                            turn_id: "fixture-turn".into(),
+                            status,
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                state.native_journal.get(independent.id()).unwrap().state(),
+                NativeState::Interrupted
+            );
+            state.transition(id, mid, Delivery::Unknown).unwrap();
+            store.save(&state).unwrap();
+            assert!(account_for_native(&state, b.id).is_ok());
+            // A persisted legacy Pending row survives Store's restart
+            // recovery; it is still a blocker, unlike terminal Unknown.
+            let legacy =
+                Message::new(Role::User, "legacy pending".into(), None, Delivery::Pending).unwrap();
+            let legacy_id = state.append(id, legacy).unwrap();
+            store.save(&state).unwrap();
+            state = store.load().unwrap();
+            refused(&mut state);
+            state
+                .transition(id, legacy_id, Delivery::Cancelled)
+                .unwrap();
+            store.save(&state).unwrap();
+            let native = claim(&store, &mut state, &b).unwrap();
+            let target = NativeThreadTarget::new(&b, "fixture-native-thread").unwrap();
+            assert!(account_for_native(&state, b.id).is_err());
+            store
+                .commit_native_event(
+                    &mut state,
+                    &b,
+                    native.id(),
+                    &target,
+                    NativeTurnEvent::Accepted {
+                        turn_id: "accepted-alias".into(),
+                    },
+                    105,
+                )
+                .unwrap();
+            // Native admission must not be reused for active callbacks.
+            assert_eq!(
+                store
+                    .commit_native_finish(
+                        &mut state,
+                        &b,
+                        native.id(),
+                        &target,
+                        Err(Error::Transport),
+                        106
+                    )
+                    .unwrap(),
+                NativeState::Unknown
+            );
+            assert!(account_for_native(&state, b.id).is_ok());
+            assert!(account_for_native(&state, a.id).is_ok());
+            // Both lifecycle and group gates remain unchanged.
+            let room = state
+                .create_owned_room("Group", vec![other.id], RoomMode::Manual)
+                .unwrap();
+            assert!(claim(&store, &mut state, &other).is_err());
+            state.remove_owned_member(room, other.id).unwrap();
+            let keys = crate::Credentials::default();
+            let protected = std::collections::BTreeSet::new();
+            let review = crate::account_lifecycle::LifecycleReview::prepare(
+                &state,
+                &keys,
+                other.id,
+                crate::account_lifecycle::LifecycleState::Archived,
+                &protected,
+            )
+            .unwrap();
+            let review_id = review.id();
+            store
+                .confirm_account_lifecycle(&mut state, &keys, review, review_id, &protected)
+                .unwrap();
+            assert!(claim(&store, &mut state, &other).is_err());
+            assert!(account_for_native(&state, other.id).is_err());
+        }
+    }
+
     #[test]
     fn claim_and_each_event_are_on_disk_before_next_transport_step() {
         let (_dir, store, mut state, id) = fixture();
