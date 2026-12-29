@@ -492,9 +492,19 @@ mod tests {
             .unwrap();
         let mut data = Snapshot::default();
         let mut ids = Vec::new();
-        for (i, name) in ["Alpha", "Агент Один", "Beta", "Same Bot", "Same_Bot"]
-            .into_iter()
-            .enumerate()
+        for (i, name) in [
+            "Alpha",
+            "Агент Один",
+            "Beta",
+            "Same Bot",
+            "Same_Bot",
+            "Delta",
+            "Echo",
+            "Foxtrot",
+            "Golf",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let mut account =
                 Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
@@ -503,11 +513,11 @@ mod tests {
             ids.push(account.id);
             data.add_account(account).unwrap();
         }
-        let [a, unicode, b, same, collision]: [Id; 5] = ids.try_into().unwrap();
+        let [a, unicode, b, same, collision, d, e, f, g]: [Id; 9] = ids.try_into().unwrap();
         let group = data
             .create_owned_room(
                 "Mention fixture",
-                vec![a, unicode, b, same, collision],
+                vec![a, unicode, b, same, collision, d, e, f, g],
                 RoomMode::Manual,
             )
             .unwrap();
@@ -562,6 +572,103 @@ mod tests {
             });
             w.render_frame(cx);
             w.click(SharedString::from(format!("group-recipient-{b}")), cx);
+            let set_draft = |v: &mut View, w: &mut Window, cx: &mut Context<View>, text: &str| {
+                v.composer.update(cx, |input, cx| {
+                    input.set_value(text, w, cx);
+                    input.set_selections(vec![(text.len()..text.len(), false)], cx);
+                    input.focus(w, cx);
+                });
+            };
+            view.update(cx, |v, cx| set_draft(v, w, cx, "@"));
+            w.render_frame(cx);
+            assert_eq!(w.find(button(a)).selected(), Some(true));
+            assert_eq!(w.find(button(unicode)).selected(), Some(false));
+            let first_scope = view.read(cx).mention_keyboard.paint_scope().unwrap();
+            assert_eq!(first_scope.items.len(), 7);
+            w.press("up", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(button(g)).selected(), Some(true));
+            let list = w.find("composer-mention-list").bounds();
+            let last = w.find(button(g)).bounds();
+            assert!(last.top() >= list.top() && last.bottom() <= list.bottom());
+            assert!(view.read(cx).mention_keyboard.scroll.offset().y < px(0.));
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), "@");
+            w.press("down", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(button(a)).selected(), Some(true));
+            assert_eq!(view.read(cx).mention_keyboard.scroll.offset().y, px(0.));
+            w.press("down", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(button(unicode)).selected(), Some(true));
+            let frame = w.render_to_image().unwrap();
+            assert!(frame.pixels().any(|p| p.0 != frame.get_pixel(0, 0).0));
+            w.press("enter", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).composer.read(cx).value().as_ref(),
+                "@Агент_Один "
+            );
+            assert!(
+                view.read(cx)
+                    .composer
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            );
+            assert!(w.try_find("composer-mention-suggestions").is_none());
+
+            // Edit-away-and-back gets a fresh list; a held old callback must
+            // not insert into a replacement draft with identical bytes.
+            view.update(cx, |v, cx| set_draft(v, w, cx, "@"));
+            w.render_frame(cx);
+            w.press("down", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(button(unicode)).selected(), Some(true));
+            let old = view.read(cx).mention_keyboard.paint_scope().unwrap();
+            view.update(cx, |v, cx| set_draft(v, w, cx, "@Be"));
+            w.render_frame(cx);
+            view.update(cx, |v, cx| set_draft(v, w, cx, "@"));
+            w.render_frame(cx);
+            assert_eq!(w.find(button(a)).selected(), Some(true));
+            view.update(cx, |v, cx| {
+                assert!(!v.keyboard_mention(&old, MentionKey::Insert, w, cx));
+                assert!(!v.keyboard_mention(&first_scope, MentionKey::Insert, w, cx));
+                assert_eq!(v.composer.read(cx).value().as_ref(), "@");
+            });
+            w.press("down", cx);
+            w.render_frame(cx);
+            w.press("down", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find(button(b)).selected(), Some(true));
+            w.press("tab", cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), "@Beta ");
+            assert!(
+                view.read(cx)
+                    .composer
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            );
+
+            // Modified Enter and ordinary no-candidate Enter retain stock
+            // multiline editing, never insert a picked alias.
+            view.update(cx, |v, cx| set_draft(v, w, cx, "@Be"));
+            w.render_frame(cx);
+            assert!(w.find(button(b)).visible());
+            w.press("shift-enter", cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).composer.read(cx).value().as_ref(), "@Be\n");
+            view.update(cx, |v, cx| set_draft(v, w, cx, "ordinary text"));
+            w.render_frame(cx);
+            assert!(w.try_find("composer-mention-suggestions").is_none());
+            w.press("enter", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).composer.read(cx).value().as_ref(),
+                "ordinary text\n"
+            );
+
             let raw = "До (@Агстарый), после";
             let caret = "До (@Аг".len();
             view.update(cx, |v, cx| {
