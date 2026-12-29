@@ -648,12 +648,13 @@ impl View {
             );
         } else if let Some(rows) = file_rows {
             // Compact wrap matches the composer attachment hierarchy.
-            // Bound the scroll region so eight chips cannot obscure chat.
+            // Let two ordinary chip rows fit in the compact inspector layout;
+            // keep higher counts bounded and scrollable so chat stays visible.
             panel = panel.child(
                 div()
                     .id("composer-file-chips")
                     .min_w_0()
-                    .max_h(px(108.))
+                    .max_h(px(144.))
                     .overflow_y_scroll()
                     .child(h_flex().flex_wrap().gap_2().items_center().children(
                         rows.into_iter().enumerate().map(|(i, chip)| {

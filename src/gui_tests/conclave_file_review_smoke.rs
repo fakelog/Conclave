@@ -1464,12 +1464,32 @@ fn exercise_composer_attachment_chips(width: f32, height: f32) {
                 .iter()
                 .any(|t| t.visible() && t.text().starts_with("Reviewed locally ·"))
         );
-        w.click(remove_id(&p, "one.txt", "text/plain"), cx);
+        let chips = w.find("composer-file-chips").bounds();
+        let second = remove_id(&q, "two.csv", "text/csv");
+        for id in [remove_id(&p, "one.txt", "text/plain"), second.clone()] {
+            let chip = w.find(SharedString::from(format!("composer-chip-{id}")));
+            let remove = w.find(id);
+            assert!(chip.visible() && remove.visible());
+            for bounds in [chip.bounds(), remove.bounds()] {
+                assert!(bounds.origin.y >= chips.origin.y);
+                assert!(bounds.origin.y + bounds.size.height <= chips.origin.y + chips.size.height);
+            }
+        }
+        assert!(chips.size.height <= px(144.));
+        if width > 1300. {
+            // Standard window retains its original one-row natural height.
+            assert!(chips.size.height <= px(108.));
+        }
+        assert!(w.find("conversation-composer-frame").visible() && w.find("send").visible());
+        let transcript = w.find("messages").bounds();
+        assert!(transcript.size.height >= px(250.));
+        // Remove the second chip directly while the first is still present.
+        w.click(second, cx);
         let v = view.read(cx);
         assert!(v.dot_files.is_none());
-        assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, vec![q.clone()]);
-        assert!(!v.dot_files_input.read(cx).value().contains("one.txt"));
-        assert!(v.dot_files_input.read(cx).value().contains("two.csv"));
+        assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, vec![p.clone()]);
+        assert!(v.dot_files_input.read(cx).value().contains("one.txt"));
+        assert!(!v.dot_files_input.read(cx).value().contains("two.csv"));
         assert_eq!(v.composer.read(cx).value().as_ref(), "literal caption");
         w.render_frame(cx);
         assert!(
@@ -1477,7 +1497,7 @@ fn exercise_composer_attachment_chips(width: f32, height: f32) {
                 .iter()
                 .any(|t| t.visible() && t.text() == "1 attachment")
         );
-        w.click(remove_id(&q, "two.csv", "text/csv"), cx);
+        w.click(remove_id(&p, "one.txt", "text/plain"), cx);
         assert!(view.read(cx).picked_dot_files.is_none());
         assert!(view.read(cx).dot_files_input.read(cx).value().is_empty());
         w.render_frame(cx);
