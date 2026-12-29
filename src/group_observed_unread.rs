@@ -436,8 +436,9 @@ impl RoomMarkers {
             let stamp = self.rows.get(&row.id)?;
             (group.projection_provenance.get(&row.id) == Some(stamp)).then_some((row, stamp))
         });
-        // A single marker cannot amortize the group deletion/member indices.
-        if self.rows.len() <= 1 {
+        // One or two markers did not amortize the indices in the bounded
+        // large-history fixture; keep exact singleton checks for this sparse path.
+        if self.rows.len() <= 2 {
             return candidates
                 .filter_map(|(row, stamp)| {
                     current_source(state, group, row, stamp)?;
@@ -1006,6 +1007,136 @@ mod tests {
         assert_eq!(pin.summary().count, 255);
         assert!(unread.mark_read(&state, &credentials, &pin));
         assert!(unread.summary(&state, &credentials, group).is_none());
+    }
+
+    #[test]
+    fn group_marker_index_isolates_identical_remote_ids_across_members_and_routes() {
+        let (mut state, mut credentials, group, first, mut unread) = indexed_fixture(12, 4);
+        let mut second = Account::new(
+            "synthetic second",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        second.remote_profile = Some("second-profile".into());
+        second.remote_room = Some("second-room".into());
+        state.add_account(second.clone()).unwrap();
+        credentials
+            .set(second.id, "synthetic-second-only".into())
+            .unwrap();
+        state.add_owned_member(group, second.id).unwrap();
+        state.rooms[0]
+            .member_epochs
+            .get_mut(&second.id)
+            .unwrap()
+            .joined_at_ms = 100_000;
+        let epoch = state.rooms[0].member_epoch(second.id).unwrap();
+        let mut items: Vec<_> = (8..12)
+            .map(|n| wire(&format!("fixture-{n}"), 100_200 + n))
+            .collect();
+        for item in &mut items {
+            item["room_id"] = json!("second-room");
+            item["content"]["text"] = json!("second member fixture");
+        }
+        let page = crate::dot::verified_group_unread_page_fixture(
+            &second,
+            None,
+            &json!({"items":items,"has_more":false}),
+        )
+        .unwrap();
+        let markers = unread.markers.get_mut(&group).unwrap();
+        for source in page.messages() {
+            let stamp = ProjectionProvenance::new(&second, epoch, source).unwrap();
+            let mut projected = source.clone();
+            projected.id = Id::new_v4();
+            projected.member = Some(second.id);
+            projected.final_deliverable = false;
+            projected.dot_observation = None;
+            // First member has four markers; second has just one.
+            if stamp.remote_id == "fixture-8" {
+                markers.rows.insert(projected.id, stamp.clone());
+            }
+            state.rooms[0]
+                .projection_provenance
+                .insert(projected.id, stamp);
+            state.rooms[0].messages.push(projected);
+        }
+        state.conversations.insert(
+            second.id,
+            crate::Conversation {
+                account: second.id,
+                messages: page.messages().to_vec(),
+            },
+        );
+        state.validate().unwrap();
+        crate::room_projected_provenance::validate_persisted_contents(&state).unwrap();
+        markers.roster = roster_digest(&state, &credentials, group).unwrap();
+        let visible = assert_visible(markers, &state, group);
+        assert_eq!(visible.len(), 5);
+        let shared = |member| {
+            let (&id, stamp) = visible
+                .iter()
+                .find(|(_, stamp)| stamp.member == member && stamp.remote_id == "fixture-8")
+                .unwrap();
+            (id, stamp.clone())
+        };
+        let (first_id, first_stamp) = shared(first.id);
+        let (second_id, second_stamp) = shared(second.id);
+        assert_ne!(first_stamp.source_id, second_stamp.source_id);
+        // Both singleton and mixed marker maps must resolve exact member keys.
+        let subset = |rows| RoomMarkers {
+            roster: markers.roster,
+            revision: markers.revision,
+            rows,
+            limit_reached: false,
+        };
+        let one = subset(BTreeMap::from([(second_id, second_stamp.clone())]));
+        let two = subset(BTreeMap::from([
+            (first_id, first_stamp.clone()),
+            (second_id, second_stamp.clone()),
+        ]));
+        assert_eq!(assert_visible(&one, &state, group).len(), 1);
+        assert_eq!(assert_visible(&two, &state, group).len(), 2);
+
+        let mut deleted = state.clone();
+        deleted.dot_tombstones = serde_json::from_value(json!({"rows":[
+            deletion(&first, "fixture-8", "fixture-room"),
+            deletion(&second, "fixture-8", "other-historical-room")
+        ]}))
+        .unwrap();
+        deleted.validate().unwrap();
+        let remaining = assert_visible(markers, &deleted, group);
+        assert_eq!(remaining.len(), 4);
+        assert!(!remaining.contains_key(&first_id));
+        assert!(remaining.contains_key(&second_id));
+        assert_eq!(assert_visible(&two, &deleted, group), one.rows);
+
+        let mut duplicated = state.clone();
+        let canonical = &mut duplicated
+            .conversations
+            .get_mut(&second.id)
+            .unwrap()
+            .messages;
+        let mut duplicate = canonical
+            .iter()
+            .find(|m| m.id == second_stamp.source_id)
+            .unwrap()
+            .clone();
+        duplicate.id = Id::new_v4();
+        canonical.push(duplicate);
+        let remaining = assert_visible(markers, &duplicated, group);
+        assert_eq!(remaining.len(), 4);
+        assert!(remaining.contains_key(&first_id));
+        assert!(!remaining.contains_key(&second_id));
+
+        let mut stale = state.clone();
+        stale.rooms[0].member_epochs.get_mut(&second.id).unwrap().id = Id::new_v4();
+        let remaining = assert_visible(markers, &stale, group);
+        assert_eq!(remaining.len(), 4);
+        assert!(remaining.contains_key(&first_id));
+        assert!(!remaining.contains_key(&second_id));
+        assert!(unread.summary(&stale, &credentials, group).is_none());
     }
 
     #[test]
