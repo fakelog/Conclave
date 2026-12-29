@@ -1,10 +1,13 @@
-//! Explicit room-file / canonical Library-file preview. No output path,
-//! account-file alternate, URL-only branch, or automatic fetch.
+//! Explicit room-file, canonical Library-file and typed URL-only Library
+//! preview. No output path, alternate lookup or automatic fetch.
 use super::*;
 use conclave::{
     active_route::{RouteUse, WorkerRoutePin},
-    dot::{DownloadTarget, LibraryNode, RemoteAttachment},
-    download_preview::SavedPreview,
+    dot::{
+        DownloadTarget, LibraryNode, LibraryUrlOnlyPreview, LibraryUrlOnlyPreviewPlan,
+        RemoteAttachment,
+    },
+    download_preview::{SavedMediaScope, SavedPreview},
 };
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
 
@@ -21,6 +24,10 @@ enum Source {
         observation: Id,
         node: LibraryNode,
     },
+    LibraryUrlOnly {
+        observation: Id,
+        node: LibraryNode,
+    },
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct PreviewPin {
@@ -31,12 +38,15 @@ pub(super) struct PreviewPin {
     source: Source,
 }
 impl PreviewPin {
+    pub(super) fn literal_text_only(&self) -> bool {
+        matches!(self.source, Source::LibraryUrlOnly { .. })
+    }
     pub(super) fn title(&self) -> &str {
         match &self.source {
             Source::Room {
                 attachment, file, ..
             } => attachment.name.as_deref().unwrap_or(file),
-            Source::Library { node, .. } => &node.title,
+            Source::Library { node, .. } | Source::LibraryUrlOnly { node, .. } => &node.title,
         }
     }
     fn detail(&self) -> String {
@@ -49,6 +59,10 @@ impl PreviewPin {
                 node.id,
                 node.file_id.as_deref().unwrap_or("")
             ),
+            Source::LibraryUrlOnly { node, .. } => format!(
+                "Exact Library node: {} · URL-only source (no file ID)",
+                node.id
+            ),
         }
     }
 }
@@ -56,18 +70,31 @@ pub(super) struct RemotePreviewReview {
     handle: DialogId,
     id: Id,
     pin: PreviewPin,
+    url_plan: Option<Box<LibraryUrlOnlyPreviewPlan>>,
+    url_focus: Option<FocusHandle>,
 }
 pub(super) struct RemotePreviewWorker {
     id: Id,
     pin: PreviewPin,
     cancel: Arc<AtomicBool>,
 }
+enum FetchPlan {
+    Known(Box<(DownloadTarget, SavedMediaScope)>),
+    UrlOnly(Box<LibraryUrlOnlyPreviewPlan>),
+}
+enum PreviewResult {
+    Known(conclave::Result<Option<SavedPreview>>),
+    UrlOnly {
+        plan: Box<LibraryUrlOnlyPreviewPlan>,
+        result: conclave::Result<LibraryUrlOnlyPreview>,
+    },
+}
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 pub(super) struct RemotePreviewTestCompletion {
     worker: WorkerRoutePin,
     id: Id,
     pin: PreviewPin,
-    result: conclave::Result<Option<SavedPreview>>,
+    result: PreviewResult,
 }
 
 impl View {
@@ -285,6 +312,45 @@ impl View {
             },
         })
     }
+    fn remote_library_url_preview_pin(&self, id: Id, node: &LibraryNode) -> Option<PreviewPin> {
+        let (a, generation) = self.remote_preview_account(id, DotPane::Library)?;
+        let roster = self.dot_library_observed.as_ref()?;
+        let secret = self.credentials.get(id)?;
+        if node.file_id.is_some()
+            || !node.url_only_downloadable
+            || !roster.matches_credential(a, &secret)
+            || roster.items.iter().filter(|n| n.id == node.id).count() != 1
+            || !roster.items.contains(node)
+        {
+            return None;
+        }
+        roster.url_only_target(a, &node.id).ok()?;
+        Some(PreviewPin {
+            account: a.clone(),
+            generation,
+            route_generation: self.profile_switch_route_generation,
+            settings_generation: self.app_settings_scope_generation,
+            source: Source::LibraryUrlOnly {
+                observation: roster.observation_id(),
+                node: node.clone(),
+            },
+        })
+    }
+    fn library_url_preview_plan_current(
+        &self,
+        pin: &PreviewPin,
+        plan: &LibraryUrlOnlyPreviewPlan,
+    ) -> bool {
+        let Source::LibraryUrlOnly { observation, node } = &pin.source else {
+            return false;
+        };
+        self.dot_library_observed.as_ref().is_some_and(|roster| {
+            plan.account() == &pin.account
+                && plan.node() == node
+                && plan.observation_id() == *observation
+                && plan.current(&self.data, &self.credentials, roster)
+        })
+    }
     pub(super) fn remote_preview_current(&self, pin: &PreviewPin) -> bool {
         let fresh = match &pin.source {
             Source::Room {
@@ -295,6 +361,9 @@ impl View {
                 ..
             } => self.remote_room_preview_pin(pin.account.id, *local, remote, file, attachment),
             Source::Library { node, .. } => self.remote_library_preview_pin(pin.account.id, node),
+            Source::LibraryUrlOnly { node, .. } => {
+                self.remote_library_url_preview_pin(pin.account.id, node)
+            }
         };
         fresh.as_ref() == Some(pin)
     }
@@ -315,6 +384,7 @@ impl View {
                     &node.id,
                     node.file_id.as_deref().ok_or(Error::Conflict)?,
                 ),
+            Source::LibraryUrlOnly { .. } => Err(Error::Conflict),
         }
     }
     fn remote_preview_idle(&self, id: Id) -> bool {
@@ -356,6 +426,20 @@ impl View {
             cx,
         )
     }
+    pub(super) fn library_url_preview_button(
+        &self,
+        id: Id,
+        node: &LibraryNode,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        self.remote_preview_button(
+            self.remote_library_url_preview_pin(id, node),
+            format!("library-url-preview-{}", node.id),
+            id,
+            &node.title,
+            cx,
+        )
+    }
     fn remote_preview_button(
         &self,
         pin: Option<PreviewPin>,
@@ -382,7 +466,16 @@ impl View {
             }))
     }
     fn remote_preview_review_current(&self, d: &RemotePreviewReview) -> bool {
-        self.remote_preview_current(&d.pin) && self.remote_preview_idle(d.pin.account.id)
+        self.remote_preview_current(&d.pin)
+            && self.remote_preview_idle(d.pin.account.id)
+            && match (&d.pin.source, &d.url_plan) {
+                (Source::LibraryUrlOnly { .. }, Some(plan)) => {
+                    self.library_url_preview_plan_current(&d.pin, plan)
+                }
+                (Source::LibraryUrlOnly { .. }, None) => false,
+                (_, None) => true,
+                (_, Some(_)) => false,
+            }
     }
     fn open_remote_preview_review(
         &mut self,
@@ -398,20 +491,41 @@ impl View {
         {
             return;
         }
+        let url_plan = if let Source::LibraryUrlOnly { node, .. } = &pin.source {
+            let Some(roster) = self.dot_library_observed.as_ref() else {
+                return;
+            };
+            let Ok(plan) = LibraryUrlOnlyPreviewPlan::prepare(
+                &self.data,
+                &self.credentials,
+                roster,
+                pin.account.id,
+                &node.id,
+            ) else {
+                return;
+            };
+            if !self.library_url_preview_plan_current(pin, &plan) {
+                return;
+            }
+            Some(Box::new(plan))
+        } else {
+            None
+        };
         let id = Id::new_v4();
         let weak = cx.weak_entity();
+        let previous_focus = w.focused(cx);
         let opening = std::rc::Rc::new(std::cell::Cell::new(None));
         let opened = opening.clone();
         let handle=w.open_dialog(cx,move|dialog,window,app|{
             let Some(handle)=opened.get() else{return dialog;};let Some(entity)=weak.upgrade() else{return dialog;};let v=entity.read(app);
             let Some(d)=v.remote_preview_review.as_ref().filter(|d|d.handle==handle&&d.id==id) else{return dialog;};
-            let ready=v.remote_preview_review_current(d);let title=d.pin.title().to_owned();let detail=d.pin.detail();let name=d.pin.account.name.clone();let workspace=d.pin.account.dot_account_id.as_deref().unwrap_or("Credential default").to_owned();let cancel=weak.clone();let confirm=weak.clone();let closed=weak.clone();
+            let ready=v.remote_preview_review_current(d);let url_only=d.pin.literal_text_only();let title=d.pin.title().to_owned();let detail=d.pin.detail();let name=d.pin.account.name.clone();let workspace=d.pin.account.dot_account_id.as_deref().unwrap_or("Credential default").to_owned();let cancel=weak.clone();let confirm=weak.clone();let closed=weak.clone();
             dialog.title("Review in-memory file preview").width(window.rem_size()*34.).overlay_closable(false)
                 .child(v_flex().id("remote-preview-review").gap_2().test_support()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().text_xs().child(format!("Account: {name} · Workspace: {workspace}")))
                     .child(div().text_xs().child(detail))
-                    .child(div().text_sm().child("Fetch the exact selected file once using its existing verified route. No output file, alternate lookup, automatic retry, HTML execution or external resources. Only supported bounded text, image and PDF can be displayed."))
+                    .child(div().text_sm().child(if url_only{"Fetch the exact URL-only Library node once after a fresh verified roster proof. Only supported bounded literal text or sanitized images can be displayed. No file ID, output file, alternate lookup, automatic retry, HTML execution or external resources."}else{"Fetch the exact selected file once using its existing verified route. No output file, alternate lookup, automatic retry, HTML execution or external resources. Only supported bounded text, image and PDF can be displayed."}))
                     .when(!ready,|p|p.child(div().text_sm().child("Source changed; cancel and review the current row."))))
                 .footer(h_flex().gap_2().flex_wrap()
                     .child(Button::new("remote-preview-cancel").label("Cancel").on_click(move|_,w,app|{let _=cancel.update(app,|v,cx|v.close_remote_preview_review(handle,id,w,cx));}))
@@ -419,10 +533,21 @@ impl View {
                 .on_close(move|_,_,app|{let _=closed.update(app,|v,cx|{if v.remote_preview_review.as_ref().is_some_and(|d|d.handle==handle&&d.id==id){v.remote_preview_review=None;cx.notify();}});})
         });
         opening.set(Some(handle));
+        let url_focus = if url_plan.is_some() {
+            let Some(focus) = w.focused(cx).filter(|f| previous_focus.as_ref() != Some(f)) else {
+                w.close_dialog_by_id(handle, cx);
+                return;
+            };
+            Some(focus)
+        } else {
+            None
+        };
         self.remote_preview_review = Some(RemotePreviewReview {
             handle,
             id,
             pin: pin.clone(),
+            url_plan,
+            url_focus,
         });
         cx.notify();
     }
@@ -479,7 +604,12 @@ impl View {
         if let Some((h, id)) = self
             .remote_preview_review
             .as_ref()
-            .filter(|d| !self.remote_preview_current(&d.pin))
+            .filter(|d| {
+                !self.remote_preview_current(&d.pin)
+                    || d.url_plan
+                        .as_ref()
+                        .is_some_and(|plan| !self.library_url_preview_plan_current(&d.pin, plan))
+            })
             .map(|d| (d.handle, d.id))
         {
             self.close_remote_preview_review(h, id, w, cx);
@@ -512,16 +642,25 @@ impl View {
         else {
             return;
         };
-        if !self.remote_preview_review_current(d) {
+        if !self.remote_preview_review_current(d)
+            || d.url_focus
+                .as_ref()
+                .is_some_and(|focus| !focus.contains_focused(w, cx) || w.has_active_sheet(cx))
+        {
             return;
         }
         let pin = d.pin.clone();
         let aid = pin.account.id;
-        let Ok(target) = self.remote_preview_target(&pin) else {
-            return;
-        };
-        let Ok(scope) = target.capture_media_scope(&self.data, &self.credentials) else {
-            return;
+        let known = if d.url_plan.is_none() {
+            let Ok(target) = self.remote_preview_target(&pin) else {
+                return;
+            };
+            let Ok(scope) = target.capture_media_scope(&self.data, &self.credentials) else {
+                return;
+            };
+            Some(FetchPlan::Known(Box::new((target, scope))))
+        } else {
+            None
         };
         let Ok(worker) =
             WorkerRoutePin::capture(&self.data, &self.credentials, aid, RouteUse::Direct)
@@ -531,7 +670,14 @@ impl View {
         let Ok(Some(secret)) = worker.credential(&self.data, &self.credentials) else {
             return;
         };
-        self.remote_preview_review = None;
+        let Some(review) = self.remote_preview_review.take() else {
+            return;
+        };
+        let fetch = match (known, review.url_plan) {
+            (Some(fetch), None) => fetch,
+            (None, Some(plan)) => FetchPlan::UrlOnly(plan),
+            _ => return,
+        };
         w.close_dialog_by_id(handle, cx);
         let cancel = worker.cancellation();
         self.busy.insert(aid, cancel.clone());
@@ -545,13 +691,26 @@ impl View {
         cx.notify();
         #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
         if let Some((mime, bytes)) = self.remote_preview_test_transport.as_ref() {
-            let result = conclave::dot::transient_preview_for_desktop_fixture(
-                &target,
-                &secret,
-                scope,
-                mime,
-                bytes.clone(),
-            );
+            let result = match fetch {
+                FetchPlan::Known(known) => {
+                    let (target, scope) = *known;
+                    PreviewResult::Known(conclave::dot::transient_preview_for_desktop_fixture(
+                        &target,
+                        &secret,
+                        scope,
+                        mime,
+                        bytes.clone(),
+                    ))
+                }
+                FetchPlan::UrlOnly(plan) => {
+                    let result = conclave::dot::library_url_only_preview_for_desktop_fixture(
+                        &plan,
+                        mime,
+                        bytes.clone(),
+                    );
+                    PreviewResult::UrlOnly { plan, result }
+                }
+            };
             self.remote_preview_test_pending = Some(RemotePreviewTestCompletion {
                 worker,
                 id,
@@ -561,15 +720,31 @@ impl View {
             return;
         }
         let task = cx.background_executor().spawn(async move {
-            let result = worker.adapter().and_then(|adapter| {
-                adapter.dot_preview(
-                    worker.account(),
-                    Some(secret.as_str()),
-                    &target,
-                    scope,
-                    &worker.cancellation(),
-                )
-            });
+            let result = match fetch {
+                FetchPlan::Known(known) => {
+                    let (target, scope) = *known;
+                    PreviewResult::Known(worker.adapter().and_then(|adapter| {
+                        adapter.dot_preview(
+                            worker.account(),
+                            Some(secret.as_str()),
+                            &target,
+                            scope,
+                            &worker.cancellation(),
+                        )
+                    }))
+                }
+                FetchPlan::UrlOnly(plan) => {
+                    let result = worker.adapter().and_then(|adapter| {
+                        adapter.dot_preview_library_url_only(
+                            worker.account(),
+                            Some(secret.as_str()),
+                            &plan,
+                            &worker.cancellation(),
+                        )
+                    });
+                    PreviewResult::UrlOnly { plan, result }
+                }
+            };
             (worker, id, pin, result)
         });
         cx.spawn(async move |weak, cx| {
@@ -585,7 +760,7 @@ impl View {
         worker: WorkerRoutePin,
         id: Id,
         pin: PreviewPin,
-        result: conclave::Result<Option<SavedPreview>>,
+        result: PreviewResult,
         cx: &mut Context<Self>,
     ) {
         let aid = pin.account.id;
@@ -614,6 +789,32 @@ impl View {
             cx.notify();
             return;
         }
+        let result = match (&pin.source, result) {
+            (Source::LibraryUrlOnly { .. }, PreviewResult::UrlOnly { plan, result })
+                if self.library_url_preview_plan_current(&pin, &plan) =>
+            {
+                self.dot_library_observed
+                    .as_ref()
+                    .ok_or(Error::Conflict)
+                    .and_then(|roster| {
+                        result?.into_current(&plan, &self.data, &self.credentials, roster)
+                    })
+                    .and_then(|preview| match preview {
+                        Some(p)
+                            if p.path().is_none()
+                                && matches!(&p, SavedPreview::Text(_) | SavedPreview::Image(_)) =>
+                        {
+                            Ok(Some(p))
+                        }
+                        None => Ok(None),
+                        _ => Err(Error::Conflict),
+                    })
+            }
+            (Source::LibraryUrlOnly { .. }, _) | (_, PreviewResult::UrlOnly { .. }) => {
+                Err(Error::Conflict)
+            }
+            (_, PreviewResult::Known(result)) => result,
+        };
         self.status = match result {
             Ok(Some(snapshot)) if snapshot.path().is_none() => {
                 let mut saved = DotSavedPreview::new(pin.account.clone(), snapshot);
@@ -654,6 +855,260 @@ mod tests {
             .join()
             .unwrap();
     }
+    #[::core::prelude::v1::test]
+    fn native_library_url_only_preview_exact_literal_image_and_cancel() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_library_url_preview(width, height))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn exercise_library_url_preview(width: f32, height: f32) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "URL-only Library fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        account.set_dot_account_id("fixture-workspace").unwrap();
+        let aid = account.id;
+        data.add_account(account.clone()).unwrap();
+        store.save(&data).unwrap();
+        let path = store.path().to_owned();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let button = "library-url-preview-libfile_native_fixture";
+        const LITERAL: &str = "# Literal [link](https://example.invalid)\n**Not rendered**";
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                // Hard fixture before any session credential.
+                v.remote_preview_test_transport =
+                    Some(("text/markdown".into(), LITERAL.as_bytes().to_vec()));
+                v.navigate(Selection::Account(aid), w, cx);
+                v.credentials.set(aid, TOKEN.into()).unwrap();
+                assert!(v.open_inspector_pane(aid, DotPane::Library, w, cx));
+                v.inspector = true;
+                v.dot_library_observed = Some(
+                    conclave::dot::library_url_only_roster_for_desktop_fixture(&account, TOKEN)
+                        .unwrap(),
+                );
+                cx.notify();
+            })
+        })
+        .unwrap();
+        app.run_until_parked();
+        let open = |app: &mut gpui_kit::HeadlessAppContext| {
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                crate::reveal_inspector_section(w, button, cx);
+                assert!(w.find(button).visible());
+                assert_ne!(w.find(button).disabled(), Some(true));
+                w.click(button, cx);
+                let v = view.read(cx);
+                let d = v.remote_preview_review.as_ref().unwrap();
+                assert!(matches!(d.pin.source, Source::LibraryUrlOnly { .. }));
+                assert!(
+                    d.url_plan.is_some()
+                        && v.remote_preview_test_pending.is_none()
+                        && v.busy.is_empty()
+                );
+            })
+            .unwrap();
+            app.run_until_parked();
+        };
+        let advance = |app: &mut gpui_kit::HeadlessAppContext| {
+            app.advance_clock(std::time::Duration::from_secs(1));
+            app.run_until_parked();
+        };
+        let confirm = |app: &mut gpui_kit::HeadlessAppContext| {
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find("remote-preview-review").visible());
+                w.click("remote-preview-confirm", cx);
+                let v = view.read(cx);
+                assert!(
+                    v.remote_preview_test_pending.is_some()
+                        && v.busy.len() == 1
+                        && v.busy.contains_key(&aid)
+                );
+            })
+            .unwrap();
+            advance(app);
+        };
+        let complete = |app: &mut gpui_kit::HeadlessAppContext| {
+            app.update(|cx| {
+                view.update(cx, |v, cx| {
+                    let p = v.remote_preview_test_pending.take().unwrap();
+                    assert!(matches!(&p.result, PreviewResult::UrlOnly { .. }));
+                    v.finish_remote_preview(p.worker, p.id, p.pin, p.result, cx);
+                    assert!(v.busy.is_empty() && v.remote_preview_worker.is_none());
+                })
+            });
+            app.run_until_parked();
+        };
+        // Cancel review without fetching.
+        open(&mut app);
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("remote-preview-cancel", cx);
+            assert!(
+                view.read(cx).remote_preview_test_pending.is_none()
+                    && view.read(cx).busy.is_empty()
+            );
+        })
+        .unwrap();
+        advance(&mut app);
+        // Replaced roster with identical display node, old observation invalid.
+        open(&mut app);
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                let d = v.remote_preview_review.as_ref().unwrap();
+                let (h, id) = (d.handle, d.id);
+                v.dot_library_observed = Some(
+                    conclave::dot::library_url_only_roster_for_desktop_fixture(&account, TOKEN)
+                        .unwrap(),
+                );
+                v.confirm_remote_preview(h, id, w, cx);
+                assert!(v.remote_preview_test_pending.is_none());
+                v.invalidate_remote_preview_scope(w, cx);
+                assert!(v.remote_preview_review.is_none());
+            })
+        })
+        .unwrap();
+        advance(&mut app);
+        // Exact Markdown MIME remains literal, never rendered.
+        open(&mut app);
+        confirm(&mut app);
+        complete(&mut app);
+        app.update_window(window,|_,w,cx|{
+            w.render_frame(cx);
+            let v=view.read(cx);
+            assert!(matches!(v.dot_saved_preview.as_ref().map(|s|&s.snapshot),Some(SavedPreview::Text(t)) if t.text()==LITERAL&&t.mime_type()=="text/markdown"&&t.path().is_none()));
+            crate::reveal_inspector_section(w,"dot-saved-text-open",cx);
+            w.click("dot-saved-text-open",cx);
+            w.render_frame(cx);
+            assert!(w.find("dot-saved-literal-body").visible());
+            assert!(w.try_find("dot-saved-document-rendered-body").is_none());
+            w.click("dot-saved-document-close",cx);
+        }).unwrap();
+        advance(&mut app);
+        use image::ImageEncoder as _;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[20, 60, 100, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        app.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.remote_preview_test_transport = Some(("image/png".into(), png));
+                cx.notify();
+            })
+        });
+        open(&mut app);
+        confirm(&mut app);
+        complete(&mut app);
+        app.update_window(window,|_,w,cx|{
+            w.render_frame(cx);
+            assert!(matches!(view.read(cx).dot_saved_preview.as_ref().map(|s|&s.snapshot),Some(SavedPreview::Image(i)) if i.path().is_none()&&i.dimensions()==(1,1)));
+            crate::reveal_inspector_section(w,"dot-saved-image-open",cx);
+            w.click("dot-saved-image-open",cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).saved_document.is_some());
+            w.click("dot-saved-document-close",cx);
+        }).unwrap();
+        advance(&mut app);
+        // Late cancellation/rekey cannot display; its lease is retired only on callback.
+        open(&mut app);
+        confirm(&mut app);
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.credentials
+                    .set(aid, "synthetic-rekey-url-preview".into())
+                    .unwrap();
+                v.invalidate_remote_preview_scope(w, cx);
+                assert!(
+                    v.remote_preview_worker
+                        .as_ref()
+                        .is_some_and(|w| w.cancel.load(Ordering::Acquire))
+                );
+            })
+        })
+        .unwrap();
+        complete(&mut app);
+        app.update_window(window, |_, _w, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.dot_saved_preview.is_none());
+                v.credentials.set(aid, TOKEN.into()).unwrap();
+                v.dot_library_observed = Some(
+                    conclave::dot::library_url_only_roster_for_desktop_fixture(&account, TOKEN)
+                        .unwrap(),
+                );
+                cx.notify();
+            })
+        })
+        .unwrap();
+        app.run_until_parked();
+        // A newly grouped owner may not confirm old Direct review.
+        open(&mut app);
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                let d = v.remote_preview_review.as_ref().unwrap();
+                let (h, id) = (d.handle, d.id);
+                v.data
+                    .create_owned_room("Synthetic owner change", vec![aid], RoomMode::Manual)
+                    .unwrap();
+                v.confirm_remote_preview(h, id, w, cx);
+                assert!(v.remote_preview_test_pending.is_none() && v.busy.is_empty());
+                v.invalidate_remote_preview_scope(w, cx);
+                assert!(v.remote_preview_review.is_none() && v.dot_saved_preview.is_none());
+                assert!(v.dot_download_path.read(cx).value().is_empty());
+                assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+            })
+        })
+        .unwrap();
+        assert!(!dir.path().join("Native fixture file").exists());
+    }
+
     fn exercise_direct_row_preview() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
@@ -886,7 +1341,7 @@ mod tests {
                     assert!(v.remote_preview_current(&p.pin), "preview scope changed");
                     assert!(p.worker.owns_lease(v.busy.get(&aid)), "preview lease lost");
                     assert!(
-                        matches!(p.result.as_ref(), Ok(Some(snapshot)) if snapshot.path().is_none()),
+                        matches!(&p.result, PreviewResult::Known(Ok(Some(snapshot))) if snapshot.path().is_none()),
                         "synthetic transport did not yield a transient preview"
                     );
                     v.finish_remote_preview(p.worker, p.id, p.pin, p.result, cx);

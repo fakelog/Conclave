@@ -279,6 +279,10 @@ impl View {
             return;
         };
         let transient = saved.transient.is_some();
+        let literal_only = saved
+            .transient
+            .as_ref()
+            .is_some_and(|pin| pin.literal_text_only());
         let pin = Pin {
             target: saved.target.clone(),
             pane: self.dot_pane,
@@ -286,10 +290,14 @@ impl View {
             source_sha256: saved.snapshot.sha256().to_owned(),
         };
         let (view, title) = match self.pinned_saved_preview(&pin) {
-            Some(SavedPreview::Text(text)) if text.mime_type() == "text/markdown" => (
-                SavedView::Markdown(Mode::Rendered),
-                "Saved Markdown document",
-            ),
+            Some(SavedPreview::Text(text))
+                if !literal_only && text.mime_type() == "text/markdown" =>
+            {
+                (
+                    SavedView::Markdown(Mode::Rendered),
+                    "Saved Markdown document",
+                )
+            }
             Some(SavedPreview::Text(_)) => (SavedView::LiteralText, "Saved text document"),
             #[cfg(target_os = "linux")]
             Some(SavedPreview::Audio(_)) => (
@@ -324,7 +332,9 @@ impl View {
                             .map(|preview| (open, preview))
                     }) {
                         Some((open, SavedPreview::Text(text))) => match &open.view {
-                            SavedView::Markdown(mode) if text.mime_type() == "text/markdown" => {
+                            SavedView::Markdown(mode)
+                                if !literal_only && text.mime_type() == "text/markdown" =>
+                            {
                                 view.saved_document_body(
                                     open.handle,
                                     *mode,
@@ -334,9 +344,16 @@ impl View {
                                 )
                                 .into_any_element()
                             }
-                            SavedView::LiteralText if text.mime_type() != "text/markdown" => view
-                                .saved_literal_text_body(text, window.viewport_size().height, cx)
-                                .into_any_element(),
+                            SavedView::LiteralText
+                                if literal_only || text.mime_type() != "text/markdown" =>
+                            {
+                                view.saved_literal_text_body(
+                                    text,
+                                    window.viewport_size().height,
+                                    cx,
+                                )
+                                .into_any_element()
+                            }
                             _ => div()
                                 .child("The saved document is no longer available.")
                                 .into_any_element(),

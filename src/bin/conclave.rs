@@ -15821,8 +15821,9 @@ impl View {
                                     let is_image=matches!(&saved.snapshot,SavedPreview::Image(_));
                                     let is_pdf=saved.snapshot.is_pdf();
                                     let is_audio=saved.snapshot.is_audio();
-                                    let is_markdown=matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()=="text/markdown");
-                                    let is_literal=matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()!="text/markdown");
+                                    let literal_only=saved.transient.as_ref().is_some_and(|pin|pin.literal_text_only());
+                                    let is_markdown=!literal_only&&matches!(&saved.snapshot,SavedPreview::Text(text) if text.mime_type()=="text/markdown");
+                                    let is_literal=matches!(&saved.snapshot,SavedPreview::Text(_))&&!is_markdown;
                                     let snapshot_id=saved.snapshot_id;
                                     let transient=saved.transient.is_some();
                                     panel
@@ -16034,7 +16035,7 @@ impl View {
                                 .child(div().id("dot-library-file-buttons").max_h(px(160.)).overflow_y_scroll().child(v_flex().gap_1().children(roster.items.iter().filter_map(|node|node.file_id.as_ref().map(|file|(node,file))).enumerate().map(|(n,(node,file))|{
                                     let node_id=node.id.clone();let file_id=file.clone();
                                     v_flex().gap_1().child(Button::new(SharedString::from(format!("lib-download-{n}"))).label(format!("Save {} ({})",node.title,file)).disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.download_dot_library_file(id,node_id.clone(),file_id.clone(),cx)))).child(self.library_file_preview_button(id,node,cx))
-                                })).children(roster.items.iter().filter(|node|node.url_only_downloadable&&node.file_id.is_none()).map(|node|self.library_url_save_button(id,node,cx))))))
+                                })).children(roster.items.iter().filter(|node|node.url_only_downloadable&&node.file_id.is_none()).map(|node|v_flex().gap_1().child(self.library_url_save_button(id,node,cx)).child(self.library_url_preview_button(id,node,cx)))))))
                             .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
                                 .child(v_flex().gap_1().children(roster.items.iter().filter(|n|n.file_id.is_none()&&n.kind.as_deref().is_none_or(|k|matches!(k,"page"|"document"|"spatial"))).map(|n|{
                                     self.dot_delete_row_button(id,dot_delete_ui::DeleteUiRow::Page(n.clone()),cx)

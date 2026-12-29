@@ -1710,7 +1710,9 @@ pub struct LibraryUrlOnlyReceipt {
 }
 pub struct LibraryUrlOnlyDownloaded {
     receipt: LibraryUrlOnlyReceipt,
-    bytes: Vec<u8>,
+    bytes: zeroize::Zeroizing<Vec<u8>>,
+    // Present only on the distinct Preview fetch, never on ordinary Save.
+    preview_nonce: Option<Id>,
 }
 impl LibraryUrlOnlyDownloaded {
     pub fn receipt(&self) -> &LibraryUrlOnlyReceipt {
@@ -1764,8 +1766,25 @@ pub fn library_url_only_downloaded_for_desktop_fixture(
             mime_type: Some("application/octet-stream".into()),
             transport_mime_type: Some("application/octet-stream".into()),
         },
-        bytes,
+        bytes: zeroize::Zeroizing::new(bytes),
+        preview_nonce: None,
     })
+}
+/// Synthetic native URL-only preview fixture; retains the actual body-only
+/// sanitizer and exact reviewed plan binding. No production transport bypass.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn library_url_only_preview_for_desktop_fixture(
+    plan: &LibraryUrlOnlyPreviewPlan,
+    mime: &str,
+    bytes: Vec<u8>,
+) -> Result<LibraryUrlOnlyPreview> {
+    let mut download = library_url_only_downloaded_for_desktop_fixture(&plan.target, bytes)?;
+    let mime = normalized_media_mime(mime);
+    download.receipt.mime_type = mime.clone();
+    download.receipt.transport_mime_type = mime;
+    download.preview_nonce = Some(plan.nonce);
+    plan.sanitize(download)
 }
 /// Synthetic native account-file result. The actual transport path is
 /// separately tested over loopback; this cannot grant a real credential
@@ -2183,6 +2202,15 @@ fn finish_library_url_only(
     url: DownloadUrl,
     cancel: &AtomicBool,
 ) -> Result<LibraryUrlOnlyDownloaded> {
+    finish_library_url_only_fetch(http, target, url, cancel, None)
+}
+fn finish_library_url_only_fetch(
+    http: &DotHttp<'_>,
+    target: &LibraryUrlOnlyTarget,
+    url: DownloadUrl,
+    cancel: &AtomicBool,
+    preview_nonce: Option<Id>,
+) -> Result<LibraryUrlOnlyDownloaded> {
     if http.account != &target.account
         || url.send_bearer
         || url.room_declared_mime.is_some()
@@ -2199,7 +2227,8 @@ fn finish_library_url_only(
             mime_type: body.mime_type,
             transport_mime_type: body.transport_mime_type,
         },
-        bytes: body.bytes,
+        bytes: zeroize::Zeroizing::new(body.bytes),
+        preview_nonce,
     })
 }
 
@@ -2705,6 +2734,145 @@ impl LibraryRoster {
             workspace_pin: observed.workspace_pin.clone(),
             credential_pin: self.credential_pin.clone().ok_or(Error::Conflict)?,
         })
+    }
+}
+/// One explicit in-memory preview of a URL-only Library node. The original
+/// exact observed node is retained privately (no signed URL or fake file ID).
+/// Direct ownership and current credential generation remain required.
+pub struct LibraryUrlOnlyPreviewPlan {
+    target: LibraryUrlOnlyTarget,
+    observation: Id,
+    generation: Id,
+    nonce: Id,
+}
+impl LibraryUrlOnlyPreviewPlan {
+    pub fn prepare(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        roster: &LibraryRoster,
+        account_id: Id,
+        node_id: &str,
+    ) -> Result<Self> {
+        Self::capture(
+            state,
+            credentials,
+            roster,
+            account_id,
+            node_id,
+            Id::new_v4(),
+        )
+    }
+    fn capture(
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        roster: &LibraryRoster,
+        account_id: Id,
+        node_id: &str,
+        nonce: Id,
+    ) -> Result<Self> {
+        crate::room_dispatch_fence::require_direct_write_idle(state, account_id)?;
+        let account = state
+            .active_account(account_id, crate::active_route::RouteUse::Direct)?
+            .account();
+        target(account)?;
+        if state
+            .accounts
+            .iter()
+            .any(|other| crate::room_dispatch_fence::dot_alias(account, other))
+        {
+            return Err(Error::Conflict);
+        }
+        let generation = credentials
+            .generation(account_id)
+            .ok_or(Error::MissingCredential)?;
+        let secret = credentials
+            .get(account_id)
+            .ok_or(Error::MissingCredential)?;
+        crate::dot_room_proof::check_account_hint(account, secret.as_str())?;
+        if !roster.matches_credential(account, secret.as_str()) {
+            return Err(Error::Conflict);
+        }
+        Ok(Self {
+            target: roster.url_only_target(account, node_id)?,
+            observation: roster.observation_id(),
+            generation,
+            nonce,
+        })
+    }
+    pub fn account(&self) -> &Account {
+        &self.target.account
+    }
+    pub fn node(&self) -> &LibraryNode {
+        &self.target.node
+    }
+    pub fn observation_id(&self) -> Id {
+        self.observation
+    }
+    pub fn current(
+        &self,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        roster: &LibraryRoster,
+    ) -> bool {
+        if roster.observation_id() != self.observation {
+            return false;
+        }
+        Self::capture(
+            state,
+            credentials,
+            roster,
+            self.account().id,
+            self.target.node_id(),
+            self.nonce,
+        )
+        .is_ok_and(|fresh| {
+            fresh.target.account == self.target.account
+                && fresh.target.node == self.target.node
+                && fresh.target.workspace_pin == self.target.workspace_pin
+                && fresh.target.credential_pin.0.as_ref() == self.target.credential_pin.0.as_ref()
+                && fresh.generation == self.generation
+        })
+    }
+    fn sanitize(&self, download: LibraryUrlOnlyDownloaded) -> Result<LibraryUrlOnlyPreview> {
+        if download.preview_nonce != Some(self.nonce)
+            || download.receipt.library_node_id != self.target.node_id()
+        {
+            return Err(Error::Conflict);
+        }
+        // The authenticated exact full-body result is consumed and its
+        // original Zeroizing bytes dropped on all paths.
+        Ok(LibraryUrlOnlyPreview {
+            nonce: self.nonce,
+            preview: crate::download_preview::transient_text_image(
+                crate::download_preview::PreviewBody {
+                    bytes: download.receipt.bytes,
+                    sha256: &download.receipt.sha256,
+                    mime_type: download.receipt.mime_type.as_deref(),
+                    transport_mime_type: download.receipt.transport_mime_type.as_deref(),
+                },
+                &download.bytes,
+            ),
+        })
+    }
+}
+/// Opaque text/image snapshot; only the matching current Direct plan may
+/// consume it. Unsupported types return None, never a file path or fallback.
+pub struct LibraryUrlOnlyPreview {
+    nonce: Id,
+    preview: Option<crate::download_preview::SavedPreview>,
+}
+impl LibraryUrlOnlyPreview {
+    pub fn into_current(
+        self,
+        plan: &LibraryUrlOnlyPreviewPlan,
+        state: &Snapshot,
+        credentials: &crate::Credentials,
+        roster: &LibraryRoster,
+    ) -> Result<Option<crate::download_preview::SavedPreview>> {
+        if self.nonce != plan.nonce || !plan.current(state, credentials, roster) {
+            return Err(Error::Conflict);
+        }
+        Ok(self.preview)
     }
 }
 fn library_url_node_id(id: &str) -> bool {
@@ -4136,6 +4304,23 @@ impl<'a> DotHttp<'a> {
         let resolved = self.resolve_library_url_only(target, cancel)?;
         finish_library_url_only(self, target, resolved, cancel)
     }
+    fn preview_library_url_only(
+        &self,
+        plan: &LibraryUrlOnlyPreviewPlan,
+        cancel: &AtomicBool,
+    ) -> Result<LibraryUrlOnlyPreview> {
+        let resolved = self.resolve_library_url_only(&plan.target, cancel)?;
+        let download =
+            finish_library_url_only_fetch(self, &plan.target, resolved, cancel, Some(plan.nonce))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let preview = plan.sanitize(download)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Ok(preview)
+    }
     fn create_page(&self, draft: PageDraft, cancel: &AtomicBool) -> Result<PageReceipt> {
         if !draft.matches(self.account) {
             return Err(Error::Conflict);
@@ -4616,6 +4801,17 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<LibraryUrlOnlyDownloaded> {
         DotHttp::new(self, a, secret)?.download_library_url_only(target, cancel)
+    }
+    /// Explicit reviewed URL-only Library Preview. No file ID or new
+    /// endpoint; the existing fresh node proof resolves the one storage GET.
+    pub fn dot_preview_library_url_only(
+        &self,
+        a: &Account,
+        secret: Option<&str>,
+        plan: &LibraryUrlOnlyPreviewPlan,
+        cancel: &AtomicBool,
+    ) -> Result<LibraryUrlOnlyPreview> {
+        DotHttp::new(self, a, secret)?.preview_library_url_only(plan, cancel)
     }
     pub fn dot_library(
         &self,
@@ -14314,6 +14510,13 @@ mod library_url_only_tests {
         replies: Vec<(bool, String, String, String)>,
         workspace: Option<&'static str>,
     ) -> (url::Url, thread::JoinHandle<()>) {
+        server_with_storage_mime(replies, workspace, "text/plain")
+    }
+    fn server_with_storage_mime(
+        replies: Vec<(bool, String, String, String)>,
+        workspace: Option<&'static str>,
+        storage_mime: &'static str,
+    ) -> (url::Url, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -14382,7 +14585,7 @@ mod library_url_only_tests {
                 let mime = if authenticated {
                     "application/json"
                 } else {
-                    "text/plain"
+                    storage_mime
                 };
                 write!(tcp,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
@@ -14475,6 +14678,223 @@ mod library_url_only_tests {
                 !parse_library(&a, 25, &roster(unsafe_url)).unwrap().items[0].url_only_downloadable
             );
         }
+    }
+    #[test]
+    fn exact_url_only_library_transient_preview_and_current_scope() {
+        use crate::download_preview::SavedPreview;
+        for (mime, body, expect_text) in [
+            ("text/plain", "exact text from the observed node", true),
+            ("text/html", "<script>not executable</script>", false),
+            ("image/png", "not an image", false),
+            ("application/pdf", "%PDF-1.7", false),
+            (
+                "application/octet-stream",
+                "text without a proven display MIME",
+                false,
+            ),
+        ] {
+            let mut a = account();
+            a.remote_profile = Some("fixture-profile".into());
+            a.remote_room = Some("fixture-room".into());
+            let mut state = Snapshot::default();
+            state.add_account(a.clone()).unwrap();
+            let mut credentials = crate::Credentials::default();
+            credentials.set(a.id, SECRET.into()).unwrap();
+            let baseline = serde_json::to_vec(&state).unwrap();
+            let adapter = Adapter::for_account(&a).unwrap();
+            let (base, witness) = server_with_storage_mime(
+                vec![
+                    json_reply(&roster(OLD)),
+                    json_reply(&roster(FRESH)),
+                    (
+                        false,
+                        "GET /object HTTP/1.1".into(),
+                        "200 OK".into(),
+                        body.into(),
+                    ),
+                    // A genuine independent roster observation, same metadata:
+                    // it cannot reauthorize the old review/held bytes.
+                    json_reply(&roster(FRESH)),
+                ],
+                Some(WORKSPACE),
+                mime,
+            );
+            let http = DotHttp {
+                adapter: &adapter,
+                account: &a,
+                secret: Some(SECRET),
+                root: base.join("backend-api").unwrap(),
+            };
+            let observed = http.library(25).unwrap();
+            let plan =
+                LibraryUrlOnlyPreviewPlan::prepare(&state, &credentials, &observed, a.id, NODE)
+                    .unwrap();
+            let other =
+                LibraryUrlOnlyPreviewPlan::prepare(&state, &credentials, &observed, a.id, NODE)
+                    .unwrap();
+            assert_eq!(plan.account(), &a);
+            assert_eq!(plan.observation_id(), observed.observation_id());
+            assert!(plan.node().file_id.is_none() && plan.current(&state, &credentials, &observed));
+            // No network or newer roster accepted by this cancelled attempt.
+            assert!(
+                http.preview_library_url_only(&plan, &AtomicBool::new(true))
+                    .is_err()
+            );
+            let mut resolved = http
+                .resolve_library_url_only(&plan.target, &AtomicBool::new(false))
+                .unwrap();
+            assert!(!resolved.send_bearer && resolved.url.as_str() == FRESH);
+            // Existing test-only loopback substitution after the real exact
+            // scope and allowlist proof; real bare storage GET below.
+            resolved.url = base.join("object").unwrap();
+            let downloaded = finish_library_url_only_fetch(
+                &http,
+                &plan.target,
+                resolved,
+                &AtomicBool::new(false),
+                Some(plan.nonce),
+            )
+            .unwrap();
+            assert_eq!(downloaded.receipt.library_node_id, NODE);
+            assert!(
+                serde_json::to_value(&downloaded.receipt)
+                    .unwrap()
+                    .get("file_id")
+                    .is_none()
+            );
+            assert!(
+                !serde_json::to_string(&downloaded.receipt)
+                    .unwrap()
+                    .contains("sig=")
+            );
+            let refreshed = http.library(25).unwrap();
+            witness.join().unwrap();
+            assert_ne!(observed.observation_id(), refreshed.observation_id());
+            assert!(!plan.current(&state, &credentials, &refreshed));
+
+            // Test-only copies of the exact authenticated body allow multiple
+            // stale completions. Production downloaded/preview types aren't Clone.
+            let copy = |nonce| LibraryUrlOnlyDownloaded {
+                receipt: LibraryUrlOnlyReceipt {
+                    library_node_id: downloaded.receipt.library_node_id.clone(),
+                    bytes: downloaded.receipt.bytes,
+                    sha256: downloaded.receipt.sha256.clone(),
+                    mime_type: downloaded.receipt.mime_type.clone(),
+                    transport_mime_type: downloaded.receipt.transport_mime_type.clone(),
+                },
+                bytes: downloaded.bytes.clone(),
+                preview_nonce: nonce,
+            };
+            // Ordinary Save result can't be promoted into a preview.
+            assert!(plan.sanitize(copy(None)).is_err());
+            assert!(other.sanitize(copy(Some(plan.nonce))).is_err());
+            let exact = || plan.sanitize(copy(Some(plan.nonce))).unwrap();
+            assert!(
+                exact()
+                    .into_current(&other, &state, &credentials, &observed)
+                    .is_err()
+            );
+            assert!(
+                exact()
+                    .into_current(&plan, &state, &credentials, &refreshed)
+                    .is_err()
+            );
+            let mut changed = credentials.clone();
+            changed.set(a.id, "replacement-synthetic".into()).unwrap();
+            assert!(
+                exact()
+                    .into_current(&plan, &state, &changed, &observed)
+                    .is_err()
+            );
+            changed.set(a.id, SECRET.into()).unwrap();
+            assert!(
+                exact()
+                    .into_current(&plan, &state, &changed, &observed)
+                    .is_err()
+            );
+            let mut grouped = state.clone();
+            grouped
+                .create_owned_room("Other owner", vec![a.id], crate::RoomMode::Manual)
+                .unwrap();
+            assert!(
+                LibraryUrlOnlyPreviewPlan::prepare(&grouped, &credentials, &observed, a.id, NODE)
+                    .is_err()
+            );
+            assert!(
+                exact()
+                    .into_current(&plan, &grouped, &credentials, &observed)
+                    .is_err()
+            );
+            let mut aliased = state.clone();
+            let mut alias = a.clone();
+            alias.id = Id::new_v4();
+            alias.name = "alias".into();
+            aliased.accounts.push(alias);
+            assert!(
+                exact()
+                    .into_current(&plan, &aliased, &credentials, &observed)
+                    .is_err()
+            );
+            let mut forged = observed.clone();
+            forged.items[0].title = "unobserved title".into();
+            assert!(
+                exact()
+                    .into_current(&plan, &state, &credentials, &forged)
+                    .is_err()
+            );
+            let sha = downloaded.receipt.sha256.clone();
+            let preview = plan
+                .sanitize(downloaded)
+                .unwrap()
+                .into_current(&plan, &state, &credentials, &observed)
+                .unwrap();
+            match (expect_text, preview) {
+                (true, Some(SavedPreview::Text(text))) => {
+                    assert!(text.path().is_none());
+                    assert_eq!(text.text(), body);
+                    assert_eq!(text.sha256(), sha);
+                }
+                (false, None) => {}
+                _ => panic!("unexpected URL-only preview for {mime}"),
+            }
+            assert_eq!(serde_json::to_vec(&state).unwrap(), baseline);
+        }
+    }
+    #[test]
+    fn exact_url_only_library_preview_refuses_unobserved_or_changed_host_before_storage() {
+        let mut a = account();
+        a.remote_profile = Some("fixture-profile".into());
+        a.remote_room = Some("fixture-room".into());
+        let mut state = Snapshot::default();
+        state.add_account(a.clone()).unwrap();
+        let mut credentials = crate::Credentials::default();
+        credentials.set(a.id, SECRET.into()).unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let unsafe_roster = roster("https://attacker.invalid/object?sig=synthetic");
+        let (base, witness) = server(vec![
+            json_reply(&unsafe_roster),
+            json_reply(&roster(OLD)),
+            json_reply(&unsafe_roster),
+        ]);
+        let http = DotHttp {
+            adapter: &adapter,
+            account: &a,
+            secret: Some(SECRET),
+            root: base.join("backend-api").unwrap(),
+        };
+        let wrong = http.library(25).unwrap();
+        assert!(
+            LibraryUrlOnlyPreviewPlan::prepare(&state, &credentials, &wrong, a.id, NODE).is_err()
+        );
+        let observed = http.library(25).unwrap();
+        let plan = LibraryUrlOnlyPreviewPlan::prepare(&state, &credentials, &observed, a.id, NODE)
+            .unwrap();
+        assert!(
+            http.preview_library_url_only(&plan, &AtomicBool::new(false))
+                .is_err()
+        );
+        // Exact server fixture rejects any extra fallback or storage request.
+        witness.join().unwrap();
     }
     #[test]
     fn authenticated_fresh_url_only_resolution_and_shared_storage_save() {
