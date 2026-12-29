@@ -53,21 +53,19 @@ struct Choice {
     name: String,
     alias: String,
 }
-fn choices(data: &Snapshot, room: Id, query: &str) -> Vec<Choice> {
-    let Some(group) = data.rooms.iter().find(|r| r.id == room) else {
-        return Vec::new();
-    };
-    let query = query.to_lowercase();
-    group
-        .members
+fn matches_query(alias: &str, query: &str) -> bool {
+    !alias.is_empty()
+        && alias.len() <= MAX_ALIAS_BYTES
+        && !alias.contains('@')
+        && alias.to_lowercase().contains(query)
+}
+fn choices_linear(data: &Snapshot, room: Id, members: &[Id], query: &str) -> Vec<Choice> {
+    members
         .iter()
         .filter_map(|&member| {
             let account = data.account(member).ok()?;
             let alias = conclave::group_address::group_alias(&account.name);
-            if alias.is_empty()
-                || alias.len() > MAX_ALIAS_BYTES
-                || alias.contains('@')
-                || !alias.to_lowercase().contains(&query)
+            if !matches_query(&alias, query)
                 || conclave::group_address::group_mentioned_targets(
                     data,
                     room,
@@ -82,6 +80,60 @@ fn choices(data: &Snapshot, room: Id, query: &str) -> Vec<Choice> {
                 member,
                 name: account.name.clone(),
                 alias,
+            })
+        })
+        .take(MAX_CHOICES)
+        .collect()
+}
+fn choices(data: &Snapshot, room: Id, query: &str) -> Vec<Choice> {
+    let Some(group) = data.rooms.iter().find(|r| r.id == room) else {
+        return Vec::new();
+    };
+    let query = query.to_lowercase();
+    // The ordinary small roster and any malformed oversized roster retain
+    // the original per-candidate resolution. The bounded larger roster
+    // avoids rebuilding every member alias for every possible suggestion.
+    if !(8..=MAX_CHOICES).contains(&group.members.len()) {
+        return choices_linear(data, room, &group.members, &query);
+    }
+    let roster: Vec<_> = group
+        .members
+        .iter()
+        .filter_map(|&member| {
+            let account = data.account(member).ok()?;
+            let alias = conclave::group_address::group_alias(&account.name);
+            Some((member, account, alias))
+        })
+        .collect();
+    let matching: Vec<_> = roster
+        .iter()
+        .filter(|(_, _, alias)| matches_query(alias, &query))
+        .collect();
+    if matching.is_empty() {
+        return Vec::new();
+    }
+    // The generated @alias contains one token (group_alias replaces
+    // whitespace and strips trailing delimiters). Resolve its exact
+    // case-sensitive collision over ALL member aliases, even inactive
+    // or nonmatching ones, before the unchanged active owner gate.
+    let mut counts = BTreeMap::new();
+    for (_, _, alias) in &roster {
+        *counts.entry(alias.as_str()).or_insert(0usize) += 1;
+    }
+    matching
+        .into_iter()
+        .filter_map(|(member, account, alias)| {
+            if counts.get(alias.as_str()) != Some(&1)
+                || data
+                    .active_account(*member, conclave::active_route::RouteUse::Group(room))
+                    .is_err()
+            {
+                return None;
+            }
+            Some(Choice {
+                member: *member,
+                name: account.name.clone(),
+                alias: alias.clone(),
             })
         })
         .take(MAX_CHOICES)
