@@ -1836,6 +1836,184 @@ fn exercise_composer_queue_shortcut() {
 }
 
 #[test]
+fn native_composer_queue_same_turn_exact_key_time_draft() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            for (width, height) in [(1440., 900.), (1024., 768.)] {
+                exercise_queue_same_turn(width, height);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_queue_same_turn(width: f32, height: f32) {
+    use gpui_kit::Focusable as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue-race.json");
+    let mut data = Snapshot::default();
+    let mut ids = Vec::new();
+    for suffix in ["a", "b"] {
+        let mut account =
+            Account::new(suffix, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some(format!("queue-race-profile-{suffix}"));
+        account.remote_room = Some(format!("queue-race-room-{suffix}"));
+        ids.push(account.id);
+        data.add_account(account).unwrap();
+    }
+    let (a, b) = (ids[0], ids[1]);
+    let store = Store::new(path.clone()).lock().unwrap();
+    store.save(&data).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let set = |text: &str, w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        view.update(cx, |v, cx| {
+            v.composer.update(cx, |i, cx| {
+                i.set_value(text.to_owned(), w, cx);
+                let end = text.len();
+                i.set_selections(vec![(end..end, false)], cx);
+            });
+            v.composer.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+    };
+    let check = |v: &View, cx: &gpui_kit::App, expected: &[(conclave::Id, &str)], draft: &str| {
+        let items = v.data.dot_unsent.items();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (item.target().id, item.text()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(v.store.load().unwrap().dot_unsent.items(), items);
+        assert_eq!(v.composer.read(cx).value().as_ref(), draft);
+        assert!(v.credentials.is_empty());
+        assert!(v.busy.is_empty() && v.dot_live.is_none() && v.dot_watch.is_none());
+        assert!(v.data.messages(a).is_empty() && v.data.messages(b).is_empty());
+    };
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate(Selection::Account(a), w, cx);
+            v.dot_pane = DotPane::Chat;
+            v.inspector = false;
+            cx.notify();
+        });
+        set("original A draft", w, cx);
+        w.render_frame(cx);
+        assert_ne!(w.find("queue-locally").disabled(), Some(true));
+        w.press("ctrl-enter", cx);
+        // The typed key must persist the original draft synchronously,
+        // without waiting for a later InputEvent or clearing a later edit.
+        check(view.read(cx), cx, &[(a, "original A draft")], "");
+        // Same App update, without parking effects between real key events.
+        w.press("shift-enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        check(view.read(cx), cx, &[(a, "original A draft")], "\n");
+        set("", w, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("queue-locally").disabled(), Some(true));
+        w.press("ctrl-enter", cx); // empty at key time
+        w.input("late A draft", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        check(
+            view.read(cx),
+            cx,
+            &[(a, "original A draft")],
+            "late A draft",
+        );
+        set("", w, cx);
+        w.render_frame(cx);
+        w.press("ctrl-enter", cx); // empty A, then a permitted normal navigation
+        view.update(cx, |v, cx| {
+            assert!(v.composer.read(cx).value().is_empty());
+            v.navigate(Selection::Account(b), w, cx);
+            assert!(v.selection == Selection::Account(b));
+            v.dot_pane = DotPane::Chat;
+            cx.notify();
+        });
+        set("late B draft", w, cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        check(
+            view.read(cx),
+            cx,
+            &[(a, "original A draft")],
+            "late B draft",
+        );
+    })
+    .unwrap();
+    // A blocked shortcut cannot become eligible when an attachment draft
+    // disappears before the old subscriber would have run.
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.dot_files_input.update(cx, |i, cx| {
+                i.set_value("/tmp/synthetic.txt | synthetic.txt | text/plain", w, cx)
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("queue-locally").disabled(), Some(true));
+        w.press("ctrl-enter", cx);
+        view.update(cx, |v, cx| {
+            v.dot_files_input.update(cx, |i, cx| i.set_value("", w, cx));
+            cx.notify();
+        });
+        set("later text after blocked key", w, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        check(
+            view.read(cx),
+            cx,
+            &[(a, "original A draft")],
+            "later text after blocked key",
+        );
+    })
+    .unwrap();
+}
+
+#[test]
 fn native_literal_slash_prompt_direct_and_group() {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
