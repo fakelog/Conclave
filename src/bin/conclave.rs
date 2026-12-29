@@ -22,6 +22,8 @@ mod dot_delete_ui;
 mod dot_starters;
 #[path = "conclave/find_shortcut.rs"]
 mod find_shortcut;
+#[path = "conclave/group_notice_ui.rs"]
+mod group_notice_ui;
 #[path = "conclave/group_observed_unread_ui.rs"]
 mod group_observed_unread_ui;
 #[path = "conclave/live_notices.rs"]
@@ -2231,6 +2233,8 @@ struct View {
     live_bell: Option<live_notices::LiveBell>,
     live_activity: Option<live_notices::LiveActivity>,
     live_bell_nonce: Id,
+    group_bell: Option<group_notice_ui::GroupBell>,
+    group_bell_nonce: Id,
     observed_unread: conclave::observed_unread::ObservedUnread,
     dot_threads_observed: Option<(Account, conclave::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, conclave::dot_goal::GoalObservation)>,
@@ -3226,6 +3230,8 @@ impl View {
             live_bell: None,
             live_activity: None,
             live_bell_nonce: Id::new_v4(),
+            group_bell: None,
+            group_bell_nonce: Id::new_v4(),
             observed_unread: Default::default(),
             dot_threads_observed: None,
             dot_goal_observed: None,
@@ -4286,6 +4292,7 @@ impl View {
         self.profile_switch_route_generation = Id::new_v4();
         self.live_activity = None;
         self.clear_live_bell();
+        self.clear_group_bell();
         self.invalidate_goal_editor_registration();
         self.invalidate_page_editor_scope();
         self.invalidate_profile_create_scope();
@@ -7811,8 +7818,11 @@ impl View {
     }
     fn set_group_watch(&mut self, next: Option<(Id, u64, usize, Id)>) {
         cancel_superseded_group_observations(&self.group_observation_leases, next);
-        self.group_observed_unread
-            .set_watch(next.map(|(room, _, _, generation)| (room, generation)));
+        let next_scope = next.map(|(room, _, _, generation)| (room, generation));
+        if self.group_bell_watch() != next_scope {
+            self.clear_group_bell();
+        }
+        self.group_observed_unread.set_watch(next_scope);
         self.group_watch = next;
     }
     /// Only the selected owning group is observed; no separate DM route.
@@ -7974,15 +7984,11 @@ impl View {
                     let pending=batch.pending;
                     let changed=pending.merged;
                     let changed_state=changed.history.added>0||changed.history.updated>0||changed.group.added>0||changed.group.updated>0||pending.newly_pending>0||pending.promoted>0||pending.retired>0;
-                    if changed_state{this.store.save(&next)?;}
-                    let completed_ms=conclave::now_ms();
-                    if let Some(pin)=unread_scan.as_ref(){
-                        this.group_observed_unread.complete_scan(&this.data,&next,&this.credentials,
-                            conclave::group_observed_unread::CompletedScan{
-                                pin,report:&report,observed_ids:&observed_ids,sampled_ms,completed_ms,window_inactive:cx.active_window().is_none(),
-                            });
-                    }
-                    if changed_state{this.data=next;}
+                    this.commit_group_observation(
+                        next, changed_state,
+                        unread_scan.as_ref().map(|pin|group_notice_ui::GroupPollEvidence::new(pin,&report,&observed_ids,sampled_ms)),
+                        cx,
+                    )?;
                     Ok((batch,report))
                 })();
                 match merged{
@@ -13775,8 +13781,11 @@ impl View {
         // Control frames and gap share the same rem scale. The action lane
         // keeps its intrinsic minimum so narrow layouts yield the left spacer
         // rather than cover the identity or clip keyboard focus.
-        let action_count =
-            2 + 2 * usize::from(is_dot) + 2 + usize::from(busy || dot_unready) + usize::from(room);
+        let action_count = 2
+            + 2 * usize::from(is_dot)
+            + 2
+            + usize::from(busy || dot_unready)
+            + 2 * usize::from(room);
         let action_min_width =
             rems(2. * action_count as f32 + 0.25 * action_count.saturating_sub(1) as f32 + 0.75);
         let room_pinned = room && self.data.is_room_pinned(id);
@@ -13866,6 +13875,7 @@ impl View {
                     )
                     .child(h_flex().flex_1().min_w(action_min_width).justify_end().gap_1()
                     .when(is_dot,|bar|bar.child(self.live_bell_button(id,cx)))
+                    .when(room,|bar|bar.child(self.group_bell_button(id,cx)))
                     .when(is_dot,|bar|bar.child(self.manual_history_button(id,manual_history::ManualHistoryAction::Header,Button::new("refresh-room").icon(IconName::RefreshCw).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Refresh room history").accessibility_label("Refresh room history"),cx)))
                     .child(self.transcript_export_button(id,room,cx))
                     .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(if search.is_some(){"Close find (Esc)"}else{"Find (Ctrl+F)"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
@@ -17862,6 +17872,7 @@ impl Render for View {
         self.invalidate_native_completion_watch(cx);
         self.reconcile_live_bell();
         self.reconcile_live_activity();
+        self.reconcile_group_bell();
         self.invalidate_native_tool_roster(cx);
         self.invalidate_dot_delete_review();
         self.invalidate_paused_schedule_run_review();
