@@ -85,6 +85,27 @@ fn jump_route(snapshot: &Snapshot, source: &Source) -> Option<[u8; 32]> {
     }
 }
 impl JumpKey {
+    /// Capture the same exact local reveal identity for an already selected
+    /// source (e.g. an artifact), without rerunning a text search.
+    pub fn capture(snapshot: &Snapshot, source: Source, message: Id) -> Option<Self> {
+        let route = jump_route(snapshot, &source)?;
+        let messages = match source {
+            Source::Account(id) => snapshot.messages(id),
+            Source::Room(id) => &snapshot.rooms.iter().find(|r| r.id == id)?.messages,
+            Source::Archived(_) => return None,
+        };
+        let mut rows = messages.iter().filter(|m| m.id == message);
+        let row = rows.next()?;
+        if rows.next().is_some() || deleted(snapshot, &source, row) {
+            return None;
+        }
+        Some(Self {
+            source,
+            message,
+            route,
+            revision: digest(row)?,
+        })
+    }
     pub fn source(&self) -> &Source {
         &self.source
     }
@@ -508,6 +529,16 @@ mod tests {
         let direct_key = hit(direct_row).jump.as_ref().unwrap();
         let public_key = hit(public_id).jump.as_ref().unwrap();
         assert!(direct_key.current(&state) && public_key.current(&state));
+        assert_eq!(
+            JumpKey::capture(&state, Source::Account(d), direct_row).as_ref(),
+            Some(direct_key)
+        );
+        assert_eq!(
+            JumpKey::capture(&state, Source::Room(group), public_id).as_ref(),
+            Some(public_key)
+        );
+        assert!(JumpKey::capture(&state, Source::Account(m), private).is_none());
+        assert!(JumpKey::capture(&state, Source::Room(group), private).is_none());
         assert!(hit(private).jump.is_none() && hit(saved_row).jump.is_none());
         assert!(
             !serde_json::to_string(hit(direct_row))
@@ -530,6 +561,7 @@ mod tests {
         .unwrap();
         changed.dot_tombstones.insert(&direct, tombstone).unwrap();
         assert!(!direct_key.current(&changed));
+        assert!(JumpKey::capture(&changed, Source::Account(d), direct_row).is_none());
         changed = state.clone();
         changed.add_owned_member(group, d).unwrap();
         assert!(!direct_key.current(&changed) && !public_key.current(&changed));

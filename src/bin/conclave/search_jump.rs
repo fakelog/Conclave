@@ -10,6 +10,13 @@ pub(super) struct JumpPin {
     navigation: Id,
     settings: Id,
 }
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ArtifactJumpPin {
+    artifact: conclave::artifact_gallery::Key,
+    header: WorkspaceHeaderPin,
+    final_revision: Id,
+    key: JumpKey,
+}
 pub(super) struct DirectReveal {
     key: JumpKey,
     navigation: Id,
@@ -70,6 +77,49 @@ impl View {
             })
             .collect()
     }
+    fn local_history_jump_ready(&self, cx: &App) -> bool {
+        !self.app_settings_has_draft(cx)
+            && !self.attachment_draft_pending(cx)
+            && self.dot_picker_request.is_none()
+            && self.group_forward.is_none()
+    }
+    pub(super) fn artifact_jump_pin(
+        &self,
+        artifact: &conclave::artifact_gallery::Key,
+        cx: &App,
+    ) -> Option<ArtifactJumpPin> {
+        if !self.workspace_artifacts
+            || self.artifact_open.as_ref() != Some(artifact)
+            || self.artifact_final_target.is_some()
+            || self.artifact_final_review.is_some()
+            || self.artifact_final_chooser.is_some()
+            || !self.local_history_jump_ready(cx)
+        {
+            return None;
+        }
+        conclave::artifact_gallery::resolve(&self.data, artifact)?;
+        let source = match artifact.source {
+            conclave::artifact_gallery::Source::Direct(id) => Source::Account(id),
+            conclave::artifact_gallery::Source::Group(id) => Source::Room(id),
+        };
+        Some(ArtifactJumpPin {
+            artifact: artifact.clone(),
+            header: self.workspace_header_pin()?,
+            final_revision: self.artifact_final_revision,
+            key: JumpKey::capture(&self.data, source, artifact.message)?,
+        })
+    }
+    pub(super) fn open_artifact_jump(
+        &mut self,
+        pin: &ArtifactJumpPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.artifact_jump_pin(&pin.artifact, cx).as_ref() != Some(pin) {
+            return false;
+        }
+        self.open_local_history_jump(&pin.key, w, cx)
+    }
     pub(super) fn open_search_jump(
         &mut self,
         pin: &JumpPin,
@@ -77,11 +127,6 @@ impl View {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.selection != Selection::Search
-            || !self.keyboard_find_available(w, cx)
-            || self.app_settings_has_draft(cx)
-            || self.attachment_draft_pending(cx)
-            || self.dot_picker_request.is_some()
-            || self.group_forward.is_some()
             || self.search_busy
             || self.search_revision != pin.revision
             || self.profile_switch_route_generation != pin.navigation
@@ -93,11 +138,24 @@ impl View {
                 .hits
                 .iter()
                 .any(|hit| hit.jump.as_ref() == Some(&pin.key))
-            || !pin.key.current(&self.data)
         {
             return false;
         }
-        let target = match pin.key.source() {
+        self.open_local_history_jump(&pin.key, w, cx)
+    }
+    fn open_local_history_jump(
+        &mut self,
+        key: &JumpKey,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.keyboard_find_available(w, cx)
+            || !self.local_history_jump_ready(cx)
+            || !key.current(&self.data)
+        {
+            return false;
+        }
+        let target = match key.source() {
             Source::Account(id) => Selection::Account(*id),
             Source::Room(id) => Selection::Room(*id),
             Source::Archived(_) => return false,
@@ -112,15 +170,15 @@ impl View {
         match target {
             Selection::Account(_) => {
                 self.search_direct_reveal = Some(DirectReveal {
-                    key: pin.key.clone(),
+                    key: key.clone(),
                     navigation: self.profile_switch_route_generation,
                     settings: self.app_settings_scope_generation,
                 });
             }
             Selection::Room(room) => self.request_group_reveal(
                 room,
-                pin.key.message(),
-                virtual_group::GroupReveal::Search(pin.key.clone()),
+                key.message(),
+                virtual_group::GroupReveal::Search(key.clone()),
             ),
             _ => return false,
         }

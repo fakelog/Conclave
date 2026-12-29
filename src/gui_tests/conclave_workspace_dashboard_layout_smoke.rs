@@ -358,6 +358,21 @@ fn exercise_artifact_lens(width: f32, height: f32) {
     let room = data
         .create_owned_room("Project group", vec![member], RoomMode::Manual)
         .unwrap();
+    let count = if width > 1300. { 600 } else { 24 };
+    let middle = if count > 256 { 203 } else { 12 };
+    let filler = |label: &str, i| {
+        Message::new(
+            Role::User,
+            format!("{label} filler {i}"),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap()
+    };
+    for i in 0..middle {
+        data.rooms[0].messages.push(filler("Group", i));
+        data.append(direct, filler("Direct", i)).unwrap();
+    }
     let group_message = Message::new(
         Role::Assistant,
         "[FINAL] Shared project deliverable".into(),
@@ -376,6 +391,10 @@ fn exercise_artifact_lens(width: f32, height: f32) {
     .unwrap();
     let direct_id = direct_message.id;
     data.append(direct, direct_message).unwrap();
+    for i in middle + 1..count {
+        data.rooms[0].messages.push(filler("Group", i));
+        data.append(direct, filler("Direct", i)).unwrap();
+    }
     store.save(&data).unwrap();
     let baseline = std::fs::read(store.path()).unwrap();
     let cell = Rc::new(RefCell::new(None::<Entity<View>>));
@@ -548,13 +567,47 @@ fn exercise_artifact_lens(width: f32, height: f32) {
             view.read(cx).artifact_open.as_ref().unwrap().source,
             Source::Group(room)
         );
+        let old = {
+            let v = view.read(cx);
+            v.artifact_jump_pin(v.artifact_open.as_ref().unwrap(), cx)
+                .unwrap()
+        };
         w.click("artifact-back", cx);
         assert!(w.find(group_card.clone()).visible());
         w.click(group_card.clone(), cx);
+        view.update(cx, |v, cx| {
+            assert!(!v.open_artifact_jump(&old, w, cx));
+            assert_eq!(v.artifact_open.as_ref().unwrap().message, group_id);
+        });
+        let current = {
+            let v = view.read(cx);
+            v.artifact_jump_pin(v.artifact_open.as_ref().unwrap(), cx)
+                .unwrap()
+        };
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |i, cx| i.set_value("keep local draft", w, cx));
+            assert!(!v.open_artifact_jump(&current, w, cx));
+            assert_eq!(v.composer.read(cx).value().as_ref(), "keep local draft");
+            v.composer.update(cx, |i, cx| i.set_value("", w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("artifact-final-export", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("artifact-open-conversation").disabled(), Some(true));
+        view.update(cx, |v, cx| {
+            assert!(!v.open_artifact_jump(&current, w, cx));
+            assert!(v.artifact_final_target.is_some());
+        });
+        w.click("artifact-final-cancel", cx);
+        w.render_frame(cx);
         w.click("artifact-open-conversation", cx);
         assert!(view.read(cx).selection == Selection::Room(room));
         assert!(view.read(cx).inspector);
         assert!(w.find("workbench-container").visible());
+        assert!(view.read(cx).group_watch.is_none());
+        assert!(view.read(cx).group_observation_leases.is_empty());
         assert!(view.read(cx).artifact_open.is_none());
         assert!(w.try_find("artifact-exact-source").is_none());
         assert!(
@@ -576,10 +629,29 @@ fn exercise_artifact_lens(width: f32, height: f32) {
         w.within("workspace-lens-tabs").click(1usize, cx);
         w.click(direct_card.clone(), cx);
         assert!(w.find("artifact-exact-source").visible());
+        w.click("artifact-open-conversation", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).selection == Selection::Account(direct));
+        assert!(
+            w.find(SharedString::from(format!("chat-message-{direct_id}")))
+                .visible()
+        );
+        assert!(view.read(cx).dot_watch.is_none() && view.read(cx).dot_live.is_none());
+        assert!(view.read(cx).dot_watch_leases.is_empty());
+        w.click("workspace", cx);
+        w.within("workspace-lens-tabs").click(1usize, cx);
+        w.click(direct_card.clone(), cx);
+        let stale = {
+            let v = view.read(cx);
+            v.artifact_jump_pin(v.artifact_open.as_ref().unwrap(), cx)
+                .unwrap()
+        };
         // Synthetic ownership change invalidates the exact source before
         // it can be used. The private DM never becomes a group artifact.
         view.update(cx, |v, cx| {
             v.data.add_owned_member(room, direct).unwrap();
+            assert!(!v.open_artifact_jump(&stale, w, cx));
+            assert!(v.selection == Selection::Workspace);
             cx.notify();
         });
         w.render_frame(cx);
@@ -595,8 +667,21 @@ fn exercise_artifact_lens(width: f32, height: f32) {
         assert!(w.find(direct_card.clone()).visible());
         w.click(group_card.clone(), cx);
         assert!(w.find("artifact-exact-source").visible());
+        let row_pin = {
+            let v = view.read(cx);
+            v.artifact_jump_pin(v.artifact_open.as_ref().unwrap(), cx)
+                .unwrap()
+        };
         view.update(cx, |v, cx| {
-            v.data.rooms[0].messages[0].text.push_str(" changed");
+            v.data.rooms[0]
+                .messages
+                .iter_mut()
+                .find(|m| m.id == group_id)
+                .unwrap()
+                .text
+                .push_str(" changed");
+            assert!(!v.open_artifact_jump(&row_pin, w, cx));
+            assert!(v.selection == Selection::Workspace);
             cx.notify();
         });
         w.render_frame(cx);

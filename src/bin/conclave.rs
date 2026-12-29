@@ -12568,7 +12568,7 @@ impl View {
         if let Some(key) = self.artifact_open.as_ref() {
             let key = key.clone();
             let message = gallery::resolve(&self.data, &key);
-            let route_key = key.clone();
+            let jump_pin = self.artifact_jump_pin(&key, cx);
             let reviewed = self.artifact_final_review.as_ref().filter(|review| {
                 self.artifact_final_target.as_ref() == Some(&key)
                     && review.summary().destination.to_str()
@@ -12580,13 +12580,10 @@ impl View {
                         .on_click(cx.listener(|this,_,_,cx|{this.clear_artifact_source();cx.notify();})))
                     .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child("Exact source message · read-only"))
                     .when(message.is_some() && match key.source { Source::Direct(id) => self.data.active_account(id,conclave::active_route::RouteUse::Direct).is_ok(), Source::Group(_) => true },|bar|bar.child(Button::new("artifact-open-conversation").small().label("Open conversation")
+                        .tooltip(if jump_pin.is_some(){"Reveal exact local source without starting observation"}else{"Finish any local review or draft; exact source route required"})
+                        .disabled(jump_pin.is_none())
                         .on_click(cx.listener(move|this,_,w,cx|{
-                            if !this.artifact_route_ok() || this.artifact_open.as_ref()!=Some(&route_key) || gallery::resolve(&this.data,&route_key).is_none(){
-                                this.clear_artifact_source();
-                                this.status="Artifact source changed; return to the gallery.".into();cx.notify();return;
-                            }
-                            let selection=match route_key.source{Source::Direct(id)=>Selection::Account(id),Source::Group(id)=>Selection::Room(id)};
-                            this.navigate(selection,w,cx);
+                            if let Some(pin)=jump_pin.as_ref(){this.open_artifact_jump(pin,w,cx);}
                         })))))
                 .when(gallery::can_export_group_final(&self.data,&key),|panel|panel.child(self.artifact_final_controls(&key,cx)))
                 .child(v_flex().id(if reviewed.is_some(){"artifact-final-markdown-preview"}else{"artifact-exact-source"}).test_support().flex_1().min_h_0().overflow_y_scroll().gap_2()
