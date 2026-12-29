@@ -716,6 +716,89 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_transcript_entries_without_changing_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let st = Store::new(d.path().join("workspace.json")).lock().unwrap();
+        let mut snapshot = Snapshot::default();
+        let a = Account::new("test", Provider::Hermes, "http://127.0.0.1:8642", "hermes").unwrap();
+        let id = a.id;
+        snapshot.add_account(a).unwrap();
+        snapshot
+            .append(
+                id,
+                Message::new(
+                    Role::User,
+                    "first transcript".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let first = snapshot.conversations[&id].clone();
+        let mut second = first.clone();
+        second.messages[0].text = "second transcript".into();
+        st.save(&snapshot).unwrap();
+        let canonical = fs::read(st.path()).unwrap();
+        assert_eq!(st.load().unwrap().messages(id)[0].text, "first transcript");
+        let mut empty_maps = snapshot.clone();
+        empty_maps.conversations.clear();
+        let prefix = serde_json::to_string(&empty_maps).unwrap();
+        let first = serde_json::to_string(&first).unwrap();
+        let second = serde_json::to_string(&second).unwrap();
+        for (field, key, duplicate) in [
+            ("conversations", id.to_string(), id.to_string()),
+            (
+                "conversations",
+                id.to_string(),
+                id.to_string().to_uppercase(),
+            ),
+            (
+                "saved_sessions",
+                format!("{id}:remote:room"),
+                format!("{id}:remote:room"),
+            ),
+        ] {
+            let corrupt = prefix.replace(
+                &format!("\"{field}\":{{}}"),
+                &format!("\"{field}\":{{\"{key}\":{first},\"{duplicate}\":{second}}}"),
+            );
+            assert_ne!(corrupt, prefix);
+            fs::write(st.path(), corrupt.as_bytes()).unwrap();
+            assert!(
+                matches!(st.load(), Err(Error::Local)),
+                "{field} must reject duplicate logical key"
+            );
+            assert_eq!(fs::read(st.path()).unwrap(), corrupt.as_bytes());
+        }
+        fs::write(st.path(), &canonical).unwrap();
+        assert_eq!(st.load().unwrap().messages(id)[0].text, "first transcript");
+    }
+
+    #[test]
+    fn exact_size_boundary_and_interrupted_temp_are_not_recovered() {
+        let d = tempfile::tempdir().unwrap();
+        let st = Store::new(d.path().join("workspace.json")).lock().unwrap();
+        st.save(&Snapshot::default()).unwrap();
+        let canonical = fs::read(st.path()).unwrap();
+        let interrupted = d.path().join(".conclave-interrupted.tmp");
+        fs::write(&interrupted, b"unfinished synthetic JSON").unwrap();
+        let mut padded = canonical.clone();
+        padded.resize(MAX_STORE_BYTES as usize, b' ');
+        fs::write(st.path(), &padded).unwrap();
+        assert!(st.load().is_ok());
+        assert_eq!(fs::read(st.path()).unwrap(), padded);
+        padded.push(b' ');
+        fs::write(st.path(), &padded).unwrap();
+        assert!(matches!(st.load(), Err(Error::Limit)));
+        assert_eq!(fs::read(st.path()).unwrap(), padded);
+        assert_eq!(
+            fs::read(&interrupted).unwrap(),
+            b"unfinished synthetic JSON"
+        );
+    }
+
+    #[test]
     fn rejects_corrupt_and_oversize() {
         let d = tempfile::tempdir().unwrap();
         let st = Store::new(d.path().join("workspace.json")).lock().unwrap();

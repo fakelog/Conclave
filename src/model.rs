@@ -913,6 +913,45 @@ impl<'a> DirectDisplayAccount<'a> {
         self.pinned
     }
 }
+// Persisted transcript maps must never collapse two JSON entries into one
+// conversation. Compare deserialized keys, so alternative UUID spellings
+// cannot bypass the check. Do not recover by selecting either transcript.
+fn deserialize_transcripts<'de, D, K>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<K, Conversation>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+{
+    struct TranscriptVisitor<K>(std::marker::PhantomData<K>);
+    impl<'de, K: Deserialize<'de> + Ord> serde::de::Visitor<'de> for TranscriptVisitor<K> {
+        type Value = BTreeMap<K, Conversation>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a transcript map with unique keys")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut transcripts = BTreeMap::new();
+            while let Some(key) = map.next_key()? {
+                match transcripts.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(map.next_value()?);
+                    }
+                    std::collections::btree_map::Entry::Occupied(_) => {
+                        return Err(serde::de::Error::custom("duplicate transcript key"));
+                    }
+                }
+            }
+            Ok(transcripts)
+        }
+    }
+    deserializer.deserialize_map(TranscriptVisitor(std::marker::PhantomData))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
@@ -931,8 +970,9 @@ pub struct Snapshot {
         skip_serializing_if = "crate::local_sections::LocalSections::is_default"
     )]
     pub(crate) local_sections: crate::local_sections::LocalSections,
+    #[serde(deserialize_with = "deserialize_transcripts")]
     pub conversations: BTreeMap<Id, Conversation>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_transcripts")]
     pub saved_sessions: BTreeMap<String, Conversation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_sessions: Vec<crate::sessions::LocalSession>,
