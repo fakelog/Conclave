@@ -192,6 +192,7 @@ impl View {
             && self.workbench_tool.is_none()
             && self.command_palette.is_none()
             && self.direct_reader.is_none()
+            && self.account_file_picker.is_none()
             && self.account_file_review.is_none()
             && self.library_url_review_dialog.is_none()
             && self.selected_export_dialog.is_none()
@@ -480,7 +481,7 @@ impl View {
             && !self.history_media_save_active()
             && self.saved_document.is_none()
             && !self.outbound_session_busy(id, false)
-            && self.account_file_worker.is_none()
+            && !self.account_file_save_active()
             && self.library_url_worker.is_none()
             && conclave::room_dispatch_fence::require_direct_write_idle(&self.data, id).is_ok()
     }

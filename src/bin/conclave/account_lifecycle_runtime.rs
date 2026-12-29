@@ -151,6 +151,7 @@ impl View {
             || self.reply_files_dialog.is_some()
             || self.mixed_attachment_dialog.is_some()
             || self.library_url_review_dialog.is_some()
+            || self.account_file_picker.is_some()
             || self.account_file_review.is_some()
             || self.history_part_review.is_some()
             || self.group_preview_dialog.is_some()

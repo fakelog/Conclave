@@ -329,6 +329,9 @@ impl View {
         if self.room_file_save_active() {
             return Some("Finish the current room-file save first.");
         }
+        if self.account_file_save_active() {
+            return Some("Finish the current account-file save first.");
+        }
         if self.history_media_save_active() {
             return Some("Finish the current history attachment save first.");
         }
@@ -422,6 +425,7 @@ impl View {
         self.composer_attachment_route(id)?;
         let append = self.attachment_append_pin(id, cx);
         if self.proxy_locked(id)
+            || self.account_file_save_active()
             || self.reply_intent_pending()
             || ((self.generic_files_pending(cx) || self.dot_image.is_some()) && append.is_none())
             || self.restored_draft_stale()

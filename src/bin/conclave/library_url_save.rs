@@ -212,6 +212,7 @@ impl View {
         self.library_url_worker.is_none()
             && !self.room_file_save_active()
             && self.library_url_picker.is_none()
+            && self.account_file_picker.is_none()
             && self.account_file_review.is_none()
             && self.remote_preview_review.is_none()
             && self.history_save_picker.is_none()

@@ -281,6 +281,7 @@ pub(super) struct PartTestCompletion {
 impl View {
     fn history_part_route(&self, id: Id) -> bool {
         self.account_file_route(id)
+            && self.account_file_picker.is_none()
             && self.account_file_review.is_none()
             && self.remote_preview_review.is_none()
             && self.signed_files_dialog.is_none()
@@ -293,7 +294,7 @@ impl View {
         self.history_save_picker.is_none()
             && !self.room_file_save_active()
             && self.history_part_worker.is_none()
-            && self.account_file_worker.is_none()
+            && !self.account_file_save_active()
             && self.library_url_worker.is_none()
             && self.remote_preview_worker.is_none()
             && !self.outbound_session_busy(id, false)
@@ -411,6 +412,7 @@ impl View {
             && self.command_palette.is_none()
             && self.saved_document.is_none()
             && self.direct_reader.is_none()
+            && self.account_file_picker.is_none()
             && self.account_file_review.is_none()
             && self.remote_preview_review.is_none()
             && self.library_url_review_dialog.is_none()
@@ -528,6 +530,7 @@ impl View {
             || self.group_final_dialog.is_some()
             || self.group_text_reference_active()
             || self.room_note_prompt_dialog.is_some()
+            || self.account_file_picker.is_some()
             || self.account_file_review.is_some()
             || self.remote_preview_review.is_some()
     }
@@ -632,6 +635,7 @@ impl View {
             && (self.dot_picker_request.is_some()
                 || self.library_url_picker.is_some()
                 || self.remote_preview_review.is_some()
+                || self.account_file_picker.is_some()
                 || self.account_file_review.is_some()
                 || self.library_url_review_dialog.is_some())
         {

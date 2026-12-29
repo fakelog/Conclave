@@ -188,6 +188,7 @@ impl View {
             || self.other_profile_runtime_in_flight
             || self.other_profile_runtime_draft.is_some()
             || self.library_url_review_dialog.is_some()
+            || self.account_file_picker.is_some()
             || self.account_file_review.is_some()
             || self.history_part_review.is_some()
             || self.remote_preview_review.is_some()

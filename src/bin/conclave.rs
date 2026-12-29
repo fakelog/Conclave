@@ -2258,6 +2258,7 @@ struct View {
     library_url_path_revision: Id,
     library_url_review_dialog: Option<library_url_save::LibraryUrlReviewDialog>,
     library_url_worker: Option<library_url_save::LibraryUrlWorker>,
+    account_file_picker: Option<account_file_save::AccountFilePicker>,
     account_file_review: Option<account_file_save::AccountFileReview>,
     history_part_review: Option<history_part_save::PartReview>,
     history_save_picker: Option<history_part_save::HistorySavePicker>,
@@ -2832,7 +2833,6 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Explicit new output file path"));
         cx.observe(&dot_download_path, |this, _, cx| {
             this.invalidate_library_url_path(cx);
-            this.invalidate_account_file_path(cx);
             cx.notify();
         })
         .detach();
@@ -3269,6 +3269,7 @@ impl View {
             library_url_path_revision: Id::new_v4(),
             library_url_review_dialog: None,
             library_url_worker: None,
+            account_file_picker: None,
             account_file_review: None,
             history_part_review: None,
             history_save_picker: None,
@@ -3467,6 +3468,7 @@ impl View {
             || self.group_queue_resume_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
+            || self.account_file_picker.is_some()
             || self.account_file_review.is_some()
             || self.install_account_dialog.is_some()
             || self.vault_busy
@@ -5088,6 +5090,7 @@ impl View {
     }
     fn read_dot_library(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.library_url_review_dialog.is_some()
+            || self.account_file_picker.is_some()
             || self.account_file_review.is_some()
             || self.remote_preview_review.is_some()
             || self.selection != Selection::Account(id)
@@ -10589,6 +10592,7 @@ impl View {
             || self.group_queue_resume_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
+            || self.account_file_picker.is_some()
             || self.account_file_review.is_some()
             || self.install_account_dialog.is_some()
             || self.adding
@@ -15710,6 +15714,7 @@ impl View {
             || self.group_queue_resume_dialog.is_some()
             || self.room_note_prompt_dialog.is_some()
             || self.library_url_review_dialog.is_some()
+            || self.account_file_picker.is_some()
             || self.account_file_review.is_some()
             || self.group_text_reference_active()
             || self.mixed_attachment_active()
@@ -17161,10 +17166,8 @@ impl View {
                             let part_rows = self.history_part_rows(id);
                             let received_download_visible = !known_rows.is_empty()
                                 || !part_rows.is_empty()
-                                || !self.dot_download_path.read(cx).value().is_empty()
                                 || self.room_file_save_active()
-                                || self.account_file_review.is_some()
-                                || self.account_file_worker.is_some()
+                                || self.account_file_save_active()
                                 || self.history_part_review.is_some()
                                 || self.history_part_worker.is_some()
                                 || self.history_save_picker.is_some()
@@ -17288,8 +17291,7 @@ impl View {
                             )
                             .when(received_download_visible, |panel| panel
                             .child(div().id("dot-received-download-heading").text_sm().child("Download observed room attachments").test_support())
-                            .child(div().id("dot-received-download-path").child(Input::new(&self.dot_download_path)).test_support())
-                            .child(div().text_xs().child("Save and fresh-history Save use the system chooser. Enter a new output path only for the separate account-file alternative. No overwrite or auto-open."))
+                            .child(div().text_xs().child("All Save actions use the system chooser. Review the exact source and new destination before downloading. No overwrite or auto-open."))
                             .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
                                 known_rows.into_iter().enumerate().map(|(n,(remote,file,att,local_message))|{
                                     let alternative=conclave::dot::account_file_id(file).then(||self.account_file_save_button(id,local_message,remote,file,att,cx));

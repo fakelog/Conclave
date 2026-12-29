@@ -17,11 +17,17 @@ struct AccountFileScope {
     generation: Id,
     route_generation: Id,
     settings_generation: Id,
-    raw_path: SharedString,
+    lifecycle: Option<Id>,
+    revision: [u8; 32],
     local_message: Id,
     remote: String,
     file: String,
     attachment: RemoteAttachment,
+}
+pub(super) struct AccountFilePicker {
+    token: Id,
+    scope: AccountFileScope,
+    plan: AccountFileDownloadPlan,
 }
 pub(super) struct AccountFileReview {
     handle: DialogId,
@@ -29,7 +35,7 @@ pub(super) struct AccountFileReview {
     scope: AccountFileScope,
     plan: AccountFileDownloadPlan,
     destination: PinnedOutput,
-    invalidated: bool,
+    focus: FocusHandle,
 }
 pub(super) struct AccountFileWorker {
     review_id: Id,
@@ -49,6 +55,12 @@ pub(super) struct AccountFileTestCompletion {
     result: AccountFileDownloadResult<Downloaded>,
 }
 impl View {
+    pub(super) fn account_file_save_active(&self) -> bool {
+        self.account_file_picker.is_some()
+            || self.account_file_review.is_some()
+            || self.account_file_worker.is_some()
+    }
+
     pub(super) fn account_file_route(&self, id: Id) -> bool {
         self.selection == Selection::Account(id)
             && self.dot_pane == DotPane::Media
@@ -78,7 +90,6 @@ impl View {
         remote: &str,
         file: &str,
         attachment: &RemoteAttachment,
-        cx: &App,
     ) -> Option<AccountFileScope> {
         if !self.account_file_route(id)
             || !conclave::dot::account_file_id(file)
@@ -102,8 +113,31 @@ impl View {
         {
             return None;
         }
-        let raw_path = self.dot_download_path.read(cx).value();
-        if raw_path.trim().is_empty() {
+        self.data.dot_download_target(id, remote, file).ok()?;
+        let mut rows = self
+            .data
+            .messages(id)
+            .iter()
+            .filter(|m| m.id == local_message && m.remote_id.as_deref() == Some(remote));
+        let row = rows.next()?;
+        if rows.next().is_some()
+            || row.delivery != Delivery::Accepted
+            || !matches!(row.role, Role::User | Role::Assistant)
+            || !row.dot_attachments.contains(attachment)
+            || row
+                .dot_attachments
+                .iter()
+                .filter(|a| a.file_id.as_deref() == Some(file))
+                .count()
+                != 1
+            || attachment.attachment_id.as_ref().is_some_and(|part| {
+                row.dot_attachments
+                    .iter()
+                    .filter(|a| a.attachment_id.as_ref() == Some(part))
+                    .count()
+                    != 1
+            })
+        {
             return None;
         }
         Some(AccountFileScope {
@@ -111,32 +145,24 @@ impl View {
             generation: self.credentials.generation(id)?,
             route_generation: self.profile_switch_route_generation,
             settings_generation: self.app_settings_scope_generation,
-            raw_path,
+            lifecycle: self.data.account_lifecycle_revision(id).ok()?,
+            revision: super::direct_copy::revision(row)?,
             local_message,
             remote: remote.into(),
             file: file.into(),
             attachment: attachment.clone(),
         })
     }
-    fn account_file_scope_current(&self, scope: &AccountFileScope, cx: &App) -> bool {
+    fn account_file_scope_current(&self, scope: &AccountFileScope) -> bool {
         self.account_file_scope(
             scope.account.id,
             scope.local_message,
             &scope.remote,
             &scope.file,
             &scope.attachment,
-            cx,
         )
         .as_ref()
             == Some(scope)
-            && self.data.messages(scope.account.id).iter().any(|row| {
-                row.id == scope.local_message
-                    && row.remote_id.as_deref() == Some(scope.remote.as_str())
-                    && row
-                        .dot_attachments
-                        .iter()
-                        .any(|attachment| attachment == &scope.attachment)
-            })
     }
     fn account_file_idle(&self, id: Id) -> bool {
         self.account_file_worker.is_none()
@@ -144,6 +170,11 @@ impl View {
             && !self.history_media_save_active()
             && self.history_part_review.is_none()
             && self.history_part_worker.is_none()
+            && self.history_save_picker.is_none()
+            && self.remote_preview_review.is_none()
+            && self.remote_preview_worker.is_none()
+            && self.library_url_picker.is_none()
+            && self.dot_picker_request.is_none()
             && !self.outbound_session_busy(id, false)
             && self
                 .dot_watch
@@ -151,6 +182,7 @@ impl View {
                 .is_none_or(|watch| watch.account() != id)
             && self.library_url_worker.is_none()
             && !self.room_caps_busy_ids().contains(&id)
+            && conclave::room_dispatch_fence::require_direct_write_idle(&self.data, id).is_ok()
     }
     pub(super) fn account_file_save_button(
         &self,
@@ -161,55 +193,142 @@ impl View {
         attachment: &RemoteAttachment,
         cx: &mut Context<Self>,
     ) -> Button {
-        let painted = self.account_file_scope(id, local_message, remote, file, attachment, cx);
+        let painted = self.account_file_scope(id, local_message, remote, file, attachment);
         Button::new(SharedString::from(format!("dot-account-file-{local_message}-{file}")))
-            .small().outline().label("Review account-file save")
+            .small().outline().label("Save via account-file…")
             .tooltip("Alternative for generic file IDs. Fresh exact message required; no automatic fallback.")
             .accessibility_label(format!("Review account-file save {}",attachment.name.as_deref().unwrap_or(file)))
-            .disabled(painted.is_none()||self.account_file_review.is_some()||!self.account_file_idle(id))
+            .disabled(painted.is_none()||self.account_file_save_active()||!self.account_file_idle(id))
             .on_click(cx.listener(move|v,_,w,cx|{
-                if let Some(scope)=painted.as_ref(){v.open_account_file_review(scope,w,cx);}
+                if let Some(scope)=painted.as_ref(){v.choose_account_file_save(scope,w,cx);}
             }))
     }
-    fn open_account_file_review(
+    fn choose_account_file_save(
         &mut self,
         scope: &AccountFileScope,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = scope.account.id;
-        if self.account_file_review.is_some()
+        if self.account_file_save_active()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
+            || w.has_active_prompt()
             || !self.account_file_idle(id)
-            || !self.account_file_scope_current(scope, cx)
+            || !self.account_file_scope_current(scope)
         {
             return;
         }
-        let result = (|| -> conclave::Result<_> {
-            let plan = AccountFileDownloadPlan::prepare(
-                &self.data,
-                &self.credentials,
-                id,
-                &scope.remote,
-                &scope.file,
-            )?;
-            if plan.attachment() != &scope.attachment || plan.account() != &scope.account {
-                return Err(Error::Conflict);
+        let plan = match AccountFileDownloadPlan::prepare(
+            &self.data,
+            &self.credentials,
+            id,
+            &scope.remote,
+            &scope.file,
+        ) {
+            Ok(plan)
+                if plan.account() == &scope.account && plan.attachment() == &scope.attachment =>
+            {
+                plan
             }
-            let output = PinnedOutput::prepare(std::path::Path::new(scope.raw_path.trim()))?;
-            Ok((plan, output))
-        })();
-        let (plan, destination) = match result {
-            Ok(result) => result,
-            Err(e) => {
-                self.status = format!("Account-file review unavailable: {e}.");
+            _ => {
+                self.status = "Account-file review unavailable. Nothing downloaded.".into();
                 cx.notify();
                 return;
             }
         };
+        let Some(dirs) = directories::BaseDirs::new() else {
+            self.status =
+                "No local home directory for the system Save chooser. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        };
+        let token = Id::new_v4();
+        self.account_file_picker = Some(AccountFilePicker {
+            token,
+            scope: scope.clone(),
+            plan,
+        });
+        let response = cx.prompt_for_new_path(dirs.home_dir(), Some("account-file"));
+        self.status = "Choose a new local output. Nothing downloaded yet.".into();
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = match response.await {
+                Ok(Ok(path)) => Ok(path),
+                _ => Err(()),
+            };
+            let _ = weak.update_in(cx, |v, w, cx| {
+                v.finish_account_file_choice(token, result, w, cx)
+            });
+        })
+        .detach();
+    }
+    fn finish_account_file_choice(
+        &mut self,
+        token: Id,
+        result: std::result::Result<Option<std::path::PathBuf>, ()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .account_file_picker
+            .as_ref()
+            .is_some_and(|p| p.token == token)
+        {
+            return;
+        }
+        let picker = self.account_file_picker.take().unwrap();
+        if self.account_file_review.is_some()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+            || !self.account_file_idle(picker.scope.account.id)
+            || !self.account_file_scope_current(&picker.scope)
+            || !picker.plan.current(&self.data, &self.credentials)
+        {
+            self.status = "Account-file chooser source changed. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        }
+        let path = match result {
+            Ok(Some(path)) if path.is_absolute() => path,
+            Ok(Some(_)) => {
+                self.status =
+                    "Choose a new, unused absolute local file. Nothing downloaded.".into();
+                cx.notify();
+                return;
+            }
+            Ok(None) => {
+                self.status = "Save chooser cancelled. Nothing downloaded.".into();
+                cx.notify();
+                return;
+            }
+            Err(()) => {
+                self.status = system_chooser_failure_status(SystemChooserFailure::Save {
+                    paused_group: false,
+                });
+                cx.notify();
+                return;
+            }
+        };
+        let Ok(destination) = PinnedOutput::prepare(&path) else {
+            self.status = "Choose a new, unused local file. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        };
+        self.show_account_file_review(picker.scope, picker.plan, destination, w, cx);
+    }
+    fn show_account_file_review(
+        &mut self,
+        scope: AccountFileScope,
+        plan: AccountFileDownloadPlan,
+        destination: PinnedOutput,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let review_id = Id::new_v4();
         let weak = cx.weak_entity();
+        let previous_focus = w.focused(cx);
         let opening = std::rc::Rc::new(std::cell::Cell::new(None));
         let close_id = opening.clone();
         let handle=w.open_dialog(cx,move|dialog,window,app|{
@@ -217,7 +336,7 @@ impl View {
             let Some(entity)=weak.upgrade() else{return dialog;};
             let v=entity.read(app);
             let Some(d)=v.account_file_review.as_ref().filter(|d|d.handle==handle&&d.review_id==review_id) else{return dialog;};
-            let current=v.account_file_review_current(d,app);
+            let current=v.account_file_review_current(d);
             let filename=d.scope.attachment.name.as_deref().unwrap_or("Unnamed file").to_owned();
             let file=d.scope.file.clone();let message=d.scope.remote.clone();
             let account=d.scope.account.name.clone();
@@ -242,20 +361,24 @@ impl View {
                 .on_close(move|_,_,app|{let _=closed.update(app,|v,cx|{if v.account_file_review.as_ref().is_some_and(|d|d.handle==handle&&d.review_id==review_id){v.account_file_review=None;cx.notify();}});})
         });
         opening.set(Some(handle));
+        let Some(focus) = w.focused(cx).filter(|f| previous_focus.as_ref() != Some(f)) else {
+            w.close_dialog_by_id(handle, cx);
+            return;
+        };
         self.account_file_review = Some(AccountFileReview {
             handle,
             review_id,
-            scope: scope.clone(),
+            scope,
             plan,
             destination,
-            invalidated: false,
+            focus,
         });
         cx.notify();
     }
-    fn account_file_review_current(&self, d: &AccountFileReview, cx: &App) -> bool {
-        !d.invalidated
+    fn account_file_review_current(&self, d: &AccountFileReview) -> bool {
+        self.account_file_picker.is_none()
             && self.account_file_idle(d.scope.account.id)
-            && self.account_file_scope_current(&d.scope, cx)
+            && self.account_file_scope_current(&d.scope)
             && d.plan.current(&self.data, &self.credentials)
     }
     fn close_account_file_review(
@@ -277,6 +400,12 @@ impl View {
     }
     pub(super) fn cancel_account_file_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.cancel_history_part_scope(w, cx);
+        self.cancel_account_file_only(w, cx);
+    }
+    pub(super) fn cancel_account_file_only(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.account_file_picker.take().is_some() {
+            cx.notify();
+        }
         if let Some((handle, review_id)) = self
             .account_file_review
             .as_ref()
@@ -290,26 +419,20 @@ impl View {
             cx.notify();
         }
     }
-    pub(super) fn invalidate_account_file_path(&mut self, cx: &App) {
-        let raw = self.dot_download_path.read(cx).value();
-        if let Some(d) = self.account_file_review.as_mut()
-            && d.scope.raw_path != raw
-        {
-            d.invalidated = true;
-        }
-        if let Some(worker) = self.account_file_worker.as_ref()
-            && worker.scope.raw_path != raw
-        {
-            worker.cancel.store(true, Ordering::Release);
-        }
-    }
     pub(super) fn invalidate_account_file_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_history_part_scope(w, cx);
+        if self.account_file_picker.as_ref().is_some_and(|p| {
+            !self.account_file_scope_current(&p.scope)
+                || !p.plan.current(&self.data, &self.credentials)
+        }) {
+            self.account_file_picker = None;
+            cx.notify();
+        }
         if let Some((handle, review_id)) = self
             .account_file_review
             .as_ref()
             .filter(|d| {
-                !self.account_file_scope_current(&d.scope, cx)
+                !self.account_file_scope_current(&d.scope)
                     || !d.plan.current(&self.data, &self.credentials)
             })
             .map(|d| (d.handle, d.review_id))
@@ -317,7 +440,7 @@ impl View {
             self.close_account_file_review(handle, review_id, w, cx);
         }
         if let Some(worker) = self.account_file_worker.as_ref()
-            && !self.account_file_scope_current(&worker.scope, cx)
+            && !self.account_file_scope_current(&worker.scope)
             && !worker.cancel.swap(true, Ordering::AcqRel)
         {
             cx.notify();
@@ -337,7 +460,12 @@ impl View {
         else {
             return;
         };
-        if !self.account_file_review_current(d, cx) {
+        if !self.account_file_review_current(d)
+            || !w.has_active_dialog(cx)
+            || !d.focus.contains_focused(w, cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+        {
             return;
         }
         let id = d.scope.account.id;
@@ -437,7 +565,7 @@ impl View {
         let current = pin
             .require_current_callback(&self.data, &self.credentials, self.busy.get(&id))
             .is_ok()
-            && self.account_file_scope_current(&scope, cx)
+            && self.account_file_scope_current(&scope)
             && plan.current(&self.data, &self.credentials);
         // No detached worker may write; check all pins and exact receipt in
         // this one serialized UI callback before the exclusive bounded save.
@@ -491,7 +619,7 @@ mod tests {
         component::{Theme, ThemeMode},
         test::TestWindowExt,
     };
-    use std::{cell::RefCell, path::Path, rc::Rc};
+    use std::{cell::RefCell, rc::Rc};
     const SECRET: &str = "synthetic-account-file-native-only";
     const DATA: &[u8] = b"exact account-file bytes";
     #[::core::prelude::v1::test]
@@ -499,12 +627,22 @@ mod tests {
         std::thread::Builder::new()
             .name("account-file-review".into())
             .stack_size(64 * 1024 * 1024)
-            .spawn(exercise)
+            .spawn(|| {
+                for dimensions in [(1440., 900.), (1024., 768.)] {
+                    let mut cx = gpui_kit::TestAppContext::build(
+                        gpui_kit::TestDispatcher::new(0),
+                        Some("account-file-save"),
+                    );
+                    exercise(&mut cx, dimensions);
+                    cx.quit();
+                    cx.run_until_parked();
+                }
+            })
             .unwrap()
             .join()
             .unwrap();
     }
-    fn exercise() {
+    fn exercise(cx: &mut gpui_kit::TestAppContext, dimensions: (f32, f32)) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("workspace.json"))
             .lock()
@@ -550,11 +688,6 @@ mod tests {
         let baseline = std::fs::read(store.path()).unwrap();
         let slot = Rc::new(RefCell::new(None::<Entity<View>>));
         let capture = slot.clone();
-        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
-            gpui_kit::platform::current_platform(true).text_system(),
-            Arc::new(gpui_kit::assets::Assets),
-            gpui_kit::platform::current_headless_renderer,
-        );
         cx.update(gpui_kit::init);
         cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
         let opening = cx.update(move |cx| {
@@ -562,7 +695,7 @@ mod tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Default::default(),
-                        size: size(px(1440.), px(900.)),
+                        size: size(px(dimensions.0), px(dimensions.1)),
                     })),
                     focus: false,
                     show: false,
@@ -581,19 +714,8 @@ mod tests {
         drop(opening);
         let view = slot.borrow_mut().take().unwrap();
         let button = SharedString::from(format!("dot-account-file-{local}-file_fixture"));
-        let path = dir.path().join("report.txt");
+        let path = dir.path().join("report-東京.txt");
         let other = dir.path().join("other.txt");
-        let set_path = |cx: &mut gpui_kit::HeadlessAppContext, path: &Path| {
-            cx.update_window(window, |_, w, app| {
-                view.update(app, |v, cx| {
-                    v.dot_download_path.update(cx, |input, cx| {
-                        input.set_value(path.to_str().unwrap().to_owned(), w, cx)
-                    })
-                });
-            })
-            .unwrap();
-            cx.run_until_parked();
-        };
         // Navigate before installing the synthetic credential, so no observer
         // could start. Every confirmation has hard-disabled provider transport.
         cx.update_window(window, |_, w, app| {
@@ -607,15 +729,14 @@ mod tests {
             });
         })
         .unwrap();
-        set_path(&mut cx, &path);
-        let open_review = |cx: &mut gpui_kit::HeadlessAppContext| {
+        let choose = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
                 crate::reveal_inspector_section(w, button.clone(), app);
-                assert!(w.find(button.clone()).visible());
                 assert_ne!(w.find(button.clone()).disabled(), Some(true));
                 assert!(w.try_find("dot-download-0").is_some());
                 assert!(w.try_find("dot-download-1").is_some());
+                assert!(w.try_find("dot-received-download-path").is_none());
                 assert!(
                     w.try_find(SharedString::from(format!(
                         "dot-account-file-{local}-CalpicoFile_room"
@@ -624,17 +745,103 @@ mod tests {
                 );
                 w.click(button.clone(), app);
                 let v = view.read(app);
+                assert!(
+                    v.account_file_picker.is_some()
+                        && v.account_file_review.is_none()
+                        && v.account_file_test_pending.is_none()
+                        && v.busy.is_empty()
+                );
+                assert!(v.dot_download_path.read(app).value().is_empty());
+                assert_eq!(
+                    v.attachment_choose_reason(id, app),
+                    Some("Finish the current account-file save first.")
+                );
+                assert!(v.composer_drop_pin(id, app).is_none());
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(cx.did_prompt_for_new_path());
+        };
+        let answer = |cx: &mut gpui_kit::TestAppContext, value: Option<std::path::PathBuf>| {
+            cx.simulate_new_path_selection(|_| value);
+            cx.run_until_parked();
+        };
+        let idle = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|app| {
+                let v = view.read(app);
+                assert!(
+                    !v.account_file_save_active()
+                        && v.account_file_test_pending.is_none()
+                        && v.busy.is_empty()
+                );
+                assert!(v.dot_download_path.read(app).value().is_empty());
+                assert!(v.dot_watch.is_none() && v.dot_live.is_none());
+                assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+            })
+        };
+        let open_review = |cx: &mut gpui_kit::TestAppContext| {
+            choose(cx);
+            answer(cx, Some(path.clone()));
+            cx.update_window(window, |_, w, app| {
+                w.render_frame(app);
+                assert!(w.find("account-file-save-review").visible());
+                let v = view.read(app);
                 let d = v.account_file_review.as_ref().unwrap();
                 assert_eq!(d.scope.account, account);
                 assert_eq!(d.scope.remote, "fixture-message");
                 assert_eq!(d.scope.file, "file_fixture");
                 assert_eq!(d.destination.path(), &path);
-                assert!(v.busy.is_empty());
+                assert!(v.account_file_test_pending.is_none() && v.busy.is_empty());
+                assert!(!path.exists());
             })
             .unwrap();
-            cx.run_until_parked();
         };
-        open_review(&mut cx);
+        choose(cx);
+        answer(cx, None);
+        idle(cx);
+        std::fs::write(&other, b"keep").unwrap();
+        choose(cx);
+        answer(cx, Some(other.clone()));
+        idle(cx);
+        assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+        std::fs::remove_file(&other).unwrap();
+        choose(cx);
+        answer(cx, Some("relative.txt".into()));
+        idle(cx);
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let token = v.account_file_picker.as_ref().unwrap().token;
+                v.finish_account_file_choice(token, Err(()), w, cx);
+                assert!(v.status.contains("FileChooser support"));
+            })
+        })
+        .unwrap();
+        answer(cx, Some(other.clone()));
+        idle(cx);
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.open_inspector_pane(id, DotPane::Library, w, cx));
+                assert!(v.open_inspector_pane(id, DotPane::Media, w, cx));
+            })
+        })
+        .unwrap();
+        answer(cx, Some(other.clone()));
+        idle(cx);
+        choose(cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.credentials
+                    .set(id, "intermediate-synthetic".into())
+                    .unwrap();
+                v.credentials.set(id, SECRET.into()).unwrap();
+                cx.notify();
+            })
+        });
+        answer(cx, Some(other.clone()));
+        idle(cx);
+        open_review(cx);
         // Deliberate stale callback after dismissal may never start a worker.
         cx.update_window(window, |_, w, app| {
             w.render_frame(app);
@@ -645,20 +852,28 @@ mod tests {
             assert!(view.read(app).account_file_test_pending.is_none());
         })
         .unwrap();
-        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.dispatcher
+            .advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
         assert!(!path.exists());
-        open_review(&mut cx);
+        open_review(cx);
         cx.update_window(window, |_, w, app| {
             w.render_frame(app);
             w.click("account-file-save-confirm", app);
             assert!(view.read(app).account_file_test_pending.is_some());
         })
         .unwrap();
-        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.dispatcher
+            .advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
-        set_path(&mut cx, &other);
-        set_path(&mut cx, &path);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.open_inspector_pane(id, DotPane::Library, w, cx));
+                assert!(v.open_inspector_pane(id, DotPane::Media, w, cx));
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
         cx.update_window(window, |_, _, app| {
             view.update(app, |v, cx| {
                 let pending = v.account_file_test_pending.take().unwrap();
@@ -678,7 +893,7 @@ mod tests {
         assert!(!path.exists() && !other.exists());
         // A typed latest-page miss on the current exact review reaches the
         // real UI callback; no automatic alternate route or local write.
-        open_review(&mut cx);
+        open_review(cx);
         cx.update_window(window, |_,w,app|{
             w.render_frame(app);
             w.click("account-file-save-confirm",app);
@@ -693,10 +908,11 @@ mod tests {
                 assert_eq!(std::fs::read(v.store.path()).unwrap(),baseline);
             });
         }).unwrap();
-        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.dispatcher
+            .advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
         assert!(!path.exists() && !other.exists());
-        open_review(&mut cx);
+        open_review(cx);
         cx.update_window(window, |_, w, app| {
             w.render_frame(app);
             w.click("account-file-save-confirm", app);

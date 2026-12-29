@@ -54,8 +54,10 @@ impl View {
         }
         if self.library_url_review_dialog.is_some()
             || self.library_url_worker.is_some()
-            || self.account_file_review.is_some()
-            || self.account_file_worker.is_some()
+            || self.library_url_picker.is_some()
+            || self.account_file_save_active()
+            || self.room_file_save_active()
+            || self.history_media_save_active()
             || self.remote_preview_review.is_some()
             || self.remote_preview_worker.is_some()
             || self.room_note_prompt_dialog.is_some()
@@ -111,9 +113,7 @@ impl View {
                     || self.busy.contains_key(&id)
             }
             DotPane::Media => {
-                self.dot_picker_request.is_some()
-                    || self.attachment_draft_pending(cx)
-                    || !self.dot_download_path.read(cx).value().is_empty()
+                self.dot_picker_request.is_some() || self.attachment_draft_pending(cx)
             }
             _ => false,
         }
@@ -257,8 +257,22 @@ mod tests {
             view.update(app, |v, cx| {
                 v.secret.update(cx, |i, cx| i.set_value("", w, cx));
                 v.composer.update(cx, |i, cx| i.set_value("", w, cx));
-                v.open_command_palette(w, cx);
+                assert!(v.open_inspector_pane(direct, DotPane::Media, w, cx));
+                v.dot_download_path.update(cx, |i, cx| {
+                    i.set_value("/synthetic/retained-library-output.txt", w, cx)
+                });
+                v.composer.read(cx).focus_handle(cx).focus(w, cx);
             });
+            w.render_frame(app);
+            w.press("ctrl-i", app);
+            assert!(!view.read(app).inspector);
+            assert_eq!(
+                view.read(app).dot_download_path.read(app).value().as_ref(),
+                "/synthetic/retained-library-output.txt"
+            );
+            w.press("ctrl-i", app);
+            assert!(view.read(app).inspector);
+            view.update(app, |v, cx| v.open_command_palette(w, cx));
         })
         .unwrap();
         cx.run_until_parked();

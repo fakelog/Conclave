@@ -120,6 +120,7 @@ impl View {
     fn room_file_save_idle(&self, id: Id) -> bool {
         self.room_file_save_worker.is_none()
             && self.account_file_worker.is_none()
+            && self.account_file_picker.is_none()
             && self.account_file_review.is_none()
             && self.history_part_worker.is_none()
             && self.history_part_review.is_none()

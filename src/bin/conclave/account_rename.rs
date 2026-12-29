@@ -214,6 +214,7 @@ impl View {
             || self.room_file_save_active()
             || self.library_url_picker.is_some()
             || self.library_url_review_dialog.is_some()
+            || self.account_file_picker.is_some()
             || self.account_file_review.is_some()
             || self.history_part_review.is_some()
             || self.group_preview_dialog.is_some()

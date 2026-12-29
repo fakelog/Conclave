@@ -97,6 +97,7 @@ impl View {
             || self.account_facts_dialog.is_some()
             || self.memory_migration_dialog.is_some()
             || self.library_url_review_dialog.is_some()
+            || self.account_file_picker.is_some()
             || self.account_file_review.is_some()
             || self.remote_preview_review.is_some()
             || self.signed_files_dialog.is_some()

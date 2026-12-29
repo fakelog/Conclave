@@ -113,6 +113,7 @@ impl View {
             || self.rename_dialog.is_some()
             || self.sections_dialog.is_some()
             || self.dot_batch_dialog.is_some()
+            || self.account_file_picker.is_some()
             || self.account_file_review.is_some()
             || self.library_url_review_dialog.is_some()
             || self.selected_export_dialog.is_some()

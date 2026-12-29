@@ -3184,8 +3184,7 @@ fn exercise_received_download_section(width: f32, height: f32) {
             w.find("dot-received-download-heading").bounds().origin.y
                 > w.find("dot-prepare-image").bounds().origin.y
         );
-        crate::reveal_inspector_section(w, "dot-received-download-path", app);
-        assert!(w.find("dot-received-download-path").visible());
+        assert!(w.try_find("dot-received-download-path").is_none());
         // Known ID keeps its original ordinary + fresh-history/account routes.
         view.update(app, |v, cx| {
             v.data.append(id, known).unwrap();
@@ -3205,8 +3204,8 @@ fn exercise_received_download_section(width: f32, height: f32) {
         assert!(w.try_find(known_history).is_some());
         crate::reveal_inspector_section(w, "dot-download-0", app);
         assert!(w.find("dot-download-0").visible());
-        // A pre-existing output draft must not disappear merely because the
-        // final observed attachment has been tombstoned.
+        // Hidden Library output state is not a Media download path and must
+        // neither expose a raw field nor keep an empty attachment section.
         view.update(app, |v, cx| {
             v.dot_download_path.update(cx, |input, cx| {
                 input.set_value(output.to_str().unwrap(), w, cx)
@@ -3221,8 +3220,8 @@ fn exercise_received_download_section(width: f32, height: f32) {
             cx.notify();
         });
         w.render_frame(app);
-        assert!(w.try_find("dot-received-download-heading").is_some());
-        assert!(w.try_find("dot-received-download-path").is_some());
+        assert!(w.try_find("dot-received-download-heading").is_none());
+        assert!(w.try_find("dot-received-download-path").is_none());
         assert!(w.try_find("dot-download-0").is_none());
         assert_eq!(
             view.read(app).dot_download_path.read(app).value().as_ref(),
