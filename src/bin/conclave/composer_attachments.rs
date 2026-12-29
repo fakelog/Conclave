@@ -203,14 +203,22 @@ impl View {
             return Some("Attachment selection unavailable for this route or active work.");
         }
         if self.dot_picker_request.is_some() {
-            return Some("Finish or cancel the current file chooser.");
+            return Some("Finish the system chooser or ignore its result in Conclave.");
         }
         if (self.generic_files_pending(cx) || self.dot_image.is_some())
             && self.attachment_append_pin(id, cx).is_none()
         {
-            return Some(
-                "Review or discard the existing selection before choosing another batch (maximum 8 files).",
-            );
+            return Some(if self.dot_files.is_some() {
+                "Files already reviewed. Discard the selection to choose a new batch."
+            } else if self
+                .picked_dot_files
+                .as_ref()
+                .is_some_and(|p| !p.image && p.paths.len() >= conclave::dot_upload::MAX_FILES)
+            {
+                "Maximum 8 files selected. Remove a file before adding more."
+            } else {
+                "Only an unreviewed native generic selection can be extended. Discard the existing selection to choose a new batch."
+            });
         }
         None
     }
@@ -276,9 +284,7 @@ impl View {
     pub(super) fn cancel_attachment_chooser(&mut self, expected: Id, cx: &mut Context<Self>) {
         if self.dot_picker_request == Some(expected) {
             self.dot_picker_request = None;
-            self.status =
-                "File chooser cancelled locally. Existing selection unchanged; nothing uploaded."
-                    .into();
+            self.status = "Conclave will ignore this chooser result. Existing selection unchanged; use the system dialog's Cancel to close it if still open. Nothing uploaded.".into();
             cx.notify();
         }
     }
@@ -566,12 +572,9 @@ impl View {
                     ),
             )
             .when(path_picker_pending, |p| {
-                p.child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("No bytes have been read. Finish or cancel the file chooser."),
-                )
+                p.child(div().text_xs().text_color(muted).child(
+                    "No bytes have been read. Finish the system chooser or ignore its result.",
+                ))
             });
         if image_mode {
             if self.nonimage_generic_files_pending(cx) {
@@ -726,9 +729,14 @@ impl View {
                         .small()
                         .ghost()
                         .label(if path_picker_pending {
-                            "Cancel chooser"
+                            "Ignore result"
                         } else {
                             "Discard all"
+                        })
+                        .tooltip(if path_picker_pending {
+                            "Ignore the response in Conclave; the system chooser may remain open."
+                        } else {
+                            "Discard all selected attachments"
                         })
                         .disabled(!idle)
                         .on_click(cx.listener(move |this, _, w, cx| {

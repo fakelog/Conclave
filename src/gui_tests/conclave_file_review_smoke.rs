@@ -872,6 +872,11 @@ fn exercise_incremental_attachment_chooser_buttons(cx: &mut gpui_kit::TestAppCon
         assert!(v.dot_files.is_none() && !first.exists());
         v.dot_files_input.read(app).value()
     });
+    cx.update_window(handle, |_, w, app| {
+        w.render_frame(app);
+        assert_eq!(w.find("chat-attach-image").label(), Some("Add more files"));
+    })
+    .unwrap();
     // Real composer '+' callback captures a pin before the intentional pane
     // change, then the picker captures a fresh pin after opening Media.
     click(cx, "chat-attach-image");
@@ -911,12 +916,23 @@ fn exercise_incremental_attachment_chooser_buttons(cx: &mut gpui_kit::TestAppCon
         assert_eq!(w.find("dot-files-choose").disabled(), Some(true));
         assert_eq!(
             w.find("composer-attachments-discard").label(),
-            Some("Cancel chooser")
+            Some("Ignore result")
         );
     })
     .unwrap();
     click(cx, "composer-attachments-discard");
-    cx.update(|app| assert!(view.read(app).dot_picker_request.is_none()));
+    cx.update(|app| {
+        let v = view.read(app);
+        assert!(v.dot_picker_request.is_none());
+        assert!(
+            v.status.contains("ignore this chooser result")
+                && v.status.contains("system dialog's Cancel")
+        );
+    });
+    // TestPlatform queues selectors: ignore A, initiate B, then late A
+    // may not overwrite B's exact token or the original grant.
+    click(cx, "dot-files-choose");
+    let b = cx.update(|app| view.read(app).dot_picker_request.unwrap());
     cx.simulate_path_prompt_response(|_| Some(vec![late.clone()]));
     cx.run_until_parked();
     cx.update(|app| {
@@ -926,10 +942,18 @@ fn exercise_incremental_attachment_chooser_buttons(cx: &mut gpui_kit::TestAppCon
             vec![first.clone()]
         );
         assert_eq!(v.dot_files_input.read(app).value(), original);
+        assert_eq!(v.dot_picker_request, Some(b));
     });
 
-    click(cx, "dot-files-choose");
     assert!(cx.did_prompt_for_paths());
+    cx.update_window(handle, |_, w, app| {
+        w.render_frame(app);
+        assert_eq!(
+            w.find("dot-files-discard").label(),
+            Some("Ignore chooser result")
+        );
+    })
+    .unwrap();
     click(cx, "dot-files-discard");
     cx.simulate_path_prompt_response(|_| Some(vec![late.clone()]));
     cx.run_until_parked();
@@ -958,6 +982,31 @@ fn exercise_incremental_attachment_chooser_buttons(cx: &mut gpui_kit::TestAppCon
         assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
     });
 
+    // A full native grant advertises that removing a file is required.
+    // Use real picker callback; its metadata-only paths need not exist.
+    click(cx, "dot-files-choose");
+    let remaining: Vec<_> = (0..6)
+        .map(|i| dir.path().join(format!("max-{i}.txt")))
+        .collect();
+    cx.simulate_path_prompt_response(|_| Some(remaining.clone()));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, app| {
+        w.render_frame(app);
+        let v = view.read(app);
+        assert_eq!(v.picked_dot_files.as_ref().unwrap().paths.len(), 8);
+        assert_eq!(
+            v.attachment_choose_reason(id, app),
+            Some("Maximum 8 files selected. Remove a file before adding more.")
+        );
+        assert_eq!(w.find("chat-attach-image").disabled(), Some(true));
+        assert_eq!(w.find("dot-files-choose").disabled(), Some(true));
+    })
+    .unwrap();
+    click(cx, "dot-files-discard");
+    click(cx, "chat-attach-image");
+    cx.simulate_path_prompt_response(|_| Some(vec![first.clone(), second.clone()]));
+    cx.run_until_parked();
+
     // Reviewed, manually authored and single-image grants remain distinct:
     // neither generic chooser button can replace or append to them.
     std::fs::write(&first, b"first").unwrap();
@@ -977,7 +1026,14 @@ fn exercise_incremental_attachment_chooser_buttons(cx: &mut gpui_kit::TestAppCon
         })
         .unwrap();
     };
-    cx.update(|app| assert!(view.read(app).dot_files.is_some()));
+    cx.update(|app| {
+        let v = view.read(app);
+        assert!(v.dot_files.is_some());
+        assert_eq!(
+            v.attachment_choose_reason(id, app),
+            Some("Files already reviewed. Discard the selection to choose a new batch.")
+        );
+    });
     disabled(cx);
     click(cx, "dot-files-discard");
     cx.update_window(handle, |_, w, app| {
