@@ -36,6 +36,8 @@ mod quick_brief;
 mod workspace_accounts;
 #[path = "conclave/workspace_context.rs"]
 mod workspace_context;
+#[path = "conclave/workspace_jump_shortcut.rs"]
+mod workspace_jump_shortcut;
 #[path = "conclave/workspace_metadata_dialog.rs"]
 mod workspace_metadata_dialog;
 #[path = "conclave/workspace_quota.rs"]
@@ -18018,6 +18020,9 @@ impl Render for View {
             .id("conclave-root")
             .track_focus(&self.shortcut_focus)
             .key_context("Conclave")
+            .capture_key_down(cx.listener(|this, event, w, cx| {
+                this.keyboard_workspace_jump(event, w, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenNewBot, w, cx| this.keyboard_open_new_bot(w, cx)))
             .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_command_palette(w, cx)))
             .on_action(
