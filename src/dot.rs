@@ -2100,7 +2100,13 @@ fn fetch_file_body(
     if cancel.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
-    let mut req = http.adapter.client.get(url.url);
+    // File bytes are the user-approved original object, not an HTTP
+    // content-coded representation. This client has no content decoders.
+    let mut req = http
+        .adapter
+        .client
+        .get(url.url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if url.send_bearer {
         req = req
             .bearer_auth(Adapter::cred(http.account, http.secret)?)
@@ -2122,6 +2128,20 @@ fn fetch_file_body(
         || response
             .headers()
             .contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        return Err(Error::Protocol);
+    }
+    // A compliant server sends identity (normally no header). Do not
+    // hash/save encoded or ambiguous representations as the original.
+    // An actual .gz file without Content-Encoding remains ordinary bytes.
+    let mut codings = response
+        .headers()
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter();
+    if codings
+        .next()
+        .is_some_and(|coding| !coding.as_bytes().eq_ignore_ascii_case(b"identity"))
+        || codings.next().is_some()
     {
         return Err(Error::Protocol);
     }
@@ -7211,6 +7231,145 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn whole_download_content_coding_cannot_mint_wrong_original_file() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+            time::{Duration, Instant},
+        };
+        let (mut state, id) = fixture();
+        let a = state.account(id).unwrap().clone();
+        let page = parse_page(&a, None, 32, &json!({"items":[{"id":"msg","role":"assistant","content":{"attachments":[{"file_id":"file-1"}]}}]})).unwrap();
+        state.merge_dot_page(id, page).unwrap();
+        let target = state.dot_download_target(id, "msg", "file-1").unwrap();
+        let adapter = Adapter::for_account(&a).unwrap();
+        let http = DotHttp::new(&adapter, &a, Some("synthetic-download-token")).unwrap();
+        // Literal valid gzip representation of b"fixture decoded text".
+        let gzip: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 75, 203, 172, 40, 41, 45, 74, 85, 72, 73, 77, 206, 79,
+            73, 77, 81, 40, 73, 173, 40, 1, 0, 68, 198, 196, 30, 20, 0, 0, 0,
+        ];
+        let cases = [
+            ("Content-Encoding: gzip\r\n", "text/plain", gzip, false),
+            (
+                "Content-Encoding: br\r\n",
+                "text/plain",
+                b"encoded" as &[u8],
+                false,
+            ),
+            (
+                "Content-Encoding: identity, gzip\r\n",
+                "text/plain",
+                gzip,
+                false,
+            ),
+            (
+                "Content-Encoding: identity\r\nContent-Encoding: identity\r\n",
+                "text/plain",
+                b"ambiguous" as &[u8],
+                false,
+            ),
+            (
+                "Content-Encoding: \r\n",
+                "text/plain",
+                b"ambiguous" as &[u8],
+                false,
+            ),
+            (
+                "Content-Encoding: IDENTITY\r\n",
+                "text/plain",
+                b"fixture decoded text" as &[u8],
+                true,
+            ),
+            ("", "text/plain", b"fixture decoded text" as &[u8], true),
+            ("", "application/gzip", gzip, true),
+        ];
+        for send_bearer in [false, true] {
+            for (headers, mime, body, accepted) in cases {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let mut resolved = resolve_download_metadata(
+                    &json!({"id":"file-1","download_url":if send_bearer {
+                        "https://chatgpt.com/backend-api/estuary/content?id=fixture"
+                    } else {"https://files.oaiusercontent.com/file?sig=fixture"}}),
+                    "file-1",
+                    Some("room-a"),
+                )
+                .unwrap();
+                resolved.url =
+                    url::Url::parse(&format!("http://{}/object", listener.local_addr().unwrap()))
+                        .unwrap();
+                let body = body.to_vec();
+                let expected = body.clone();
+                let worker = thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((socket, _)) => break socket,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                thread::sleep(Duration::from_millis(5))
+                            }
+                            Err(e) => panic!("{e}"),
+                        }
+                    };
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), "GET /object HTTP/1.1");
+                    let mut encoding = vec![];
+                    loop {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        assert!(!line.is_empty());
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("accept-encoding") {
+                                encoding.push(value.trim().to_owned());
+                            }
+                        }
+                    }
+                    write!(socket, "HTTP/1.1 200 OK\r\n{headers}Content-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                    socket.write_all(&body).unwrap();
+                    encoding
+                });
+                let observed = fetch_file(&http, &target, resolved, &AtomicBool::new(false));
+                let encoding = worker.join().unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("explicit-output");
+                if accepted {
+                    let downloaded = observed.unwrap();
+                    downloaded.save_new(&path).unwrap();
+                    assert_eq!(std::fs::read(&path).unwrap(), expected);
+                    assert_eq!(downloaded.receipt().bytes, expected.len());
+                    assert_eq!(downloaded.receipt().mime_type.as_deref(), Some(mime));
+                } else {
+                    match observed {
+                        Ok(downloaded) => {
+                            downloaded.save_new(&path).unwrap();
+                            assert_eq!(std::fs::read(&path).unwrap(), expected);
+                            panic!(
+                                "nonidentity/ambiguous transfer representation incorrectly saved as original file: {headers:?}"
+                            );
+                        }
+                        Err(Error::Protocol) => assert!(!path.exists()),
+                        Err(e) => panic!("unexpected rejection: {e}"),
+                    }
+                }
+                assert_eq!(encoding, vec!["identity"]);
+            }
+        }
+    }
+
     #[test]
     fn verified_room_metadata_mime_fallback_on_actual_storage_loopback() {
         use crate::download_preview::SavedPreview;
