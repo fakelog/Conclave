@@ -17346,30 +17346,41 @@ impl View {
                         if self.dot_pane == DotPane::Library {
                             let url_paint = self.library_url_paint_scope(id);
                             let preview_paint = self.library_preview_paint_scope(id);
+                            let roster =
+                                self.dot_library_observed.as_ref().filter(|r| r.matches(a));
                             panel=panel
-                            .child(div().text_sm().child("Account Pages and Files"))
+                            .child(h_flex().gap_2().items_center()
+                                .child(v_flex().flex_1().min_w_0().gap_0()
+                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Account Pages and Files"))
+                                    .when_some(roster,|p,r|p.child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} nodes • more: {}",r.items.len(),r.has_more)))))
+                                .child(Button::new("dot-library-read").small().ghost().w(rems(2.)).h(rems(2.)).icon(gpui_kit::assets::IconName::RefreshCw)
+                                    .accessibility_label("Refresh account library").tooltip("Refresh account library").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_library(id,cx)))))
                             .child(div().text_xs().child("Library is workspace-wide, not restricted to the selected Dot room."))
-                            .child(Button::new("dot-library-read").small().label("Refresh account library").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_library(id,cx))))
-                            .when_some(self.dot_library_observed.as_ref().filter(|r|r.matches(a)),|panel,roster|panel
-                                .child(div().text_xs().child(format!("{} nodes • more: {}",roster.items.len(),roster.has_more)))
-                                .child(div().text_xs().child("Choose a Library file’s action, then review the exact node."))
-                                .child(div().id("dot-library-nodes").max_h(px(340.)).overflow_y_scroll().test_support().child(v_flex().gap_2().children(roster.items.iter().map(|node|{
+                            .child(self.page_create_panel(id,cx))
+                            .when_some(roster,|panel,roster|panel
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("File actions review the exact node."))
+                                .child(div().id("dot-library-nodes").max_h(px(340.)).overflow_y_scroll().test_support().child(v_flex().children(roster.items.iter().enumerate().map(|(index,node)|{
                                     let metadata=format!("{} • {}",node.kind.as_deref().unwrap_or("unknown"),node.id);
-                                    v_flex().id(SharedString::from(format!("dot-library-node-{}",node.id))).gap_1().p_2().border_1().border_color(cx.theme().border).rounded_lg().test_support()
-                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(node.title.clone().test_text(node.title.clone())))
-                                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(metadata.clone().test_text(metadata)))
-                                        .when(node.file_id.is_some(),|row|row.child(h_flex().gap_1().flex_wrap()
-                                            .child(self.library_url_save_button(node,url_paint.as_ref(),cx))
-                                            .child(self.library_file_preview_button(node,preview_paint.as_ref(),cx))))
-                                        .when(node.url_only_downloadable&&node.file_id.is_none(),|row|row.child(h_flex().gap_1().flex_wrap()
-                                            .child(self.library_url_save_button(node,url_paint.as_ref(),cx))
-                                            .child(self.library_url_preview_button(node,preview_paint.as_ref(),cx))))
-                                        .when(node.file_id.is_none()&&node.kind.as_deref().is_none_or(|k|matches!(k,"page"|"document"|"spatial")),|row|{
-                                            row.child(self.dot_delete_row_button(id,dot_delete_ui::DeleteUiRow::Page(node.clone()),cx).accessibility_label(format!("Review delete {} ({})",node.title,node.id)))
-                                        })
+                                    let full_label=format!("{} • {}",node.title,metadata);
+                                    let tooltip=full_label.clone();
+                                    v_flex()
+                                        .when(index>0,|list|list.child(gpui_kit::component::separator::Separator::horizontal().h(px(1.))))
+                                        .child(h_flex().id(SharedString::from(format!("dot-library-node-{}",node.id))).w_full().min_w_0().gap_2().py_1().items_center().test_support()
+                                            .child(v_flex().id(SharedString::from(format!("dot-library-node-info-{}",node.id))).role(gpui_kit::Role::Group).aria_label(full_label).flex_1().min_w_0().gap_0()
+                                                .tooltip(move|window,app|gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window,app)).test_support()
+                                                .child(div().w_full().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(node.title.clone().test_text(node.title.clone())))
+                                                .child(div().w_full().min_w_0().truncate().text_xs().text_color(cx.theme().muted_foreground).child(metadata.clone().test_text(metadata))))
+                                            .when(node.file_id.is_some(),|row|row.child(h_flex().gap_1().flex_shrink_0()
+                                                .child(self.library_file_preview_button(node,preview_paint.as_ref(),cx))
+                                                .child(self.library_url_save_button(node,url_paint.as_ref(),cx))))
+                                            .when(node.url_only_downloadable&&node.file_id.is_none(),|row|row.child(h_flex().gap_1().flex_shrink_0()
+                                                .child(self.library_url_preview_button(node,preview_paint.as_ref(),cx))
+                                                .child(self.library_url_save_button(node,url_paint.as_ref(),cx))))
+                                            .when(node.file_id.is_none()&&node.kind.as_deref().is_none_or(|k|matches!(k,"page"|"document"|"spatial")),|row|{
+                                                row.child(self.dot_delete_row_button(id,dot_delete_ui::DeleteUiRow::Page(node.clone()),cx).flex_shrink_0())
+                                            }))
                                 })))))
-                            .when_some(self.dot_delete_review_panel(id,conclave::dot::DeleteKind::Page,cx),|panel,review|panel.child(review))
-                            .child(self.page_create_panel(id,cx));
+                            .when_some(self.dot_delete_review_panel(id,conclave::dot::DeleteKind::Page,cx),|panel,review|panel.child(review));
                         }
                         if self.dot_pane == DotPane::Usage {
                             let disabled = self.proxy_locked(id)

@@ -237,9 +237,9 @@ impl View {
         let enabled = paint.is_some_and(|p| p.enabled) && painted.is_some();
         let known = node.file_id.is_some();
         Button::new(SharedString::from(format!("lib-{}-save-{}", if known {"known"} else {"url"}, node.id)))
-            .small().outline().label("Save…")
+            .small().outline().icon(gpui_kit::assets::IconName::Download).w(rems(2.)).h(rems(2.))
             .accessibility_label(format!("Save {}library file {} ({})", if known {""} else {"URL-only "}, node.title,node.id))
-            .tooltip("Choose a new local file and review the exact node. Nothing downloaded before confirmation.")
+            .tooltip(format!("Save {} ({}). Choose a new local file and review; nothing downloaded before confirmation.",node.title,node.id))
             .disabled(!enabled)
             .on_click(cx.listener(move |v, _, w, cx| {
                 if let Some(scope) = painted.as_ref() {
@@ -931,6 +931,114 @@ mod tests {
                     && unknown.origin.y < url.origin.y
             );
             assert!(w.try_find("dot-library-file-buttons").is_none());
+            // Original-style flat rows: create form above one bounded list,
+            // exact title/identity on the left and compact row actions on
+            // the right, independent of available viewport width.
+            let list = w.find("dot-library-nodes").bounds();
+            let create = w.find("dot-page-preview").bounds();
+            assert!(create.origin.y + create.size.height <= list.origin.y);
+            assert!(list.size.height <= px(340.));
+            assert_eq!(
+                w.find("dot-library-read").label(),
+                Some("Refresh account library")
+            );
+            let check_row = |row: &str, label: &str, actions: &[(&str, &str, bool)]| {
+                let bounds = w
+                    .find(SharedString::from(format!("dot-library-node-{row}")))
+                    .bounds();
+                let info = w.find(SharedString::from(format!("dot-library-node-info-{row}")));
+                let left = info.bounds();
+                assert_eq!(info.label(), Some(label));
+                assert!(
+                    bounds.size.height <= w.rem_size() * 3.5,
+                    "flat row too tall: {row}, {bounds:?}"
+                );
+                assert!(
+                    left.origin.x >= bounds.origin.x
+                        && left.origin.x + left.size.width <= bounds.origin.x + bounds.size.width
+                );
+                let mut last = left.origin.x + left.size.width;
+                for &(action, expected, icon) in actions {
+                    let element = w.find(SharedString::from(action.to_owned()));
+                    let hit = element.bounds();
+                    assert_eq!(element.label(), Some(expected));
+                    assert!(
+                        hit.origin.x >= last
+                            && hit.origin.x + hit.size.width
+                                <= bounds.origin.x + bounds.size.width + px(0.5),
+                        "overlap {row}/{action}: {left:?} {hit:?} {bounds:?}"
+                    );
+                    assert!(
+                        hit.origin.y >= bounds.origin.y
+                            && hit.origin.y + hit.size.height
+                                <= bounds.origin.y + bounds.size.height + px(0.5)
+                    );
+                    if icon {
+                        assert!(
+                            hit.size.width >= w.rem_size() * 2. - px(0.5)
+                                && hit.size.height >= w.rem_size() * 2. - px(0.5),
+                            "compact icon hit target shrank: {action} {hit:?}"
+                        );
+                        assert!((hit.center().y - bounds.center().y).abs() <= px(1.));
+                    }
+                    last = hit.origin.x + hit.size.width;
+                }
+            };
+            check_row(
+                "page_fixture",
+                "Same title • page • page_fixture",
+                &[(
+                    "review-delete-page-page_fixture",
+                    "Review delete Same title (page_fixture)",
+                    false,
+                )],
+            );
+            check_row(
+                "known_fixture",
+                "Same title • file • known_fixture",
+                &[
+                    (
+                        "library-file-preview-known_fixture",
+                        "Review preview Same title (known_fixture)",
+                        true,
+                    ),
+                    (
+                        "lib-known-save-known_fixture",
+                        "Save library file Same title (known_fixture)",
+                        true,
+                    ),
+                ],
+            );
+            check_row(
+                "libfile_page_fixture",
+                "Same title • page • libfile_page_fixture",
+                &[(
+                    "review-delete-page-libfile_page_fixture",
+                    "Review delete Same title (libfile_page_fixture)",
+                    false,
+                )],
+            );
+            check_row(
+                "unknown_fixture_0",
+                "Unknown 0 • unknown • unknown_fixture_0",
+                &[],
+            );
+            check_row(
+                "libfile_row_fixture",
+                "Same title • file • libfile_row_fixture",
+                &[
+                    (
+                        "library-url-preview-libfile_row_fixture",
+                        "Review preview Same title (libfile_row_fixture)",
+                        true,
+                    ),
+                    (
+                        "lib-url-save-libfile_row_fixture",
+                        "Save URL-only library file Same title (libfile_row_fixture)",
+                        true,
+                    ),
+                ],
+            );
             assert!(
                 w.within("dot-library-node-libfile_page_fixture")
                     .try_find("review-delete-page-libfile_page_fixture")

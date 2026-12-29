@@ -540,9 +540,14 @@ impl View {
             enabled,
             format!("library-file-preview-{}", node.id),
             &node.title,
+            true,
             cx,
         )
         .accessibility_label(format!("Review preview {} ({})", node.title, node.id))
+        .tooltip(format!(
+            "Review preview {} ({}). Fetch exact file in memory; no file written.",
+            node.title, node.id
+        ))
     }
     pub(super) fn library_url_preview_button(
         &self,
@@ -563,9 +568,14 @@ impl View {
             enabled,
             format!("library-url-preview-{}", node.id),
             &node.title,
+            true,
             cx,
         )
         .accessibility_label(format!("Review preview {} ({})", node.title, node.id))
+        .tooltip(format!(
+            "Review preview {} ({}). Fetch exact file in memory; no file written.",
+            node.title, node.id
+        ))
     }
     fn remote_preview_button(
         &self,
@@ -577,7 +587,7 @@ impl View {
     ) -> Button {
         let enabled =
             pin.is_some() && self.remote_preview_review.is_none() && self.remote_preview_idle(id);
-        self.preview_button_with_enabled(pin, enabled, button, title, cx)
+        self.preview_button_with_enabled(pin, enabled, button, title, false, cx)
     }
     fn preview_button_with_enabled(
         &self,
@@ -585,12 +595,21 @@ impl View {
         enabled: bool,
         button: String,
         title: &str,
+        compact_library: bool,
         cx: &mut Context<Self>,
     ) -> Button {
         Button::new(SharedString::from(button))
             .small()
-            .outline()
-            .label("Review preview")
+            .when(compact_library, |button| {
+                button
+                    .ghost()
+                    .icon(gpui_kit::assets::IconName::Eye)
+                    .w(rems(2.))
+                    .h(rems(2.))
+            })
+            .when(!compact_library, |button| {
+                button.outline().label("Review preview")
+            })
             .accessibility_label(format!("Review preview {title}"))
             .tooltip("Fetch exact selected file for in-memory preview only; no file written")
             .disabled(!enabled)

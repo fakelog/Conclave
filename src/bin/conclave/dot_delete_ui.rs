@@ -191,7 +191,21 @@ impl View {
         };
         let pin = self.dot_delete_row_pin(id, &row);
         Button::new(SharedString::from(format!("{prefix}-{}", row.id())))
-            .label(format!("Review delete {}", row.title()))
+            .when(row.kind() == DeleteKind::Profile, |button| {
+                button.label(format!("Review delete {}", row.title()))
+            })
+            .when(row.kind() == DeleteKind::Page, |button| {
+                button
+                    .small()
+                    .outline()
+                    .label("Review delete")
+                    .accessibility_label(format!("Review delete {} ({})", row.title(), row.id()))
+                    .tooltip(format!(
+                        "Review delete {} ({}). Nothing deleted before confirmation.",
+                        row.title(),
+                        row.id()
+                    ))
+            })
             .disabled(pin.is_none() || self.proxy_locked(id))
             .on_click(cx.listener(move |this, _, w, cx| {
                 if let Some(pin) = pin.as_ref() {
