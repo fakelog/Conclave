@@ -16,6 +16,337 @@ fn prompt_transfer_native_compact() {
     run(1024., 768., "CONCLAVE_PROMPT_TRANSFER_COMPACT");
 }
 
+#[test]
+fn prompt_transfer_native_system_chooser_and_exact_review() {
+    std::thread::Builder::new()
+        .name("prompt-system-chooser-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let dispatcher = gpui_kit::TestDispatcher::new(0);
+            let mut cx = gpui_kit::TestAppContext::build(dispatcher, Some("prompt-system-chooser"));
+            exercise_chooser(&mut cx);
+            cx.run_until_parked();
+            cx.quit();
+            cx.run_until_parked();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_chooser(cx: &mut gpui_kit::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("incoming-東京.json");
+    let other = dir.path().join("other.json");
+    let output = dir.path().join("output-Ω.json");
+    let stale = dir.path().join("stale.json");
+    let existing = dir.path().join("existing.json");
+    let workspace = dir.path().join("workspace.json");
+    let store = Store::new(workspace.clone()).lock().unwrap();
+    let data = Snapshot::default();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&workspace).unwrap();
+    std::fs::write(&existing, b"keep existing").unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let v = cx.new(move |cx| View::new(store, data, window, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let click = |cx: &mut gpui_kit::TestAppContext, id| {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            reveal(w, id, cx);
+            w.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("sidebar-prompts-open", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click(cx, "prompt-import-json");
+    let choose = |cx: &mut gpui_kit::TestAppContext| {
+        click(cx, "prompt-transfer-choose");
+        cx.update(|app| {
+            let t = view.read(app).prompt_transfer.as_ref().unwrap();
+            assert!(t.chooser.is_some() && t.reviewed.is_none());
+        });
+    };
+    let open_answer = |cx: &mut gpui_kit::TestAppContext, selected| {
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            selected
+        });
+        cx.run_until_parked();
+    };
+    let save_answer = |cx: &mut gpui_kit::TestAppContext, selected| {
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| selected);
+        cx.run_until_parked();
+    };
+    choose(cx);
+    open_answer(cx, None);
+    cx.update(|app| {
+        let t = view.read(app).prompt_transfer.as_ref().unwrap();
+        assert!(t.feedback.as_ref().unwrap().0.contains("cancelled"));
+        assert!(t.path_value.is_empty());
+    });
+    choose(cx);
+    open_answer(cx, Some(vec![source.clone(), other.clone()]));
+    cx.update(|app| {
+        let t = view.read(app).prompt_transfer.as_ref().unwrap();
+        assert!(t.feedback.as_ref().unwrap().0.contains("exactly one"));
+        assert!(t.path_value.is_empty());
+    });
+    // The test platform cannot synthesize a platform error; use the exact
+    // completion seam and drain the actual still-pending platform response.
+    choose(cx);
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| {
+            let pin = v.prompt_transfer.as_ref().unwrap().chooser.clone().unwrap();
+            v.prompt_transfer_finish_chooser(
+                &pin,
+                Err(super::PromptChooserFailure::Unavailable),
+                w,
+                cx,
+            );
+            assert!(
+                v.prompt_transfer
+                    .as_ref()
+                    .unwrap()
+                    .feedback
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .contains("FileChooser support")
+            );
+        });
+    })
+    .unwrap();
+    open_answer(cx, Some(vec![stale.clone()]));
+    cx.update(|app| {
+        assert!(
+            view.read(app)
+                .prompt_transfer
+                .as_ref()
+                .unwrap()
+                .path_value
+                .is_empty()
+        )
+    });
+    // Choose a nonexistent synthetic source: selection must not attempt
+    // review/read. Only the later explicit Review can read the created file.
+    choose(cx);
+    assert!(!source.exists());
+    open_answer(cx, Some(vec![source.clone()]));
+    cx.update(|app| {
+        let t = view.read(app).prompt_transfer.as_ref().unwrap();
+        assert!(t.reviewed.is_none() && t.chooser.is_none());
+        assert_eq!(t.path_value, source.to_str().unwrap());
+        assert!(t.feedback.as_ref().unwrap().0.contains("Path selected"));
+    });
+    assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
+    let json = |id: &str, title: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "version":1,"templates":[{"id":id,"title":title,"body":"Literal local template"}]
+        }))
+        .unwrap()
+    };
+    std::fs::write(&source, json("source-one", "Import one")).unwrap();
+    std::fs::write(&other, json("source-two", "Import two")).unwrap();
+    click(cx, "prompt-transfer-review");
+    let (old, approval) = cx.update(|app| {
+        let v = view.read(app);
+        (
+            v.prompt_transfer_pin(app).unwrap(),
+            v.prompt_transfer
+                .as_ref()
+                .unwrap()
+                .reviewed
+                .as_ref()
+                .unwrap()
+                .1
+                .approval()
+                .to_owned(),
+        )
+    });
+    choose(cx);
+    cx.update_window(handle, |_, w, app| {
+        set_path(&view, &other, w, app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    open_answer(cx, Some(vec![stale.clone()]));
+    cx.update(|app| {
+        assert_eq!(
+            view.read(app).prompt_transfer.as_ref().unwrap().path_value,
+            other.to_str().unwrap()
+        )
+    });
+    click(cx, "prompt-transfer-review");
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| {
+            let current = v.prompt_transfer_pin(cx).unwrap();
+            let exact = v
+                .prompt_transfer
+                .as_ref()
+                .unwrap()
+                .reviewed
+                .as_ref()
+                .unwrap()
+                .1
+                .approval()
+                .to_owned();
+            v.prompt_transfer_prepare(&old, cx);
+            v.prompt_transfer_confirm(&old, &approval, cx);
+            v.prompt_transfer_confirm(&current, &approval, cx);
+            v.prompt_transfer_cancel(&old, w, cx);
+            assert_eq!(
+                v.prompt_transfer
+                    .as_ref()
+                    .unwrap()
+                    .reviewed
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .approval(),
+                exact
+            );
+            assert!(v.data.prompts.search("").unwrap().is_empty());
+        });
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&workspace).unwrap(), baseline);
+    click(cx, "prompt-transfer-confirm");
+    cx.update(|app| {
+        let templates = view.read(app).data.prompts.search("").unwrap();
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].draft.title, "Import two");
+    });
+    let after_import = std::fs::read(&workspace).unwrap();
+    assert_ne!(after_import, baseline);
+    // Old Open callback must not populate the new Export transfer.
+    choose(cx);
+    click(cx, "prompt-transfer-back");
+    click(cx, "prompt-export-json");
+    open_answer(cx, Some(vec![stale.clone()]));
+    cx.update(|app| {
+        assert!(
+            view.read(app)
+                .prompt_transfer
+                .as_ref()
+                .unwrap()
+                .path_value
+                .is_empty()
+        )
+    });
+    choose(cx);
+    save_answer(cx, Some(existing.clone()));
+    click(cx, "prompt-transfer-review");
+    cx.update(|app| {
+        assert!(
+            view.read(app)
+                .prompt_transfer
+                .as_ref()
+                .unwrap()
+                .reviewed
+                .is_none()
+        )
+    });
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep existing");
+    choose(cx);
+    save_answer(cx, Some(output.clone()));
+    assert!(!output.exists());
+    click(cx, "prompt-transfer-review");
+    let (old, approval) = cx.update(|app| {
+        let v = view.read(app);
+        (
+            v.prompt_transfer_pin(app).unwrap(),
+            v.prompt_transfer
+                .as_ref()
+                .unwrap()
+                .reviewed
+                .as_ref()
+                .unwrap()
+                .1
+                .approval()
+                .to_owned(),
+        )
+    });
+    // Close and reopen same library/transfer mode; old callback and old
+    // approval must not affect the replacement review.
+    choose(cx);
+    cx.update_window(handle, |_, w, cx| w.press("escape", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("sidebar-prompts-open", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click(cx, "prompt-export-json");
+    save_answer(cx, Some(stale.clone()));
+    cx.update(|app| {
+        assert!(
+            view.read(app)
+                .prompt_transfer
+                .as_ref()
+                .unwrap()
+                .path_value
+                .is_empty()
+        )
+    });
+    choose(cx);
+    save_answer(cx, Some(output.clone()));
+    click(cx, "prompt-transfer-review");
+    cx.update_window(handle, |_, w, app| {
+        view.update(app, |v, cx| {
+            v.prompt_transfer_confirm(&old, &approval, cx);
+            v.prompt_transfer_cancel(&old, w, cx);
+            assert!(v.prompt_transfer.as_ref().unwrap().reviewed.is_some());
+        });
+    })
+    .unwrap();
+    assert!(!output.exists() && !stale.exists());
+    click(cx, "prompt-transfer-confirm");
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(document["version"], 1);
+    assert_eq!(document["templates"].as_array().unwrap().len(), 1);
+    assert_eq!(document["templates"][0]["title"], "Import two");
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(
+        std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep existing");
+    assert_eq!(std::fs::read(&workspace).unwrap(), after_import);
+}
+
 fn run(width: f32, height: f32, screenshot: &'static str) {
     std::thread::Builder::new()
         .name("prompt-json-transfer-fixture".into())

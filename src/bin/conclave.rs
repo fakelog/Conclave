@@ -1562,8 +1562,40 @@ enum PromptTransferReview {
     Import(conclave::prompts::PromptImportReview),
     Export(conclave::prompts::PromptExportReview),
 }
-struct PromptTransfer {
+impl PromptTransferReview {
+    fn approval(&self) -> &str {
+        match self {
+            Self::Import(review) => &review.summary().approval_sha256,
+            Self::Export(review) => &review.summary().approval_sha256,
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+struct PromptTransferScope {
+    dialog: gpui_kit::component::dialog::DialogId,
+    selection: Selection,
+    settings: Option<app_settings::SettingsScopePin>,
+    route_generation: Id,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct PromptTransferPin {
+    scope: PromptTransferScope,
+    transfer: Id,
+    generation: Id,
     kind: PromptTransferKind,
+    path: String,
+}
+enum PromptChooserFailure {
+    SelectionCount,
+    Unavailable,
+}
+struct PromptTransfer {
+    id: Id,
+    scope: PromptTransferScope,
+    generation: Id,
+    kind: PromptTransferKind,
+    path_value: String,
+    chooser: Option<PromptTransferPin>,
     reviewed: Option<(String, PromptTransferReview)>,
     preview_index: usize,
     feedback: Option<(String, bool)>,
@@ -2380,14 +2412,15 @@ impl View {
         cx.observe(&prompt_transfer_path, |this, _, cx| {
             let current = this.prompt_transfer_path.read(cx).value().to_string();
             if let Some(transfer) = this.prompt_transfer.as_mut()
-                && transfer
-                    .reviewed
-                    .as_ref()
-                    .is_some_and(|(path, _)| path != &current)
+                && transfer.path_value != current
             {
-                transfer.reviewed = None;
+                transfer.path_value = current;
+                transfer.generation = Id::new_v4();
+                transfer.chooser = None;
+                let was_reviewed = transfer.reviewed.take().is_some();
                 transfer.preview_index = 0;
-                transfer.feedback = Some(("File path changed. Review again.".into(), true));
+                transfer.feedback =
+                    was_reviewed.then(|| ("File path changed. Review again.".into(), true));
             }
             cx.notify();
         })
@@ -14356,20 +14389,58 @@ impl View {
             && self.prompt_fill.is_none()
             && !self.vault_busy
     }
+    fn prompt_transfer_scope(&self, cx: &App) -> Option<PromptTransferScope> {
+        if !self.prompt_transfer_allowed(cx) {
+            return None;
+        }
+        let (dialog, selection, WorkbenchPage::Prompts) = self.workbench_tool? else {
+            return None;
+        };
+        Some(PromptTransferScope {
+            dialog,
+            selection,
+            settings: self.prompt_settings_scope.clone(),
+            route_generation: self.profile_switch_route_generation,
+        })
+    }
+    fn prompt_transfer_pin(&self, cx: &App) -> Option<PromptTransferPin> {
+        let scope = self.prompt_transfer_scope(cx)?;
+        let transfer = self.prompt_transfer.as_ref()?;
+        if transfer.scope != scope {
+            return None;
+        }
+        Some(PromptTransferPin {
+            scope,
+            transfer: transfer.id,
+            generation: transfer.generation,
+            kind: transfer.kind,
+            path: self.prompt_transfer_path.read(cx).value().to_string(),
+        })
+    }
+    fn prompt_transfer_pin_current(&self, pin: &PromptTransferPin, cx: &App) -> bool {
+        self.prompt_transfer_pin(cx).as_ref() == Some(pin)
+    }
     fn prompt_transfer_begin(
         &mut self,
+        scope: &PromptTransferScope,
         kind: PromptTransferKind,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.prompt_transfer_allowed(cx) || self.prompt_transfer.is_some() {
+        if self.prompt_transfer_scope(cx).as_ref() != Some(scope) || self.prompt_transfer.is_some()
+        {
             return;
         }
         self.prompt_delete_review = None;
         self.prompt_transfer_path
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.prompt_transfer = Some(PromptTransfer {
+            id: Id::new_v4(),
+            scope: scope.clone(),
+            generation: Id::new_v4(),
             kind,
+            path_value: String::new(),
+            chooser: None,
             reviewed: None,
             preview_index: 0,
             feedback: None,
@@ -14377,22 +14448,176 @@ impl View {
         self.prompt_transfer_path.update(cx, |i, cx| i.focus(w, cx));
         cx.notify();
     }
-    fn prompt_transfer_cancel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn prompt_transfer_cancel(
+        &mut self,
+        pin: &PromptTransferPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.prompt_transfer_pin_current(pin, cx) {
+            return;
+        }
         self.prompt_transfer = None;
         self.prompt_transfer_path
             .update(cx, |i, cx| i.set_value("", w, cx));
         cx.notify();
     }
-    fn prompt_transfer_prepare(&mut self, cx: &mut Context<Self>) {
-        if !self.prompt_transfer_allowed(cx) {
+    fn prompt_transfer_choose(
+        &mut self,
+        pin: &PromptTransferPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.prompt_transfer_pin_current(pin, cx) {
             return;
         }
-        let Some(transfer) = self.prompt_transfer.as_mut() else {
+        let transfer = self.prompt_transfer.as_mut().unwrap();
+        if transfer.chooser.is_some() {
             return;
-        };
+        }
+        transfer.path_value = pin.path.clone();
+        transfer.generation = Id::new_v4();
         transfer.reviewed = None;
         transfer.preview_index = 0;
-        let raw = self.prompt_transfer_path.read(cx).value().to_string();
+        let pending = PromptTransferPin {
+            generation: transfer.generation,
+            ..pin.clone()
+        };
+        transfer.chooser = Some(pending.clone());
+        transfer.feedback = Some((
+            "Choose a local JSON path. Nothing read or committed.".into(),
+            false,
+        ));
+        cx.notify();
+        match pending.kind {
+            PromptTransferKind::Import => {
+                let response = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Choose prompt library JSON".into()),
+                });
+                cx.spawn_in(w, async move |weak, cx| {
+                    let result = match response.await {
+                        Ok(Ok(Some(paths))) if paths.len() == 1 => Ok(paths.into_iter().next()),
+                        Ok(Ok(None)) => Ok(None),
+                        Ok(Ok(Some(_))) => Err(PromptChooserFailure::SelectionCount),
+                        _ => Err(PromptChooserFailure::Unavailable),
+                    };
+                    let _ = weak.update_in(cx, |v, w, cx| {
+                        v.prompt_transfer_finish_chooser(&pending, result, w, cx)
+                    });
+                })
+                .detach();
+            }
+            PromptTransferKind::Export => {
+                let Some(dirs) = directories::BaseDirs::new() else {
+                    self.prompt_transfer_finish_chooser(
+                        &pending,
+                        Err(PromptChooserFailure::Unavailable),
+                        w,
+                        cx,
+                    );
+                    return;
+                };
+                let response = cx.prompt_for_new_path(dirs.home_dir(), Some("prompts.json"));
+                cx.spawn_in(w, async move |weak, cx| {
+                    let result = match response.await {
+                        Ok(Ok(path)) => Ok(path),
+                        _ => Err(PromptChooserFailure::Unavailable),
+                    };
+                    let _ = weak.update_in(cx, |v, w, cx| {
+                        v.prompt_transfer_finish_chooser(&pending, result, w, cx)
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+    fn prompt_transfer_finish_chooser(
+        &mut self,
+        pin: &PromptTransferPin,
+        result: std::result::Result<Option<std::path::PathBuf>, PromptChooserFailure>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .prompt_transfer
+            .as_ref()
+            .is_some_and(|t| t.chooser.as_ref() == Some(pin))
+        {
+            return;
+        }
+        let current = self.prompt_transfer_pin_current(pin, cx);
+        let transfer = self.prompt_transfer.as_mut().unwrap();
+        transfer.chooser = None;
+        transfer.generation = Id::new_v4();
+        if !current {
+            transfer.feedback = Some((
+                "Prompt library selection changed. Nothing read or committed.".into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        transfer.feedback = Some(match result {
+            Ok(Some(path)) => {
+                // The chooser supplies only a literal input value. Review is
+                // the sole authority to open/import or pin an output file.
+                if let Some(value) = path.to_str().filter(|s| {
+                    path.is_absolute() && s.len() <= 4096 && !s.chars().any(char::is_control)
+                }) {
+                    self.prompt_transfer_path
+                        .update(cx, |i, cx| i.set_value(value, w, cx));
+                    if self.prompt_transfer_path.read(cx).value().as_ref() == value {
+                        transfer.path_value = value.to_owned();
+                        (
+                            "Path selected. Review before reading or saving.".into(),
+                            false,
+                        )
+                    } else {
+                        self.prompt_transfer_path
+                            .update(cx, |i, cx| i.set_value(&pin.path, w, cx));
+                        ("Choose a path that can be represented exactly. Nothing read or committed.".into(), true)
+                    }
+                } else {
+                    (
+                        "Choose one absolute local JSON path. Nothing read or committed.".into(),
+                        true,
+                    )
+                }
+            }
+            Ok(None) => (
+                "File chooser cancelled. Nothing read or committed.".into(),
+                false,
+            ),
+            Err(PromptChooserFailure::SelectionCount) => (
+                "Choose exactly one local JSON file. Nothing read or committed.".into(),
+                true,
+            ),
+            Err(PromptChooserFailure::Unavailable) => {
+                #[cfg(target_os = "linux")]
+                let message = "System file chooser unavailable. Check XDG desktop portal FileChooser support. Nothing read or committed.";
+                #[cfg(not(target_os = "linux"))]
+                let message = "System file chooser unavailable. Nothing read or committed.";
+                (message.into(), true)
+            }
+        });
+        cx.notify();
+    }
+    fn prompt_transfer_prepare(&mut self, pin: &PromptTransferPin, cx: &mut Context<Self>) {
+        if !self.prompt_transfer_pin_current(pin, cx) {
+            return;
+        }
+        let transfer = self.prompt_transfer.as_mut().unwrap();
+        if transfer.chooser.is_some() {
+            return;
+        }
+        transfer.generation = Id::new_v4();
+        transfer.path_value = pin.path.clone();
+        transfer.reviewed = None;
+        transfer.preview_index = 0;
+        let raw = pin.path.clone();
         let path = std::path::PathBuf::from(&raw);
         let reviewed = match transfer.kind {
             PromptTransferKind::Import => {
@@ -14416,34 +14641,35 @@ impl View {
         }
         cx.notify();
     }
-    fn prompt_transfer_confirm(&mut self, cx: &mut Context<Self>) {
-        if !self.prompt_transfer_allowed(cx) {
+    fn prompt_transfer_confirm(
+        &mut self,
+        pin: &PromptTransferPin,
+        approval: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.prompt_transfer_pin_current(pin, cx) {
             return;
         }
-        let Some(transfer) = self.prompt_transfer.as_mut() else {
+        let transfer = self.prompt_transfer.as_mut().unwrap();
+        if transfer.chooser.is_some()
+            || !transfer
+                .reviewed
+                .as_ref()
+                .is_some_and(|(path, review)| path == &pin.path && review.approval() == approval)
+        {
             return;
-        };
-        let Some((path, review)) = transfer.reviewed.take() else {
-            return;
-        };
+        }
+        let (_, review) = transfer.reviewed.take().unwrap();
+        transfer.generation = Id::new_v4();
         transfer.preview_index = 0;
-        if self.prompt_transfer_path.read(cx).value().as_ref() != path {
-            transfer.feedback = Some(("File path changed. Review again.".into(), true));
-            cx.notify();
-            return;
-        }
         let result = match review {
-            PromptTransferReview::Import(review) => {
-                let approved = review.summary().approval_sha256.clone();
-                review
-                    .confirm(&self.store, &mut self.data, &approved, conclave::now_ms())
-                    .map(|count| {
-                        format!("Imported {count} local templates. No message inserted or sent.")
-                    })
-            }
+            PromptTransferReview::Import(review) => review
+                .confirm(&self.store, &mut self.data, approval, conclave::now_ms())
+                .map(|count| {
+                    format!("Imported {count} local templates. No message inserted or sent.")
+                }),
             PromptTransferReview::Export(review) => {
-                let approved = review.summary().approval_sha256.clone();
-                review.confirm(&self.data.prompts, &approved).map(|()| {
+                review.confirm(&self.data.prompts, approval).map(|()| {
                     "Prompt library saved to new private local JSON. Nothing uploaded.".into()
                 })
             }
@@ -14465,24 +14691,37 @@ impl View {
         use gpui_kit::component::form::{Field, Form};
         let import = transfer.kind == PromptTransferKind::Import;
         let muted = cx.theme().muted_foreground;
+        let Some(pin) = self.prompt_transfer_pin(cx) else {
+            return v_flex()
+                .id("prompt-transfer-panel")
+                .child("Prompt library changed. Close and reopen it.")
+                .test_support();
+        };
+        let back_pin = pin.clone();
+        let choose_pin = pin.clone();
+        let prepare_pin = pin.clone();
         let mut panel=v_flex().id("prompt-transfer-panel").gap_2().min_w_0()
             .child(h_flex().justify_between().gap_2()
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(if import {"Import JSON"} else {"Export JSON"}))
-                .child(Button::new("prompt-transfer-back").small().label("Back to library").on_click(cx.listener(|this,_,w,cx|this.prompt_transfer_cancel(w,cx)))))
+                .child(Button::new("prompt-transfer-back").small().label("Back to library").on_click(cx.listener(move |this,_,w,cx|this.prompt_transfer_cancel(&back_pin,w,cx)))))
             .child(div().text_xs().text_color(muted).child(if import {
                 "Choose an existing local .json file. Conflicting titles, IDs or triggers reject the whole import. Imported text is not executed, expanded or inserted."
             } else {
                 "Export all saved templates, not search results. Choose a new absolute .json path. Existing files are never overwritten."
             }))
             .child(Form::new().child(Field::new().label(if import {"Source file (absolute .json path)"} else {"New file (absolute .json path)"}).required(true)
-                .child(Input::new(&self.prompt_transfer_path).id("prompt-transfer-path")
-                    .accessibility_id("conclave.prompt-library.transfer-path").aria_label(if import {"Source file (absolute .json path)"} else {"New file (absolute .json path)"}))))
+                .child(h_flex().gap_2().items_center()
+                    .child(Button::new("prompt-transfer-choose").small().label(if import {"Choose file…"} else {"Choose destination…"})
+                        .disabled(transfer.chooser.is_some())
+                        .on_click(cx.listener(move|this,_,w,cx|this.prompt_transfer_choose(&choose_pin,w,cx))))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.prompt_transfer_path).id("prompt-transfer-path")
+                    .accessibility_id("conclave.prompt-library.transfer-path").aria_label(if import {"Source file (absolute .json path)"} else {"New file (absolute .json path)"}))))))
             .child(Button::new("prompt-transfer-review").label(if import {"Review import"} else {"Review export"})
-                .disabled(!self.prompt_transfer_allowed(cx))
-                .on_click(cx.listener(|this,_,_,cx|this.prompt_transfer_prepare(cx))));
+                .disabled(transfer.chooser.is_some())
+                .on_click(cx.listener(move|this,_,_,cx|this.prompt_transfer_prepare(&prepare_pin,cx))));
         if let Some((path, review)) = &transfer.reviewed {
-            let confirm_enabled = self.prompt_transfer_allowed(cx)
-                && self.prompt_transfer_path.read(cx).value().as_ref() == path;
+            let confirm_enabled = transfer.chooser.is_none() && &pin.path == path;
+            let approval = review.approval().to_owned();
             let mut summary = v_flex()
                 .id("prompt-transfer-summary")
                 .gap_1()
@@ -14525,6 +14764,8 @@ impl View {
                                 .child(format!("Review SHA-256: {}", s.approval_sha256)),
                         );
                     let count = review.drafts().len();
+                    let previous_pin = pin.clone();
+                    let next_pin = pin.clone();
                     if let Some(draft) = review.drafts().get(transfer.preview_index) {
                         // Literal preview of at most one bounded body per frame.
                         // Escape invisible controls/bidi switches rather than let
@@ -14551,8 +14792,11 @@ impl View {
                                             .small()
                                             .label("Previous")
                                             .disabled(transfer.preview_index == 0)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(t) = this.prompt_transfer.as_mut() {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this
+                                                    .prompt_transfer_pin_current(&previous_pin, cx)
+                                                    && let Some(t) = this.prompt_transfer.as_mut()
+                                                {
                                                     t.preview_index =
                                                         t.preview_index.saturating_sub(1);
                                                     cx.notify();
@@ -14569,7 +14813,9 @@ impl View {
                                             .label("Next")
                                             .disabled(transfer.preview_index + 1 >= count)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(t) = this.prompt_transfer.as_mut() {
+                                                if this.prompt_transfer_pin_current(&next_pin, cx)
+                                                    && let Some(t) = this.prompt_transfer.as_mut()
+                                                {
                                                     t.preview_index = (t.preview_index + 1)
                                                         .min(count.saturating_sub(1));
                                                     cx.notify();
@@ -14647,7 +14893,9 @@ impl View {
                         "Save reviewed JSON once"
                     })
                     .disabled(!confirm_enabled)
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_transfer_confirm(cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.prompt_transfer_confirm(&pin, &approval, cx)
+                    })),
             );
         }
         panel
@@ -14939,6 +15187,8 @@ impl View {
                 menu
             });
         let library_scope = self.prompt_library_scope(cx).map(std::rc::Rc::new);
+        let import_scope = self.prompt_transfer_scope(cx);
+        let export_scope = import_scope.clone();
         v_flex().id("prompt-library-list").gap_2()
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(if self.app_settings_open {"Manage local templates. Return to a chat to insert into a draft. No provider connection is made."} else {"Local plain text. Direct chats can fill explicit {{name}} values; groups retain literal templates. No automatic clipboard or context access. Insert only into an empty draft."}))
             .child(h_flex().gap_2().items_center()
@@ -14965,11 +15215,11 @@ impl View {
             }))))
             .child(h_flex().gap_1().flex_wrap()
                 .child(Button::new("prompt-import-json").small().label("Import JSON")
-                    .disabled(!self.prompt_transfer_allowed(cx))
-                    .on_click(cx.listener(|this,_,w,cx|this.prompt_transfer_begin(PromptTransferKind::Import,w,cx))))
+                    .disabled(import_scope.is_none())
+                    .on_click(cx.listener(move|this,_,w,cx|if let Some(scope)=import_scope.as_ref(){this.prompt_transfer_begin(scope,PromptTransferKind::Import,w,cx)})))
                 .child(Button::new("prompt-export-json").small().label("Export JSON")
-                    .disabled(!self.prompt_transfer_allowed(cx))
-                    .on_click(cx.listener(|this,_,w,cx|this.prompt_transfer_begin(PromptTransferKind::Export,w,cx)))))
+                    .disabled(export_scope.is_none())
+                    .on_click(cx.listener(move|this,_,w,cx|if let Some(scope)=export_scope.as_ref(){this.prompt_transfer_begin(scope,PromptTransferKind::Export,w,cx)}))))
             .test_support().into_any_element()
     }
     fn workbench_aux_panel(
