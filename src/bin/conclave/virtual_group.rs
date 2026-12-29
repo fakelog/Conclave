@@ -790,7 +790,9 @@ impl View {
                     .and_then(|map| frame.map.anchor_after_change(map, old_index))
                     .map(|item_ix| ListOffset {
                         item_ix,
-                        offset_in_item: old_offset,
+                        // Eager reports child position relative to the viewport;
+                        // virtual expects positive pixels into the item.
+                        offset_in_item: (-old_offset).max(px(0.)),
                     });
                 self.virtual_group = Some(GroupTimeline::new(
                     frame,
@@ -1025,6 +1027,40 @@ mod follow_tests {
         })
         .unwrap();
         app.run_until_parked();
+        // Cross the threshold while partway through an actual eager row.
+        // ScrollHandle reports a negative child-to-viewport distance, unlike
+        // ListState's positive pixels-into-item offset.
+        let transition_offset = if count == VIRTUAL_GROUP_THRESHOLD && cross_away {
+            app.update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| {
+                    assert!(v.virtual_group.is_none());
+                    assert!(!v.group_is_following(group));
+                    v.group_find_scroll.scroll_to_top_of_item(120);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                view.update(cx, |v, cx| {
+                    let p = v.group_find_scroll.offset();
+                    v.group_find_scroll.set_offset(point(p.x, p.y - px(7.)));
+                    cx.notify();
+                });
+                w.render_frame(cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+            Some(
+                app.update_window(window, |_, w, cx| {
+                    w.render_frame(cx);
+                    let (index, distance) = view.read(cx).group_find_scroll.logical_scroll_top();
+                    assert_eq!(index, 120);
+                    assert!(distance < px(0.));
+                    -distance
+                })
+                .unwrap(),
+            )
+        } else {
+            None
+        };
         let anchor = app
             .update_window(window, |_, w, cx| {
                 w.render_frame(cx);
@@ -1078,6 +1114,17 @@ mod follow_tests {
             assert_eq!(top(view.read(cx)), Some(anchor));
             if count >= VIRTUAL_GROUP_THRESHOLD {
                 assert!(view.read(cx).virtual_group.is_some());
+            }
+            if let Some(expected) = transition_offset {
+                let actual = view
+                    .read(cx)
+                    .virtual_group
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .logical_scroll_top()
+                    .offset_in_item;
+                assert_eq!(actual, expected, "eager-to-virtual group intra-row offset");
             }
             assert!(w.find("group-jump-latest").visible());
             w.click("group-jump-latest", cx);
