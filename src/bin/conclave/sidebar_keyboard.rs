@@ -240,7 +240,7 @@ impl Keyboard {
         div.on_children_prepainted(move |bounds, w, _| {
             for (cell, mut bounds) in cells.iter().zip(bounds) {
                 if let Some(cell) = cell {
-                    bounds.origin = bounds.origin - w.element_offset();
+                    bounds.origin -= w.element_offset();
                     cell.set(Some(bounds));
                 }
             }
@@ -248,14 +248,14 @@ impl Keyboard {
     }
     fn move_focus(
         &self,
-        current: Row,
-        focus: &FocusHandle,
+        source: (Row, &FocusHandle),
         down: bool,
         roster: &Roster<'_>,
         rail: bool,
         w: &mut Window,
         cx: &mut App,
     ) -> bool {
+        let (current, focus) = source;
         let cache = self.cache.borrow();
         if cache.rail != rail
             || cache.plans != roster.plans(rail)
@@ -347,8 +347,7 @@ impl View {
         };
         let roster = Roster::capture(&self.data, self.sidebar_collapsed);
         if self.sidebar_keyboard.move_focus(
-            row,
-            focus,
+            (row, focus),
             down,
             &roster,
             self.sidebar_collapsed,
@@ -533,10 +532,14 @@ mod tests {
                     let roster = Roster::capture(&v.data, is_rail);
                     if is_rail {
                         let old = std::mem::take(&mut v.sidebar_keyboard.rail_direct);
-                        assert!(
-                            !v.sidebar_keyboard
-                                .move_focus(order[0], &focus, true, &roster, is_rail, w, cx)
-                        );
+                        assert!(!v.sidebar_keyboard.move_focus(
+                            (order[0], &focus),
+                            true,
+                            &roster,
+                            is_rail,
+                            w,
+                            cx
+                        ));
                         v.sidebar_keyboard.rail_direct = old;
                     } else {
                         let bounds = v.sidebar_keyboard.cache.borrow().entries[&order[1]]
@@ -544,10 +547,14 @@ mod tests {
                             .clone();
                         let old = bounds.take();
                         assert!(old.is_some());
-                        assert!(
-                            !v.sidebar_keyboard
-                                .move_focus(order[0], &focus, true, &roster, is_rail, w, cx)
-                        );
+                        assert!(!v.sidebar_keyboard.move_focus(
+                            (order[0], &focus),
+                            true,
+                            &roster,
+                            is_rail,
+                            w,
+                            cx
+                        ));
                         bounds.set(old);
                     }
                     assert!(focus.is_focused(w));
