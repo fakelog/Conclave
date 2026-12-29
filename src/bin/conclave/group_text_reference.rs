@@ -873,6 +873,7 @@ impl View {
                     "group-text-reviewed-target-{}",
                     target.id
                 )))
+                .flex_shrink_0()
                 .gap_1()
                 .child(div().text_sm().child(name.clone().test_text(name)))
                 .child(
@@ -885,7 +886,10 @@ impl View {
         });
         v_flex().id("group-text-dialog").gap_2().min_w_0()
             .child(div().text_sm().child("Review exact outgoing text"))
-            .when(count > 1,|panel|panel.child(div().text_sm().child(format!("Recipients ({count}) in dispatch order"))))
+            .when(count > 1,|panel|{
+                let heading=format!("Recipients ({count}) in dispatch order");
+                panel.child(div().text_sm().child(heading.clone().test_text(heading)))
+            })
             .child(v_flex().id("group-text-reviewed-targets").gap_1()
                 .max_h(if count==1 {height*0.16} else {height*0.22}).overflow_y_scroll()
                 .children(recipient_rows).test_support())
