@@ -839,22 +839,82 @@ mod tests {
         });
         answer(cx, Some(other.clone()));
         idle(cx);
+        // Exact accepted row revision must still be fresh even if the remote
+        // message and attachment IDs have not changed.
+        choose(cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.data.conversations.get_mut(&id).unwrap().messages[0].text =
+                    "Edited synthetic row".into();
+                v.data.validate().unwrap();
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        answer(cx, Some(other.clone()));
+        idle(cx);
+        // Archived→restored activation has a different lifecycle even if
+        // local Account and credential remain exactly the same.
+        choose(cx);
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                let mut json = serde_json::to_value(&v.data).unwrap();
+                json["account_lifecycle"] =
+                    serde_json::json!([{"account":id,"revision":Id::new_v4(),"state":"active"}]);
+                v.data = serde_json::from_value(json).unwrap();
+                v.data.validate().unwrap();
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        answer(cx, Some(other.clone()));
+        idle(cx);
         open_review(cx);
         // Deliberate stale callback after dismissal may never start a worker.
-        cx.update_window(window, |_, w, app| {
-            w.render_frame(app);
-            let d = view.read(app).account_file_review.as_ref().unwrap();
-            let (handle, id) = (d.handle, d.review_id);
-            w.click("account-file-save-cancel", app);
-            view.update(app, |v, cx| v.confirm_account_file_save(handle, id, w, cx));
-            assert!(view.read(app).account_file_test_pending.is_none());
-        })
-        .unwrap();
+        let old = cx
+            .update_window(window, |_, w, app| {
+                w.render_frame(app);
+                let d = view.read(app).account_file_review.as_ref().unwrap();
+                let (handle, id) = (d.handle, d.review_id);
+                w.click("account-file-save-cancel", app);
+                view.update(app, |v, cx| v.confirm_account_file_save(handle, id, w, cx));
+                assert!(view.read(app).account_file_test_pending.is_none());
+                (handle, id)
+            })
+            .unwrap();
         cx.dispatcher
             .advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
         assert!(!path.exists());
         open_review(cx);
+        cx.update_window(window, |_, w, app| {
+            let d = view.read(app).account_file_review.as_ref().unwrap();
+            let current = (d.handle, d.review_id);
+            assert_ne!(old, current);
+            view.update(app, |v, cx| {
+                v.confirm_account_file_save(old.0, old.1, w, cx)
+            });
+            let top = w.open_dialog(app, |dialog, _, _| {
+                dialog.title("Synthetic covering dialog")
+            });
+            view.update(app, |v, cx| {
+                v.confirm_account_file_save(current.0, current.1, w, cx)
+            });
+            assert!(view.read(app).account_file_test_pending.is_none());
+            assert_eq!(
+                view.read(app)
+                    .account_file_review
+                    .as_ref()
+                    .unwrap()
+                    .review_id,
+                current.1
+            );
+            w.close_dialog_by_id(top, app);
+        })
+        .unwrap();
+        cx.dispatcher
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
         cx.update_window(window, |_, w, app| {
             w.render_frame(app);
             w.click("account-file-save-confirm", app);
