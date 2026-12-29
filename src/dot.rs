@@ -1736,11 +1736,29 @@ pub fn library_url_only_roster_for_desktop_fixture(
     a: &Account,
     secret: &str,
 ) -> Result<LibraryRoster> {
-    let mut row = json!({"node_id":"libfile_native_fixture","title":"Native fixture file","node_type":"file","download_url":"https://files.oaiusercontent.com/synthetic-only"});
-    if let Some(workspace) = &a.dot_account_id {
-        row["account_id"] = json!(workspace);
+    library_url_only_roster_batch_for_desktop_fixture(a, secret, 1)
+}
+/// Same synthetic observation with a bounded full roster for native scope
+/// differential/performance tests; never used by production transport.
+#[cfg(feature = "desktop-smoke")]
+#[doc(hidden)]
+pub fn library_url_only_roster_batch_for_desktop_fixture(
+    a: &Account,
+    secret: &str,
+    count: usize,
+) -> Result<LibraryRoster> {
+    if !(1..=25).contains(&count) {
+        return Err(Error::Limit);
     }
-    let mut roster = parse_library(a, 25, &json!({"items":[row]}))?;
+    let rows: Vec<_> = (0..count).map(|i| {
+        let node_id = if i == 0 { "libfile_native_fixture".to_owned() } else { format!("libfile_native_fixture_{i}") };
+        let mut row = json!({"node_id":node_id,"title":"Native fixture file","node_type":"file","download_url":"https://files.oaiusercontent.com/synthetic-only"});
+        if let Some(workspace) = &a.dot_account_id {
+            row["account_id"] = json!(workspace);
+        }
+        row
+    }).collect();
+    let mut roster = parse_library(a, 25, &json!({"items":rows}))?;
     roster.credential_pin = Some(LibraryCredentialPin(ring::digest::digest(
         &ring::digest::SHA256,
         secret.as_bytes(),

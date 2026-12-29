@@ -3,14 +3,14 @@
 use super::*;
 use conclave::{
     active_route::{RouteUse, WorkerRoutePin},
-    dot::{LibraryNode, LibraryUrlOnlyDownloaded, LibraryUrlOnlyTarget},
+    dot::{LibraryNode, LibraryRoster, LibraryUrlOnlyDownloaded, LibraryUrlOnlyTarget},
     export::PinnedOutput,
     room_ownership::RoomOwner,
 };
 use gpui_kit::component::{WindowExt as _, dialog::DialogId};
 
 #[derive(Clone, PartialEq, Eq)]
-struct LibraryUrlScope {
+struct LibraryUrlBase {
     account: Account,
     generation: Id,
     lifecycle: Option<Id>,
@@ -20,9 +20,42 @@ struct LibraryUrlScope {
     owner: RoomOwner,
     epoch: Option<conclave::MemberEpoch>,
     management: bool,
-    node: LibraryNode,
     raw_path: SharedString,
     path_revision: Id,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct LibraryUrlScope {
+    base: LibraryUrlBase,
+    node: LibraryNode,
+}
+impl LibraryUrlBase {
+    fn pin(self, roster: &LibraryRoster, node: &LibraryNode) -> conclave::Result<LibraryUrlScope> {
+        if self.observation != roster.observation_id()
+            || !node.url_only_downloadable
+            || node.file_id.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let mut rows = roster.items.iter().filter(|r| r.id == node.id);
+        if rows.next() != Some(node) || rows.next().is_some() {
+            return Err(Error::Conflict);
+        }
+        Ok(LibraryUrlScope {
+            base: self,
+            node: node.clone(),
+        })
+    }
+}
+/// Render-only witness for one Library roster; never retained as capability.
+/// Every click, chooser, confirmation and completion reacquires a fresh scope.
+pub(super) struct LibraryUrlPaintScope {
+    base: LibraryUrlBase,
+    enabled: bool,
+}
+impl LibraryUrlPaintScope {
+    fn pin(&self, roster: &LibraryRoster, node: &LibraryNode) -> Option<LibraryUrlScope> {
+        self.base.clone().pin(roster, node).ok()
+    }
 }
 pub(super) struct LibraryUrlPicker {
     token: Id,
@@ -89,13 +122,12 @@ impl View {
             _ => Err(Error::Conflict),
         }
     }
-    fn library_url_scope(
+    fn library_url_base(
         &self,
         id: Id,
-        node: &LibraryNode,
         cx: &App,
-    ) -> conclave::Result<LibraryUrlScope> {
-        if !self.library_url_route(id) || !node.url_only_downloadable || node.file_id.is_some() {
+    ) -> conclave::Result<(LibraryUrlBase, &LibraryRoster)> {
+        if !self.library_url_route(id) {
             return Err(Error::Conflict);
         }
         let account = self
@@ -113,28 +145,53 @@ impl View {
             .as_ref()
             .filter(|r| r.matches_credential(account, secret.as_str()))
             .ok_or(Error::Conflict)?;
-        let mut rows = roster.items.iter().filter(|r| r.id == node.id);
-        if rows.next() != Some(node) || rows.next().is_some() {
+        let raw_path = self.dot_download_path.read(cx).value();
+        Ok((
+            LibraryUrlBase {
+                account: account.clone(),
+                generation,
+                lifecycle: self.data.account_lifecycle_revision(id)?,
+                route_generation: self.profile_switch_route_generation,
+                settings_generation: self.app_settings_scope_generation,
+                observation: roster.observation_id(),
+                owner,
+                epoch,
+                management: self.group_management,
+                raw_path,
+                path_revision: self.library_url_path_revision,
+            },
+            roster,
+        ))
+    }
+    fn library_url_scope(
+        &self,
+        id: Id,
+        node: &LibraryNode,
+        cx: &App,
+    ) -> conclave::Result<LibraryUrlScope> {
+        if !node.url_only_downloadable || node.file_id.is_some() {
             return Err(Error::Conflict);
         }
-        let raw_path = self.dot_download_path.read(cx).value();
-        Ok(LibraryUrlScope {
-            account: account.clone(),
-            generation,
-            lifecycle: self.data.account_lifecycle_revision(id)?,
-            route_generation: self.profile_switch_route_generation,
-            settings_generation: self.app_settings_scope_generation,
-            observation: roster.observation_id(),
-            owner,
-            epoch,
-            management: self.group_management,
-            node: node.clone(),
-            raw_path,
-            path_revision: self.library_url_path_revision,
+        let (base, roster) = self.library_url_base(id, cx)?;
+        base.pin(roster, node)
+    }
+    pub(super) fn library_url_paint_scope(&self, id: Id, cx: &App) -> Option<LibraryUrlPaintScope> {
+        let roster = self.dot_library_observed.as_ref()?;
+        if !roster
+            .items
+            .iter()
+            .any(|node| node.url_only_downloadable && node.file_id.is_none())
+        {
+            return None;
+        }
+        let (base, _) = self.library_url_base(id, cx).ok()?;
+        Some(LibraryUrlPaintScope {
+            base,
+            enabled: self.library_url_review_dialog.is_none() && self.library_url_idle(id),
         })
     }
     fn library_url_scope_current(&self, scope: &LibraryUrlScope, cx: &App) -> bool {
-        self.library_url_scope(scope.account.id, &scope.node, cx)
+        self.library_url_scope(scope.base.account.id, &scope.node, cx)
             .is_ok_and(|fresh| fresh == *scope)
     }
     fn library_url_idle(&self, id: Id) -> bool {
@@ -168,14 +225,12 @@ impl View {
     }
     pub(super) fn library_url_save_button(
         &self,
-        id: Id,
         node: &LibraryNode,
+        paint: Option<&LibraryUrlPaintScope>,
         cx: &mut Context<Self>,
     ) -> Button {
-        let painted = self.library_url_scope(id, node, cx).ok();
-        let enabled = self.library_url_review_dialog.is_none()
-            && self.library_url_idle(id)
-            && painted.is_some();
+        let painted = paint.and_then(|p| p.pin(self.dot_library_observed.as_ref()?, node));
+        let enabled = paint.is_some_and(|p| p.enabled) && painted.is_some();
         Button::new(SharedString::from(format!("lib-url-save-{}", node.id)))
             .label(format!("Save {}…", node.title))
             .accessibility_label(format!("Save URL-only library file {}", node.title))
@@ -196,7 +251,7 @@ impl View {
         if self.library_url_review_dialog.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
-            || !self.library_url_idle(scope.account.id)
+            || !self.library_url_idle(scope.base.account.id)
             || !self.library_url_scope_current(scope, cx)
         {
             return;
@@ -207,7 +262,7 @@ impl View {
             .dot_library_observed
             .as_ref()
             .ok_or(Error::Conflict)
-            .and_then(|roster| roster.url_only_target(&scope.account, &scope.node.id));
+            .and_then(|roster| roster.url_only_target(&scope.base.account, &scope.node.id));
         let Ok(target) = result else {
             self.status = "Library node changed. Nothing downloaded.".into();
             cx.notify();
@@ -258,7 +313,7 @@ impl View {
         if self.library_url_review_dialog.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
-            || !self.library_url_idle(picker.scope.account.id)
+            || !self.library_url_idle(picker.scope.base.account.id)
             || !self.library_url_scope_current(&picker.scope, cx)
         {
             self.status = "Library Save chooser target changed. Nothing downloaded.".into();
@@ -302,7 +357,7 @@ impl View {
             .update(cx, |input, cx| input.set_value(value, w, cx));
         if self.dot_download_path.read(cx).value().as_ref() != value {
             self.dot_download_path.update(cx, |input, cx| {
-                input.set_value(picker.scope.raw_path.clone(), w, cx)
+                input.set_value(picker.scope.base.raw_path.clone(), w, cx)
             });
             self.status =
                 "Choose a path that can be represented exactly. Nothing downloaded.".into();
@@ -313,9 +368,12 @@ impl View {
         // Programmatic selection is recorded synchronously before the Review.
         self.invalidate_library_url_path(cx);
         let expected = LibraryUrlScope {
-            raw_path: self.dot_download_path.read(cx).value(),
-            path_revision: self.library_url_path_revision,
-            ..picker.scope
+            base: LibraryUrlBase {
+                raw_path: self.dot_download_path.read(cx).value(),
+                path_revision: self.library_url_path_revision,
+                ..picker.scope.base
+            },
+            node: picker.scope.node,
         };
         if !self.library_url_scope_current(&expected, cx) {
             self.status = "Library Save chooser target changed. Nothing downloaded.".into();
@@ -340,8 +398,8 @@ impl View {
             let Some(handle)=close_id.get() else{return dialog;};let Some(entity)=weak.upgrade() else{return dialog;};let v=entity.read(app);
             let Some(d)=v.library_url_review_dialog.as_ref().filter(|d|d.handle==handle&&d.review_id==review_id) else{return dialog;};
             let current=v.library_url_review_current(d,app);
-            let title=d.scope.node.title.clone();let node_id=d.scope.node.id.clone();let account=d.scope.account.name.clone();
-            let workspace=d.scope.account.dot_account_id.as_deref().unwrap_or("Credential default (not inferred)").to_owned();
+            let title=d.scope.node.title.clone();let node_id=d.scope.node.id.clone();let account=d.scope.base.account.name.clone();
+            let workspace=d.scope.base.account.dot_account_id.as_deref().unwrap_or("Credential default (not inferred)").to_owned();
             let path=d.destination.path().to_string_lossy().into_owned();
             let cancel=weak.clone();let confirm=weak.clone();let closed=weak.clone();
             dialog.title("Review library file save").width(window.rem_size()*34.).overlay_closable(false)
@@ -371,7 +429,7 @@ impl View {
     }
     fn library_url_review_current(&self, d: &LibraryUrlReviewDialog, cx: &App) -> bool {
         !d.invalidated
-            && self.library_url_idle(d.scope.account.id)
+            && self.library_url_idle(d.scope.base.account.id)
             && self.library_url_scope_current(&d.scope, cx)
     }
     fn close_library_url_review(
@@ -421,13 +479,14 @@ impl View {
             }
         }
         if let Some(d) = self.library_url_review_dialog.as_mut()
-            && (d.scope.raw_path != raw || d.scope.path_revision != self.library_url_path_revision)
+            && (d.scope.base.raw_path != raw
+                || d.scope.base.path_revision != self.library_url_path_revision)
         {
             d.invalidated = true;
         }
         if let Some(worker) = self.library_url_worker.as_ref()
-            && (worker.scope.raw_path != raw
-                || worker.scope.path_revision != self.library_url_path_revision)
+            && (worker.scope.base.raw_path != raw
+                || worker.scope.base.path_revision != self.library_url_path_revision)
         {
             worker.cancel.store(true, Ordering::Release);
         }
@@ -476,7 +535,7 @@ impl View {
         if !self.library_url_review_current(d, cx) {
             return;
         }
-        let id = d.scope.account.id;
+        let id = d.scope.base.account.id;
         let Ok(pin) =
             WorkerRoutePin::capture(&self.data, &self.credentials, id, RouteUse::Management)
         else {
@@ -543,7 +602,7 @@ impl View {
         result: conclave::Result<LibraryUrlOnlyDownloaded>,
         cx: &mut Context<Self>,
     ) {
-        let id = scope.account.id;
+        let id = scope.base.account.id;
         let same_worker = self.library_url_worker.as_ref().is_some_and(|worker| {
             worker.review_id == review_id
                 && worker.scope == scope
@@ -730,14 +789,14 @@ mod tests {
                 assert!(w.find("library-url-save-dialog").visible());
                 assert!(w.find("library-url-output-review").visible());
                 let d = view.read(app).library_url_review_dialog.as_ref().unwrap();
-                assert_eq!(d.scope.account.id, id);
+                assert_eq!(d.scope.base.account.id, id);
                 assert_eq!(d.destination.path(), path);
-                assert_eq!(d.scope.raw_path.as_ref(), path.to_str().unwrap());
+                assert_eq!(d.scope.base.raw_path.as_ref(), path.to_str().unwrap());
                 assert_eq!(d.scope.node.id, "libfile_native_fixture");
                 assert_eq!(d.target.node_id(), "libfile_native_fixture");
                 assert!(d.scope.node.file_id.is_none());
                 assert_eq!(
-                    d.scope.account.dot_account_id.as_deref(),
+                    d.scope.base.account.dot_account_id.as_deref(),
                     Some("fixture-workspace")
                 );
                 (d.handle, d.review_id)
@@ -795,6 +854,104 @@ mod tests {
             })
         });
         cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                use std::{hint::black_box, time::Instant};
+                let original = v.data.clone();
+                let original_roster = v.dot_library_observed.take().unwrap();
+                let a = v.data.account(id).unwrap().clone();
+                let full_roster = conclave::dot::library_url_only_roster_batch_for_desktop_fixture(&a, SECRET, 25).unwrap();
+                v.dot_library_observed = Some(full_roster.clone());
+                // Large valid workspace, but never start or render unrelated
+                // bots; all credentials remain synthetic and only the
+                // observed Library selection is evaluated in this callback.
+                let mut members = Vec::new();
+                for i in 1..512 {
+                    let mut other = Account::new(&format!("fixture {i}"), Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+                    other.remote_profile = Some(format!("synthetic-profile-{i}"));
+                    other.remote_room = Some(format!("synthetic-room-{i}"));
+                    members.push(other.id);
+                    v.data.add_account(other).unwrap();
+                }
+                for (i, chunk) in members.chunks(32).enumerate() {
+                    v.data.rooms.push(conclave::Room::new(&format!("fixture group {i}"), chunk.to_vec(), conclave::RoomMode::Manual).unwrap());
+                }
+                v.data.validate().unwrap();
+                let assert_scope = |v: &View, cx: &App| {
+                    let roster = v.dot_library_observed.as_ref().unwrap();
+                    let paint = v.library_url_paint_scope(id, cx).unwrap();
+                    assert_eq!(paint.enabled, v.library_url_review_dialog.is_none() && v.library_url_idle(id));
+                    for node in &roster.items {
+                        assert!(paint.pin(roster,node) == v.library_url_scope(id,node,cx).ok());
+                    }
+                    let mut changed = roster.items[0].clone();
+                    changed.title.push_str(" changed");
+                    assert!(paint.pin(roster,&changed).is_none());
+                    assert!(v.library_url_scope(id,&changed,cx).is_err());
+                    paint.pin(roster,&roster.items[0]).unwrap()
+                };
+                let old_scope = assert_scope(v,cx);
+                let roster = v.dot_library_observed.as_ref().unwrap();
+                let direct = || roster.items.iter().map(|node| {
+                    let pin = v.library_url_scope(id,node,cx).ok();
+                    let enabled = v.library_url_review_dialog.is_none() && v.library_url_idle(id) && pin.is_some();
+                    (pin,enabled)
+                }).collect::<Vec<_>>();
+                let shared = || {
+                    let paint = v.library_url_paint_scope(id,cx).unwrap();
+                    roster.items.iter().map(|node| {
+                        let pin = paint.pin(roster,node);
+                        let enabled = paint.enabled && pin.is_some();
+                        (pin,enabled)
+                    }).collect::<Vec<_>>()
+                };
+                assert!(direct() == shared());
+                black_box(direct()); black_box(shared());
+                fn sample<T>(f: &impl Fn() -> T) -> f64 {
+                    let t=Instant::now();
+                    for _ in 0..10 {black_box(f());}
+                    t.elapsed().as_secs_f64()*1000.0/10.0
+                }
+                let mut before=Vec::new(); let mut after=Vec::new();
+                for i in 0..7 {
+                    if i%2==0 {before.push(sample(&direct));after.push(sample(&shared));}
+                    else {after.push(sample(&shared));before.push(sample(&direct));}
+                }
+                before.sort_by(f64::total_cmp);after.sort_by(f64::total_cmp);
+                eprintln!("Library Save exact View scope capture, 512 accounts/16 groups/25 nodes, ms per batch min/median/max {:.3}/{:.3}/{:.3} -> {:.3}/{:.3}/{:.3}",
+                    before[0],before[3],before[6],after[0],after[3],after[6]);
+                // Exact node match remains mandatory, including duplicate
+                // logical rows in a tampered display roster.
+                v.dot_library_observed.as_mut().unwrap().items.push(full_roster.items[0].clone());
+                let roster=v.dot_library_observed.as_ref().unwrap();
+                let paint=v.library_url_paint_scope(id,cx).unwrap();
+                assert!(paint.pin(roster,&roster.items[0]).is_none());
+                assert!(v.library_url_scope(id,&roster.items[0],cx).is_err());
+                v.dot_library_observed=Some(full_roster);
+                // Fresh observation with identical display rows must
+                // invalidate an old painted click before a chooser opens.
+                v.dot_library_observed=Some(conclave::dot::library_url_only_roster_batch_for_desktop_fixture(&a, SECRET, 25).unwrap());
+                assert!(!v.library_url_scope_current(&old_scope,cx));
+                v.choose_library_url_output(&old_scope,w,cx);
+                assert!(v.library_url_picker.is_none());
+                // Group management still binds the current exact member epoch.
+                v.data.rooms.push(conclave::Room::new("Managed group",vec![id],conclave::RoomMode::Manual).unwrap());
+                let group=v.data.rooms.last().unwrap().id;
+                v.group_management=true;
+                let grouped=assert_scope(v,cx);
+                assert_eq!(grouped.base.owner,RoomOwner::Group(group));
+                assert_eq!(grouped.base.epoch,Some(v.data.rooms.last().unwrap().member_epoch(id).unwrap()));
+                assert!(!v.library_url_scope_current(&old_scope,cx));
+                v.group_management=false;
+                assert!(v.library_url_paint_scope(id,cx).is_none());
+                v.data=original;
+                v.dot_library_observed=Some(original_roster);
+                assert!(!v.library_url_scope_current(&grouped,cx));
+                cx.notify();
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        assert!(!cx.did_prompt_for_new_path());
         let first = dir.path().join("first-東京.bin");
         let other = dir.path().join("other.bin");
         let stale = dir.path().join("stale.bin");
@@ -874,7 +1031,10 @@ mod tests {
         cx.update_window(window, |_, w, app| {
             let v = view.read(app);
             let d = v.library_url_review_dialog.as_ref().unwrap();
-            assert_eq!(d.scope.generation, v.credentials.generation(id).unwrap());
+            assert_eq!(
+                d.scope.base.generation,
+                v.credentials.generation(id).unwrap()
+            );
             assert_eq!(d.destination.path(), first.as_path());
             assert!(!first.exists() && v.library_url_test_pending.is_none() && v.busy.is_empty());
             w.click("library-url-save-cancel", app);
