@@ -160,6 +160,83 @@ impl ScanPin {
         })
     }
 }
+/// Session-local explicit one-shot notice scope. Contains only route
+/// identities and revisions, never message text or credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GroupNoticePin {
+    room: Id,
+    watch: Id,
+    roster: [u8; 32],
+    lifecycle: Vec<Option<Id>>,
+    armed_ms: u64,
+}
+fn notice_lifecycle(state: &Snapshot, id: Id) -> Result<Vec<Option<Id>>> {
+    room(state, id)
+        .ok_or(Error::Conflict)?
+        .members
+        .iter()
+        .map(|member| state.account_lifecycle_revision(*member))
+        .collect()
+}
+impl GroupNoticePin {
+    pub fn capture(
+        state: &Snapshot,
+        credentials: &Credentials,
+        watched: (Id, Id),
+        armed_ms: u64,
+    ) -> Result<Self> {
+        let (id, watch) = watched;
+        if id.is_nil() || watch.is_nil() || armed_ms == 0 {
+            return Err(Error::Conflict);
+        }
+        let group = room(state, id).ok_or(Error::Conflict)?;
+        let roster = roster_digest(state, credentials, id)?;
+        if !group.members.iter().any(|&member| {
+            credentials.generation(member).is_some()
+                && state
+                    .active_account(member, RouteUse::Group(id))
+                    .is_ok_and(|active| {
+                        let account = active.account();
+                        account.provider == Provider::Dot
+                            && account.remote_profile.is_some()
+                            && account.remote_room.is_some()
+                    })
+        }) {
+            return Err(Error::Conflict);
+        }
+        Ok(Self {
+            room: id,
+            watch,
+            roster,
+            lifecycle: notice_lifecycle(state, id)?,
+            armed_ms,
+        })
+    }
+    pub fn room(&self) -> Id {
+        self.room
+    }
+    pub fn current(
+        &self,
+        state: &Snapshot,
+        credentials: &Credentials,
+        watched: Option<(Id, Id)>,
+    ) -> bool {
+        watched == Some((self.room, self.watch))
+            && roster_digest(state, credentials, self.room).ok() == Some(self.roster)
+            && notice_lifecycle(state, self.room).is_ok_and(|current| current == self.lifecycle)
+    }
+    /// The normal scan already proved its exact roster on both snapshots;
+    /// keep that shared evidence and independently check lifecycle revisions.
+    fn admits_scan(&self, before: &Snapshot, after: &Snapshot, pin: &ScanPin) -> bool {
+        let key = &pin.key;
+        self.room == key.room
+            && self.watch == key.watch
+            && self.roster == key.roster
+            && pin.started_ms >= self.armed_ms
+            && notice_lifecycle(before, self.room).is_ok_and(|current| current == self.lifecycle)
+            && notice_lifecycle(after, self.room).is_ok_and(|current| current == self.lifecycle)
+    }
+}
 pub struct ScanBoundary<'a> {
     pub anchor: Option<&'a str>,
     pub started_ms: u64,
@@ -531,9 +608,23 @@ impl GroupObservedUnread {
         credentials: &Credentials,
         completed: CompletedScan<'_>,
     ) {
+        self.complete_scan_with_notice(before, after, credentials, completed, None);
+    }
+    /// Same completed scan, with an optional independently armed notice.
+    /// Returns only admitted fresh public-message evidence, not completion.
+    /// Unread recording remains conditional on the original inactive-window
+    /// rule; a focused window may consume a one-shot without creating a marker.
+    pub fn complete_scan_with_notice(
+        &mut self,
+        before: &Snapshot,
+        after: &Snapshot,
+        credentials: &Credentials,
+        completed: CompletedScan<'_>,
+        notice: Option<&GroupNoticePin>,
+    ) -> bool {
         let key = &completed.pin.key;
         if self.watch != Some((key.room, key.watch)) {
-            return;
+            return false;
         }
         self.reconcile(after, credentials);
         let complete = completed.report.pages > 0
@@ -549,17 +640,17 @@ impl GroupObservedUnread {
             || !key.current(after, credentials)
         {
             self.discard_member_baseline(key.room, key.account.id, key.watch);
-            return;
+            return false;
         }
         let previous = self.baselines.remove(&key.account.id);
         if previous
             .as_ref()
             .is_some_and(|b| b.key == *key && completed.pin.started_ms < b.completed_ms)
         {
-            return; // backward clock; next clean scan is baseline only
+            return false; // backward clock; next clean scan is baseline only
         }
         if self.baselines.len() >= MAX_ROUTES {
-            return;
+            return false;
         }
         self.baselines.insert(
             key.account.id,
@@ -569,16 +660,26 @@ impl GroupObservedUnread {
             },
         );
         let Some(previous) = previous.filter(|b| b.key == *key) else {
-            return;
+            return false;
         };
-        if !completed.window_inactive {
-            return;
+        let notice = notice.filter(|pin| pin.admits_scan(before, after, completed.pin));
+        if !completed.window_inactive && notice.is_none() {
+            return false;
         }
         let fresh = fresh_group_rows(before, after, &completed, previous.completed_ms);
-        if fresh.is_empty()
+        let qualified_notice = notice.is_some_and(|pin| {
+            room(after, key.room).is_some_and(|group| {
+                group
+                    .messages
+                    .iter()
+                    .any(|row| fresh.contains_key(&row.id) && row.created_at_ms > pin.armed_ms)
+            })
+        });
+        if !completed.window_inactive
+            || fresh.is_empty()
             || (!self.markers.contains_key(&key.room) && self.markers.len() >= MAX_ROUTES)
         {
-            return;
+            return qualified_notice;
         }
         let markers = self.markers.entry(key.room).or_insert_with(|| RoomMarkers {
             roster: key.roster,
@@ -601,6 +702,7 @@ impl GroupObservedUnread {
         if changed {
             markers.revision = Id::new_v4();
         }
+        qualified_notice
     }
     pub fn read_pin(
         &self,
