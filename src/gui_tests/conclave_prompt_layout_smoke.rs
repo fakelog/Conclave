@@ -56,17 +56,31 @@ fn reveal(
     cx: &mut gpui_kit::App,
 ) {
     let id = id.into();
-    for _ in 0..12 {
-        if window.try_find(id.clone()).is_some_and(|e| e.visible()) {
-            return;
-        }
+    for _ in 0..20 {
+        let pane = window.find("workbench-tool-dialog").bounds();
+        let delta = if let Some(e) = window.try_find(id.clone()) {
+            let b = e.bounds();
+            if e.visible()
+                && b.origin.y >= pane.origin.y
+                && b.origin.y + b.size.height <= pane.origin.y + pane.size.height
+            {
+                return;
+            }
+            if b.origin.y < pane.origin.y {
+                150.
+            } else {
+                -150.
+            }
+        } else {
+            -150.
+        };
         window.scroll(
             "workbench-tool-dialog",
-            ScrollDelta::Pixels(point(px(0.), px(-140.))),
+            ScrollDelta::Pixels(point(px(0.), px(delta))),
             cx,
         );
     }
-    assert!(window.find(id).visible());
+    panic!("Prompt control center not reachable: {id:?}");
 }
 fn exercise(w: u32, h: u32) {
     let dir = tempfile::tempdir().unwrap();
@@ -190,19 +204,26 @@ fn exercise(w: u32, h: u32) {
             assert_eq!(std::fs::read(&path).unwrap(), baseline);
         });
         window.render_frame(cx);
+        let before_edit = view.read(cx).prompt_editor_pin(cx).unwrap();
+        reveal(window, "prompt-editor-alias", cx);
         window.click("prompt-editor-alias", cx);
         window.press("ctrl-a", cx);
         window.input("review", cx);
+        view.update(cx, |v, cx| {
+            v.prompt_save(&before_edit, window, cx);
+            v.prompt_cancel_editor(&before_edit, window, cx);
+            assert!(v.prompt_editor_open);
+            assert_eq!(v.prompt_alias.read(cx).value().as_ref(), "review");
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        });
         reveal(window, "prompt-save-local", cx);
         window.click("prompt-save-local", cx);
         assert!(view.read(cx).prompt_editor_open);
         assert!(window.find("prompt-editor-error").visible());
         assert_eq!(std::fs::read(&path).unwrap(), baseline);
-        window.click("prompt-editor-alias", cx);
-        window.press("ctrl-a", cx);
-        window.input("review-copy", cx);
         reveal(window, "prompt-reset-local", cx);
         window.click("prompt-reset-local", cx);
+        assert!(window.find("prompt-library-list").visible());
         assert_eq!(std::fs::read(&path).unwrap(), baseline);
         window.click("prompt-new-local", cx);
         assert!(view.read(cx).prompt_editor_open && view.read(cx).prompt_edit.is_none());
