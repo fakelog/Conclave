@@ -237,7 +237,7 @@ impl View {
         let enabled = paint.is_some_and(|p| p.enabled) && painted.is_some();
         let known = node.file_id.is_some();
         Button::new(SharedString::from(format!("lib-{}-save-{}", if known {"known"} else {"url"}, node.id)))
-            .small().outline().icon(gpui_kit::assets::IconName::Download).w(rems(2.)).h(rems(2.))
+            .small().outline().icon(gpui_kit::assets::IconName::ArrowDown).w(rems(2.)).h(rems(2.))
             .accessibility_label(format!("Save {}library file {} ({})", if known {""} else {"URL-only "}, node.title,node.id))
             .tooltip(format!("Save {} ({}). Choose a new local file and review; nothing downloaded before confirmation.",node.title,node.id))
             .disabled(!enabled)
