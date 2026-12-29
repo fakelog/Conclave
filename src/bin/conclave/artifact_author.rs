@@ -124,7 +124,7 @@ impl View {
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 mod tests {
     use super::*;
-    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
     use std::{cell::RefCell, rc::Rc};
 
     #[::core::prelude::v1::test]
