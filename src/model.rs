@@ -1310,7 +1310,11 @@ impl Snapshot {
     pub fn forget_account_pin(&mut self, id: Id) {
         self.pinned_accounts.retain(|&pinned| pinned != id);
     }
+    /// Configuration writes are account-level management, not historical
+    /// lookup. An unambiguous group owner is allowed; ambiguous identities
+    /// and routes cannot be edited through this low-level helper.
     pub fn account_mut(&mut self, id: Id) -> Result<&mut Account> {
+        self.active_account(id, crate::active_route::RouteUse::Management)?;
         self.accounts
             .iter_mut()
             .find(|a| a.id == id)

@@ -515,6 +515,53 @@ mod tests {
         assert!(state.account(a).is_ok());
     }
     #[test]
+    fn configuration_mutation_uses_active_management_not_historical_lookup() {
+        let mut state = Snapshot::default();
+        let a = account(&mut state, "one");
+        let b = account(&mut state, "two");
+        let missing = Id::new_v4();
+        assert!(matches!(state.account_mut(missing), Err(Error::NotFound)));
+        state.account_mut(a).unwrap().name = "Direct edit".into();
+        let room = state
+            .create_owned_room("group", vec![a], RoomMode::Manual)
+            .unwrap();
+        // A valid group owner has an account-level Management route, but
+        // still no independently active direct chat.
+        state.account_mut(a).unwrap().name = "Group edit".into();
+        assert_eq!(state.account(a).unwrap().name, "Group edit");
+        assert!(state.active_account(a, RouteUse::Direct).is_err());
+        assert!(state.active_account(a, RouteUse::Group(room)).is_ok());
+        state.validate().unwrap();
+
+        let before_conflict = state.clone();
+        state
+            .rooms
+            .push(Room::new("legacy duplicate", vec![a], RoomMode::Manual).unwrap());
+        let conflicted = serde_json::to_vec(&state).unwrap();
+        assert!(matches!(state.account_mut(a), Err(Error::Conflict)));
+        assert_eq!(state.account(a).unwrap().name, "Group edit");
+        assert_eq!(serde_json::to_vec(&state).unwrap(), conflicted);
+
+        state = before_conflict.clone();
+        let profile = state.account(a).unwrap().remote_profile.clone();
+        state.account_mut(b).unwrap().remote_profile = profile;
+        let conflicted = serde_json::to_vec(&state).unwrap();
+        for id in [a, b] {
+            assert!(matches!(state.account_mut(id), Err(Error::Conflict)));
+            assert!(state.account(id).is_ok());
+        }
+        assert_eq!(serde_json::to_vec(&state).unwrap(), conflicted);
+
+        state = before_conflict;
+        let duplicate = state.account(a).unwrap().clone();
+        state.accounts.push(duplicate);
+        let conflicted = serde_json::to_vec(&state).unwrap();
+        assert!(matches!(state.account_mut(a), Err(Error::Conflict)));
+        assert!(state.account(a).is_ok());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), conflicted);
+    }
+
+    #[test]
     fn worker_pin_checks_exact_lease_cancel_route_and_credential_generation() {
         let mut state = Snapshot::default();
         let id = account(&mut state, "worker");
@@ -799,6 +846,9 @@ mod tests {
             "dot-auth-status",
             "models",
             "schedule-tick",
+            "dot-workspace",
+            "settings",
+            "proxy",
         ] {
             assert!(preflight_cli_route(&state, &[cmd, &id]).is_ok(), "{cmd}");
         }
@@ -812,6 +862,7 @@ mod tests {
             "dot-auth-status",
             "models",
             "schedule-tick",
+            "dot-workspace",
             "settings",
             "proxy",
         ] {
