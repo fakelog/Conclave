@@ -882,6 +882,32 @@ mod native_tests {
             .unwrap();
     }
 
+    fn reveal_destination_control(w: &mut Window, cx: &mut App, id: &'static str) {
+        for _ in 0..20 {
+            let target = w.find(id);
+            let b = target.bounds();
+            let pane = w.find("selected-export-dialog-body").bounds();
+            if target.visible()
+                && b.origin.y >= pane.origin.y
+                && b.origin.y + b.size.height <= pane.origin.y + pane.size.height
+            {
+                return;
+            }
+            let dy = if b.origin.y < pane.origin.y {
+                120.
+            } else {
+                -120.
+            };
+            w.scroll(
+                "selected-export-dialog-body",
+                ScrollDelta::Pixels(point(px(0.), px(dy))),
+                cx,
+            );
+            w.render_frame(cx);
+        }
+        panic!("Cannot reveal selected export action {id}");
+    }
+
     fn exercise_system_destination(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace.json");
@@ -968,6 +994,7 @@ mod native_tests {
         let choose = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, w, cx| {
                 w.render_frame(cx);
+                reveal_destination_control(w, cx, "selected-export-choose-destination");
                 assert!(w.find("selected-export-choose-destination").visible());
                 w.click("selected-export-choose-destination", cx);
                 assert!(
@@ -1058,6 +1085,7 @@ mod native_tests {
         // Format switch also invalidates source/chooser even if path same.
         choose(cx);
         cx.update_window(window, |_, w, app| {
+            reveal_destination_control(w, app, "selected-export-markdown");
             w.click("selected-export-markdown", app);
         })
         .unwrap();
@@ -1078,6 +1106,7 @@ mod native_tests {
             assert_eq!(d.path_value, markdown.to_str().unwrap());
             assert!(d.destination.is_none());
             assert_eq!(w.find("selected-export-save").disabled(), Some(true));
+            reveal_destination_control(w, app, "selected-export-copy-markdown");
             w.click("selected-export-copy-markdown", app);
             assert!(
                 view.read(app)
