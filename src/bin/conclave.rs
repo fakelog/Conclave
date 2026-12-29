@@ -13339,10 +13339,10 @@ impl View {
         }
         let hits = current_direct_message_hits(&self.data, account, &query);
         if let Some(pin) = self.direct_search.as_mut() {
-            pin.last_query = query;
+            pin.last_query = query.clone();
             pin.selected = hits.first().copied();
         }
-        self.scroll_direct_search(cx);
+        self.scroll_direct_search(Some((account, query, hits)), cx);
     }
     fn toggle_direct_search(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         let Some(account) = self.direct_search_account().filter(|a| a.id == id).cloned() else {
@@ -13374,7 +13374,11 @@ impl View {
         }
         cx.notify();
     }
-    fn scroll_direct_search(&mut self, cx: &mut Context<Self>) {
+    fn scroll_direct_search(
+        &mut self,
+        same_event_hits: Option<(Id, String, Vec<Id>)>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pin) = self.direct_search.as_ref() else {
             return;
         };
@@ -13385,7 +13389,18 @@ impl View {
         }
         let query = self.direct_search_query.read(cx).value().to_string();
         let messages = self.data.messages(pin.account.id);
-        let hits = current_direct_message_hits(&self.data, pin.account.id, &query);
+        // Query edits and Next/Previous already scanned the same borrowed
+        // View state this event. Reuse that owned vector only for the exact
+        // current account/query. Focus may end composition; if input changed,
+        // the old behavior still obtains a fresh result. No retained cache.
+        let hits = match same_event_hits {
+            Some((account, scanned_query, hits))
+                if account == pin.account.id && scanned_query == query =>
+            {
+                hits
+            }
+            _ => current_direct_message_hits(&self.data, pin.account.id, &query),
+        };
         let selected = pin
             .selected
             .filter(|id| hits.contains(id))
@@ -13423,11 +13438,9 @@ impl View {
             cx.notify();
             return;
         }
-        let hits = current_direct_message_hits(
-            &self.data,
-            pin.account.id,
-            &self.direct_search_query.read(cx).value(),
-        );
+        let account = pin.account.id;
+        let query = self.direct_search_query.read(cx).value().to_string();
+        let hits = current_direct_message_hits(&self.data, account, &query);
         let next = direct_hit_step(&hits, pin.selected, direction);
         if let Some(pin) = self.direct_search.as_mut() {
             pin.selected = next;
@@ -13436,7 +13449,7 @@ impl View {
             .read(cx)
             .focus_handle(cx)
             .focus(w, cx);
-        self.scroll_direct_search(cx);
+        self.scroll_direct_search(Some((account, query, hits)), cx);
     }
     fn toggle_direct_search_filter(&mut self, cx: &mut Context<Self>) {
         let Some(pin) = self.direct_search.as_ref() else {
@@ -13450,7 +13463,7 @@ impl View {
         if let Some(pin) = self.direct_search.as_mut() {
             pin.filter = !pin.filter;
         }
-        self.scroll_direct_search(cx);
+        self.scroll_direct_search(None, cx);
     }
     fn sync_virtual_direct(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
