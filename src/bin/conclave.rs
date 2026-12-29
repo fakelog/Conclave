@@ -14006,6 +14006,10 @@ impl View {
             .child(
                 v_flex()
                     .id("conversation-composer")
+                    .when_some(self.dot_reply_review.filter(|_|is_dot&&!room&&self.reply_intent_pending()),|panel,review|panel
+                        .capture_action(cx.listener(move|this,_:&gpui_kit::component::input::Escape,w,cx|{
+                            if this.keyboard_cancel_dot_reply(id,review,w,cx){cx.stop_propagation();}
+                        })))
                     .on_action(cx.listener(|this,_:&gpui_kit::component::input::Escape,_,cx|{
                         if this.has_mention_suggestions(cx) {
                             this.dismiss_mention_suggestions(cx);

@@ -741,6 +741,7 @@ fn native_dot_reply_selection_cancel_and_plain_send_fences() {
     }
 }
 fn exercise_reply_selection(width: f32, height: f32) {
+    use gpui_kit::{EntityInputHandler as _, Focusable as _, component::WindowExt as _};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspace.json");
     let store = Store::new(path.clone()).lock().unwrap();
@@ -913,13 +914,14 @@ fn exercise_reply_selection(width: f32, height: f32) {
             "My unsent reply"
         );
         assert_ne!(w.find("send").disabled(), Some(true));
-        w.click(action, cx);
+        w.click(action.clone(), cx);
         w.render_frame(cx);
         view.update(cx, |v, cx| {
             let review = v.dot_reply_review;
             assert_ne!(review, old_review); // even the same target and caption
             assert!(v.reply_confirmation_current(aid, review, old_caption, cx));
             v.cancel_dot_reply(old_review, w, cx);
+            assert!(!v.keyboard_cancel_dot_reply(aid, old_review.unwrap(), w, cx));
             v.send_dot_reply(aid, old_review, old_caption, w, cx);
             assert_eq!(v.dot_reply_review, review);
             assert!(v.reply_intent_pending());
@@ -931,6 +933,98 @@ fn exercise_reply_selection(width: f32, height: f32) {
             assert!(v.busy.is_empty());
             v.composer
                 .update(cx, |input, cx| input.set_value("My unsent reply", w, cx));
+            v.toggle_direct_search(aid, w, cx);
+            assert!(!v.keyboard_cancel_dot_reply(aid, review.unwrap(), w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        // Find owns Escape when its query has focus, not the reply composer.
+        assert!(view.read(cx).direct_search.is_some());
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).direct_search.is_none());
+        assert!(view.read(cx).reply_intent_pending());
+        let review = view.read(cx).dot_reply_review.unwrap();
+
+        // An actual covering Kit dialog owns the key and the old composer
+        // action cannot cancel its underlying reply.
+        let covering = w.open_dialog(cx, |dialog, _, _| dialog.title("Synthetic covering dialog"));
+        view.update(cx, |v, cx| {
+            assert!(!v.keyboard_cancel_dot_reply(aid, review, w, cx));
+        });
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).reply_intent_pending());
+        w.close_dialog_by_id(covering, cx);
+
+        // Multiline stock Textarea supports extra cursors. The first Escape
+        // collapses them, never the quote.
+        view.update(cx, |v, cx| {
+            v.composer.read(cx).focus_handle(cx).focus(w, cx);
+            v.composer.update(cx, |input, cx| {
+                input.set_selections(vec![(0..0, false), (3..3, false)], cx);
+                assert_eq!(input.selections().len(), 2);
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).composer.read(cx).selections().len(), 1);
+        assert_eq!(view.read(cx).dot_reply_review, Some(review));
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).reply_intent_pending());
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "My unsent reply"
+        );
+        w.click(action.clone(), cx);
+        w.render_frame(cx);
+        let review = view.read(cx).dot_reply_review.unwrap();
+
+        // First Escape with marked text belongs to stock Input. Reuse the
+        // identical literal text so IME cancellation cannot change the draft.
+        view.update(cx, |v, cx| {
+            v.composer.read(cx).focus_handle(cx).focus(w, cx);
+            let text = "My unsent reply";
+            v.composer.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(
+                    Some(0..text.len()),
+                    text,
+                    Some(0..text.len()),
+                    w,
+                    cx,
+                );
+                assert!(input.is_composing());
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).composer.read(cx).is_composing());
+        assert_eq!(view.read(cx).dot_reply_review, Some(review));
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "My unsent reply"
+        );
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).reply_intent_pending());
+        assert_eq!(
+            view.read(cx).composer.read(cx).value().as_ref(),
+            "My unsent reply"
+        );
+        assert!(view.read(cx).busy.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // A stale quote can still be explicitly cancelled, without requiring
+        // current send admission or falling through to plain Send.
+        w.click(action, cx);
+        w.render_frame(cx);
+        view.update(cx, |v, cx| {
             v.credentials
                 .set(aid, "replacement-fixture-token".into())
                 .unwrap();
@@ -941,7 +1035,10 @@ fn exercise_reply_selection(width: f32, height: f32) {
         assert_eq!(w.find("dot-reply-send").disabled(), Some(true));
         assert_eq!(w.find("send").disabled(), Some(true));
         assert!(w.try_find("dot-reply-preview").is_none());
-        w.click("dot-reply-cancel", cx);
+        view.update(cx, |v, cx| {
+            v.composer.read(cx).focus_handle(cx).focus(w, cx)
+        });
+        w.press("escape", cx);
         w.render_frame(cx);
         assert!(!view.read(cx).reply_intent_pending());
         assert_eq!(

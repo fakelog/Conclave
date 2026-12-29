@@ -746,11 +746,41 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
+        // A cancelled local file read can still own a lease after the
+        // dialog is gone. Escape must not discard the quoted reply here.
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.reply_files_read = Some(ReplyFilesRead {
+                    dialog: Id::new_v4(),
+                    token: Id::new_v4(),
+                    flag: Arc::new(AtomicBool::new(true)),
+                });
+                v.composer.read(cx).focus_handle(cx).focus(w, cx);
+                cx.notify();
+            });
+            w.render_frame(app);
+            w.press("escape", app);
+            assert!(view.read(app).reply_intent_pending());
+            assert_eq!(view.read(app).dot_reply_review, Some(review));
+            assert_eq!(
+                view.read(app).composer.read(app).value().as_ref(),
+                "Reviewed caption"
+            );
+            view.update(app, |v, cx| {
+                v.reply_files_read = None;
+                cx.notify();
+            });
+        })
+        .unwrap();
         let open_and_prepare = |cx: &mut gpui_kit::HeadlessAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
                 assert_ne!(w.find("dot-reply-files-open").disabled(), Some(true));
                 w.click("dot-reply-files-open", app);
+                view.update(app, |v, cx| {
+                    assert!(!v.keyboard_cancel_dot_reply(id, review, w, cx));
+                    assert!(v.reply_intent_pending());
+                });
                 let failed_status = system_chooser_failure_status(SystemChooserFailure::Read);
                 for (result, expected) in [
                     (Err(()), failed_status.as_str()),

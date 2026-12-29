@@ -81,6 +81,57 @@ impl View {
         }
         cx.notify();
     }
+    /// The composer owns this shortcut only for its exact painted reply.
+    /// Capture before Input's Escape: stock Input unmarks IME and propagates,
+    /// so cancelling from the bubble phase would consume that first Escape.
+    pub(super) fn keyboard_cancel_dot_reply(
+        &mut self,
+        id: Id,
+        review: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.selection != Selection::Account(id)
+            || self.group_management
+            || self.dot_pane == DotPane::Native
+            || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.vault_busy
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.direct_reader.is_some()
+            || self.prompt_fill.is_some()
+            || self.data.require_direct_owner(id).is_err()
+            || !self
+                .data
+                .account(id)
+                .is_ok_and(|a| a.provider == Provider::Dot)
+            || !self.reply_intent_pending()
+            || self.dot_reply_review != Some(review)
+            || self.reply_files_local_active()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+            || self.has_mention_suggestions(cx)
+            || self.has_slash_suggestions(cx)
+        {
+            return false;
+        }
+        let input = self.composer.read(cx);
+        if input.is_composing()
+            || input.selections().len() != 1
+            || !input.focus_handle(cx).is_focused(w)
+        {
+            return false;
+        }
+        // Cancellation intentionally remains available for a stale reply
+        // selection. It is not send admission and must not modify the text.
+        self.cancel_dot_reply(Some(review), w, cx);
+        !self.reply_intent_pending()
+    }
+
     pub(super) fn cancel_dot_reply(
         &mut self,
         review: Option<Id>,
