@@ -298,6 +298,48 @@ impl<'a> SearchDeletion<'a> {
     }
 }
 
+/// Per-conversation Find: visible public text only, including a classified
+/// final's displayed body rather than protocol prefix. Retained private
+/// history and remotely deleted rows never participate.
+pub fn group_find_hits(data: &Snapshot, room: Id, query: &str) -> Vec<Id> {
+    let wanted = query.trim().to_lowercase();
+    if wanted.is_empty() || wanted.len() > 4096 {
+        return Vec::new();
+    }
+    let Some(r) = data.rooms.iter().find(|r| r.id == room) else {
+        return Vec::new();
+    };
+    // Match the same first-room provenance as the singleton lookup.
+    // On short histories a full global marker index is more expensive;
+    // long populated projections reuse the exact ephemeral index.
+    let has_deletions = !data.dot_tombstones.is_empty() && !r.projection_provenance.is_empty();
+    let deleted =
+        (has_deletions && r.messages.len() >= 100 && r.projection_provenance.len() >= 100)
+            .then(|| data.dot_group_deleted_rows(room));
+    let mut stamp = 0;
+    let mut hits = Vec::new();
+    for m in &r.messages {
+        if m.created_at_ms != 0 {
+            stamp = m.created_at_ms;
+        }
+        let undeleted = !has_deletions
+            || deleted.as_ref().map_or_else(
+                || data.dot_group_message_deleted_at(room, m.id).is_none(),
+                |rows| !rows.contains(&m.id),
+            );
+        if undeleted
+            && crate::artifact_gallery::group_reply_text(m)
+                .to_lowercase()
+                .contains(&wanted)
+        {
+            hits.push((stamp, m.id));
+        }
+    }
+    // BotArk uses stable timestamp order, preserving transcript order for ties.
+    hits.sort_by_key(|(stamp, _)| *stamp);
+    hits.into_iter().map(|(_, id)| id).collect()
+}
+
 pub fn search(snapshot: &Snapshot, query: &str, limit: usize) -> Result<Results> {
     let trimmed = query.trim();
     if trimmed.is_empty()
@@ -1275,5 +1317,132 @@ mod tests {
         assert_eq!(old.total, 2);
         assert_search_same(&old, &new);
         assert!(new.hits.iter().all(|h| !h.snippet.contains("must not")));
+    }
+
+    fn legacy_group_find_hits(data: &Snapshot, room: Id, query: &str) -> Vec<Id> {
+        let wanted = query.trim().to_lowercase();
+        if wanted.is_empty() || wanted.len() > 4096 {
+            return Vec::new();
+        }
+        let Some(r) = data.rooms.iter().find(|r| r.id == room) else {
+            return Vec::new();
+        };
+        let mut stamp = 0;
+        let mut hits = Vec::new();
+        for m in &r.messages {
+            if m.created_at_ms != 0 {
+                stamp = m.created_at_ms;
+            }
+            if data.dot_group_message_deleted_at(room, m.id).is_none()
+                && crate::artifact_gallery::group_reply_text(m)
+                    .to_lowercase()
+                    .contains(&wanted)
+            {
+                hits.push((stamp, m.id));
+            }
+        }
+        // BotArk uses stable timestamp order, preserving transcript order for ties.
+        hits.sort_by_key(|(stamp, _)| *stamp);
+        hits.into_iter().map(|(_, id)| id).collect()
+    }
+
+    #[test]
+    fn group_find_bulk_matches_legacy_exact_order_and_historical_scope() {
+        for rows in [1, 10, 99, 100, 101] {
+            let data = scan_group_rows(rows);
+            let room = data.rooms[0].id;
+            for query in [
+                "",
+                "  ",
+                "NeEdLe",
+                "ordinary",
+                "absent",
+                "[FINAL]",
+                &"x".repeat(4097),
+            ] {
+                assert_eq!(
+                    group_find_hits(&data, room, query),
+                    legacy_group_find_hits(&data, room, query),
+                    "{rows} rows, {query}"
+                );
+            }
+        }
+        let mut data = scan_group_rows(100);
+        let room = data.rooms[0].id;
+        let first = data.rooms[0].messages[0].clone();
+        let third = data.rooms[0].messages[2].clone();
+        let first_member = first.member.unwrap();
+        assert_eq!(first.remote_id, third.remote_id);
+        assert!(data.dot_group_message_deleted_at(room, first.id).is_some());
+        assert!(data.dot_group_message_deleted_at(room, third.id).is_none());
+        // Existing final classification and timestamp carry semantics.
+        let member = data.rooms[0].members[1];
+        let mut final_row = Message::new(
+            Role::Assistant,
+            "[FINAL] Visible final body".into(),
+            Some(member),
+            Delivery::Accepted,
+        )
+        .unwrap();
+        final_row.created_at_ms = 1;
+        let final_id = final_row.id;
+        let mut zero = Message::new(
+            Role::System,
+            "Visible zero stamp".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        zero.created_at_ms = 0;
+        let zero_id = zero.id;
+        data.rooms[0].messages.splice(1..1, [final_row, zero]);
+        assert_eq!(
+            group_find_hits(&data, room, "visible"),
+            vec![final_id, zero_id]
+        );
+        assert!(group_find_hits(&data, room, "[FINAL]").is_empty());
+        // Add an exact private-only row; not part of the public search.
+        data.conversations
+            .get_mut(&first_member)
+            .unwrap()
+            .messages
+            .push(
+                Message::new(Role::User, "PRIVATE ONLY".into(), None, Delivery::Accepted).unwrap(),
+            );
+        assert!(group_find_hits(&data, room, "PRIVATE ONLY").is_empty());
+        let compare = |data: &Snapshot| {
+            for query in [
+                "needle",
+                "ordinary",
+                "visible",
+                "PRIVATE ONLY",
+                "[FINAL]",
+                "absent",
+            ] {
+                assert_eq!(
+                    group_find_hits(data, room, query),
+                    legacy_group_find_hits(data, room, query),
+                    "{query}"
+                );
+            }
+        };
+        compare(&data);
+        let mut no_markers = data.clone();
+        no_markers.dot_tombstones = Default::default();
+        compare(&no_markers);
+        assert!(group_find_hits(&no_markers, room, "needle").contains(&first.id));
+        // Exact historical scope survives membership exit; same ID from
+        // another member is still live even with an identical remote ID.
+        data.remove_owned_member(room, first_member).unwrap();
+        assert!(data.dot_group_message_deleted_at(room, first.id).is_some());
+        assert!(data.dot_group_message_deleted_at(room, third.id).is_none());
+        compare(&data);
+        let mut duplicate = data.rooms[0].clone();
+        duplicate.projection_provenance.clear();
+        data.rooms.push(duplicate);
+        compare(&data);
+        data.rooms.swap(0, 1);
+        compare(&data);
+        assert!(group_find_hits(&data, room, "needle").contains(&first.id));
     }
 }

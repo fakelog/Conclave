@@ -40,30 +40,7 @@ pub(super) struct GroupFind {
 /// Match the visible text (including classified final body, not its hidden
 /// protocol prefix), never deleted rows or retained per-account history.
 fn group_hits(data: &Snapshot, room: Id, query: &str) -> Vec<Id> {
-    let wanted = query.trim().to_lowercase();
-    if wanted.is_empty() || wanted.len() > 4096 {
-        return Vec::new();
-    }
-    let Some(r) = data.rooms.iter().find(|r| r.id == room) else {
-        return Vec::new();
-    };
-    let mut stamp = 0;
-    let mut hits = Vec::new();
-    for m in &r.messages {
-        if m.created_at_ms != 0 {
-            stamp = m.created_at_ms;
-        }
-        if data.dot_group_message_deleted_at(room, m.id).is_none()
-            && conclave::artifact_gallery::group_reply_text(m)
-                .to_lowercase()
-                .contains(&wanted)
-        {
-            hits.push((stamp, m.id));
-        }
-    }
-    // BotArk uses stable timestamp order, preserving transcript order for ties.
-    hits.sort_by_key(|(stamp, _)| *stamp);
-    hits.into_iter().map(|(_, id)| id).collect()
+    conclave::search::group_find_hits(data, room, query)
 }
 
 impl View {
@@ -478,6 +455,48 @@ mod tests {
         assert!(data.dot_group_message_deleted_at(room, deleted).is_some());
         (data, room, a.id, b.id, first.unwrap(), last.unwrap())
     }
+    /// Add exact canonical/public pairs without exposing retained private
+    /// rows or changing any group ownership. Equal remote IDs deliberately
+    /// occur in separate member scopes.
+    fn add_projected_fillers(data: &mut Snapshot, room: Id, before: Id, count: usize) {
+        let members = data.rooms[0].members.clone();
+        let insert = data.rooms[0]
+            .messages
+            .iter()
+            .position(|m| m.id == before)
+            .unwrap();
+        let mut projected = Vec::new();
+        for i in 0..count {
+            let a = data.account(members[i % members.len()]).unwrap().clone();
+            let epoch = data.rooms[0].member_epoch(a.id).unwrap();
+            let mut source = Message::new(
+                Role::Assistant,
+                format!("Public projected filler {i}"),
+                None,
+                Delivery::Accepted,
+            )
+            .unwrap();
+            source.remote_id = Some(format!("find-same-{}", i / members.len()));
+            source.created_at_ms = epoch.joined_at_ms + 2 + (i / members.len()) as u64;
+            let mut row = source.clone();
+            row.id = Id::new_v4();
+            row.member = Some(a.id);
+            let stamp =
+                conclave::room_projected_provenance::ProjectionProvenance::new(&a, epoch, &source)
+                    .unwrap();
+            data.conversations
+                .get_mut(&a.id)
+                .unwrap()
+                .messages
+                .push(source);
+            data.rooms[0].projection_provenance.insert(row.id, stamp);
+            projected.push(row);
+        }
+        data.rooms[0].messages.splice(insert..insert, projected);
+        assert_eq!(data.rooms[0].id, room);
+        data.validate().unwrap();
+    }
+
     #[::core::prelude::v1::test]
     fn group_find_only_public_undeleted_rows_and_scope_epochs() {
         let (mut data, room, _, b, first, last) = fixture();
@@ -534,6 +553,7 @@ mod tests {
         let private = data.messages(a)[0].id;
         let deleted = data.rooms[0].messages.last().unwrap().id;
         if long {
+            add_projected_fillers(&mut data, room, last, 100);
             let insert = data.rooms[0]
                 .messages
                 .iter()
