@@ -1276,22 +1276,23 @@ impl ApprovedFiles {
         let rid = latest.id.to_string();
         let mut body = json!({"content":{"text":latest.text,"attachments":attachments},
             "request_id":rid,"idempotency_token":rid});
-        // Upload may take time. A combined reply requires a second fresh
-        // exact DM/target read before its one final POST. Orphan uploads
-        // may remain after refusal; never delete, retry or send plain files.
-        let final_proof = if let Some(target) = &self.reply_target {
-            #[cfg(not(test))]
-            let fresh = adapter.dot_verify_room(account, secret, cancel)?;
-            #[cfg(test)]
-            let fresh = adapter.dot_verify_room_fixture(account, secret, cancel, root.clone())?;
-            if !fresh.matches(account, key)
-                || fresh.profile() != proof.profile()
-                || fresh.room() != room
-                || fresh.dot_member() != proof.dot_member()
-                || fresh.human_member() != proof.human_member()
-            {
-                return Err(Error::Conflict);
-            }
+        // Upload may take time. Every multipart batch needs a second fresh
+        // exact DM proof before its final message POST; an optional reply
+        // also needs a new exact target read. Never send to changed members
+        // or fall back to text/partial files. Orphan uploads may remain.
+        #[cfg(not(test))]
+        let fresh = adapter.dot_verify_room(account, secret, cancel)?;
+        #[cfg(test)]
+        let fresh = adapter.dot_verify_room_fixture(account, secret, cancel, root.clone())?;
+        if !fresh.matches(account, key)
+            || fresh.profile() != proof.profile()
+            || fresh.room() != room
+            || fresh.dot_member() != proof.dot_member()
+            || fresh.human_member() != proof.human_member()
+        {
+            return Err(Error::Conflict);
+        }
+        if let Some(target) = &self.reply_target {
             #[cfg(not(test))]
             let fresh_scope =
                 adapter.dot_verify_reply_file_target(account, secret, &fresh, target, cancel)?;
@@ -1309,21 +1310,14 @@ impl ApprovedFiles {
             }
             body["reply_to"] =
                 json!({"message_id":target.remote_id.as_deref().ok_or(Error::Conflict)?});
-            Some(fresh)
-        } else {
-            None
-        };
+        }
         cancelled(cancel)?;
         let request = authenticated_post(&client, account, key, send).json(&body);
         progress.phase = FileSendPhase::MessagePost;
         let response = crate::Adapter::checked_dot(request.send())?;
         progress.phase = FileSendPhase::MessageReceipt;
         let result = read_response(response)?;
-        let remote = crate::dot::accepted_verified_message(
-            &result,
-            final_proof.as_ref().unwrap_or(&proof),
-            latest.id,
-        )?;
+        let remote = crate::dot::accepted_verified_message(&result, &fresh, latest.id)?;
         if let Some(target) = &self.reply_target
             && (result
                 .pointer("/reply_to/message_id")

@@ -149,6 +149,10 @@ enum RoomFixture {
     SecondHttp,
     SecondForeignRoom,
     SecondDuplicate,
+    PostUploadStaleProfile,
+    PostUploadForeignRoom,
+    PostUploadHumanChanged,
+    PostUploadDotChanged,
     FinalHttp,
     MissingFileId,
     MissingRequestEcho,
@@ -192,7 +196,11 @@ fn room_fixture_expected(
             RoomFixture::SecondHttp
             | RoomFixture::SecondForeignRoom
             | RoomFixture::SecondDuplicate => 4,
-            _ => 5,
+            RoomFixture::PostUploadStaleProfile => 5,
+            RoomFixture::PostUploadForeignRoom
+            | RoomFixture::PostUploadHumanChanged
+            | RoomFixture::PostUploadDotChanged => 6,
+            _ => 7,
         };
         let mut observed = Vec::new();
         for step in 0..count {
@@ -223,24 +231,34 @@ fn room_fixture_expected(
                 req.headers
                     .contains("x-openai-expected-account-id: workspace-fixture")
             );
-            if step == 0 {
+            if step == 0 || step == 4 {
                 assert_eq!(req.line, "GET /backend-api/tbo/profile-fixture HTTP/1.1");
                 let mut proof = json!({"id":"profile-fixture","display_name":"Dot","messaging_room_id":"room-fixture","active_root_thread_id":"root-fixture","status":"active"});
-                if matches!(mode, RoomFixture::StaleProfile) {
+                if (step == 0 && matches!(mode, RoomFixture::StaleProfile))
+                    || (step == 4 && matches!(mode, RoomFixture::PostUploadStaleProfile))
+                {
                     proof["messaging_room_id"] = json!("stale-room");
                 }
                 response(&mut socket, "200 OK", Some(proof));
                 observed.push(req);
                 continue;
             }
-            if step == 1 {
+            if step == 1 || step == 5 {
                 assert_eq!(
                     req.line,
                     "GET /backend-api/messaging/rooms/room-fixture HTTP/1.1"
                 );
                 let mut proof = json!({"type":"DM","app_source":"chatgpt:messaging","id":"room-fixture","aeon_id":"profile-fixture","members":[{"account_user_id":"fixture-dot","aeon_id":"profile-fixture"},{"account_user_id":"fixture-human"}]});
-                if matches!(mode, RoomFixture::ForeignRoom) {
+                if (step == 1 && matches!(mode, RoomFixture::ForeignRoom))
+                    || (step == 5 && matches!(mode, RoomFixture::PostUploadForeignRoom))
+                {
                     proof["aeon_id"] = json!("other-dot");
+                }
+                if step == 5 && matches!(mode, RoomFixture::PostUploadHumanChanged) {
+                    proof["members"][1]["account_user_id"] = json!("different-human");
+                }
+                if step == 5 && matches!(mode, RoomFixture::PostUploadDotChanged) {
+                    proof["members"][0]["account_user_id"] = json!("different-dot-member");
                 }
                 response(&mut socket, "200 OK", Some(proof));
                 observed.push(req);
@@ -419,6 +437,8 @@ fn mixed_attachment_exact_sanitized_order_and_one_strict_message_no_fallback() {
         RoomFixture::SecondDuplicate,
         RoomFixture::SecondHttp,
         RoomFixture::StaleProfile,
+        RoomFixture::PostUploadHumanChanged,
+        RoomFixture::PostUploadDotChanged,
         RoomFixture::MissingRequestEcho,
     ] {
         let (dir, store, mut state, a, credentials) = mixed_setup();
@@ -485,6 +505,17 @@ fn mixed_attachment_exact_sanitized_order_and_one_strict_message_no_fallback() {
             successful || matches!(mode, RoomFixture::MissingRequestEcho)
         );
         assert_eq!(report.diagnostic().is_none(), successful);
+        if matches!(
+            mode,
+            RoomFixture::PostUploadHumanChanged | RoomFixture::PostUploadDotChanged
+        ) {
+            let diagnostic = report.diagnostic().unwrap();
+            assert_eq!(diagnostic.phase, FileSendPhase::BeforeMessage);
+            assert_eq!(diagnostic.confirmed_uploads, 2);
+            assert_eq!(diagnostic.cause, FileFailureCause::Conflict);
+            assert!(!diagnostic.message_may_have_been_attempted());
+            assert_eq!(requests.len(), 6);
+        }
         let result = store.finish_dot_file_report(&mut state, a.id, &message, report);
         assert_eq!(result.is_ok(), successful);
         assert_eq!(
@@ -814,9 +845,9 @@ fn room_multipart_exact_reviewed_bytes_and_one_message() {
             m.dot_file_upload
         );
         let requests = worker.join().unwrap();
-        let sent: Value = serde_json::from_slice(&requests[4].body).unwrap();
+        let sent: Value = serde_json::from_slice(&requests[6].body).unwrap();
         assert_eq!(sent["request_id"], m.id.to_string());
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 7);
     }
 }
 #[test]
@@ -830,11 +861,15 @@ fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
         (RoomFixture::SecondHttp, 4),
         (RoomFixture::SecondForeignRoom, 4),
         (RoomFixture::SecondDuplicate, 4),
-        (RoomFixture::FinalHttp, 5),
-        (RoomFixture::MissingRequestEcho, 5),
-        (RoomFixture::WrongRequestEcho, 5),
-        (RoomFixture::ForeignActor, 5),
-        (RoomFixture::BotActor, 5),
+        (RoomFixture::PostUploadStaleProfile, 5),
+        (RoomFixture::PostUploadForeignRoom, 6),
+        (RoomFixture::PostUploadHumanChanged, 6),
+        (RoomFixture::PostUploadDotChanged, 6),
+        (RoomFixture::FinalHttp, 7),
+        (RoomFixture::MissingRequestEcho, 7),
+        (RoomFixture::WrongRequestEcho, 7),
+        (RoomFixture::ForeignActor, 7),
+        (RoomFixture::BotActor, 7),
     ] {
         let a = account();
         let dir = tempfile::tempdir().unwrap();
@@ -864,6 +899,10 @@ fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
             | RoomFixture::SecondHttp
             | RoomFixture::SecondForeignRoom
             | RoomFixture::SecondDuplicate => (FileSendPhase::Multipart, 1),
+            RoomFixture::PostUploadStaleProfile
+            | RoomFixture::PostUploadForeignRoom
+            | RoomFixture::PostUploadHumanChanged
+            | RoomFixture::PostUploadDotChanged => (FileSendPhase::BeforeMessage, 2),
             RoomFixture::FinalHttp => (FileSendPhase::MessagePost, 2),
             _ => (FileSendPhase::MessageReceipt, 2),
         };
@@ -875,7 +914,22 @@ fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
             ),
             (phase, confirmed, 2)
         );
-        assert_eq!(diagnostic.message_may_have_been_attempted(), count == 5);
+        assert_eq!(diagnostic.message_may_have_been_attempted(), count == 7);
+        if matches!(
+            mode,
+            RoomFixture::PostUploadStaleProfile
+                | RoomFixture::PostUploadForeignRoom
+                | RoomFixture::PostUploadHumanChanged
+                | RoomFixture::PostUploadDotChanged
+        ) {
+            assert_eq!(diagnostic.cause, FileFailureCause::Conflict);
+            assert!(
+                diagnostic
+                    .label()
+                    .contains("Final message POST was not attempted by this client.")
+            );
+            assert!(diagnostic.label().contains("uploaded files may remain."));
+        }
         if matches!(mode, RoomFixture::CancelAfterFirst) {
             assert_eq!(diagnostic.cause, FileFailureCause::Cancelled);
         }
@@ -931,7 +985,16 @@ fn room_partial_uploads_and_uncorrelated_receipts_are_unknown_no_fallback() {
             .unwrap()
             .total_files = 3;
         assert!(invalid.validate().is_err());
-        assert_eq!(worker.join().unwrap().len(), count);
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), count);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.line.starts_with("POST ")
+                    && request.line.contains("/messages HTTP/1.1"))
+                .count(),
+            usize::from(count == 7)
+        );
     }
 }
 #[test]
@@ -2460,7 +2523,7 @@ fn reviewed_plain_text_with_pnm_like_prefix_is_not_an_image_upload() {
         .unwrap()
         .send_room_inner(&a, &m, Some("fixture-room-token"), &cancel, root);
     assert!(matches!(&result,Ok(SendOutcome::Accepted{remote_id:Some(id)})if id=="room-message"));
-    assert_eq!(witness.join().unwrap().len(), 5);
+    assert_eq!(witness.join().unwrap().len(), 7);
     store
         .finish_dot_file_message(&mut state, a.id, &m, result)
         .unwrap();
