@@ -2,7 +2,8 @@
 //! A first complete scan is a baseline, not unread history or a reply.
 use crate::{
     Account, Credentials, Delivery, Error, Id, MemberEpoch, Message, Provider, Result, Role, Room,
-    Snapshot, active_route::RouteUse, dot_history_cursor::CatchUpReport, observed_unread::Summary,
+    Snapshot, active_route::RouteUse, dot_history_cursor::CatchUpReport,
+    dot_tombstone::DirectDeletionIndex, observed_unread::Summary,
     room_projected_provenance::ProjectionProvenance,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -213,6 +214,40 @@ impl GroupReadPin {
     }
 }
 
+fn row_matches(
+    account: &Account,
+    epoch: MemberEpoch,
+    row: &Message,
+    stamp: &ProjectionProvenance,
+) -> bool {
+    stamp.matches(account, epoch)
+        && row.role == Role::Assistant
+        && row.delivery == Delivery::Accepted
+        && row.member == Some(stamp.member)
+        && row.remote_id.as_deref() == Some(stamp.remote_id.as_str())
+}
+
+fn verified_source<'a>(
+    account: &Account,
+    row: &Message,
+    stamp: &ProjectionProvenance,
+    source: &'a Message,
+) -> Option<&'a Message> {
+    if !stamp.matches_source(source)
+        || row.text != source.text
+        || row.created_at_ms != source.created_at_ms
+        || row.dot_attachments != source.dot_attachments
+        || source
+            .dot_observation
+            .as_ref()
+            .is_some_and(|o| o.elicitation.is_some())
+    {
+        return None;
+    }
+    crate::dot_observation::verified_created_at_ns(source, account.remote_room.as_deref()?)?;
+    Some(source)
+}
+
 /// Resolve only a current stamped public group row against its exact
 /// canonical source. Historical/frozen rows cannot become unread markers.
 fn current_source<'a>(
@@ -226,11 +261,7 @@ fn current_source<'a>(
         .ok()?
         .account();
     let epoch = group.member_epoch(stamp.member).ok()?;
-    if !stamp.matches(account, epoch)
-        || row.role != Role::Assistant
-        || row.delivery != Delivery::Accepted
-        || row.member != Some(stamp.member)
-        || row.remote_id.as_deref() != Some(stamp.remote_id.as_str())
+    if !row_matches(account, epoch, row, stamp)
         || state
             .dot_group_message_deleted_at(group.id, row.id)
             .is_some()
@@ -245,20 +276,65 @@ fn current_source<'a>(
         .iter()
         .filter(|m| m.remote_id.as_deref() == Some(stamp.remote_id.as_str()));
     let source = sources.next()?;
-    if sources.next().is_some()
-        || !stamp.matches_source(source)
-        || row.text != source.text
-        || row.created_at_ms != source.created_at_ms
-        || row.dot_attachments != source.dot_attachments
-        || source
-            .dot_observation
-            .as_ref()
-            .is_some_and(|o| o.elicitation.is_some())
-    {
+    if sources.next().is_some() {
         return None;
     }
-    crate::dot_observation::verified_created_at_ns(source, account.remote_room.as_deref()?)?;
-    Some(source)
+    verified_source(account, row, stamp, source)
+}
+
+/// One read-only member proof for a marker projection. Borrow only canonical
+/// rows for requested remote IDs. A duplicate poisons its exact key, not an
+/// unrelated marker; there is no first-match fallback or persistent cache.
+struct MemberSourceIndex<'a> {
+    account: &'a Account,
+    epoch: MemberEpoch,
+    deleted: DirectDeletionIndex<'a>,
+    sources: BTreeMap<&'a str, Option<&'a Message>>,
+}
+
+impl<'a> MemberSourceIndex<'a> {
+    fn capture(
+        state: &'a Snapshot,
+        group: &Room,
+        member: Id,
+        targets: &BTreeSet<&str>,
+    ) -> Option<Self> {
+        let account = state
+            .active_account(member, RouteUse::Group(group.id))
+            .ok()?
+            .account();
+        let epoch = group.member_epoch(member).ok()?;
+        let mut sources = BTreeMap::new();
+        for row in state.messages(member) {
+            if let Some(remote) = row.remote_id.as_deref()
+                && targets.contains(remote)
+            {
+                sources
+                    .entry(remote)
+                    .and_modify(|source| *source = None)
+                    .or_insert(Some(row));
+            }
+        }
+        Some(Self {
+            account,
+            epoch,
+            deleted: state.dot_direct_deletion_index(member),
+            sources,
+        })
+    }
+    fn source(&self, row: &Message, stamp: &ProjectionProvenance) -> Option<&'a Message> {
+        if !row_matches(self.account, self.epoch, row, stamp)
+            || self.deleted.contains(&stamp.remote_id)
+        {
+            return None;
+        }
+        let source = self
+            .sources
+            .get(stamp.remote_id.as_str())
+            .copied()
+            .flatten()?;
+        verified_source(self.account, row, stamp, source)
+    }
 }
 
 fn fresh_group_rows(
@@ -356,15 +432,49 @@ impl RoomMarkers {
         let Some(group) = room(state, id) else {
             return BTreeMap::new();
         };
-        group
-            .messages
-            .iter()
-            .filter_map(|row| {
-                let stamp = self.rows.get(&row.id)?;
-                if group.projection_provenance.get(&row.id) != Some(stamp) {
+        let candidates = group.messages.iter().filter_map(|row| {
+            let stamp = self.rows.get(&row.id)?;
+            (group.projection_provenance.get(&row.id) == Some(stamp)).then_some((row, stamp))
+        });
+        // A single marker cannot amortize the group deletion/member indices.
+        if self.rows.len() <= 1 {
+            return candidates
+                .filter_map(|(row, stamp)| {
+                    current_source(state, group, row, stamp)?;
+                    Some((row.id, stamp.clone()))
+                })
+                .collect();
+        }
+        let candidates: Vec<_> = candidates.collect();
+        if candidates.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut targets = BTreeMap::<Id, BTreeSet<&str>>::new();
+        for (_, stamp) in &candidates {
+            targets
+                .entry(stamp.member)
+                .or_default()
+                .insert(&stamp.remote_id);
+        }
+        let members: BTreeMap<_, _> = targets
+            .into_iter()
+            .filter_map(|(member, targets)| {
+                Some((
+                    member,
+                    MemberSourceIndex::capture(state, group, member, &targets)?,
+                ))
+            })
+            .collect();
+        // Group stamps select their own historical scope. Keep that check
+        // independently of the current member's direct deletion index.
+        let deleted = state.dot_group_deleted_rows(id);
+        candidates
+            .into_iter()
+            .filter_map(|(row, stamp)| {
+                if deleted.contains(&row.id) {
                     return None;
                 }
-                current_source(state, group, row, stamp)?;
+                members.get(&stamp.member)?.source(row, stamp)?;
                 Some((row.id, stamp.clone()))
             })
             .collect()
@@ -634,6 +744,270 @@ mod tests {
             },
         );
     }
+    // Exact I575 single-row resolution as the differential oracle.
+    fn old_current_source<'a>(
+        state: &'a Snapshot,
+        group: &Room,
+        row: &Message,
+        stamp: &ProjectionProvenance,
+    ) -> Option<&'a Message> {
+        let account = state
+            .active_account(stamp.member, RouteUse::Group(group.id))
+            .ok()?
+            .account();
+        let epoch = group.member_epoch(stamp.member).ok()?;
+        if !stamp.matches(account, epoch)
+            || row.role != Role::Assistant
+            || row.delivery != Delivery::Accepted
+            || row.member != Some(stamp.member)
+            || row.remote_id.as_deref() != Some(stamp.remote_id.as_str())
+            || state
+                .dot_group_message_deleted_at(group.id, row.id)
+                .is_some()
+            || state
+                .dot_message_deleted_at(stamp.member, &stamp.remote_id)
+                .is_some()
+        {
+            return None;
+        }
+        let mut sources = state
+            .messages(stamp.member)
+            .iter()
+            .filter(|m| m.remote_id.as_deref() == Some(stamp.remote_id.as_str()));
+        let source = sources.next()?;
+        if sources.next().is_some()
+            || !stamp.matches_source(source)
+            || row.text != source.text
+            || row.created_at_ms != source.created_at_ms
+            || row.dot_attachments != source.dot_attachments
+            || source
+                .dot_observation
+                .as_ref()
+                .is_some_and(|o| o.elicitation.is_some())
+        {
+            return None;
+        }
+        crate::dot_observation::verified_created_at_ns(source, account.remote_room.as_deref()?)?;
+        Some(source)
+    }
+
+    fn old_visible(
+        markers: &RoomMarkers,
+        state: &Snapshot,
+        id: Id,
+    ) -> BTreeMap<Id, ProjectionProvenance> {
+        let Some(group) = room(state, id) else {
+            return BTreeMap::new();
+        };
+        group
+            .messages
+            .iter()
+            .filter_map(|row| {
+                let stamp = markers.rows.get(&row.id)?;
+                if group.projection_provenance.get(&row.id) != Some(stamp) {
+                    return None;
+                }
+                old_current_source(state, group, row, stamp)?;
+                Some((row.id, stamp.clone()))
+            })
+            .collect()
+    }
+
+    fn indexed_fixture(
+        n: usize,
+        marked: usize,
+    ) -> (Snapshot, Credentials, Id, Account, GroupObservedUnread) {
+        let (mut state, credentials, account, group, _) = setup();
+        let epoch = state.rooms[0].member_epoch(account.id).unwrap();
+        let mut sources = Vec::new();
+        let mut marked_rows = BTreeMap::new();
+        // Use the real verified-page normalizer on bounded synthetic pages.
+        // Building the snapshot directly avoids timing repeated Store merges.
+        for start in (0..n).step_by(crate::dot::MAX_PAGE) {
+            let items: Vec<_> = (start..(start + crate::dot::MAX_PAGE).min(n))
+                .map(|i| wire(&format!("fixture-{i}"), 100_100 + i as u64))
+                .collect();
+            let page = crate::dot::verified_group_unread_page_fixture(
+                &account,
+                None,
+                &json!({"items":items,"has_more":false}),
+            )
+            .unwrap();
+            assert_eq!(page.messages().len(), items.len());
+            for source in page.messages() {
+                let stamp = ProjectionProvenance::new(&account, epoch, source).unwrap();
+                let mut projected = source.clone();
+                projected.id = Id::new_v4();
+                projected.member = Some(account.id);
+                projected.final_deliverable = false;
+                projected.dot_observation = None;
+                if sources.len() >= n.saturating_sub(marked) {
+                    marked_rows.insert(projected.id, stamp.clone());
+                }
+                state.rooms[0]
+                    .projection_provenance
+                    .insert(projected.id, stamp);
+                state.rooms[0].messages.push(projected);
+                sources.push(source.clone());
+            }
+        }
+        state.conversations.insert(
+            account.id,
+            crate::Conversation {
+                account: account.id,
+                messages: sources,
+            },
+        );
+        state.validate().unwrap();
+        crate::room_projected_provenance::validate_persisted_contents(&state).unwrap();
+        let mut unread = GroupObservedUnread::default();
+        unread.markers.insert(
+            group,
+            RoomMarkers {
+                roster: roster_digest(&state, &credentials, group).unwrap(),
+                revision: Id::new_v4(),
+                rows: marked_rows,
+                limit_reached: false,
+            },
+        );
+        (state, credentials, group, account, unread)
+    }
+
+    fn deletion(account: &Account, remote: &str, room: &str) -> serde_json::Value {
+        json!({"scope":{
+            "account":account.id,
+            "profile":account.remote_profile,
+            "room":room,
+            "workspace":account.dot_account_id
+        },"remote_id":remote,"deleted_at_ms":200_000})
+    }
+
+    fn assert_visible(
+        markers: &RoomMarkers,
+        state: &Snapshot,
+        group: Id,
+    ) -> BTreeMap<Id, ProjectionProvenance> {
+        let actual = markers.visible(state, group);
+        assert_eq!(actual, old_visible(markers, state, group));
+        actual
+    }
+
+    #[test]
+    fn group_marker_index_matches_singleton_for_duplicate_and_malformed_sources() {
+        let (state, credentials, group, account, unread) = indexed_fixture(12, 4);
+        let markers = unread.markers.get(&group).unwrap();
+        let visible = assert_visible(markers, &state, group);
+        assert_eq!(visible.len(), 4);
+        assert_eq!(
+            unread.read_pin(&state, &credentials, group).unwrap().rows,
+            visible
+        );
+        let (&id, stamp) = visible.iter().next().unwrap();
+        let one = RoomMarkers {
+            roster: markers.roster,
+            revision: markers.revision,
+            rows: BTreeMap::from([(id, stamp.clone())]),
+            limit_reached: false,
+        };
+        assert_eq!(assert_visible(&one, &state, group).len(), 1);
+
+        let mut dup = state.clone();
+        let c = dup.conversations.get_mut(&account.id).unwrap();
+        let mut duplicate = c
+            .messages
+            .iter()
+            .find(|m| m.id == stamp.source_id)
+            .unwrap()
+            .clone();
+        duplicate.id = Id::new_v4();
+        c.messages.push(duplicate);
+        assert!(!assert_visible(markers, &dup, group).contains_key(&id));
+        assert_eq!(assert_visible(markers, &dup, group).len(), 3);
+        // An unrelated duplicate cannot poison other exact remote keys.
+        let mut unrelated = state.clone();
+        let c = unrelated.conversations.get_mut(&account.id).unwrap();
+        let mut duplicate = c.messages[0].clone();
+        duplicate.id = Id::new_v4();
+        c.messages.push(duplicate);
+        assert_eq!(assert_visible(markers, &unrelated, group), visible);
+
+        let mut stale = state.clone();
+        stale.rooms[0]
+            .member_epochs
+            .get_mut(&account.id)
+            .unwrap()
+            .id = Id::new_v4();
+        assert!(assert_visible(markers, &stale, group).is_empty());
+        assert!(unread.summary(&stale, &credentials, group).is_none());
+
+        let mut malformed = state.clone();
+        malformed.rooms[0]
+            .messages
+            .iter_mut()
+            .find(|r| r.id == id)
+            .unwrap()
+            .text
+            .push_str(" altered");
+        assert_eq!(assert_visible(markers, &malformed, group).len(), 3);
+        let source = malformed
+            .conversations
+            .get_mut(&account.id)
+            .unwrap()
+            .messages
+            .iter_mut()
+            .find(|m| m.id != stamp.source_id && visible.values().any(|p| p.source_id == m.id))
+            .unwrap();
+        source.dot_observation = None;
+        assert_eq!(assert_visible(markers, &malformed, group).len(), 2);
+        let mut deprovenanced = state.clone();
+        deprovenanced.rooms[0].projection_provenance.remove(&id);
+        assert_eq!(assert_visible(markers, &deprovenanced, group).len(), 3);
+        let mut duplicate_room = state.clone();
+        duplicate_room.rooms.push(duplicate_room.rooms[0].clone());
+        assert!(assert_visible(markers, &duplicate_room, group).is_empty());
+
+        let mut deleted = state.clone();
+        let other = visible
+            .values()
+            .find(|p| p.source_id != stamp.source_id)
+            .unwrap();
+        deleted.dot_tombstones = serde_json::from_value(json!({"rows":[
+            deletion(&account,&stamp.remote_id,"fixture-room"),
+            deletion(&account,&other.remote_id,"different-historical-room"),
+        ]}))
+        .unwrap();
+        let remain = assert_visible(markers, &deleted, group);
+        assert_eq!(remain.len(), 3);
+        assert!(!remain.contains_key(&id));
+        assert!(remain.values().any(|p| p == other));
+    }
+
+    #[test]
+    fn group_marker_index_valid_dense_fixture_and_exact_read_pin() {
+        let (mut state, credentials, group, account, mut unread) = indexed_fixture(512, 256);
+        let old_id = unread.markers[&group]
+            .rows
+            .values()
+            .next()
+            .unwrap()
+            .remote_id
+            .clone();
+        let mut rows = (0..512)
+            .map(|n| deletion(&account, &format!("unrelated-{n}"), "fixture-room"))
+            .collect::<Vec<_>>();
+        rows.push(deletion(&account, &old_id, "fixture-room"));
+        state.dot_tombstones = serde_json::from_value(json!({"rows":rows})).unwrap();
+        state.validate().unwrap();
+        let markers = &unread.markers[&group];
+        let visible = assert_visible(markers, &state, group);
+        assert_eq!(visible.len(), 255);
+        let pin = unread.read_pin(&state, &credentials, group).unwrap();
+        assert_eq!(pin.rows, visible);
+        assert_eq!(pin.summary().count, 255);
+        assert!(unread.mark_read(&state, &credentials, &pin));
+        assert!(unread.summary(&state, &credentials, group).is_none());
+    }
+
     #[test]
     fn baseline_new_exact_rows_only_and_no_stale_mark_read() {
         let (mut s, c, a, g, watch) = setup();
