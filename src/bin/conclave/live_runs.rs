@@ -271,7 +271,7 @@ impl View {
             .aria_selected(selected)
             .tooltip(label)
             .when(selected, |b| b.primary())
-            .when(compact, |b| b.size(px(44.)).icon(icon))
+            .when(compact, |b| b.w(px(44.)).h(px(44.)).icon(icon))
             .when(!compact, |b| {
                 b.w_full().px_2().child(
                     h_flex()
