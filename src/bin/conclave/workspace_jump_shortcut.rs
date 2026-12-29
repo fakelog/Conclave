@@ -1,4 +1,4 @@
-//! Source-inspired BotArk numeric conversation navigation
+//! Source-inspired BotArk numeric and adjacent conversation navigation
 //! (workspaceNavigation.ts / shortcuts.ts). Conclave keeps its own dedicated
 //! Group chats region and exclusive owner policy. Never use painted rows,
 //! their focus order, a collapsed section or rail mode as a route authority.
@@ -81,8 +81,41 @@ fn digit(event: &KeyDownEvent, mac: bool) -> Option<usize> {
     }
 }
 
+fn adjacent_direction(event: &KeyDownEvent) -> Option<bool> {
+    let modifiers = event.keystroke.modifiers;
+    if event.is_held
+        || event.prefer_character_input
+        || !modifiers.alt
+        || modifiers.control
+        || modifiers.platform
+        || modifiers.shift
+        || modifiers.function
+    {
+        return None;
+    }
+    match event.keystroke.key.as_str() {
+        "up" => Some(false),
+        "down" => Some(true),
+        _ => None,
+    }
+}
+
+fn adjacent_target(rows: &[Selection], current: Selection, down: bool) -> Option<Selection> {
+    // A nonconversation or missing/retired selection provides no anchor.
+    // Unlike upstream's incidental -1 arithmetic, don't guess a target.
+    let index = rows.iter().position(|target| *target == current)?;
+    let target = if down {
+        (index + 1) % rows.len()
+    } else {
+        (index + rows.len() - 1) % rows.len()
+    };
+    rows.get(target)
+        .copied()
+        .filter(|target| *target != current)
+}
+
 impl View {
-    fn workspace_jump_focus(&self, w: &Window, cx: &App) -> bool {
+    fn workspace_jump_focus(&self, w: &Window, cx: &App, allow_transcript_input: bool) -> bool {
         let stack = w.context_stack();
         let Some(root) = stack.iter().rposition(|c| c.contains("Conclave")) else {
             return false;
@@ -98,7 +131,9 @@ impl View {
             return false;
         }
         if descendants.iter().any(|c| c.contains("Input")) {
-            if !descendants.iter().any(|c| c.contains("ConclaveTranscript")) {
+            if !allow_transcript_input
+                || !descendants.iter().any(|c| c.contains("ConclaveTranscript"))
+            {
                 return false;
             }
             return self.composer.read(cx).focus_handle(cx).is_focused(w)
@@ -213,17 +248,26 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = digit(event, cx.platform_info().is_mac()) else {
+        let numeric = digit(event, cx.platform_info().is_mac());
+        let adjacent = adjacent_direction(event);
+        if numeric.is_none() && adjacent.is_none() {
             return;
-        };
+        }
         if w.default_prevented()
-            || !self.workspace_jump_focus(w, cx)
+            || !self.workspace_jump_focus(w, cx, numeric.is_some())
             || !self.workspace_jump_available(w, cx)
         {
             return;
         }
-        let Some(target) = logical_targets(&self.data).and_then(|rows| rows.get(index).copied())
-        else {
+        let Some(rows) = logical_targets(&self.data) else {
+            return;
+        };
+        let target = if let Some(index) = numeric {
+            rows.get(index).copied()
+        } else {
+            adjacent.and_then(|down| adjacent_target(&rows, self.selection, down))
+        };
+        let Some(target) = target else {
             return;
         };
         if self.selection == target {
@@ -271,6 +315,37 @@ mod tests {
         }
         assert_eq!(digit(&key("ctrl-1", false), true), None);
         assert_eq!(digit(&key("cmd-1", false), false), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn adjacent_wrap_exact_anchor_and_modifier_guards() {
+        let key = |source: &'static str, is_held| KeyDownEvent {
+            keystroke: Keystroke::parse(source).unwrap(),
+            is_held,
+            prefer_character_input: false,
+        };
+        assert_eq!(adjacent_direction(&key("alt-up", false)), Some(false));
+        assert_eq!(adjacent_direction(&key("alt-down", false)), Some(true));
+        assert_eq!(adjacent_direction(&key("alt-down", true)), None);
+        for source in [
+            "up",
+            "down",
+            "ctrl-alt-up",
+            "cmd-alt-down",
+            "alt-shift-up",
+            "alt-1",
+        ] {
+            assert_eq!(adjacent_direction(&key(source, false)), None);
+        }
+        let first = Selection::Account(Id::new_v4());
+        let last = Selection::Room(Id::new_v4());
+        let rows = [first, last];
+        assert!(adjacent_target(&rows, last, true) == Some(first));
+        assert!(adjacent_target(&rows, first, false) == Some(last));
+        assert!(adjacent_target(&rows, Selection::Workspace, true).is_none());
+        assert!(adjacent_target(&rows, Selection::Account(Id::new_v4()), false).is_none());
+        assert!(adjacent_target(&[first], first, true).is_none());
+        assert!(adjacent_target(&[], first, false).is_none());
     }
 
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
@@ -417,6 +492,10 @@ mod tests {
                         && w.try_find(account(archived)).is_none()
                 );
                 view.update(app, |v, cx| v.shortcut_focus.focus(w, cx));
+                assert!(view.read(app).selection == Selection::Workspace);
+                w.press("alt-down", app);
+                w.press("alt-up", app);
+                assert!(view.read(app).selection == Selection::Workspace);
                 for (key, target) in [
                     ("ctrl-1", expected[0]),
                     ("ctrl-2", expected[1]),
@@ -433,12 +512,30 @@ mod tests {
                 w.press("ctrl-shift-1", app);
                 w.press("alt-1", app);
                 assert!(view.read(app).selection == expected[5]);
+                // Explicit Alt navigation wraps and never guesses a grouped DM.
+                for (key, target) in [
+                    ("alt-down", expected[0]),
+                    ("alt-up", expected[5]),
+                    ("alt-up", expected[4]),
+                    ("alt-down", expected[5]),
+                ] {
+                    w.press(key, app);
+                    w.render_frame(app);
+                    assert!(view.read(app).selection == target);
+                }
+                w.press("alt-shift-up", app);
+                w.press("ctrl-alt-down", app);
+                assert!(view.read(app).selection == expected[5]);
                 assert_eq!(std::fs::read(&path).unwrap(), baseline);
                 w.click("sidebar-collapse", app);
                 w.render_frame(app);
                 assert!(w.find("sidebar-collapsed-rail").visible());
                 view.update(app, |v, cx| v.shortcut_focus.focus(w, cx));
                 w.press("ctrl-4", app);
+                assert!(view.read(app).selection == expected[3]);
+                w.press("alt-down", app);
+                assert!(view.read(app).selection == expected[4]);
+                w.press("alt-up", app);
                 assert!(view.read(app).selection == expected[3]);
                 w.click("sidebar-expand", app);
                 w.render_frame(app);
@@ -451,6 +548,9 @@ mod tests {
                 view.update(app, |v, cx| v.shortcut_focus.focus(w, cx));
                 w.press("ctrl-3", app);
                 w.press("ctrl-4", app);
+                w.press("alt-down", app);
+                assert!(view.read(app).selection == expected[4]);
+                w.press("alt-up", app);
                 w.render_frame(app);
                 let v = view.read(app);
                 assert!(v.selection == expected[3]);
@@ -486,6 +586,12 @@ mod tests {
                         prefer_character_input: false,
                     });
                     w.dispatch_event(event, app);
+                    let held_adjacent = PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke::parse("alt-down").unwrap(),
+                        is_held: true,
+                        prefer_character_input: false,
+                    });
+                    w.dispatch_event(held_adjacent, app);
                     assert!(view.read(app).selection == Selection::Account(n2));
                     w.press("ctrl-4", app);
                     assert!(view.read(app).selection == Selection::Account(n1));
@@ -505,6 +611,11 @@ mod tests {
                     v.composer.read(cx).focus_handle(cx).focus(w, cx)
                 });
                 w.render_frame(app);
+                // Unlike numbers, Alt movement stays with the editable input
+                // even when its text is empty.
+                w.press("alt-up", app);
+                w.press("alt-down", app);
+                assert!(view.read(app).selection == Selection::Account(n1));
                 w.press("ctrl-3", app);
                 assert!(view.read(app).selection == Selection::Account(default));
                 view.update(app, |v, cx| {
@@ -513,6 +624,10 @@ mod tests {
                 w.render_frame(app);
                 w.input("Unsent local draft", app);
                 w.press("ctrl-2", app);
+                w.press("alt-down", app);
+                view.update(app, |v, cx| v.shortcut_focus.focus(w, cx));
+                w.render_frame(app);
+                w.press("alt-down", app);
                 assert!(view.read(app).selection == Selection::Account(default));
                 assert_eq!(
                     view.read(app).composer.read(app).value().as_ref(),
@@ -529,6 +644,7 @@ mod tests {
                 });
                 w.render_frame(app);
                 w.press("ctrl-2", app);
+                w.press("alt-down", app);
                 assert!(view.read(app).selection == Selection::Account(default));
                 assert!(view.read(app).composer.read(app).is_composing());
                 assert_eq!(view.read(app).composer.read(app).value().as_ref(), "あ");
@@ -545,6 +661,7 @@ mod tests {
                 w.render_frame(app);
                 let modal = view.read(app).add_dialog.unwrap();
                 w.press("ctrl-2", app);
+                w.press("alt-down", app);
                 assert_eq!(view.read(app).add_dialog, Some(modal));
                 assert!(view.read(app).selection == Selection::Account(default));
                 w.click("cancel-add", app);
