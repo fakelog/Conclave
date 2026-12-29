@@ -2223,6 +2223,8 @@ struct View {
     dot_live: Option<(Account, Arc<AtomicBool>)>,
     dot_live_mode: DotLiveMode,
     live_notice_gate: conclave::local_settings::LiveNoticeGate,
+    live_bell: Option<live_notices::LiveBell>,
+    live_bell_nonce: Id,
     observed_unread: conclave::observed_unread::ObservedUnread,
     dot_threads_observed: Option<(Account, conclave::dot::ThreadRoster)>,
     dot_goal_observed: Option<(Account, conclave::dot_goal::GoalObservation)>,
@@ -3223,6 +3225,8 @@ impl View {
             dot_live: None,
             dot_live_mode: DotLiveMode::Sse,
             live_notice_gate: Default::default(),
+            live_bell: None,
+            live_bell_nonce: Id::new_v4(),
             observed_unread: Default::default(),
             dot_threads_observed: None,
             dot_goal_observed: None,
@@ -4274,6 +4278,7 @@ impl View {
     }
     fn invalidate_profile_switch_route(&mut self) {
         self.profile_switch_route_generation = Id::new_v4();
+        self.clear_live_bell();
         self.invalidate_goal_editor_registration();
         self.invalidate_page_editor_scope();
         self.invalidate_profile_create_scope();
@@ -5288,6 +5293,7 @@ impl View {
         if let Some((target, flag)) = &self.dot_live {
             if target.id == id && self.dot_live_mode == mode {
                 flag.store(true, Ordering::Release);
+                self.clear_live_bell();
                 self.status = format!("Stopping {} subscription (bounded timeout)", mode.label());
                 cx.notify();
             }
@@ -5333,6 +5339,7 @@ impl View {
         self.stop_dot_watch();
         let flag = pin.cancellation();
         let pin = Arc::new(pin);
+        self.clear_live_bell();
         self.dot_live = Some((a.clone(), flag.clone()));
         self.dot_live_mode = mode;
         let live_started_ms = conclave::now_ms();
@@ -5407,6 +5414,8 @@ impl View {
                     if merged.added > 0 || merged.updated > 0 {
                         let notice = merged.added > 0
                             && this.qualifies_live_dot_notice(&next, id, live_started_ms, cx);
+                        let one_shot = merged.added > 0
+                            && this.qualifies_one_shot_live_notice(&next, id, live_started_ms);
                         this.store.save(&next)?;
                         // This callback has verified the current authenticated
                         // account, credential generation and exact live lease.
@@ -5422,13 +5431,11 @@ impl View {
                             },
                         );
                         this.data = next;
-                        if notice {
-                            this.request_live_dot_notice(cx);
-                        }
                         this.status = format!(
                             "{}: room message observed (not turn completion)",
                             mode.label()
                         );
+                        this.request_live_dot_notice(notice, one_shot, cx);
                     }
                     if refresh_hint {
                         this.status=format!("{}: remote message change signal observed. Stop live, then explicitly refresh history; nothing fetched.",mode.label());
@@ -5474,6 +5481,7 @@ impl View {
                     .is_some_and(|(_, current)| Arc::ptr_eq(current, &flag))
                 {
                     this.dot_live = None;
+                    this.clear_live_bell();
                     if this.selection == Selection::Account(id)
                         && this.data.active_account_for(&expected, conclave::active_route::RouteUse::Direct).is_ok()
                         && !this.busy.contains_key(&id)
@@ -13891,7 +13899,7 @@ impl View {
         // keeps its intrinsic minimum so narrow layouts yield the left spacer
         // rather than cover the identity or clip keyboard focus.
         let action_count =
-            2 + usize::from(is_dot) + 2 + usize::from(busy || dot_unready) + usize::from(room);
+            2 + 2 * usize::from(is_dot) + 2 + usize::from(busy || dot_unready) + usize::from(room);
         let action_min_width =
             rems(2. * action_count as f32 + 0.25 * action_count.saturating_sub(1) as f32 + 0.75);
         let room_pinned = room && self.data.is_room_pinned(id);
@@ -13978,6 +13986,7 @@ impl View {
                             .on_click(cx.listener(|this,_,w,cx|this.toggle_conversation_details(w,cx)))
                     )
                     .child(h_flex().flex_1().min_w(action_min_width).justify_end().gap_1()
+                    .when(is_dot,|bar|bar.child(self.live_bell_button(id,cx)))
                     .when(is_dot,|bar|bar.child(self.manual_history_button(id,manual_history::ManualHistoryAction::Header,Button::new("refresh-room").icon(IconName::RefreshCw).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip("Refresh room history").accessibility_label("Refresh room history"),cx)))
                     .child(self.transcript_export_button(id,room,cx))
                     .when(!room,|bar|bar.child(Button::new("direct-search-toggle").icon(IconName::Search).small().ghost().rounded_full().w(rems(2.)).h(rems(2.)).tooltip(if search.is_some(){"Close find (Esc)"}else{"Find (Ctrl+F)"}).accessibility_label(if search.is_some(){"Close find"}else{"Find"}).on_click(cx.listener(move|this,_,w,cx|this.toggle_direct_search(id,w,cx)))))
@@ -17942,6 +17951,7 @@ impl Render for View {
         self.reconcile_schedule_name_edit();
         self.reconcile_verified_memory_path(cx);
         self.invalidate_native_completion_watch(cx);
+        self.reconcile_live_bell();
         self.invalidate_native_tool_roster(cx);
         self.invalidate_dot_delete_review();
         self.invalidate_paused_schedule_run_review();

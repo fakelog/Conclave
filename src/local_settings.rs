@@ -61,9 +61,19 @@ pub fn fresh_live_dot_reply(
     now_ms: u64,
 ) -> bool {
     before.local_settings.dot_live_notifications
-        && !crate::observed_unread::fresh_live_dot_message_ids(
-            before, after, id, started_ms, now_ms,
-        )
+        && fresh_observed_dot_message(before, after, id, started_ms, now_ms)
+}
+
+/// Independent evidence for an explicitly armed, session-local notice.
+/// The caller still must hold the exact live callback lease and commit successfully.
+pub fn fresh_observed_dot_message(
+    before: &Snapshot,
+    after: &Snapshot,
+    id: crate::Id,
+    started_ms: u64,
+    now_ms: u64,
+) -> bool {
+    !crate::observed_unread::fresh_live_dot_message_ids(before, after, id, started_ms, now_ms)
         .is_empty()
 }
 
@@ -72,6 +82,10 @@ pub fn fresh_live_dot_reply(
 #[derive(Default)]
 pub struct LiveNoticeGate(Option<std::time::Instant>);
 impl LiveNoticeGate {
+    /// Explicit one-shot notices bypass the global cooldown but restart it.
+    pub fn record_explicit(&mut self, now: std::time::Instant) {
+        self.0 = Some(now);
+    }
     pub fn claim(&mut self, now: std::time::Instant) -> bool {
         if self.0.is_some_and(|previous| {
             now.saturating_duration_since(previous) < std::time::Duration::from_secs(5)
@@ -277,6 +291,12 @@ mod tests {
             )
             .unwrap();
         assert!(!fresh_live_dot_reply(&before, &after, id, 100_000, 100_010));
+        assert!(fresh_observed_dot_message(
+            &before, &after, id, 100_005, 100_010
+        ));
+        assert!(!fresh_observed_dot_message(
+            &before, &after, id, 100_006, 100_010
+        ));
         before.local_settings.dot_live_notifications = true;
         assert!(fresh_live_dot_reply(&before, &after, id, 100_000, 100_010));
         for (role, delivery, remote, stamp) in [
@@ -317,6 +337,9 @@ mod tests {
         assert!(!gate.claim(at + std::time::Duration::from_secs(4)));
         assert!(gate.claim(at + std::time::Duration::from_secs(5)));
         assert!(!gate.claim(at));
+        gate.record_explicit(at + std::time::Duration::from_secs(6));
+        assert!(!gate.claim(at + std::time::Duration::from_secs(10)));
+        assert!(gate.claim(at + std::time::Duration::from_secs(11)));
     }
 
     #[test]

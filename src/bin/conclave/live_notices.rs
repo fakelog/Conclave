@@ -23,6 +23,37 @@ fn desktop_notice(test: bool) -> gpui::SystemNotification {
         actions: vec![],
     }
 }
+#[derive(Clone)]
+pub(super) struct LiveBellPin {
+    account: Account,
+    credential: Id,
+    lifecycle: Option<Id>,
+    lease: Arc<AtomicBool>,
+    mode: DotLiveMode,
+    route: Id,
+    settings: Id,
+}
+impl LiveBellPin {
+    fn matches(&self, other: &Self) -> bool {
+        self.account == other.account
+            && self.credential == other.credential
+            && self.lifecycle == other.lifecycle
+            && Arc::ptr_eq(&self.lease, &other.lease)
+            && self.mode == other.mode
+            && self.route == other.route
+            && self.settings == other.settings
+    }
+}
+pub(super) struct LiveBell {
+    pin: LiveBellPin,
+    armed_ms: u64,
+}
+#[derive(Clone)]
+struct BellAction {
+    pin: LiveBellPin,
+    nonce: Id,
+    armed: bool,
+}
 impl View {
     pub(super) fn set_dot_live_notifications(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.vault_busy
@@ -55,6 +86,141 @@ impl View {
         self.status = "Test desktop notification requested; the desktop controls delivery.".into();
         cx.notify();
     }
+    fn live_bell_pin(&self, id: Id) -> Option<LiveBellPin> {
+        let (account, lease) = self.dot_live.as_ref()?;
+        if account.id != id
+            || account.provider != Provider::Dot
+            || account.remote_profile.is_none()
+            || account.remote_room.is_none()
+            || lease.load(Ordering::Acquire)
+            || self.selection != Selection::Account(id)
+            || self.dot_pane != DotPane::Chat
+            || self.workbench_page != WorkbenchPage::Chat
+            || self.app_settings_open
+            || self.group_management
+            || self.adding
+            || self.room_creating
+            || self.vault_busy
+            || self.workbench_tool.is_some()
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self
+                .data
+                .active_account_for(account, conclave::active_route::RouteUse::Direct)
+                .is_err()
+        {
+            return None;
+        }
+        Some(LiveBellPin {
+            account: account.clone(),
+            credential: self.credentials.generation(id)?,
+            lifecycle: self.data.account_lifecycle_revision(id).ok()?,
+            lease: lease.clone(),
+            mode: self.dot_live_mode,
+            route: self.profile_switch_route_generation,
+            settings: self.app_settings_scope_generation,
+        })
+    }
+    pub(super) fn clear_live_bell(&mut self) {
+        self.live_bell = None;
+        self.live_bell_nonce = Id::new_v4();
+    }
+    pub(super) fn reconcile_live_bell(&mut self) {
+        if self.live_bell.as_ref().is_some_and(|armed| {
+            !self
+                .live_bell_pin(armed.pin.account.id)
+                .is_some_and(|current| current.matches(&armed.pin))
+        }) {
+            self.clear_live_bell();
+        }
+    }
+    fn bell_action(&self, id: Id) -> Option<BellAction> {
+        let pin = self.live_bell_pin(id)?;
+        let armed = self
+            .live_bell
+            .as_ref()
+            .is_some_and(|armed| armed.pin.matches(&pin));
+        Some(BellAction {
+            pin,
+            nonce: self.live_bell_nonce,
+            armed,
+        })
+    }
+    fn toggle_live_bell(&mut self, action: &BellAction, cx: &mut Context<Self>) {
+        let Some(current) = self.bell_action(action.pin.account.id) else {
+            return;
+        };
+        if !current.pin.matches(&action.pin)
+            || current.nonce != action.nonce
+            || current.armed != action.armed
+        {
+            return;
+        }
+        self.clear_live_bell();
+        if action.armed {
+            self.status = "One-shot Dot message notice cancelled.".into();
+        } else {
+            self.live_bell = Some(LiveBell {
+                pin: current.pin,
+                armed_ms: conclave::now_ms(),
+            });
+            self.status = "Armed once for a new verified message on the existing observation. No completion guarantee; desktop notice only while unfocused.".into();
+        }
+        cx.notify();
+    }
+    pub(super) fn live_bell_button(&self, id: Id, cx: &mut Context<Self>) -> Button {
+        use gpui_kit::assets::IconName;
+        let action = self.bell_action(id);
+        let armed = action.as_ref().is_some_and(|action| action.armed);
+        let title = if armed {
+            "Cancel one-shot message notice"
+        } else if action.is_some() {
+            "Notify once on next new observed Dot message"
+        } else {
+            "One-shot message notice requires an existing live observation"
+        };
+        Button::new("dot-message-bell")
+            .icon(if armed {
+                IconName::BellRing
+            } else {
+                IconName::Bell
+            })
+            .small()
+            .ghost()
+            .rounded_full()
+            .w(rems(2.))
+            .h(rems(2.))
+            .tooltip(title)
+            .accessibility_label(title)
+            .aria_selected(armed)
+            .disabled(action.is_none())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(action) = &action {
+                    this.toggle_live_bell(action, cx);
+                }
+            }))
+    }
+    /// Only from the already authenticated callback, before its Store write.
+    pub(super) fn qualifies_one_shot_live_notice(
+        &self,
+        after: &Snapshot,
+        id: Id,
+        started_ms: u64,
+    ) -> bool {
+        self.live_bell.as_ref().is_some_and(|armed| {
+            self.live_bell_pin(id)
+                .is_some_and(|current| current.matches(&armed.pin))
+                && armed.armed_ms.checked_add(1).is_some_and(|lower| {
+                    conclave::local_settings::fresh_observed_dot_message(
+                        &self.data,
+                        after,
+                        id,
+                        lower.max(started_ms),
+                        conclave::now_ms(),
+                    )
+                })
+        })
+    }
     pub(super) fn qualifies_live_dot_notice(
         &self,
         after: &Snapshot,
@@ -65,12 +231,28 @@ impl View {
         cx.active_window().is_none()
             && fresh_live_dot_reply(&self.data, after, id, started_ms, conclave::now_ms())
     }
-    pub(super) fn request_live_dot_notice(&mut self, cx: &App) {
-        if self.data.local_settings.dot_live_notifications
-            && cx.active_window().is_none()
-            && self.live_notice_gate.claim(std::time::Instant::now())
+    pub(super) fn request_live_dot_notice(&mut self, global: bool, one_shot: bool, cx: &App) {
+        if one_shot {
+            self.clear_live_bell();
+        }
+        if cx.active_window().is_none()
+            && (one_shot || (global && self.data.local_settings.dot_live_notifications))
         {
-            cx.show_system_notification(desktop_notice(false));
+            let now = std::time::Instant::now();
+            let allowed = if one_shot {
+                self.live_notice_gate.record_explicit(now);
+                true
+            } else {
+                self.live_notice_gate.claim(now)
+            };
+            if allowed {
+                cx.show_system_notification(desktop_notice(false));
+            }
+        }
+        if one_shot {
+            self.status =
+                "One-shot notice consumed by a new verified Dot message (not turn completion)."
+                    .into();
         }
     }
 }
@@ -78,6 +260,118 @@ impl View {
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn live_bell_exact_pointer_and_stale_actions() {
+        std::thread::Builder::new()
+            .name("live-bell-fixture".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(exercise_live_bell)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    fn exercise_live_bell() {
+        use gpui_kit::test::TestWindowExt;
+        use std::{cell::RefCell, rc::Rc};
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Fixture Dot",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        let id = account.id;
+        data.add_account(account.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        store.save(&data).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = cell.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        cx.update(|cx| Theme::change(ThemeMode::Light, None, cx));
+        let opening = cx.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(move |cx| View::new(store, data, window, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = cell.borrow_mut().take().unwrap();
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, _| {
+                v.credentials
+                    .set(id, "fixture-not-a-real-token".into())
+                    .unwrap();
+            });
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("account-{id}")), cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("dot-message-bell").disabled(), Some(true));
+            // Register only an inert exact lease; no Adapter or observer is created.
+            let flag = Arc::new(AtomicBool::new(false));
+            view.update(cx, |v, cx| {
+                v.dot_pane = DotPane::Chat;
+                v.workbench_page = WorkbenchPage::Chat;
+                v.dot_live = Some((account.clone(), flag.clone()));
+                v.clear_live_bell();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_ne!(w.find("dot-message-bell").disabled(), Some(true));
+            let old = view.update(cx, |v, _| v.bell_action(id).unwrap());
+            w.click("dot-message-bell", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).live_bell.is_some());
+            assert!(!view.read(cx).data.local_settings.dot_live_notifications);
+            view.update(cx, |v, cx| v.toggle_live_bell(&old, cx));
+            assert!(view.read(cx).live_bell.is_some());
+            w.click("dot-message-bell", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).live_bell.is_none());
+            w.click("dot-message-bell", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).live_bell.is_some());
+            view.update(cx, |v, cx| {
+                let old = v.bell_action(id).unwrap();
+                flag.store(true, Ordering::Release);
+                v.reconcile_live_bell();
+                assert!(v.live_bell.is_none());
+                v.dot_live = Some((account, Arc::new(AtomicBool::new(false))));
+                v.toggle_live_bell(&old, cx);
+                assert!(v.live_bell.is_none());
+                v.dot_live = None;
+                cx.notify();
+            });
+            assert!(view.read(cx).dot_watch.is_none());
+            assert!(view.read(cx).data.messages(id).is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        });
+    }
     #[::core::prelude::v1::test]
     fn desktop_notice_backend_receives_generic_only() {
         let cx = gpui::TestAppContext::single();
