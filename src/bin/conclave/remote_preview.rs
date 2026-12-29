@@ -477,6 +477,7 @@ impl View {
     fn remote_preview_idle(&self, id: Id) -> bool {
         self.remote_preview_worker.is_none()
             && !self.room_file_save_active()
+            && !self.history_media_save_active()
             && self.saved_document.is_none()
             && !self.outbound_session_busy(id, false)
             && self.account_file_worker.is_none()

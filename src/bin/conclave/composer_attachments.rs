@@ -329,6 +329,9 @@ impl View {
         if self.room_file_save_active() {
             return Some("Finish the current room-file save first.");
         }
+        if self.history_media_save_active() {
+            return Some("Finish the current history attachment save first.");
+        }
         if (self.generic_files_pending(cx) || self.dot_image.is_some())
             && self.attachment_append_pin(id, cx).is_none()
         {

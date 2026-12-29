@@ -212,7 +212,9 @@ struct GroupPartScope {
 }
 #[derive(Clone, PartialEq, Eq)]
 enum PartOrigin {
-    MediaPath(SharedString),
+    // Keep the ordinary Media alternate independent of the other routes'
+    // editable output path. The plan separately pins exact attachment proof.
+    Media { lifecycle: Option<Id>, role: Role },
     DirectRow(super::direct_copy::DirectAttachmentPin),
     GroupRow(Box<GroupPartScope>),
 }
@@ -236,12 +238,8 @@ impl PartScope {
             None
         }
     }
-    fn manual_path(&self) -> Option<&SharedString> {
-        if let PartOrigin::MediaPath(path) = &self.origin {
-            Some(path)
-        } else {
-            None
-        }
+    fn media(&self) -> bool {
+        matches!(self.origin, PartOrigin::Media { .. })
     }
 }
 pub(super) struct PartReview {
@@ -250,7 +248,18 @@ pub(super) struct PartReview {
     scope: PartScope,
     plan: Plan,
     destination: PinnedOutput,
-    invalidated: bool,
+    media_focus: Option<FocusHandle>,
+}
+pub(super) struct HistorySavePicker {
+    token: Id,
+    // Only Media needs eager cancellation for its inspector lifecycle.
+    media: Option<PartScope>,
+}
+struct HistoryChoice {
+    token: Id,
+    scope: PartScope,
+    plan: Plan,
+    paused_group: bool,
 }
 pub(super) struct PartWorker {
     id: Id,
@@ -300,7 +309,6 @@ impl View {
         local_message: Id,
         remote: &str,
         source: (SourceKind, &RemoteAttachment),
-        cx: &App,
     ) -> Option<PartScope> {
         let (kind, attachment) = source;
         if !self.history_part_route(id)
@@ -308,6 +316,7 @@ impl View {
                 .identity(attachment)
                 .is_some_and(conclave::dot::valid_id)
             || !conclave::dot::valid_id(remote)
+            || self.data.dot_message_deleted_at(id, remote).is_some()
         {
             return None;
         }
@@ -327,12 +336,31 @@ impl View {
         {
             return None;
         }
-        let raw_path = self.dot_download_path.read(cx).value();
-        if raw_path.trim().is_empty() {
+        let mut rows = self
+            .data
+            .messages(id)
+            .iter()
+            .filter(|m| m.remote_id.as_deref() == Some(remote));
+        let row = rows.next()?;
+        if rows.next().is_some()
+            || row.id != local_message
+            || row.delivery != Delivery::Accepted
+            || row.member.is_some()
+            || !matches!(row.role, Role::User | Role::Assistant)
+            || row
+                .dot_attachments
+                .iter()
+                .filter(|a| *a == attachment)
+                .count()
+                != 1
+        {
             return None;
         }
         Some(PartScope {
-            origin: PartOrigin::MediaPath(raw_path),
+            origin: PartOrigin::Media {
+                lifecycle: self.data.account_lifecycle_revision(id).ok()?,
+                role: row.role,
+            },
             kind,
             account: account.clone(),
             generation: self.credentials.generation(id)?,
@@ -367,20 +395,9 @@ impl View {
             scope.local_message,
             &scope.remote,
             (scope.kind, &scope.attachment),
-            cx,
         )
         .as_ref()
             == Some(scope)
-            && self
-                .data
-                .dot_message_deleted_at(scope.account.id, &scope.remote)
-                .is_none()
-            && self.data.messages(scope.account.id).iter().any(|m| {
-                m.id == scope.local_message
-                    && m.remote_id.as_deref() == Some(scope.remote.as_str())
-                    && m.delivery == Delivery::Accepted
-                    && m.dot_attachments.contains(&scope.attachment)
-            })
     }
     fn direct_history_row_route(&self, id: Id) -> bool {
         self.selection == Selection::Account(id)
@@ -611,6 +628,15 @@ impl View {
         if !self.history_part_idle(scope.account.id) {
             return false;
         }
+        if scope.media()
+            && (self.dot_picker_request.is_some()
+                || self.library_url_picker.is_some()
+                || self.remote_preview_review.is_some()
+                || self.account_file_review.is_some()
+                || self.library_url_review_dialog.is_some())
+        {
+            return false;
+        }
         scope.group().is_none_or(|group| {
             let busy = self.room_caps_busy_ids();
             !busy.contains(&group.pin.group())
@@ -719,11 +745,11 @@ impl View {
             (None, None) => self.history_part_scope_current(scope, cx),
             _ => false,
         };
-        if scope.manual_path().is_some()
-            || self.group_preview_dialog.is_some()
+        if self.group_preview_dialog.is_some()
             || self.history_part_review.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
+            || (scope.media() && w.has_active_prompt())
             || !self.history_part_scope_idle(scope)
             || !current
         {
@@ -760,7 +786,10 @@ impl View {
         // Do not pass a remote filename to the system chooser. The exact
         // observed original name is displayed in the later local review.
         let token = Id::new_v4();
-        self.history_save_picker = Some(token);
+        self.history_save_picker = Some(HistorySavePicker {
+            token,
+            media: scope.media().then(|| scope.clone()),
+        });
         let response = cx.prompt_for_new_path(dirs.home_dir(), Some("attachment"));
         let scope = scope.clone();
         self.status = if paused_group {
@@ -770,23 +799,66 @@ impl View {
         }
         .into();
         cx.notify();
-        cx.spawn_in(w,async move|weak,cx|{
-            let result=response.await;
-            let _=weak.update_in(cx,|v,w,cx|{
-                if v.history_save_picker!=Some(token){return;}
-                v.history_save_picker=None;
-                if v.history_part_review.is_some()||w.has_active_dialog(cx)||w.has_active_sheet(cx)||!v.history_part_scope_idle(&scope)||!v.history_part_scope_current(&scope,cx)||!plan.current(&v.data,&v.credentials){v.status="Save chooser target changed. Nothing downloaded.".into();cx.notify();return;}
-                match result {
-                    Ok(Ok(Some(path))) if path.is_absolute()=>match PinnedOutput::prepare(&path){
-                        Ok(destination)=>v.show_history_part_review(&scope,plan,destination,w,cx),
-                        Err(_)=>{v.status=if paused_group{"Choose a new, unused local file. Group observation remains stopped; nothing downloaded."}else{"Choose a new, unused local file. Nothing downloaded."}.into();cx.notify();},
-                    },
-                    Ok(Ok(None))=>{v.status=if paused_group{"Save chooser cancelled. Group observation remains stopped; nothing downloaded."}else{"Save chooser cancelled. Nothing downloaded."}.into();cx.notify();},
-                    Ok(Ok(Some(_)))=>{v.status=if paused_group{"Choose a new, unused local file. Group observation remains stopped; nothing downloaded."}else{"Choose a new, unused local file. Nothing downloaded."}.into();cx.notify();},
-                    _=>{v.status=system_chooser_failure_status(SystemChooserFailure::Save{paused_group});cx.notify();},
-                }
+        let choice = HistoryChoice { token, scope, plan, paused_group };
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = match response.await {
+                Ok(Ok(path)) => Ok(path),
+                _ => Err(()),
+            };
+            let _ = weak.update_in(cx, |v, w, cx| {
+                v.finish_history_attachment_choice(choice, result, w, cx)
             });
         }).detach();
+    }
+
+    fn finish_history_attachment_choice(
+        &mut self,
+        choice: HistoryChoice,
+        result: std::result::Result<Option<std::path::PathBuf>, ()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let HistoryChoice { token, scope, plan, paused_group } = choice;
+        if !self.history_save_picker.as_ref().is_some_and(|picker| picker.token == token) {
+            return;
+        }
+        self.history_save_picker = None;
+        if self.history_part_review.is_some()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || (scope.media() && w.has_active_prompt())
+            || !self.history_part_scope_idle(&scope)
+            || !self.history_part_scope_current(&scope,cx)
+            || !plan.current(&self.data,&self.credentials)
+        {
+            self.status = "Save chooser target changed. Nothing downloaded.".into();
+            cx.notify();
+            return;
+        }
+        let invalid = if paused_group {
+            "Choose a new, unused local file. Group observation remains stopped; nothing downloaded."
+        } else {
+            "Choose a new, unused local file. Nothing downloaded."
+        };
+        match result {
+            Ok(Some(path)) if path.is_absolute() => match PinnedOutput::prepare(&path) {
+                Ok(destination) => self.show_history_part_review(&scope,plan,destination,w,cx),
+                Err(_) => {self.status=invalid.into();cx.notify();}
+            },
+            Ok(None) => {
+                self.status=if paused_group {
+                    "Save chooser cancelled. Group observation remains stopped; nothing downloaded."
+                } else {
+                    "Save chooser cancelled. Nothing downloaded."
+                }.into();
+                cx.notify();
+            },
+            Ok(Some(_)) => {self.status=invalid.into();cx.notify();}
+            Err(()) => {
+                self.status=system_chooser_failure_status(SystemChooserFailure::Save{paused_group});
+                cx.notify();
+            }
+        }
     }
     pub(super) fn history_part_rows(&self, id: Id) -> Vec<(Id, &str, &RemoteAttachment)> {
         self.data
@@ -825,12 +897,12 @@ impl View {
             .child(div().text_xs().child("Observed attachment parts without a file ID. A fresh exact attachment URL is required."))
             .child(div().id("history-part-save-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(rows.into_iter().map(|(local,remote,attachment)|{
                 let part=attachment.attachment_id.as_deref().unwrap();
-                let painted=self.history_part_scope(id,local,remote,(SourceKind::Part,attachment),cx);
+                let painted=self.history_part_scope(id,local,remote,(SourceKind::Part,attachment));
                 Button::new(SharedString::from(format!("history-part-save-{local}-{part}"))).small().outline()
-                    .label(format!("Review history attachment save: {}",attachment.name.as_deref().unwrap_or(part)))
-                    .tooltip("Only a fresh latest-history URL for this exact part. No filename fallback.")
-                    .disabled(painted.is_none()||self.history_part_review.is_some()||!self.history_part_idle(id))
-                    .on_click(cx.listener(move|v,_,w,cx|{if let Some(scope)=painted.as_ref(){v.open_history_part(scope,w,cx)}}))
+                    .label(format!("Save history attachment: {}…",attachment.name.as_deref().unwrap_or(part)))
+                    .tooltip("Choose a new local file, then review a fresh latest-history URL for this exact part. No fallback.")
+                    .disabled(self.history_part_review.is_some()||painted.as_ref().is_none_or(|scope|!self.history_part_scope_idle(scope)))
+                    .on_click(cx.listener(move|v,_,w,cx|{if let Some(scope)=painted.as_ref(){v.choose_history_attachment_destination(scope,None,w,cx)}}))
             })))))
     }
     pub(super) fn history_file_save_button(
@@ -841,49 +913,14 @@ impl View {
         attachment: &RemoteAttachment,
         cx: &mut Context<Self>,
     ) -> Button {
-        let painted =
-            self.history_part_scope(id, local, remote, (SourceKind::File, attachment), cx);
+        let painted = self.history_part_scope(id, local, remote, (SourceKind::File, attachment));
         let file = attachment.file_id.as_deref().unwrap_or("unavailable");
         Button::new(SharedString::from(format!("history-file-save-{local}-{file}"))).small().outline()
-            .label("Review fresh-history file save")
+            .label("Save via fresh history…")
             .accessibility_label(format!("Review fresh-history file save {}",attachment.name.as_deref().unwrap_or(file)))
-            .tooltip("Separate alternative using only a current exact history storage URL. Never automatic fallback.")
-            .disabled(painted.is_none()||self.history_part_review.is_some()||!self.history_part_idle(id))
-            .on_click(cx.listener(move|v,_,w,cx|{if let Some(scope)=painted.as_ref(){v.open_history_part(scope,w,cx)}}))
-    }
-    fn open_history_part(&mut self, scope: &PartScope, w: &mut Window, cx: &mut Context<Self>) {
-        if self.history_part_review.is_some()
-            || w.has_active_dialog(cx)
-            || w.has_active_sheet(cx)
-            || scope.manual_path().is_none()
-            || !self.history_part_scope_idle(scope)
-            || !self.history_part_scope_current(scope, cx)
-        {
-            return;
-        }
-        let result = (|| -> conclave::Result<_> {
-            let plan = Plan::prepare(scope, &self.data, &self.credentials)?;
-            if plan.account() != &scope.account
-                || plan.attachment() != &scope.attachment
-                || plan.message_id() != scope.remote
-                || plan.kind() != scope.kind
-            {
-                return Err(Error::Conflict);
-            }
-            let destination = PinnedOutput::prepare(std::path::Path::new(
-                scope.manual_path().ok_or(Error::Conflict)?.trim(),
-            ))?;
-            Ok((plan, destination))
-        })();
-        let (plan, destination) = match result {
-            Ok(value) => value,
-            Err(e) => {
-                self.status = format!("History attachment review unavailable: {e}.");
-                cx.notify();
-                return;
-            }
-        };
-        self.show_history_part_review(scope, plan, destination, w, cx);
+            .tooltip("Choose a new local file, then review the separate exact history storage URL route. Never automatic fallback.")
+            .disabled(self.history_part_review.is_some()||painted.as_ref().is_none_or(|scope|!self.history_part_scope_idle(scope)))
+            .on_click(cx.listener(move|v,_,w,cx|{if let Some(scope)=painted.as_ref(){v.choose_history_attachment_destination(scope,None,w,cx)}}))
     }
     fn show_history_part_review(
         &mut self,
@@ -895,6 +932,7 @@ impl View {
     ) {
         let id = Id::new_v4();
         let weak = cx.weak_entity();
+        let previous_focus = w.focused(cx);
         let opening = std::rc::Rc::new(std::cell::Cell::new(None));
         let close_id = opening.clone();
         let handle=w.open_dialog(cx,move|dialog,window,app|{
@@ -922,19 +960,27 @@ impl View {
                 .on_close(move|_,_,app|{let _=closed.update(app,|v,cx|{if v.history_part_review.as_ref().is_some_and(|d|d.id==id&&d.handle==handle){v.history_part_review=None;cx.notify();}});})
         });
         opening.set(Some(handle));
+        let media_focus = if scope.media() {
+            let Some(focus) = w.focused(cx).filter(|f| previous_focus.as_ref() != Some(f)) else {
+                w.close_dialog_by_id(handle, cx);
+                return;
+            };
+            Some(focus)
+        } else {
+            None
+        };
         self.history_part_review = Some(PartReview {
             id,
             handle,
             scope: scope.clone(),
             plan,
             destination,
-            invalidated: false,
+            media_focus,
         });
         cx.notify();
     }
     fn history_part_ready(&self, d: &PartReview, cx: &App) -> bool {
-        !d.invalidated
-            && self.history_part_scope_idle(&d.scope)
+        self.history_part_scope_idle(&d.scope)
             && self.history_part_scope_current(&d.scope, cx)
             && d.plan.current(&self.data, &self.credentials)
     }
@@ -967,21 +1013,57 @@ impl View {
             cx.notify();
         }
     }
-    pub(super) fn invalidate_history_part_path(&mut self, cx: &App) {
-        let raw = self.dot_download_path.read(cx).value();
-        if let Some(d) = self.history_part_review.as_mut()
-            && d.scope.manual_path().is_some_and(|path| path != &raw)
+    pub(super) fn history_media_save_active(&self) -> bool {
+        self.history_save_picker
+            .as_ref()
+            .is_some_and(|p| p.media.is_some())
+            || self
+                .history_part_review
+                .as_ref()
+                .is_some_and(|d| d.scope.media())
+            || self
+                .history_part_worker
+                .as_ref()
+                .is_some_and(|worker| worker.scope.media())
+    }
+
+    pub(super) fn cancel_history_media_save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .history_save_picker
+            .as_ref()
+            .is_some_and(|p| p.media.is_some())
         {
-            d.invalidated = true;
+            self.history_save_picker = None;
+            cx.notify();
         }
-        if let Some(worker) = self.history_part_worker.as_ref()
-            && worker.scope.manual_path().is_some_and(|path| path != &raw)
+        if let Some((handle, id)) = self
+            .history_part_review
+            .as_ref()
+            .filter(|d| d.scope.media())
+            .map(|d| (d.handle, d.id))
         {
-            worker.cancel.store(true, Ordering::Release);
+            self.close_history_part(handle, id, w, cx);
+        }
+        if let Some(worker) = self
+            .history_part_worker
+            .as_ref()
+            .filter(|worker| worker.scope.media())
+            && !worker.cancel.swap(true, Ordering::AcqRel)
+        {
+            cx.notify();
         }
     }
     pub(super) fn invalidate_history_part_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_group_preview(w, cx);
+        if self
+            .history_save_picker
+            .as_ref()
+            .and_then(|p| p.media.as_ref())
+            .is_some_and(|scope| !self.history_part_scope_current(scope, cx))
+        {
+            self.history_save_picker = None;
+            cx.notify();
+        }
         if let Some((handle, id)) = self
             .history_part_review
             .as_ref()
@@ -1014,7 +1096,14 @@ impl View {
         else {
             return;
         };
-        if !w.has_active_dialog(cx) || w.has_active_sheet(cx) {
+        if !w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || (d.scope.media()
+                && (w.has_active_prompt()
+                    || d.media_focus
+                        .as_ref()
+                        .is_none_or(|focus| !focus.contains_focused(w, cx))))
+        {
             return;
         }
         let aid = d.scope.account.id;

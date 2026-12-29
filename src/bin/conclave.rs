@@ -2260,7 +2260,7 @@ struct View {
     library_url_worker: Option<library_url_save::LibraryUrlWorker>,
     account_file_review: Option<account_file_save::AccountFileReview>,
     history_part_review: Option<history_part_save::PartReview>,
-    history_save_picker: Option<Id>,
+    history_save_picker: Option<history_part_save::HistorySavePicker>,
     history_part_worker: Option<history_part_save::PartWorker>,
     group_preview_dialog: Option<history_part_save::GroupPreviewDialog>,
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
@@ -17289,7 +17289,7 @@ impl View {
                             .when(received_download_visible, |panel| panel
                             .child(div().id("dot-received-download-heading").text_sm().child("Download observed room attachments").test_support())
                             .child(div().id("dot-received-download-path").child(Input::new(&self.dot_download_path)).test_support())
-                            .child(div().text_xs().child("Save opens the system chooser. Enter a new output path only for the separate fresh-history or account-file alternatives. No overwrite or auto-open."))
+                            .child(div().text_xs().child("Save and fresh-history Save use the system chooser. Enter a new output path only for the separate account-file alternative. No overwrite or auto-open."))
                             .child(div().id("dot-download-list").max_h(px(180.)).overflow_y_scroll().child(v_flex().gap_1().children(
                                 known_rows.into_iter().enumerate().map(|(n,(remote,file,att,local_message))|{
                                     let alternative=conclave::dot::account_file_id(file).then(||self.account_file_save_button(id,local_message,remote,file,att,cx));

@@ -1038,6 +1038,9 @@ impl View {
             return false;
         }
         if self.dot_pane != pane {
+            if self.dot_pane == DotPane::Media {
+                self.cancel_history_media_save(w, cx);
+            }
             self.cancel_remote_preview_scope(w, cx);
             self.invalidate_profile_switch_route();
             self.native.clear_completion_watch();

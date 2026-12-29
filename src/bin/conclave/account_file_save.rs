@@ -141,6 +141,7 @@ impl View {
     fn account_file_idle(&self, id: Id) -> bool {
         self.account_file_worker.is_none()
             && !self.room_file_save_active()
+            && !self.history_media_save_active()
             && self.history_part_review.is_none()
             && self.history_part_worker.is_none()
             && !self.outbound_session_busy(id, false)
@@ -290,7 +291,6 @@ impl View {
         }
     }
     pub(super) fn invalidate_account_file_path(&mut self, cx: &App) {
-        self.invalidate_history_part_path(cx);
         let raw = self.dot_download_path.read(cx).value();
         if let Some(d) = self.account_file_review.as_mut()
             && d.scope.raw_path != raw
