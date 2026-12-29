@@ -152,10 +152,7 @@ impl<'a> Roster<'a> {
 
 struct Entry {
     focus: FocusHandle,
-    anchor: ScrollAnchor,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    region: Region,
-    rail: bool,
 }
 #[derive(Default)]
 struct Cache {
@@ -201,16 +198,8 @@ impl Keyboard {
         for plan in &plans {
             let entry = cache.entries.entry(plan.row).or_insert_with(|| Entry {
                 focus: cx.focus_handle(),
-                anchor: ScrollAnchor::for_handle(self.scroll(rail, plan.region).clone()),
                 bounds: Rc::new(Cell::new(None)),
-                region: plan.region,
-                rail,
             });
-            if entry.region != plan.region || entry.rail != rail {
-                entry.anchor = ScrollAnchor::for_handle(self.scroll(rail, plan.region).clone());
-                entry.region = plan.region;
-                entry.rail = rail;
-            }
             if changed {
                 entry.bounds.set(None);
             }
@@ -224,12 +213,9 @@ impl Keyboard {
             return button;
         };
         let focus = entry.focus.clone();
-        button
-            .track_focus(&focus)
-            .anchor_scroll(Some(entry.anchor.clone()))
-            .on_key_down(cx.listener(move |this, event, w, cx| {
-                this.sidebar_key_move(row, &focus, event, w, cx)
-            }))
+        button.track_focus(&focus).on_key_down(
+            cx.listener(move |this, event, w, cx| this.sidebar_key_move(row, &focus, event, w, cx)),
+        )
     }
     /// Stock layout geometry for nested rows (grid and named sections).
     /// Inner Divs do not scroll; normalize ancestor offset, then the outer
@@ -301,9 +287,9 @@ impl Keyboard {
                     };
                     scroll.set_offset(point(offset.x, y.max(-scroll.max_offset().y).min(px(0.))));
                 } else {
-                    // Exact nested anchor remains a safe stock fallback if
-                    // retained layout did not supply fresh child geometry.
-                    entry.anchor.scroll_to(w, cx);
+                    // Do not focus an unseen row without its current exact
+                    // nested layout geometry.
+                    return false;
                 }
             }
         }
@@ -355,7 +341,7 @@ mod tests {
     use conclave::local_sections::{SectionChangeReview, SectionChangeSummary};
     use gpui_kit::{
         component::{Theme, ThemeMode},
-        test::{TestQueryExt, TestWindowExt},
+        test::TestWindowExt,
     };
     #[::core::prelude::v1::test]
     fn native_sidebar_focus_arrows_visible_order_and_drafts() {
