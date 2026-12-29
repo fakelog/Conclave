@@ -9773,6 +9773,7 @@ impl View {
             self.slash_dismissed = None;
             self.mention_dismissed = None;
             self.workspace_artifacts = false;
+            self.workspace_quota.reset_page();
             self.clear_artifact_source();
             self.artifact_kind = None;
             self.artifact_query
@@ -12156,7 +12157,7 @@ impl View {
             .child(schedule_section)
             .when(
                 self.workspace_quota
-                    .has_current(&self.data, &self.credentials),
+                    .has_eligible(&self.data, &self.credentials),
                 |column| column.child(self.workspace_quota_card(cx)),
             )
             .child(self.workspace_accounts_setup_card(cx));

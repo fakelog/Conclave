@@ -4,7 +4,10 @@ use super::*;
 use conclave::dot_goal::{DotRateLimits, DotRateWindow};
 use gpui_kit::component::WindowExt as _;
 
-const MAX_OBSERVATIONS: usize = 6;
+// The Snapshot account limit is 512. Keep one observation per eligible
+// account without turning the compact dashboard into a 512-row widget tree.
+const MAX_OBSERVATIONS: usize = 512;
+const PAGE_ROWS: usize = 6;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct QuotaAccountPin {
@@ -12,7 +15,11 @@ pub(super) struct QuotaAccountPin {
     credential_generation: Id,
 }
 impl QuotaAccountPin {
-    pub(super) fn capture(data: &Snapshot, credentials: &Credentials, id: Id) -> Option<Self> {
+    fn eligible<'a>(
+        data: &'a Snapshot,
+        credentials: &Credentials,
+        id: Id,
+    ) -> Option<(&'a Account, Id)> {
         let a = data
             .active_account(id, conclave::active_route::RouteUse::Direct)
             .ok()?
@@ -32,13 +39,19 @@ impl QuotaAccountPin {
         {
             return None;
         }
+        Some((a, credentials.generation(id)?))
+    }
+    pub(super) fn capture(data: &Snapshot, credentials: &Credentials, id: Id) -> Option<Self> {
+        let (a, generation) = Self::eligible(data, credentials, id)?;
         Some(Self {
             account: a.clone(),
-            credential_generation: credentials.generation(id)?,
+            credential_generation: generation,
         })
     }
     fn current(&self, data: &Snapshot, credentials: &Credentials) -> bool {
-        Self::capture(data, credentials, self.account.id).as_ref() == Some(self)
+        Self::eligible(data, credentials, self.account.id).is_some_and(|(a, generation)| {
+            a == &self.account && generation == self.credential_generation
+        })
     }
 }
 struct QuotaObservation {
@@ -47,18 +60,37 @@ struct QuotaObservation {
     observed_at: u64,
     limits: DotRateLimits,
 }
-#[derive(Default)]
+struct QuotaRow<'a> {
+    account: &'a Account,
+    credential_generation: Id,
+    observation: Option<&'a QuotaObservation>,
+}
 pub(super) struct WorkspaceQuota {
-    // Most recent first. Never persisted. Bounded even with many accounts.
-    observations: Vec<QuotaObservation>,
+    // Current exact account keyed, session-only, bounded by the durable
+    // account cap. Pagination never evicts historical observations.
+    observations: BTreeMap<Id, QuotaObservation>,
+    page: usize,
+    revision: Id,
+}
+impl Default for WorkspaceQuota {
+    fn default() -> Self {
+        Self {
+            observations: BTreeMap::new(),
+            page: 0,
+            revision: Id::new_v4(),
+        }
+    }
 }
 impl WorkspaceQuota {
     pub(super) fn forget(&mut self, id: Id) {
-        self.observations.retain(|row| row.pin.account.id != id);
+        self.observations.remove(&id);
+        self.revision = Id::new_v4();
     }
     pub(super) fn reconcile(&mut self, data: &Snapshot, credentials: &Credentials) {
         self.observations
-            .retain(|row| row.pin.current(data, credentials));
+            .retain(|_, row| row.pin.current(data, credentials));
+        // Invalidate even Not-read callbacks through owner/account ABA.
+        self.revision = Id::new_v4();
     }
     pub(super) fn record(
         &mut self,
@@ -71,10 +103,13 @@ impl WorkspaceQuota {
         if !pin.current(data, credentials) {
             return;
         }
-        self.forget(pin.account.id);
         self.reconcile(data, credentials);
+        let id = pin.account.id;
+        if self.observations.len() >= MAX_OBSERVATIONS && !self.observations.contains_key(&id) {
+            return;
+        }
         self.observations.insert(
-            0,
+            id,
             QuotaObservation {
                 pin,
                 revision: Id::new_v4(),
@@ -82,19 +117,37 @@ impl WorkspaceQuota {
                 limits,
             },
         );
-        self.observations.truncate(MAX_OBSERVATIONS);
     }
-    fn current<'a>(
-        &'a self,
-        data: &'a Snapshot,
-        credentials: &'a Credentials,
-    ) -> impl Iterator<Item = &'a QuotaObservation> {
-        self.observations
+    fn rows<'a>(&'a self, data: &'a Snapshot, credentials: &Credentials) -> Vec<QuotaRow<'a>> {
+        let mut rows: Vec<_> = data
+            .accounts
             .iter()
-            .filter(move |row| row.pin.current(data, credentials))
+            .filter_map(|candidate| {
+                let (account, generation) =
+                    QuotaAccountPin::eligible(data, credentials, candidate.id)?;
+                let observation = self.observations.get(&account.id).filter(|row| {
+                    row.pin.account == *account && row.pin.credential_generation == generation
+                });
+                Some(QuotaRow {
+                    account,
+                    credential_generation: generation,
+                    observation,
+                })
+            })
+            .collect();
+        // Observed first, newest first; unobserved remain in stable local
+        // account order. Stable sort preserves the order for equal timestamps.
+        rows.sort_by(|a, b| {
+            b.observation
+                .map(|o| o.observed_at)
+                .cmp(&a.observation.map(|o| o.observed_at))
+        });
+        rows
     }
-    pub(super) fn has_current(&self, data: &Snapshot, credentials: &Credentials) -> bool {
-        self.current(data, credentials).next().is_some()
+    pub(super) fn has_eligible(&self, data: &Snapshot, credentials: &Credentials) -> bool {
+        data.accounts
+            .iter()
+            .any(|a| QuotaAccountPin::eligible(data, credentials, a.id).is_some())
     }
     pub(super) fn limits(
         &self,
@@ -103,9 +156,18 @@ impl WorkspaceQuota {
         id: Id,
     ) -> Option<&DotRateLimits> {
         self.observations
-            .iter()
-            .find(|r| r.pin.account.id == id && r.pin.current(data, credentials))
-            .map(|r| &r.limits)
+            .get(&id)
+            .filter(|row| row.pin.current(data, credentials))
+            .map(|row| &row.limits)
+    }
+    fn effective_page(&self, count: usize) -> usize {
+        self.page.min(count.saturating_sub(1) / PAGE_ROWS)
+    }
+    pub(super) fn reset_page(&mut self) {
+        if self.page != 0 {
+            self.page = 0;
+            self.revision = Id::new_v4();
+        }
     }
 }
 
@@ -135,47 +197,93 @@ fn remaining_label(limits: &DotRateLimits) -> String {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct QuotaAction {
-    id: Id,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QuotaPageAction {
     revision: Id,
     navigation: Id,
     lens: Id,
     settings: Id,
+    page: usize,
+    count: usize,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct QuotaAction {
+    pin: QuotaAccountPin,
+    observation: Option<Id>,
+    page: QuotaPageAction,
 }
 impl View {
-    fn workspace_quota_action(&self, id: Id, cx: &App) -> Option<QuotaAction> {
-        // Same conservative source-route guard as Workspace account setup.
-        if !self.artifact_route_ok()
-            || self.workspace_artifacts
-            || self.vault_busy
-            || self.app_settings_has_draft(cx)
-            || self.reply_intent_pending()
-            || !self.composer.read(cx).value().is_empty()
-            || self.native.has_draft(cx)
-            || self.attachment_draft_pending(cx)
-            || self.dot_picker_request.is_some()
-            || !self.secret.read(cx).value().is_empty()
-            || !self.vault_pass.read(cx).value().is_empty()
-            || self.dot_watch.is_some()
-            || self.dot_live.is_some()
-            || !self.dot_watch_leases.is_empty()
-            || self.group_watch.is_some()
-            || !self.group_observation_leases.is_empty()
-        {
-            return None;
-        }
-        let row = self
-            .workspace_quota
-            .current(&self.data, &self.credentials)
-            .find(|row| row.pin.account.id == id)?;
-        Some(QuotaAction {
-            id,
-            revision: row.revision,
+    fn workspace_quota_route(&self, cx: &App) -> bool {
+        self.artifact_route_ok()
+            && !self.workspace_artifacts
+            && !self.vault_busy
+            && !self.app_settings_has_draft(cx)
+            && !self.reply_intent_pending()
+            && self.composer.read(cx).value().is_empty()
+            && !self.native.has_draft(cx)
+            && !self.attachment_draft_pending(cx)
+            && self.dot_picker_request.is_none()
+            && self.secret.read(cx).value().is_empty()
+            && self.vault_pass.read(cx).value().is_empty()
+            && self.dot_watch.is_none()
+            && self.dot_live.is_none()
+            && self.dot_watch_leases.is_empty()
+            && self.group_watch.is_none()
+            && self.group_observation_leases.is_empty()
+    }
+    fn workspace_quota_page_pin(&self, count: usize, cx: &App) -> Option<QuotaPageAction> {
+        self.workspace_quota_route(cx).then_some(QuotaPageAction {
+            revision: self.workspace_quota.revision,
             navigation: self.direct_scroll_generation,
             lens: self.artifact_final_opening,
             settings: self.app_settings_scope_generation,
+            page: self.workspace_quota.effective_page(count),
+            count,
         })
+    }
+    fn workspace_quota_action_for(row: &QuotaRow, page: QuotaPageAction) -> QuotaAction {
+        QuotaAction {
+            pin: QuotaAccountPin {
+                account: row.account.clone(),
+                credential_generation: row.credential_generation,
+            },
+            observation: row.observation.map(|o| o.revision),
+            page,
+        }
+    }
+    fn workspace_quota_action(&self, id: Id, cx: &App) -> Option<QuotaAction> {
+        let rows = self.workspace_quota.rows(&self.data, &self.credentials);
+        let page = self.workspace_quota_page_pin(rows.len(), cx)?;
+        let row = rows
+            .iter()
+            .skip(page.page * PAGE_ROWS)
+            .take(PAGE_ROWS)
+            .find(|row| row.account.id == id)?;
+        Some(Self::workspace_quota_action_for(row, page))
+    }
+    fn workspace_quota_change_page(
+        &mut self,
+        painted: QuotaPageAction,
+        next: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if w.has_active_dialog(cx) || w.has_active_sheet(cx) {
+            return;
+        }
+        let count = self
+            .workspace_quota
+            .rows(&self.data, &self.credentials)
+            .len();
+        if self.workspace_quota_page_pin(count, cx) != Some(painted)
+            || next > count.saturating_sub(1) / PAGE_ROWS
+            || painted.page.abs_diff(next) != 1
+        {
+            return;
+        }
+        self.workspace_quota.page = next;
+        self.workspace_quota.revision = Id::new_v4();
+        cx.notify();
     }
     fn open_workspace_quota_usage(
         &mut self,
@@ -183,31 +291,35 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let id = action.pin.account.id;
         if w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
-            || self.workspace_quota_action(action.id, cx).as_ref() != Some(action)
+            || self.workspace_quota_action(id, cx).as_ref() != Some(action)
         {
             return;
         }
-        self.navigate(Selection::Account(action.id), w, cx);
-        if self.selection == Selection::Account(action.id)
+        self.navigate(Selection::Account(id), w, cx);
+        if self.selection == Selection::Account(id)
             && !self.group_management
-            && self
-                .workspace_quota
-                .limits(&self.data, &self.credentials, action.id)
-                .is_some()
-            && self.open_inspector_pane(action.id, DotPane::Usage, w, cx)
+            && action.pin.current(&self.data, &self.credentials)
+            && self.open_inspector_pane(id, DotPane::Usage, w, cx)
         {
             self.inspector = true;
             cx.notify();
         }
     }
     pub(super) fn workspace_quota_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows: Vec<_> = self
-            .workspace_quota
-            .current(&self.data, &self.credentials)
-            .collect();
+        let rows = self.workspace_quota.rows(&self.data, &self.credentials);
+        let count = rows.len();
+        let page = self.workspace_quota.effective_page(count);
+        let page_pin = self.workspace_quota_page_pin(count, cx);
+        let first = page * PAGE_ROWS;
+        let last = (first + PAGE_ROWS).min(count);
+        let observed_count = rows.iter().filter(|r| r.observation.is_some()).count();
         let muted = cx.theme().muted_foreground;
+        let summary =
+            format!("{observed_count} of {count} direct accounts read · Manual reads only");
+        let paging = format!("Accounts {}–{last} of {count}", first + 1);
         v_flex()
             .id("workspace-observed-quota")
             .gap_1()
@@ -218,17 +330,62 @@ impl View {
                     .child("Observed quota"),
             )
             .child(
-                div().text_xs().text_color(muted).child(
-                    "Last explicit reads, up to six direct accounts. Not current availability.",
-                ),
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(summary.clone().test_text(summary)),
             )
-            .children(rows.into_iter().map(|row| {
-                let id = row.pin.account.id;
-                let pin = self.workspace_quota_action(id, cx);
-                let label = remaining_label(&row.limits);
-                let primary = window_label("Primary", row.limits.primary.as_ref());
-                let secondary = window_label("Secondary", row.limits.secondary.as_ref());
-                let observed = format!("Observed at (Unix ms): {}", row.observed_at);
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Last explicit reads, not current availability."),
+            )
+            .when(count > PAGE_ROWS, |panel| {
+                panel.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .flex_1()
+                                .child(paging.clone().test_text(paging)),
+                        )
+                        .child(
+                            Button::new("workspace-quota-prev")
+                                .small()
+                                .ghost()
+                                .label("Previous")
+                                .disabled(page == 0 || page_pin.is_none())
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    if let Some(pin) = page_pin {
+                                        v.workspace_quota_change_page(
+                                            pin,
+                                            page.saturating_sub(1),
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("workspace-quota-next")
+                                .small()
+                                .ghost()
+                                .label("Show more")
+                                .disabled(last == count || page_pin.is_none())
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    if let Some(pin) = page_pin {
+                                        v.workspace_quota_change_page(pin, page + 1, w, cx);
+                                    }
+                                })),
+                        ),
+                )
+            })
+            .children(rows.into_iter().skip(first).take(PAGE_ROWS).map(|row| {
+                let id = row.account.id;
+                let pin = page_pin.map(|page| Self::workspace_quota_action_for(&row, page));
                 v_flex()
                     .id(SharedString::from(format!("workspace-quota-row-{id}")))
                     .p_2()
@@ -248,11 +405,10 @@ impl View {
                                     .font_weight(FontWeight::MEDIUM)
                                     .truncate()
                                     .child(
-                                        row.pin
-                                            .account
+                                        row.account
                                             .name
                                             .clone()
-                                            .test_text(row.pin.account.name.clone()),
+                                            .test_text(row.account.name.clone()),
                                     ),
                             )
                             .child(
@@ -261,39 +417,50 @@ impl View {
                                 )))
                                 .small()
                                 .label("Open Usage")
-                                .accessibility_label(format!(
-                                    "Open observed quota for {}",
-                                    row.pin.account.name
-                                ))
+                                .accessibility_label(format!("Open Usage for {}", row.account.name))
                                 .disabled(pin.is_none())
                                 .on_click(cx.listener(
-                                    move |this, _, w, cx| {
+                                    move |v, _, w, cx| {
                                         if let Some(pin) = &pin {
-                                            this.open_workspace_quota_usage(pin, w, cx)
+                                            v.open_workspace_quota_usage(pin, w, cx);
                                         }
                                     },
                                 )),
                             ),
                     )
-                    .child(div().text_sm().child(label.clone().test_text(label)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(primary.clone().test_text(primary)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(secondary.clone().test_text(secondary)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(observed.clone().test_text(observed)),
-                    )
+                    .when_some(row.observation, |card, obs| {
+                        let label = remaining_label(&obs.limits);
+                        let primary = window_label("Primary", obs.limits.primary.as_ref());
+                        let secondary = window_label("Secondary", obs.limits.secondary.as_ref());
+                        let observed = format!("Observed at (Unix ms): {}", obs.observed_at);
+                        card.child(div().text_sm().child(label.clone().test_text(label)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(primary.clone().test_text(primary)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(secondary.clone().test_text(secondary)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(observed.clone().test_text(observed)),
+                            )
+                    })
+                    .when(row.observation.is_none(), |card| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Not read".to_owned().test_text("Not read")),
+                        )
+                    })
             }))
     }
 }
@@ -352,6 +519,14 @@ mod tests {
         for account in [&a, &b] {
             data.add_account(account.clone()).unwrap();
         }
+        let extras: Vec<_> = (0..8)
+            .map(|i| {
+                let a = make(&format!("Extra-{i}"));
+                let id = a.id;
+                data.add_account(a).unwrap();
+                id
+            })
+            .collect();
         store.save(&data).unwrap();
         let baseline = std::fs::read(store.path()).unwrap();
         let capture = Rc::new(RefCell::new(None::<Entity<View>>));
@@ -499,10 +674,126 @@ mod tests {
                 v.reconcile_local_drafts();
                 v.open_workspace_quota_usage(&old, w, cx);
                 assert!(v.selection == Selection::Workspace);
-                assert!(!v.workspace_quota.has_current(&v.data, &v.credentials));
+                assert!(v.workspace_quota.observations.is_empty());
                 assert!(v.busy.is_empty());
                 assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
                 cx.notify();
+            });
+        })
+        .unwrap();
+        // Seven successful exact observations must all survive while the
+        // eighth account has no read. Group-owned B must not appear.
+        let unknown = extras[7];
+        let oldest = extras[0];
+        let newest = extras[6];
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                for (i, id) in extras.iter().copied().enumerate() {
+                    v.credentials
+                        .set(id, "synthetic-quota-roster".into())
+                        .unwrap();
+                    if i < 7 {
+                        let pin = QuotaAccountPin::capture(&v.data, &v.credentials, id).unwrap();
+                        v.workspace_quota.record(
+                            &v.data,
+                            &v.credentials,
+                            pin,
+                            limits(Some(i as f64), Some(10.)),
+                            2000 + i as u64,
+                        );
+                    }
+                }
+                assert_eq!(v.workspace_quota.observations.len(), 7);
+                assert!(
+                    v.workspace_quota
+                        .limits(&v.data, &v.credentials, oldest)
+                        .is_some()
+                );
+                assert!(
+                    v.workspace_quota
+                        .limits(&v.data, &v.credentials, unknown)
+                        .is_none()
+                );
+                assert!(
+                    v.workspace_quota
+                        .rows(&v.data, &v.credentials)
+                        .iter()
+                        .all(|row| row.account.id != bid)
+                );
+                cx.notify();
+            });
+            w.render_frame(cx);
+            crate::desktop_workspace_dashboard_layout_smoke::reveal_workspace_button(
+                w,
+                "workspace-quota-next".into(),
+                cx,
+            );
+            assert!(w.try_find(open(oldest)).is_none());
+            assert!(w.try_find(open(unknown)).is_none());
+            assert_ne!(w.find("workspace-quota-next").disabled(), Some(true));
+            let previous_page = view.read(cx).workspace_quota_action(newest, cx).unwrap();
+            w.click("workspace-quota-next", cx);
+            w.render_frame(cx);
+            view.update(cx, |v, cx| {
+                assert_eq!(v.workspace_quota.page, 1);
+                v.open_workspace_quota_usage(&previous_page, w, cx);
+                assert!(v.selection == Selection::Workspace);
+            });
+            crate::desktop_workspace_dashboard_layout_smoke::reveal_workspace_button(
+                w,
+                open(unknown),
+                cx,
+            );
+            w.render_frame(cx);
+            assert!(w.try_find(open(oldest)).is_some());
+            assert!(w.try_find(open(bid)).is_none());
+            assert!(w.try_find(open(newest)).is_none());
+            assert_eq!(w.find("workspace-quota-next").disabled(), Some(true));
+            let labels: Vec<_> = gpui_kit::base::test_support::texts(w)
+                .into_iter()
+                .filter(|t| t.path().contains(&"workspace-observed-quota".into()))
+                .map(|t| t.text().to_string())
+                .collect();
+            assert!(
+                labels
+                    .iter()
+                    .any(|x| x == "7 of 9 direct accounts read · Manual reads only")
+            );
+            assert!(labels.iter().any(|x| x == "Accounts 7–9 of 9"));
+            assert!(labels.iter().any(|x| x == "Not read"));
+            // An unobserved row has exact account+credential+page generation.
+            let old_unknown = view.read(cx).workspace_quota_action(unknown, cx).unwrap();
+            view.update(cx, |v, cx| {
+                v.credentials
+                    .set(unknown, "synthetic-quota-unknown-rekey".into())
+                    .unwrap();
+                v.reconcile_local_drafts();
+                v.open_workspace_quota_usage(&old_unknown, w, cx);
+                assert!(v.selection == Selection::Workspace);
+            });
+            w.render_frame(cx);
+            crate::desktop_workspace_dashboard_layout_smoke::reveal_workspace_button(
+                w,
+                open(unknown),
+                cx,
+            );
+            w.click(open(unknown), cx);
+            view.update(cx, |v, cx| {
+                assert!(
+                    v.selection == Selection::Account(unknown)
+                        && v.dot_pane == DotPane::Usage
+                        && v.inspector
+                );
+                assert!(v.busy.is_empty());
+                assert!(
+                    v.workspace_quota
+                        .limits(&v.data, &v.credentials, unknown)
+                        .is_none()
+                );
+                assert_eq!(v.workspace_quota.observations.len(), 7);
+                v.navigate(Selection::Workspace, w, cx);
+                assert_eq!(v.workspace_quota.page, 0);
+                assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
             });
         })
         .unwrap();
