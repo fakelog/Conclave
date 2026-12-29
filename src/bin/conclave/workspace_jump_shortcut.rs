@@ -250,7 +250,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn digit_rejects_held_and_extra_modifiers_on_both_platforms() {
-        let key = |source: &str, is_held| KeyDownEvent {
+        let key = |source: &'static str, is_held| KeyDownEvent {
             keystroke: Keystroke::parse(source).unwrap(),
             is_held,
             prefer_character_input: false,
