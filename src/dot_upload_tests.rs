@@ -2002,6 +2002,11 @@ enum SignedMode {
     DuplicateStorageUrl,
     DuplicateStoragePathNewSig,
     PutPartial,
+    FinalizeEmpty204,
+    FinalizeMalformed200,
+    FinalizeWrongFile,
+    FinalizeWrongScope,
+    Finalize4xx,
     FinalizeFailed,
     ChangedDm,
     BadAck,
@@ -2019,7 +2024,11 @@ fn signed_transport_fixture(
         let count = match mode {
             SignedMode::UnsafeStorage | SignedMode::ScopeMismatch => 3,
             SignedMode::PutPartial => 4,
-            SignedMode::FinalizeFailed => 5,
+            SignedMode::FinalizeMalformed200
+            | SignedMode::FinalizeWrongFile
+            | SignedMode::FinalizeWrongScope
+            | SignedMode::Finalize4xx
+            | SignedMode::FinalizeFailed => 5,
             SignedMode::DuplicateStorageUrl | SignedMode::DuplicateStoragePathNewSig => 6,
             SignedMode::ChangedDm => 10,
             _ => 11,
@@ -2156,15 +2165,17 @@ fn signed_transport_fixture(
                         serde_json::from_slice::<Value>(&req.body).unwrap(),
                         json!({})
                     );
-                    response(
-                        &mut socket,
-                        if matches!(mode, SignedMode::FinalizeFailed) {
-                            "500 Failure"
-                        } else {
-                            "200 OK"
-                        },
-                        Some(json!({})),
-                    );
+                    match mode {
+                        // BotArk's finalize response body is unused; the
+                        // exact successful empty HTTP204 must remain valid.
+                        SignedMode::FinalizeEmpty204 => socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap(),
+                        SignedMode::FinalizeMalformed200 => socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nContent-Type: application/json\r\nConnection: close\r\n\r\nnot-json").unwrap(),
+                        SignedMode::FinalizeWrongFile => response(&mut socket,"200 OK",Some(json!({"file_id":"file_other"}))),
+                        SignedMode::FinalizeWrongScope => response(&mut socket,"200 OK",Some(json!({"workspace_id":"other-workspace"}))),
+                        SignedMode::Finalize4xx => response(&mut socket,"409 Conflict",None),
+                        SignedMode::FinalizeFailed => response(&mut socket,"500 Failure",Some(json!({}))),
+                        _ => response(&mut socket,"200 OK",Some(json!({}))),
+                    }
                 }
                 10 => {
                     assert_eq!(
@@ -2230,6 +2241,27 @@ fn signed_transport_fixture(
 fn explicit_botark_signed_batches_exact_scope_bytes_and_no_fallback() {
     for (mode, expected_phase, confirmed) in [
         (SignedMode::Accepted, None, 2),
+        (SignedMode::FinalizeEmpty204, None, 2),
+        (
+            SignedMode::FinalizeMalformed200,
+            Some(FileSendPhase::SignedFinalize),
+            0,
+        ),
+        (
+            SignedMode::FinalizeWrongFile,
+            Some(FileSendPhase::SignedFinalize),
+            0,
+        ),
+        (
+            SignedMode::FinalizeWrongScope,
+            Some(FileSendPhase::SignedFinalize),
+            0,
+        ),
+        (
+            SignedMode::Finalize4xx,
+            Some(FileSendPhase::SignedFinalize),
+            0,
+        ),
         (
             SignedMode::UnsafeStorage,
             Some(FileSendPhase::SignedInitialize),
@@ -2320,7 +2352,10 @@ fn explicit_botark_signed_batches_exact_scope_bytes_and_no_fallback() {
                 .iter()
                 .filter(|r| r.line.contains("/messages "))
                 .count(),
-            usize::from(matches!(mode, SignedMode::Accepted | SignedMode::BadAck))
+            usize::from(matches!(
+                mode,
+                SignedMode::Accepted | SignedMode::FinalizeEmpty204 | SignedMode::BadAck
+            ))
         );
         if matches!(
             mode,
