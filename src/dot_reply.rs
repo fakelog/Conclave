@@ -205,6 +205,13 @@ pub fn direct_labels(state: &Snapshot, id: Id) -> BTreeMap<Id, ReplyDisplay> {
     {
         return BTreeMap::new();
     }
+    // At most two rows did not amortize constructing the deletion index
+    // in the max-tombstone fixture. Keep the exact prior singleton checks.
+    if messages.len() <= 2 {
+        return labels_for_current_room(messages, room, |remote| {
+            state.dot_message_deleted_at(id, remote).is_some()
+        });
+    }
     // Keep both source and quote-target deletions scoped to the exact
     // current account/room. A long transcript needs only one immutable
     // tombstone scan, rather than rebuilding that scope for every row.
@@ -401,6 +408,43 @@ mod tests {
         state.validate().unwrap();
         assert!((serde_json::to_vec(&state).unwrap().len() as u64) < crate::store::MAX_STORE_BYTES);
         (state, account, reply)
+    }
+
+    #[test]
+    fn reply_labels_sparse_threshold_matches_exact_prior_predicate() {
+        for n in [2, 3] {
+            let (mut state, account, reply) = dense_fixture(n, 4096);
+            let compare = |s: &Snapshot| {
+                let labels = direct_labels(s, account.id);
+                assert_eq!(labels, old_predicate_labels(s, &account));
+                labels
+            };
+            assert_eq!(
+                compare(&state).get(&reply),
+                Some(&ReplyDisplay::Resolved {
+                    kind: ReplyKind::Direct,
+                    snippet: "Local row 0".into(),
+                })
+            );
+            state.dot_tombstones = serde_json::from_value(json!({"rows":[
+                tombstone(&account, "other-room", "fixture-0"),
+            ]}))
+            .unwrap();
+            assert!(matches!(
+                compare(&state).get(&reply),
+                Some(ReplyDisplay::Resolved { .. })
+            ));
+            state.dot_tombstones = serde_json::from_value(json!({"rows":[
+                tombstone(&account, "room", "fixture-0"),
+            ]}))
+            .unwrap();
+            assert_eq!(compare(&state).get(&reply), Some(&ReplyDisplay::Unresolved));
+            state.dot_tombstones = serde_json::from_value(json!({"rows":[
+                tombstone(&account, "room", &format!("fixture-{}", n-1)),
+            ]}))
+            .unwrap();
+            assert!(!compare(&state).contains_key(&reply));
+        }
     }
 
     #[test]
