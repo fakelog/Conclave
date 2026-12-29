@@ -365,6 +365,39 @@ mod tests {
     }
 }
 
+// Check actual native WGPU pixels against the local background, not merely
+// the accessibility tree: a button can retain its hitbox with a missing SVG.
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+pub(super) fn assert_stock_glyph(
+    w: &Window,
+    center: Point<Pixels>,
+    context: &str,
+) -> image::Rgba<u8> {
+    let frame = w.render_to_image().expect("actual WGPU frame");
+    let scale = w.scale_factor();
+    let x = (f32::from(center.x) * scale).round() as i32;
+    let y = (f32::from(center.y) * scale).round() as i32;
+    let offset = (10. * scale).round() as i32;
+    let radius = (7. * scale).round() as i32;
+    let background = *frame.get_pixel((x + offset) as u32, y as u32);
+    let distinct = (y - radius..y + radius)
+        .flat_map(|py| (x - radius..x + radius).map(move |px| (px, py)))
+        .filter(|(px, py)| {
+            let p = frame.get_pixel(*px as u32, *py as u32);
+            p.0[..3]
+                .iter()
+                .zip(&background.0[..3])
+                .any(|(a, b)| a.abs_diff(*b) > 50)
+        })
+        .count();
+    assert!(
+        distinct >= (5. * scale * scale) as usize,
+        "{context}: SVG has no visible contrast ({distinct} pixels)"
+    );
+    println!("{context}: {distinct} contrasting native glyph pixels, background {background:?}");
+    background
+}
+
 #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
 mod native_tests {
     use super::*;
@@ -373,14 +406,16 @@ mod native_tests {
 
     #[::core::prelude::v1::test]
     fn native_live_runs_local_routes_and_stale_jump() {
-        std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(exercise)
-            .unwrap()
-            .join()
-            .unwrap();
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(width, height))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
     }
-    fn exercise() {
+    fn exercise(width: f32, height: f32) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
         let store = Store::new(path.clone()).lock().unwrap();
@@ -427,7 +462,7 @@ mod native_tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Default::default(),
-                        size: size(px(1440.), px(900.)),
+                        size: size(px(width), px(height)),
                     })),
                     focus: false,
                     show: false,
@@ -448,10 +483,22 @@ mod native_tests {
         cx.update_window(window, |_, w, app| {
             w.render_frame(app);
             assert!(w.find("live-runs-nav").visible());
+            w.click("sidebar-collapse", app);
+            w.render_frame(app);
+            assert!(w.find("sidebar-collapsed-rail").visible());
+            let rail = w.find("live-runs-nav").bounds();
+            assert_eq!(rail.size, size(px(44.), px(44.)));
+            assert_stock_glyph(w, rail.center(), "Live runs compact rail");
             w.click("live-runs-nav", app);
             assert!(view.read(app).selection == Selection::LiveRuns);
             w.render_frame(app);
             assert!(w.find("live-runs-panel").visible());
+            let panel = w.find("live-runs-panel").bounds();
+            assert_stock_glyph(
+                w,
+                point(panel.origin.x + px(23.), panel.origin.y + px(26.)),
+                "Live runs title",
+            );
             assert!(w.try_find("workbench-container").is_none());
             let old = view
                 .read(app)

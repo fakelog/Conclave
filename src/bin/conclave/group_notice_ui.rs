@@ -441,10 +441,19 @@ mod tests {
             let identity = w.find("conversation-identity-pill").bounds();
             let bell = w.find("group-message-bell").bounds();
             assert!(identity.origin.x + identity.size.width <= bell.origin.x);
+            let rest = crate::live_runs::assert_stock_glyph(w, bell.center(), "Group Bell unarmed");
             w.click("group-message-bell", cx);
             w.render_frame(cx);
             assert_eq!(w.find("group-message-bell").selected(), Some(true));
             assert!(view.read(cx).group_bell.is_some());
+            w.hover("workspace", cx);
+            w.render_frame(cx);
+            let armed = crate::live_runs::assert_stock_glyph(
+                w,
+                w.find("group-message-bell").bounds().center(),
+                "Group Bell armed",
+            );
+            assert_ne!(rest, armed, "armed Bell must have stock selected fill");
             view.update(cx, |v, cx| {
                 v.toggle_group_bell(&old, w, cx);
                 assert!(v.group_bell.is_some());

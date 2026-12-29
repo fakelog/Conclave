@@ -462,10 +462,16 @@ mod tests {
             });
             w.render_frame(cx);
             assert_ne!(w.find("dot-message-bell").disabled(), Some(true));
+            let rest = crate::live_runs::assert_stock_glyph(w, w.find("dot-message-bell").bounds().center(), "Direct Bell unarmed");
             let old = view.update(cx, |v, _| v.bell_action(id).unwrap());
             w.click("dot-message-bell", cx);
             w.render_frame(cx);
             assert!(view.read(cx).live_bell.is_some());
+            w.hover("workspace", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("dot-message-bell").selected(), Some(true));
+            let armed = crate::live_runs::assert_stock_glyph(w, w.find("dot-message-bell").bounds().center(), "Direct Bell armed");
+            assert_ne!(rest, armed, "armed Bell must have stock selected fill");
             assert!(!view.read(cx).data.local_settings.dot_live_notifications);
             view.update(cx, |v, cx| v.toggle_live_bell(&old, w, cx));
             assert!(view.read(cx).live_bell.is_some());
