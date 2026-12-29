@@ -25,6 +25,22 @@ pub(super) struct DirectAttachmentPin {
     credential_generation: Id,
     navigation: Id,
 }
+/// Exact local draft/route lifetime, independent of native Reply authority.
+#[derive(Clone, PartialEq, Eq)]
+struct QuoteScope {
+    lifecycle: Option<Id>,
+    credential_generation: Option<Id>,
+    navigation: Id,
+    draft_revision: Id,
+    pane: DotPane,
+    inspector: bool,
+    search: Option<(Id, bool, SharedString)>,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct DirectQuotePin {
+    row: DirectCopyPin,
+    quote: QuoteScope,
+}
 #[derive(Clone)]
 pub(super) struct CopyRowAction {
     owner: WeakEntity<View>,
@@ -34,6 +50,7 @@ pub(super) struct CopyRowAction {
     attachment_navigation: Id,
     attachment_enabled: bool,
     attachment_preview_enabled: bool,
+    quote: Option<QuoteScope>,
 }
 
 fn attachment_row(message: &Message) -> bool {
@@ -51,6 +68,12 @@ impl DirectAttachmentPin {
     pub(super) fn account_id(&self) -> Id {
         self.row.account_id()
     }
+}
+fn quoteable(message: &Message) -> bool {
+    matches!(message.role, Role::User | Role::Assistant)
+        && message.member.is_none()
+        && !message.text.trim().is_empty()
+        && message.text != conclave::export::REMOTE_DELETED_NOTICE
 }
 fn copyable(message: &Message) -> bool {
     message.role == Role::Assistant
@@ -99,6 +122,48 @@ impl CopyRowAction {
         })
     }
 
+    fn quote_pin(
+        &self,
+        message: &Message,
+        existing: Option<&DirectCopyPin>,
+    ) -> Option<DirectQuotePin> {
+        if !quoteable(message) {
+            return None;
+        }
+        let quote = self.quote.clone()?;
+        // Accepted Assistant rows already have this exact digest for Copy/
+        // Read. Reuse it rather than hash the same large private row again.
+        let row = match existing {
+            Some(pin) if pin.message == message.id && pin.scope == self.scope => pin.clone(),
+            _ => DirectCopyPin {
+                scope: self.scope.clone(),
+                message: message.id,
+                revision: revision(message)?,
+            },
+        };
+        Some(DirectQuotePin { row, quote })
+    }
+    pub(super) fn quote_text_button(
+        &self,
+        message: &Message,
+        existing: Option<&DirectCopyPin>,
+    ) -> Option<Button> {
+        if !quoteable(message) {
+            return None;
+        }
+        let pin = self.quote_pin(message, existing);
+        let owner = self.owner.clone();
+        Some(Button::new(SharedString::from(format!("direct-quote-text-{}",message.id)))
+            .small().ghost().compact().label("Quote text")
+            .tooltip("Insert a short literal quote into an empty local draft. Not a native Reply; nothing sent.")
+            .accessibility_label("Quote text into empty draft")
+            .disabled(pin.is_none())
+            .on_click(move|_,w,app| {
+                if let Some(pin)=pin.as_ref() {
+                    let _=owner.update(app,|view,cx|view.prepare_direct_quote_text(pin,w,cx));
+                }
+            }))
+    }
     pub(super) fn attachment_pin(&self, message: &Message) -> Option<DirectAttachmentPin> {
         if !attachment_row(message) {
             return None;
@@ -347,9 +412,103 @@ impl View {
             attachment_enabled,
             attachment_preview_enabled: attachment_enabled
                 && self.direct_attachment_preview_local_ready(cx),
+            quote: self.direct_quote_scope(id, cx),
         })
     }
 
+    fn direct_quote_scope(&self, id: Id, cx: &App) -> Option<QuoteScope> {
+        let account = self.direct_copy_route(id)?;
+        if self.workbench_page != WorkbenchPage::Chat
+            || self.vault_busy
+            || self.direct_reader.is_some()
+            || self.selected_export_dialog.is_some()
+            || self.remote_preview_review.is_some()
+            || self.library_url_review_dialog.is_some()
+            || self.library_url_picker.is_some()
+            || self.room_file_save_active()
+            || self.account_file_save_active()
+            || self.history_media_save_active()
+            || self.history_save_picker.is_some()
+            || self.dot_outbox_review.is_some()
+            || self.signed_files_dialog.is_some()
+            || self.reply_intent_pending()
+            || self.reply_files_local_active()
+            || self.mixed_attachment_active()
+            || self.prompt_fill.is_some()
+            || self.restored_draft.is_some()
+            || self.native.has_draft(cx)
+            || self.attachment_draft_pending(cx)
+            || self.dot_picker_request.is_some()
+            || !self.composer.read(cx).value().is_empty()
+            || self.composer.read(cx).is_composing()
+            || self.direct_search_query.read(cx).is_composing()
+            || self
+                .data
+                .accounts
+                .iter()
+                .any(|other| conclave::room_dispatch_fence::dot_alias(account, other))
+        {
+            return None;
+        }
+        Some(QuoteScope {
+            lifecycle: self.data.account_lifecycle_revision(id).ok()?,
+            credential_generation: self.credentials.generation(id),
+            navigation: self.profile_switch_route_generation,
+            draft_revision: self.dot_starter_draft_revision,
+            pane: self.dot_pane,
+            inspector: self.inspector,
+            search: self
+                .direct_search
+                .as_ref()
+                .filter(|s| s.account == *account)
+                .map(|s| {
+                    (
+                        s.session,
+                        s.filter,
+                        self.direct_search_query.read(cx).value(),
+                    )
+                }),
+        })
+    }
+    fn prepare_direct_quote_text(
+        &mut self,
+        pin: &DirectQuotePin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+            || self.direct_quote_scope(pin.row.account_id(), cx).as_ref() != Some(&pin.quote)
+            || !self.direct_row_scope_current(&pin.row)
+        {
+            return false;
+        }
+        let Some(message) = pin.row.resolve_with(&self.data, quoteable) else {
+            return false;
+        };
+        if !self.direct_row_visible(&pin.row, message, cx) {
+            return false;
+        }
+        let Some(text) = conclave::local_drafts::quote_text_draft(&message.text) else {
+            return false;
+        };
+        // One explicit draft edit, never an automatic native Reply or send.
+        self.dot_starter_draft_revision = Id::new_v4();
+        self.composer
+            .update(cx, |input, cx| input.set_value(text.clone(), w, cx));
+        if self.composer.read(cx).value().as_ref() != text {
+            self.composer
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            self.status = "Quote could not be inserted exactly. Nothing sent.".into();
+            cx.notify();
+            return false;
+        }
+        self.composer.read(cx).focus_handle(cx).focus(w, cx);
+        self.status = "Literal quote prepared in the local draft. Nothing sent.".into();
+        cx.notify();
+        true
+    }
     fn direct_row_scope_current(&self, pin: &DirectCopyPin) -> bool {
         self.direct_copy_route(pin.scope.account.id) == Some(&pin.scope.account)
             && self.direct_scroll_generation == pin.scope.scroll_generation
@@ -469,6 +628,411 @@ mod code_copy_tests {
     use gpui_kit::test::TestWindowExt;
     use std::{cell::RefCell, rc::Rc};
 
+    #[::core::prelude::v1::test]
+    fn native_direct_quote_text_is_exact_empty_local_draft() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            for count in [24, 600] {
+                std::thread::Builder::new()
+                    .name(format!("direct-quote-{width}-{count}"))
+                    .stack_size(64 * 1024 * 1024)
+                    .spawn(move || exercise_quote(width, height, count))
+                    .unwrap()
+                    .join()
+                    .unwrap();
+            }
+        }
+    }
+    fn exercise_quote(width: f32, height: f32, count: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Quote local",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        let id = account.id;
+        data.add_account(account.clone()).unwrap();
+        let member = Account::new(
+            "Grouped member",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let member_id = member.id;
+        data.add_account(member).unwrap();
+        let private = data
+            .append(
+                member_id,
+                Message::new(
+                    Role::Assistant,
+                    "Private retained text".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let group = data
+            .create_owned_room("Group", vec![member_id], RoomMode::Manual)
+            .unwrap();
+        let other = Account::new(
+            "Other provider",
+            Provider::OpenAiCompatible,
+            Provider::OpenAiCompatible.default_url(),
+            "fixture",
+        )
+        .unwrap();
+        let other_id = other.id;
+        data.add_account(other).unwrap();
+        let nondot = data
+            .append(
+                other_id,
+                Message::new(
+                    Role::User,
+                    "Other provider".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        for i in 0..count - 4 {
+            data.append(
+                id,
+                Message::new(
+                    Role::User,
+                    format!("Earlier local row {i}"),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let system = data
+            .append(
+                id,
+                Message::new(
+                    Role::System,
+                    "System line, not a quote".into(),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut assistant = Message::new(
+            Role::Assistant,
+            "Assistant   β".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        assistant.remote_id = Some("fixture-assistant".into());
+        let assistant_id = data.append(id, assistant).unwrap();
+        let failed = data
+            .append(
+                id,
+                Message::new(Role::User, "Failed    local".into(), None, Delivery::Failed).unwrap(),
+            )
+            .unwrap();
+        let unknown = data
+            .append(
+                id,
+                Message::new(
+                    Role::User,
+                    "  Local\n @literal [FINAL]   🧪  ".into(),
+                    None,
+                    Delivery::Unknown,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                app,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let button = |m| SharedString::from(format!("direct-quote-text-{m}"));
+        let capture_pin = |v: &View, cx: &Context<View>, message| {
+            let action = v.direct_copy_action(id, cx).unwrap();
+            action
+                .quote_pin(
+                    v.data
+                        .messages(id)
+                        .iter()
+                        .find(|m| m.id == message)
+                        .unwrap(),
+                    None,
+                )
+                .unwrap()
+        };
+        let tail = |w: &mut Window, app: &mut App| {
+            w.render_frame(app);
+            let jump = ElementId::from((ElementId::from("direct-timeline"), "jump-to-latest"));
+            if w.try_find(jump.clone()).is_some_and(|row| row.visible()) {
+                w.click(jump, app);
+            } else if w
+                .try_find("short-direct-jump-latest")
+                .is_some_and(|row| row.visible())
+            {
+                w.click("short-direct-jump-latest", app);
+            }
+            w.render_frame(app);
+        };
+        let reach = |w: &mut Window, app: &mut App, message| {
+            tail(w, app);
+            for _ in 0..16 {
+                w.render_frame(app);
+                let pane = w.find("messages").bounds();
+                if let Some(row) = w.try_find(button(message)) {
+                    let c = row.bounds().center();
+                    if row.visible()
+                        && c.y > pane.origin.y + px(2.)
+                        && c.y < pane.origin.y + pane.size.height - px(2.)
+                    {
+                        return;
+                    }
+                    let delta = (pane.center().y - c.y).clamp(px(-140.), px(140.));
+                    w.scroll("messages", ScrollDelta::Pixels(point(px(0.), delta)), app);
+                } else {
+                    w.scroll(
+                        "messages",
+                        ScrollDelta::Pixels(point(px(0.), px(120.))),
+                        app,
+                    );
+                }
+            }
+            panic!("quote target center not reachable");
+        };
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| v.navigate(Selection::Account(id), w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let old = cx
+            .update_window(window, |_, w, app| {
+                reach(w, app, unknown);
+                assert_eq!(
+                    w.find(button(unknown)).label(),
+                    Some("Quote text into empty draft")
+                );
+                assert_ne!(w.find(button(unknown)).disabled(), Some(true));
+                assert_eq!(
+                    view.read(app).virtual_direct.is_some(),
+                    count > virtual_direct::VIRTUAL_THRESHOLD
+                );
+                view.update(app, |v, cx| capture_pin(v, cx, unknown))
+            })
+            .unwrap();
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                let original = v.data.clone();
+                v.data
+                    .conversations
+                    .get_mut(&id)
+                    .unwrap()
+                    .messages
+                    .last_mut()
+                    .unwrap()
+                    .text
+                    .push_str(" changed");
+                assert!(!v.prepare_direct_quote_text(&old, w, cx));
+                v.data = original.clone();
+                let source = capture_pin(v, cx, assistant_id);
+                v.data
+                    .merge_dot_page(
+                        id,
+                        conclave::dot::tombstone_page_for_desktop_fixture(
+                            &account,
+                            "fixture-assistant",
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                assert!(!v.prepare_direct_quote_text(&source, w, cx));
+                v.data = original.clone();
+                let mut alias = account.clone();
+                alias.id = Id::new_v4();
+                alias.name = "Alias".into();
+                v.data.add_account(alias).unwrap();
+                assert!(!v.prepare_direct_quote_text(&old, w, cx));
+                v.data = original.clone();
+                v.data
+                    .create_owned_room("Changed ownership", vec![id], RoomMode::Manual)
+                    .unwrap();
+                assert!(!v.prepare_direct_quote_text(&old, w, cx));
+                v.data = original.clone();
+                let mut json = serde_json::to_value(&v.data).unwrap();
+                json["account_lifecycle"] =
+                    serde_json::json!([{"account":id,"revision":Id::new_v4(),"state":"active"}]);
+                v.data = serde_json::from_value(json).unwrap();
+                v.data.validate().unwrap();
+                assert!(!v.prepare_direct_quote_text(&old, w, cx));
+                v.data = original;
+                assert!(
+                    v.direct_copy_action(id, cx)
+                        .unwrap()
+                        .quote_pin(
+                            v.data.messages(id).iter().find(|r| r.id == system).unwrap(),
+                            None
+                        )
+                        .is_none()
+                );
+                v.composer
+                    .update(cx, |i, cx| i.set_value("Keep this existing draft", w, cx));
+                assert!(!v.prepare_direct_quote_text(&old, w, cx));
+                assert_eq!(
+                    v.composer.read(cx).value().as_ref(),
+                    "Keep this existing draft"
+                );
+                cx.notify();
+            });
+            w.render_frame(app);
+            let row = w.find(button(unknown));
+            assert_eq!(row.disabled(), Some(true));
+            view.update(app, |v, cx| {
+                v.composer.update(cx, |i, cx| i.set_value("", w, cx))
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            view.update(app, |v, cx| {
+                assert!(!v.prepare_direct_quote_text(&old, w, cx));
+                let fresh = capture_pin(v, cx, unknown);
+                v.composer.update(cx, |i, cx| {
+                    i.replace_and_mark_text_in_range(None, "あ", Some(0..1), w, cx);
+                    assert!(i.is_composing());
+                });
+                assert!(!v.prepare_direct_quote_text(&fresh, w, cx));
+                assert!(v.composer.read(cx).is_composing());
+                v.composer.update(cx, |i, cx| {
+                    i.unmark_text(w, cx);
+                    i.set_value("", w, cx);
+                });
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            let fresh = view.update(app, |v, cx| capture_pin(v, cx, unknown));
+            let modal = w.open_dialog(app, |d, _, _| d.title("Synthetic review"));
+            view.update(app, |v, cx| {
+                assert!(!v.prepare_direct_quote_text(&fresh, w, cx))
+            });
+            w.close_dialog_by_id(modal, app);
+        })
+        .unwrap();
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            let fresh = view.update(app, |v, cx| capture_pin(v, cx, unknown));
+            w.render_frame(app);
+            w.click("direct-search-toggle", app);
+            w.input("no match whatsoever", app);
+            w.render_frame(app);
+            w.click("direct-search-filter", app);
+            w.render_frame(app);
+            assert!(w.try_find(button(unknown)).is_none());
+            view.update(app, |v, cx| {
+                assert!(!v.prepare_direct_quote_text(&fresh, w, cx))
+            });
+            w.click("direct-search-toggle", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            let stale = view.update(app, |v, cx| capture_pin(v, cx, unknown));
+            view.update(app, |v, cx| v.navigate(Selection::Account(other_id), w, cx));
+            w.render_frame(app);
+            assert!(w.try_find(button(nondot)).is_none());
+            view.update(app, |v, cx| {
+                v.navigate_inner_with_mode(
+                    Selection::Room(group),
+                    false,
+                    NavigationMode::LocalHistory,
+                    w,
+                    cx,
+                )
+            });
+            w.render_frame(app);
+            assert!(w.try_find(button(private)).is_none());
+            view.update(app, |v, cx| v.navigate(Selection::Account(id), w, cx));
+            w.render_frame(app);
+            view.update(app, |v, cx| {
+                assert!(!v.prepare_direct_quote_text(&stale, w, cx))
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for (message, expected) in [
+            (unknown, "> Local @literal [FINAL] 🧪\n\n"),
+            (failed, "> Failed local\n\n"),
+            (assistant_id, "> Assistant β\n\n"),
+        ] {
+            cx.update_window(window, |_, w, app| {
+                reach(w, app, message);
+                assert_ne!(w.find(button(message)).disabled(), Some(true));
+                w.click(button(message), app);
+                let v = view.read(app);
+                assert_eq!(v.composer.read(app).value().as_ref(), expected);
+                assert!(v.composer.read(app).focus_handle(app).is_focused(w));
+                assert!(
+                    !v.reply_intent_pending()
+                        && v.busy.is_empty()
+                        && v.dot_live.is_none()
+                        && v.dot_watch.is_none()
+                        && v.group_watch.is_none()
+                );
+                assert!(v.credentials.is_empty());
+                assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                w.render_frame(app);
+                assert_eq!(w.find(button(message)).disabled(), Some(true));
+                w.press("ctrl-a", app);
+                w.press("backspace", app);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
+    }
     #[::core::prelude::v1::test]
     fn native_direct_code_copy_only_exact_current_visible_block() {
         for retained in [false, true] {

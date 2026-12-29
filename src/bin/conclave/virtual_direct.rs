@@ -674,6 +674,8 @@ pub(super) fn render_row(
     let first_in_run = chronology.first_in_run;
     // One digest shared by the card header and ordinary footer actions.
     let actions = copy_action.and_then(|action| action.pin(m).map(|pin| (action, pin)));
+    let quote = copy_action
+        .and_then(|action| action.quote_text_button(m, actions.as_ref().map(|(_, pin)| pin)));
     // Keep card geometry when an overlay temporarily hides its actions.
     // The actual row/pin is still required by every actionable control.
     let article = if article_allowed
@@ -898,6 +900,7 @@ pub(super) fn render_row(
                 .child(
                     h_flex()
                         .gap_1()
+                        .when(quote.is_some(), |footer| footer.flex_wrap())
                         .px(px(6.))
                         .mt_1()
                         .min_h(px(20.))
@@ -908,7 +911,8 @@ pub(super) fn render_row(
                         .when_some(
                             actions.as_ref().map(|(action, pin)| action.buttons(pin)),
                             |footer, button| footer.child(button),
-                        ),
+                        )
+                        .when_some(quote, |footer, button| footer.child(button)),
                 )
                 .when_some(
                     reply_action.and_then(|action| {
