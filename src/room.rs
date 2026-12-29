@@ -82,13 +82,25 @@ pub struct Room {
     pub id: Id,
     pub name: String,
     pub members: Vec<Id>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::model::deserialize_unique_map"
+    )]
     pub member_epochs: BTreeMap<Id, MemberEpoch>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::model::deserialize_unique_map"
+    )]
     pub member_deliveries: BTreeMap<Id, MemberDelivery>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forward_provenance: Vec<crate::room_forward::ForwardProvenance>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::model::deserialize_unique_map"
+    )]
     pub projection_provenance: BTreeMap<Id, crate::room_projected_provenance::ProjectionProvenance>,
     pub mode: RoomMode,
     pub caps: RelayCaps,
@@ -96,6 +108,7 @@ pub struct Room {
     pub queue: VecDeque<RoomTurn>,
     pub active: Option<RoomTurn>,
     pub turns: u16,
+    #[serde(deserialize_with = "crate::model::deserialize_unique_map")]
     pub visits: BTreeMap<Id, u8>,
     pub max_depth: u8,
     pub paused: Option<PauseReason>,

@@ -799,6 +799,160 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_room_maps_without_changing_disk() {
+        use crate::{
+            MemberDelivery, MemberEpoch, RoomMode, artifact_gallery::GroupReplyScope,
+            room_projected_provenance::ProjectionProvenance, room_watch_cursor::RoomWatchCursor,
+        };
+        let d = tempfile::tempdir().unwrap();
+        let st = Store::new(d.path().join("workspace.json")).lock().unwrap();
+        let mut state = Snapshot::default();
+        let mut author =
+            Account::new("Author", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        author.id = Uuid::parse_str("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa").unwrap();
+        author.remote_profile = Some("author-profile".into());
+        author.remote_room = Some("author-room".into());
+        let member = author.id;
+        let mut observer =
+            Account::new("Observer", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        observer.id = Uuid::parse_str("bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb").unwrap();
+        observer.remote_profile = Some("observer-profile".into());
+        observer.remote_room = Some("observer-room".into());
+        let watcher = observer.id;
+        state.add_account(author.clone()).unwrap();
+        state.add_account(observer).unwrap();
+        let group = state
+            .create_owned_room("Room", vec![member, watcher], RoomMode::Manual)
+            .unwrap();
+        let epoch = state.rooms[0].member_epoch(member).unwrap();
+        let watch_epoch = state.rooms[0].member_epoch(watcher).unwrap();
+        let mut source = Message::new(
+            Role::Assistant,
+            "observed answer".into(),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap();
+        source.remote_id = Some("answer".into());
+        state.append(member, source.clone()).unwrap();
+        let stamp = ProjectionProvenance::new(&author, epoch, &source).unwrap();
+        let mut row = source;
+        row.id = Uuid::parse_str("cccccccc-cccc-4ccc-cccc-cccccccccccc").unwrap();
+        let row_id = row.id;
+        row.member = Some(member);
+        state.rooms[0].messages.push(row);
+        state.rooms[0]
+            .projection_provenance
+            .insert(row_id, stamp.clone());
+        let mut deliveries = Vec::new();
+        for remote_id in ["first-anchor", "second-anchor"] {
+            let mut ack = Message::new(
+                Role::User,
+                "accepted prompt".into(),
+                Some(watcher),
+                Delivery::Accepted,
+            )
+            .unwrap();
+            ack.remote_id = Some(remote_id.into());
+            ack.created_at_ms = watch_epoch.joined_at_ms.saturating_add(1);
+            deliveries.push(MemberDelivery {
+                epoch: watch_epoch.id,
+                turn: ack.id,
+                remote_id: remote_id.into(),
+            });
+            state.append(watcher, ack).unwrap();
+        }
+        state.rooms[0]
+            .member_deliveries
+            .insert(watcher, deliveries[0].clone());
+        state.rooms[0].turns = 3;
+        state.rooms[0].visits.insert(member, 1);
+        let next_epoch = MemberEpoch {
+            id: Uuid::new_v4(),
+            joined_at_ms: epoch.joined_at_ms.saturating_add(1),
+        };
+        let mut historical = stamp;
+        historical.epoch = next_epoch;
+        st.save(&state).unwrap();
+        let canonical = fs::read(st.path()).unwrap();
+        let current_projection = |s: &Snapshot| {
+            GroupReplyScope::capture(s, group)
+                .unwrap()
+                .pin(&s.rooms[0].messages[0])
+                .unwrap()
+                .has_current_dot_projection(s)
+        };
+        let current = st.load().unwrap();
+        assert!(current_projection(&current));
+        assert!(RoomWatchCursor::capture(&current, watcher, group, Some("first-anchor")).is_ok());
+        assert_eq!(current.rooms[0].visits[&member], 1);
+        let base = serde_json::to_value(&state).unwrap();
+        let base_json = serde_json::to_string(&base).unwrap();
+        for (field, key, new_value) in [
+            (
+                "member_epochs",
+                member,
+                serde_json::to_value(next_epoch).unwrap(),
+            ),
+            (
+                "member_deliveries",
+                watcher,
+                serde_json::to_value(&deliveries[1]).unwrap(),
+            ),
+            (
+                "projection_provenance",
+                row_id,
+                serde_json::to_value(historical).unwrap(),
+            ),
+            ("visits", member, serde_json::json!(3)),
+        ] {
+            let mut alternate = base.clone();
+            alternate["rooms"][0][field][key.to_string()] = new_value.clone();
+            let valid_alt = serde_json::to_vec(&alternate).unwrap();
+            fs::write(st.path(), &valid_alt).unwrap();
+            let alt = st.load().unwrap();
+            assert_eq!(
+                serde_json::to_value(&alt.rooms[0]).unwrap()[field][key.to_string()],
+                new_value
+            );
+            match field {
+                "member_epochs" | "projection_provenance" => assert!(!current_projection(&alt)),
+                "member_deliveries" => {
+                    assert!(
+                        RoomWatchCursor::capture(&alt, watcher, group, Some("first-anchor"))
+                            .is_err()
+                    );
+                    assert!(
+                        RoomWatchCursor::capture(&alt, watcher, group, Some("second-anchor"))
+                            .is_ok()
+                    );
+                }
+                "visits" => assert_eq!(alt.rooms[0].visits[&member], 3),
+                _ => unreachable!(),
+            }
+            let map = serde_json::to_string(&base["rooms"][0][field]).unwrap();
+            let original = format!("\"{field}\":{map}");
+            for duplicate in [key.to_string(), key.to_string().to_uppercase()] {
+                let ambiguous = format!(
+                    "\"{field}\":{},\"{duplicate}\":{}}}",
+                    map.strip_suffix('}').unwrap(),
+                    serde_json::to_string(&new_value).unwrap()
+                );
+                let corrupt = base_json.replace(&original, &ambiguous);
+                assert_ne!(corrupt, base_json);
+                fs::write(st.path(), corrupt.as_bytes()).unwrap();
+                assert!(
+                    matches!(st.load(), Err(Error::Local)),
+                    "{field} duplicate logical key"
+                );
+                assert_eq!(fs::read(st.path()).unwrap(), corrupt.as_bytes());
+            }
+        }
+        fs::write(st.path(), &canonical).unwrap();
+        assert!(current_projection(&st.load().unwrap()));
+    }
+
+    #[test]
     fn rejects_corrupt_and_oversize() {
         let d = tempfile::tempdir().unwrap();
         let st = Store::new(d.path().join("workspace.json")).lock().unwrap();

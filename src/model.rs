@@ -913,43 +913,46 @@ impl<'a> DirectDisplayAccount<'a> {
         self.pinned
     }
 }
-// Persisted transcript maps must never collapse two JSON entries into one
-// conversation. Compare deserialized keys, so alternative UUID spellings
-// cannot bypass the check. Do not recover by selecting either transcript.
-fn deserialize_transcripts<'de, D, K>(
+// Persisted identity maps must never collapse two JSON entries into one.
+// Compare deserialized keys, so alternative UUID spellings cannot bypass
+// the check. Do not recover by selecting either record.
+pub(crate) fn deserialize_unique_map<'de, D, K, V>(
     deserializer: D,
-) -> std::result::Result<BTreeMap<K, Conversation>, D::Error>
+) -> std::result::Result<BTreeMap<K, V>, D::Error>
 where
     D: serde::Deserializer<'de>,
     K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
 {
-    struct TranscriptVisitor<K>(std::marker::PhantomData<K>);
-    impl<'de, K: Deserialize<'de> + Ord> serde::de::Visitor<'de> for TranscriptVisitor<K> {
-        type Value = BTreeMap<K, Conversation>;
+    struct UniqueMapVisitor<K, V>(std::marker::PhantomData<(K, V)>);
+    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> serde::de::Visitor<'de>
+        for UniqueMapVisitor<K, V>
+    {
+        type Value = BTreeMap<K, V>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a transcript map with unique keys")
+            f.write_str("a persisted map with unique keys")
         }
 
         fn visit_map<M: serde::de::MapAccess<'de>>(
             self,
             mut map: M,
         ) -> std::result::Result<Self::Value, M::Error> {
-            let mut transcripts = BTreeMap::new();
+            let mut records = BTreeMap::new();
             while let Some(key) = map.next_key()? {
-                match transcripts.entry(key) {
+                match records.entry(key) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert(map.next_value()?);
                     }
                     std::collections::btree_map::Entry::Occupied(_) => {
-                        return Err(serde::de::Error::custom("duplicate transcript key"));
+                        return Err(serde::de::Error::custom("duplicate persisted key"));
                     }
                 }
             }
-            Ok(transcripts)
+            Ok(records)
         }
     }
-    deserializer.deserialize_map(TranscriptVisitor(std::marker::PhantomData))
+    deserializer.deserialize_map(UniqueMapVisitor(std::marker::PhantomData))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -970,9 +973,9 @@ pub struct Snapshot {
         skip_serializing_if = "crate::local_sections::LocalSections::is_default"
     )]
     pub(crate) local_sections: crate::local_sections::LocalSections,
-    #[serde(deserialize_with = "deserialize_transcripts")]
+    #[serde(deserialize_with = "deserialize_unique_map")]
     pub conversations: BTreeMap<Id, Conversation>,
-    #[serde(default, deserialize_with = "deserialize_transcripts")]
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
     pub saved_sessions: BTreeMap<String, Conversation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_sessions: Vec<crate::sessions::LocalSession>,
