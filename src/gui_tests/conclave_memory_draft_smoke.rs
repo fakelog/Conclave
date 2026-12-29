@@ -836,12 +836,24 @@ fn exercise_sealed(width: f32, height: f32) {
         assert!(destination.exists());
         fill(w, "sealed-memory-path", destination.to_str().unwrap(), cx);
         fill(w, "sealed-memory-passphrase", password, cx);
+    })
+    .unwrap();
+    // Dispatch input edits before the subsequent independent button action,
+    // as in the native event loop. Deferred Change events retire old pins.
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
         click(w, "sealed-memory-unlock", cx);
+        assert!(view.read(cx).status.contains("Unlocking selected"));
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
+        assert!(
+            w.try_find("sealed-memory-preview").is_some(),
+            "{}",
+            view.read(cx).status
+        );
         // Unlock is a preview only, never implicit insertion or migration.
         reveal(w, "sealed-memory-preview", cx);
         assert!(

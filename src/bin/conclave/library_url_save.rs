@@ -745,7 +745,8 @@ mod tests {
             .unwrap()
         };
         let motion = |cx: &mut gpui_kit::TestAppContext| {
-            cx.advance_clock(std::time::Duration::from_secs(1));
+            cx.dispatcher
+                .advance_clock(std::time::Duration::from_secs(1));
             cx.run_until_parked();
         };
         let confirm = |cx: &mut gpui_kit::TestAppContext| {
