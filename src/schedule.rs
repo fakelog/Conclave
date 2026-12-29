@@ -951,6 +951,7 @@ pub struct ScheduleCreateReview {
     mode: ScheduleMode,
     disposition: ScheduleCreateDisposition,
     credential_generation: Option<Id>,
+    lifecycle_revision: Option<Id>,
 }
 impl ScheduleCreateReview {
     pub fn prepare(
@@ -973,6 +974,7 @@ impl ScheduleCreateReview {
             mode,
             disposition: ScheduleCreateDisposition::Enabled,
             credential_generation: credentials.generation(form.target),
+            lifecycle_revision: state.account_lifecycle_revision(form.target)?,
         })
     }
     /// A distinct local review for a recurring or future absolute-once
@@ -1017,6 +1019,9 @@ impl ScheduleCreateReview {
         let target = &self.candidate.target;
         state.active_account_for(target, RouteUse::Direct).is_ok()
             && credentials.generation(target.id) == self.credential_generation
+            && state
+                .account_lifecycle_revision(target.id)
+                .is_ok_and(|r| r == self.lifecycle_revision)
     }
     pub fn current(
         &self,
@@ -1113,6 +1118,7 @@ pub struct ScheduleTimingEditReview {
     candidate: Schedule,
     mode: ScheduleMode,
     credential_generation: Option<Id>,
+    lifecycle_revision: Option<Id>,
     reviewed_at_ms: u64,
 }
 impl ScheduleTimingEditReview {
@@ -1170,6 +1176,7 @@ impl ScheduleTimingEditReview {
             candidate,
             mode,
             credential_generation: credentials.generation(original.target.id),
+            lifecycle_revision: state.account_lifecycle_revision(original.target.id)?,
             reviewed_at_ms: now,
         })
     }
@@ -1202,6 +1209,9 @@ impl ScheduleTimingEditReview {
                 .active_account_for(&self.original.target, RouteUse::Direct)
                 .is_ok()
             && credentials.generation(self.original.target.id) == self.credential_generation
+            && state
+                .account_lifecycle_revision(self.original.target.id)
+                .is_ok_and(|r| r == self.lifecycle_revision)
             && self.candidate.calendar_available()
     }
     pub fn current(
@@ -1253,6 +1263,9 @@ impl Store {
 /// target or its retained remote identity is archived.
 pub struct ScheduleDeleteReview {
     original: Schedule,
+    // Only an exact live target carries this pin. A legacy missing or
+    // changed historical target remains eligible for the same local cleanup.
+    lifecycle_revision: Option<Option<Id>>,
 }
 impl ScheduleDeleteReview {
     pub fn prepare(state: &Snapshot, id: Id) -> Result<Self> {
@@ -1265,6 +1278,12 @@ impl ScheduleDeleteReview {
         original.validate()?;
         Ok(Self {
             original: original.clone(),
+            lifecycle_revision: if state.account(original.target.id).ok() == Some(&original.target)
+            {
+                Some(state.account_lifecycle_revision(original.target.id)?)
+            } else {
+                None
+            },
         })
     }
     pub fn schedule(&self) -> &Schedule {
@@ -1276,6 +1295,11 @@ impl ScheduleDeleteReview {
             && rows.next().is_none()
             && self.original.next_at_ms.is_none()
             && !self.original.pending()
+            && self.lifecycle_revision.is_none_or(|revision| {
+                state
+                    .account_lifecycle_revision(self.original.target.id)
+                    .is_ok_and(|current| current == revision)
+            })
             && state
                 .require_schedule_history_writable(&self.original.target)
                 .is_ok()
@@ -1309,6 +1333,7 @@ pub struct PausedScheduleRunReview {
     id: Id,
     original: Schedule,
     credential_generation: Option<Id>,
+    lifecycle_revision: Option<Id>,
     reviewed_at_ms: u64,
 }
 impl PausedScheduleRunReview {
@@ -1333,6 +1358,7 @@ impl PausedScheduleRunReview {
             id: Uuid::new_v4(),
             original: original.clone(),
             credential_generation,
+            lifecycle_revision: state.account_lifecycle_revision(original.target.id)?,
             reviewed_at_ms: now,
         })
     }
@@ -1351,6 +1377,9 @@ impl PausedScheduleRunReview {
     ) -> bool {
         now >= self.reviewed_at_ms
             && credentials.generation(self.original.target.id) == self.credential_generation
+            && state
+                .account_lifecycle_revision(self.original.target.id)
+                .is_ok_and(|r| r == self.lifecycle_revision)
             && state
                 .schedules
                 .iter()

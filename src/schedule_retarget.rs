@@ -72,6 +72,8 @@ pub struct ScheduleRetargetReview {
     form: ScheduleRetargetForm,
     old_generation: Option<Id>,
     new_generation: Option<Id>,
+    old_lifecycle_revision: Option<Id>,
+    new_lifecycle_revision: Option<Id>,
     reviewed_at_ms: u64,
 }
 
@@ -101,6 +103,8 @@ impl ScheduleRetargetReview {
             form,
             old_generation: credentials.generation(original.target.id),
             new_generation: credentials.generation(form.target),
+            old_lifecycle_revision: state.account_lifecycle_revision(original.target.id)?,
+            new_lifecycle_revision: state.account_lifecycle_revision(form.target)?,
             reviewed_at_ms: now,
         })
     }
@@ -130,6 +134,12 @@ impl ScheduleRetargetReview {
             && state.account(self.form.target).ok() == Some(&self.candidate.target)
             && credentials.generation(self.original.target.id) == self.old_generation
             && credentials.generation(self.form.target) == self.new_generation
+            && state
+                .account_lifecycle_revision(self.original.target.id)
+                .is_ok_and(|r| r == self.old_lifecycle_revision)
+            && state
+                .account_lifecycle_revision(self.form.target)
+                .is_ok_and(|r| r == self.new_lifecycle_revision)
     }
 }
 
