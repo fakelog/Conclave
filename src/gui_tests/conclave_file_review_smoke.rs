@@ -1233,6 +1233,338 @@ fn exercise_image_picker_preview() {
 }
 
 #[test]
+fn native_image_prepare_and_painted_send_exact_scope() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_image_prepare_and_send_scope)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+fn exercise_image_prepare_and_send_scope() {
+    use gpui_kit::Focusable as _;
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.png");
+    let second = dir.path().join("second.png");
+    image::RgbImage::from_pixel(5, 4, image::Rgb([100, 50, 125]))
+        .save(&first)
+        .unwrap();
+    image::RgbImage::from_pixel(5, 4, image::Rgb([10, 20, 30]))
+        .save(&second)
+        .unwrap();
+    let expected =
+        conclave::attachment::PreparedImage::decode(&std::fs::read(&first).unwrap()).unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut a = Account::new(
+        "Image stale fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    a.remote_profile = Some("image-fixture-profile".into());
+    a.remote_room = Some("image-fixture-room".into());
+    let id = a.id;
+    let mut other = Account::new(
+        "Other fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    other.remote_profile = Some("other-fixture-profile".into());
+    other.remote_room = Some("other-fixture-room".into());
+    let other_id = other.id;
+    let mut data = Snapshot::default();
+    data.add_account(a.clone()).unwrap();
+    data.add_account(other).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1400.), px(1600.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    let set_file = |file: &std::path::Path, w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        view.update(cx, |v, cx| {
+            v.workspace_file.update(cx, |i, cx| {
+                i.set_value(file.to_string_lossy().into_owned(), w, cx)
+            });
+            cx.notify();
+        });
+    };
+    let clean = |v: &View| {
+        assert!(v.data.messages(id).is_empty() && v.data.messages(other_id).is_empty());
+        assert!(v.dot_live.is_none() && v.dot_watch.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+    };
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate(Selection::Account(id), w, cx);
+            v.dot_pane = DotPane::Media;
+            v.inspector = true;
+            v.reply_test_forbid_dispatch = true; // any unexpected send admission must panic before claim/adapter
+            v.workspace_root.update(cx, |i, cx| {
+                i.set_value(dir.path().to_string_lossy().into_owned(), w, cx)
+            });
+            cx.notify();
+        });
+        set_file(&first, w, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let replacement = Arc::new(AtomicBool::new(false));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_ne!(w.find("dot-prepare-image").disabled(), Some(true));
+        // Exact same actual race as the pre-fix witness.
+        w.click("dot-prepare-image", cx);
+        view.update(cx, |v, cx| {
+            assert!(v.busy.contains_key(&id));
+            assert!(!Arc::ptr_eq(v.busy.get(&id).unwrap(), &replacement));
+            v.busy.insert(id, replacement.clone());
+            v.status = "New worker sentinel".into();
+            cx.notify();
+        });
+        set_file(&second, w, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        let v = view.read(cx);
+        assert!(Arc::ptr_eq(v.busy.get(&id).unwrap(), &replacement));
+        assert!(v.dot_image.is_none());
+        assert_eq!(v.status, "New worker sentinel");
+        clean(v);
+        view.update(cx, |v, cx| {
+            v.busy.remove(&id);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    // Own busy lease retires, but a source edit (including ABA after the
+    // normal Input Change effects) cannot install stale bytes or feedback.
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("dot-prepare-image", cx);
+        assert!(view.read(cx).busy.contains_key(&id));
+        // set_value is silent by design. Use actual stock text input so the
+        // A→B→A edits produce the Change effects this witness must fence.
+        view.read(cx)
+            .workspace_file
+            .read(cx)
+            .focus_handle(cx)
+            .focus(w, cx);
+        w.press("ctrl-a", cx);
+        w.input(first.to_string_lossy().as_ref(), cx);
+        assert_eq!(
+            view.read(cx).workspace_file.read(cx).value().as_ref(),
+            first.to_string_lossy().as_ref()
+        );
+        w.press("ctrl-a", cx);
+        w.input(second.to_string_lossy().as_ref(), cx);
+        assert_eq!(
+            view.read(cx).workspace_file.read(cx).value().as_ref(),
+            second.to_string_lossy().as_ref()
+        );
+        view.update(cx, |v, cx| {
+            v.status = "Source edited sentinel".into();
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        let v = view.read(cx);
+        assert!(v.busy.is_empty() && v.dot_image.is_none());
+        assert_eq!(v.status, "Source edited sentinel");
+        clean(v);
+        // A real navigation away and back cannot revive the old preview.
+        w.render_frame(cx);
+        w.click("dot-prepare-image", cx);
+        view.update(cx, |v, cx| {
+            v.navigate(Selection::Account(other_id), w, cx);
+            assert!(v.selection == Selection::Account(other_id));
+            v.navigate(Selection::Account(id), w, cx);
+            assert!(v.selection == Selection::Account(id));
+            v.dot_pane = DotPane::Media;
+            v.inspector = true;
+            v.status = "Navigation sentinel".into();
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        let v = view.read(cx);
+        assert!(v.busy.is_empty() && v.dot_image.is_none());
+        assert_eq!(v.status, "Navigation sentinel");
+        clean(v);
+        // Pure local decode, never a provider request. A replaced synthetic
+        // credential generation makes even its own result stale.
+        w.render_frame(cx);
+        w.click("dot-prepare-image", cx);
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(id, "synthetic-image-only".into())
+                .unwrap();
+            v.status = "Credential sentinel".into();
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        let v = view.read(cx);
+        assert!(v.busy.is_empty() && v.dot_image.is_none());
+        assert_eq!(v.status, "Credential sentinel");
+        clean(v);
+        view.update(cx, |v, cx| {
+            v.credentials.remove(id);
+            cx.notify();
+        });
+        set_file(&first, w, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // Fresh explicit preview works offline, even if caption changes during
+    // decoding: new paint reviews the current exact caption.
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("dot-prepare-image", cx);
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |i, cx| i.set_value("Caption A", w, cx));
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.dot_image.as_ref().unwrap().image.receipt(),
+            expected.receipt()
+        );
+        assert_eq!(v.dot_image.as_ref().unwrap().image.png(), expected.png());
+        assert!(v.credentials.is_empty() && v.busy.is_empty());
+        clean(v);
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(id, "synthetic-image-only".into())
+                .unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_ne!(w.find("dot-send-image").disabled(), Some(true));
+        let old = view.read(cx).image_send_pin(id, cx).unwrap();
+        assert_eq!(old.caption.as_ref(), "Caption A");
+        assert!(
+            texts(w).iter().any(
+                |t| t.text() == format!("Approval SHA-256: {}", old.approval.approval_sha256())
+            )
+        );
+        view.update(cx, |v, cx| {
+            v.composer
+                .update(cx, |i, cx| i.set_value("Caption B", w, cx));
+            // Exact old painted action invoked before repaint. The fixture
+            // assertion forbids dispatch if the obsolete pin is admitted.
+            v.send_dot_image(&old, w, cx);
+            assert_eq!(v.composer.read(cx).value().as_ref(), "Caption B");
+            assert!(v.dot_image.is_some() && v.busy.is_empty());
+            clean(v);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let old_pin = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            let pin = v.image_send_pin(id, cx).unwrap();
+            assert_eq!(pin.caption.as_ref(), "Caption B");
+            assert_eq!(
+                pin.approval,
+                conclave::DotImageApproval::new(&a, "Caption B", expected.receipt()).unwrap()
+            );
+            // External replacement cannot change the approved immutable PNG.
+            std::fs::write(&first, b"not the reviewed image").unwrap();
+            assert_eq!(pin.image.png(), expected.png());
+            image::RgbImage::from_pixel(5, 4, image::Rgb([100, 50, 125]))
+                .save(&first)
+                .unwrap();
+            // Same bytes/source after explicit re-preview still require a new
+            // local review identity. Old Arc cannot authorize the replacement.
+            w.click("dot-prepare-image", cx);
+            pin
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        let current = v.image_send_pin(id, cx).unwrap();
+        assert_eq!(current.approval, old_pin.approval);
+        assert!(!Arc::ptr_eq(&current.image, &old_pin.image));
+        view.update(cx, |v, cx| {
+            v.send_dot_image(&old_pin, w, cx);
+            assert!(v.dot_image.is_some() && v.busy.is_empty());
+            clean(v);
+        });
+        // Source edits preserve immutable preview for inspection but disable
+        // its old approval until an explicit re-preview.
+        set_file(&second, w, cx);
+        view.update(cx, |v, cx| {
+            assert!(v.image_send_pin(id, cx).is_none());
+            v.send_dot_image(&current, w, cx);
+            assert_eq!(v.dot_image.as_ref().unwrap().image.png(), expected.png());
+            assert_eq!(v.composer.read(cx).value().as_ref(), "Caption B");
+            clean(v);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("dot-send-image").disabled(), Some(true));
+        view.update(cx, |v, cx| {
+            v.credentials.remove(id);
+            cx.notify();
+        });
+        clean(view.read(cx));
+    })
+    .unwrap();
+}
+
+#[test]
 fn native_composer_attachment_chips_standard_and_compact() {
     for (width, height) in [(1440., 900.), (1024., 768.)] {
         std::thread::Builder::new()
