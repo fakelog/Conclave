@@ -135,7 +135,7 @@ mod tests {
         }
     }
     fn exercise(width: f32, height: f32, direct_count: usize) {
-        let direct_index = if direct_count > 256 { 203 } else { 12 };
+        let direct_index: usize = if direct_count > 256 { 203 } else { 12 };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
         let store = Store::new(path.clone()).lock().unwrap();
@@ -186,7 +186,7 @@ mod tests {
                 Delivery::Accepted,
             )
             .unwrap();
-            row.created_at_ms = i + 1;
+            row.created_at_ms = i as u64 + 1;
             if i == direct_index {
                 direct_hit = Some(row.id);
             }
@@ -204,7 +204,7 @@ mod tests {
                 Delivery::Accepted,
             )
             .unwrap();
-            row.created_at_ms = i + 1;
+            row.created_at_ms = i as u64 + 1;
             if i == 417 {
                 group_hit = Some(row.id);
             }
