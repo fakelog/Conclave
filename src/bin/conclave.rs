@@ -2068,6 +2068,7 @@ struct View {
     workspace_root: Entity<InputState>,
     workspace_file: Entity<InputState>,
     workspace_context_generation: Id,
+    workspace_context_chooser: Option<std::rc::Rc<workspace_context::ContextChooserPin>>,
     workspace_line_range: Entity<InputState>,
     workspace_directory: Entity<InputState>,
     workspace_context_mode: workspace_context::ContextMode,
@@ -2595,6 +2596,7 @@ impl View {
             this.invalidate_room_note_prompt_draft(cx);
             this.invalidate_reply_files_caption(cx);
             this.invalidate_signed_fields(cx);
+            this.context_chooser_fields_changed(cx);
             if this.composer.read(cx).value().is_empty() {
                 this.restored_draft = None;
             }
@@ -2625,6 +2627,9 @@ impl View {
             use gpui_kit::component::{WindowExt as _, input::InputEvent};
             if matches!(event, InputEvent::Change) {
                 this.dot_starter_draft_revision = Id::new_v4();
+                if this.retire_context_chooser_edit() {
+                    cx.notify();
+                }
                 return;
             }
             if !matches!(
@@ -2656,20 +2661,38 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Approved absolute folder"));
         cx.observe(&workspace_root, |this, _, cx| {
             this.invalidate_signed_fields(cx);
+            this.context_chooser_fields_changed(cx);
             cx.notify();
         })
         .detach();
         let workspace_file =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute UTF-8 text file"));
-        cx.observe(&workspace_file, |_, _, cx| cx.notify()).detach();
         let workspace_line_range =
             cx.new(|cx| InputState::new(window, cx).placeholder("1-80 (optional)"));
-        cx.observe(&workspace_line_range, |_, _, cx| cx.notify())
-            .detach();
         let workspace_directory =
             cx.new(|cx| InputState::new(window, cx).placeholder("Absolute directory"));
-        cx.observe(&workspace_directory, |_, _, cx| cx.notify())
+        for input in [&workspace_file, &workspace_line_range, &workspace_directory] {
+            cx.observe(input, |this, _, cx| {
+                this.context_chooser_fields_changed(cx);
+                cx.notify();
+            })
             .detach();
+        }
+        for input in [
+            &workspace_root,
+            &workspace_file,
+            &workspace_line_range,
+            &workspace_directory,
+        ] {
+            cx.subscribe(input, |this, _, event, cx| {
+                if matches!(event, gpui_kit::component::input::InputEvent::Change)
+                    && this.retire_context_chooser_edit()
+                {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let dot_files_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("/absolute/file | report.pdf | application/pdf")
@@ -2975,6 +2998,7 @@ impl View {
             workspace_root,
             workspace_file,
             workspace_context_generation: Id::new_v4(),
+            workspace_context_chooser: None,
             workspace_line_range,
             workspace_directory,
             workspace_context_mode: workspace_context::ContextMode::File,
