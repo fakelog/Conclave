@@ -38,29 +38,62 @@ impl Vault {
     pub fn save_session(
         &self,
         password: &str,
-        mut current: Credentials,
+        current: Credentials,
         account_ids: &BTreeSet<Id>,
     ) -> Result<()> {
         let lease = Store::new(self.path.clone()).lock()?;
         let vault = Self::new(lease.path().to_owned());
-        let mut merged = match fs::symlink_metadata(&vault.path) {
-            Ok(meta) if meta.is_file() => vault.open(password)?,
-            Ok(_) => return Err(Error::Local),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Credentials::default(),
-            Err(_) => return Err(Error::Local),
+        vault.save_locked_session(&lease, password, current, account_ids)
+    }
+    /// Use the exact vault lease derived from a live workspace before
+    /// spawning asynchronous crypto work. All encrypted file I/O then uses
+    /// the same anchored directory rather than reopening a pathname.
+    pub fn save_locked_session(
+        &self,
+        lease: &Store,
+        password: &str,
+        mut current: Credentials,
+        account_ids: &BTreeSet<Id>,
+    ) -> Result<()> {
+        if self.path != lease.path() {
+            return Err(Error::Conflict);
+        }
+        let mut merged = match lease.read_locked_bytes(MAX_VAULT as u64)? {
+            Some(bytes) => Self::decode(password, &bytes)?,
+            None => Credentials::default(),
         };
         // Never introduce orphaned session values; do not silently delete
         // any previously stored record (including an older workspace).
         current.retain_accounts(account_ids);
         merged.merge(current);
-        vault.save(password, &merged)
+        let bytes = Self::encode(password, &merged)?;
+        // The lease rechecks parent/sidecar identity after crypto and actual
+        // replacement is anchored to the held directory on Linux.
+        lease.replace_locked_bytes(&bytes)
     }
     /// Only the selected workspace's exact account IDs become available to
     /// the session; other encrypted records stay local and untouched.
     pub fn open_session(&self, password: &str, account_ids: &BTreeSet<Id>) -> Result<Credentials> {
         let lease = Store::new(self.path.clone()).lock()?;
         let vault = Self::new(lease.path().to_owned());
-        let mut loaded = vault.open(password)?;
+        vault.open_locked_session(&lease, password, account_ids)
+    }
+    /// Corresponding exact locked read, with current account filtering.
+    pub fn open_locked_session(
+        &self,
+        lease: &Store,
+        password: &str,
+        account_ids: &BTreeSet<Id>,
+    ) -> Result<Credentials> {
+        if self.path != lease.path() {
+            return Err(Error::Conflict);
+        }
+        let bytes = lease
+            .read_locked_bytes(MAX_VAULT as u64)?
+            .ok_or(Error::Local)?;
+        let mut loaded = Self::decode(password, &bytes)?;
+        // Do not publish a decrypted snapshot from a now-displaced path.
+        lease.require_lock()?;
         loaded.retain_accounts(account_ids);
         Ok(loaded)
     }
@@ -78,6 +111,10 @@ impl Vault {
         Ok(key)
     }
     pub fn save(&self, password: &str, credentials: &Credentials) -> Result<()> {
+        let bytes = Self::encode(password, credentials)?;
+        atomic_write(&self.path, &bytes)
+    }
+    fn encode(password: &str, credentials: &Credentials) -> Result<Vec<u8>> {
         if credentials.len() > 512 {
             return Err(Error::Limit);
         }
@@ -106,7 +143,7 @@ impl Vault {
             .map_err(|_| Error::Local)?;
         let mut bytes = header.to_vec();
         bytes.extend_from_slice(&encrypted);
-        atomic_write(&self.path, &bytes)
+        Ok(bytes)
     }
     pub fn open(&self, password: &str) -> Result<Credentials> {
         let meta = fs::symlink_metadata(&self.path).map_err(|_| Error::Local)?;
@@ -118,6 +155,9 @@ impl Vault {
         f.take((MAX_VAULT + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Local)?;
+        Self::decode(password, &bytes)
+    }
+    fn decode(password: &str, bytes: &[u8]) -> Result<Credentials> {
         if bytes.len() > MAX_VAULT || bytes.len() < HEADER + 16 || &bytes[..8] != MAGIC {
             return Err(Error::Local);
         }
@@ -350,6 +390,58 @@ mod workspace_session_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_workspace_and_vault_leases_cannot_touch_replacement_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let backup = dir.path().join("backup");
+        let (old_store, a, a_keys) = workspace(live.join("workspace.json"), "A");
+        let old_lease = old_store.lock_vault_sibling().unwrap();
+        let old_vault = Vault::new(old_lease.path().to_owned());
+        let a_ids = BTreeSet::from([a]);
+        old_vault
+            .save_locked_session(&old_lease, PASS, a_keys.clone(), &a_ids)
+            .unwrap();
+        let old_bytes = fs::read(old_lease.path()).unwrap();
+        // Prepare actual ciphertext before directory replacement; the same
+        // exact leased replacement helper must refuse it at commit.
+        let prepared = Vault::encode(PASS, &a_keys).unwrap();
+
+        fs::rename(&live, &backup).unwrap();
+        let (new_store, b, b_keys) = workspace(live.join("workspace.json"), "B");
+        let new_lease = new_store.lock_vault_sibling().unwrap();
+        let new_vault = Vault::new(new_lease.path().to_owned());
+        let b_ids = BTreeSet::from([b]);
+        new_vault
+            .save_locked_session(&new_lease, PASS, b_keys, &b_ids)
+            .unwrap();
+        let new_bytes = fs::read(new_lease.path()).unwrap();
+        assert!(old_store.lock_vault_sibling().is_err());
+        assert!(
+            old_vault
+                .open_locked_session(&old_lease, PASS, &a_ids)
+                .is_err()
+        );
+        assert!(
+            old_vault
+                .save_locked_session(&old_lease, PASS, a_keys, &a_ids)
+                .is_err()
+        );
+        assert!(old_lease.replace_locked_bytes(&prepared).is_err());
+        assert_eq!(
+            fs::read(backup.join("credentials.vault")).unwrap(),
+            old_bytes
+        );
+        assert_eq!(fs::read(new_lease.path()).unwrap(), new_bytes);
+        let scoped = new_vault
+            .open_locked_session(&new_lease, PASS, &b_ids)
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert!(scoped.contains(b));
+        assert!(!scoped.contains(a));
     }
 
     #[cfg(unix)]

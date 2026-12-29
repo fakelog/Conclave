@@ -3566,6 +3566,17 @@ impl View {
         {
             return;
         }
+        // Acquire the sibling lease from the actual live workspace before
+        // asynchronous crypto starts. A moved workspace must never select a
+        // new directory's vault by re-resolving its former filename.
+        let vault_lease = match self.store.lock_vault_sibling() {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.status = format!("Vault: {error}");
+                cx.notify();
+                return;
+            }
+        };
         self.stop_dot_watch();
         if let Some((_, flag)) = &self.dot_live {
             flag.store(true, Ordering::Release);
@@ -3588,7 +3599,6 @@ impl View {
         self.roomless_dots.clear();
         let password = zeroize::Zeroizing::new(self.vault_pass.read(cx).value().to_string());
         self.vault_pass.update(cx, |i, cx| i.set_value("", w, cx));
-        let path = self.store.path().with_file_name("credentials.vault");
         let current = self.credentials.clone();
         let expected = self.data.accounts.clone();
         let ids: BTreeSet<Id> = self.data.accounts.iter().map(|a| a.id).collect();
@@ -3600,12 +3610,12 @@ impl View {
         };
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            let vault = conclave::vault::Vault::new(path);
+            let vault = conclave::vault::Vault::new(vault_lease.path().to_owned());
             if save {
-                vault.save_session(&password, current, &ids)?;
+                vault.save_locked_session(&vault_lease, &password, current, &ids)?;
                 Ok(Credentials::default())
             } else {
-                vault.open_session(&password, &ids)
+                vault.open_locked_session(&vault_lease, &password, &ids)
             }
         });
         cx.spawn(async move |weak, cx| {
