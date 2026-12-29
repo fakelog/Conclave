@@ -914,21 +914,26 @@ mod code_copy_tests {
                         )
                         .is_none()
                 );
-                v.composer
-                    .update(cx, |i, cx| i.set_value("Keep this existing draft", w, cx));
+                v.composer.read(cx).focus_handle(cx).focus(w, cx);
+                cx.notify();
+            });
+            w.render_frame(app);
+            // Actual user Change events, including input and clear in this
+            // single update. Programmatic set_value/undo emits no equivalent
+            // event and can coalesce the observation back to empty.
+            w.input("Keep this existing draft", app);
+            view.update(app, |v, cx| {
                 assert!(!v.prepare_direct_quote_text(&old, w, cx));
                 assert_eq!(
                     v.composer.read(cx).value().as_ref(),
                     "Keep this existing draft"
                 );
-                cx.notify();
             });
             w.render_frame(app);
             let row = w.find(button(unknown));
             assert_eq!(row.disabled(), Some(true));
-            view.update(app, |v, cx| {
-                v.composer.update(cx, |i, cx| i.set_value("", w, cx))
-            });
+            w.press("ctrl-a", app);
+            w.press("backspace", app);
         })
         .unwrap();
         cx.run_until_parked();
