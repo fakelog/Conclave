@@ -1,7 +1,11 @@
 //! Atomic local metadata and transcript storage; credentials are never serialized.
 use crate::{Delivery, Error, Result, Snapshot};
+#[cfg(target_os = "linux")]
+use rustix::fs::{self as at, AtFlags, FileType, Mode, OFlags};
+#[cfg(not(target_os = "linux"))]
+use std::fs::OpenOptions;
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -31,6 +35,8 @@ fn select_workspace(current: &Path, legacy: &Path) -> Result<PathBuf> {
 pub struct Store {
     path: PathBuf,
     lease: Option<fs::File>,
+    #[cfg(target_os = "linux")]
+    directory: Option<fs::File>,
 }
 impl Store {
     pub fn default_path() -> Result<Self> {
@@ -51,13 +57,19 @@ impl Store {
             .map_or_else(Self::default_path, |p| Ok(Self::new(p.into())))
     }
     pub fn new(path: PathBuf) -> Self {
-        Self { path, lease: None }
+        Self {
+            path,
+            lease: None,
+            #[cfg(target_os = "linux")]
+            directory: None,
+        }
     }
     /// Hold the OS advisory lock for the entire read-modify-write session.
     /// The persistent lock inode is never removed on drop: unlinking would let
     /// another process acquire a different inode while an owner is still live.
     pub fn lock(mut self) -> Result<Self> {
         if self.lease.is_some() {
+            self.require_lock()?;
             return Ok(self);
         }
         let name = self.path.file_name().ok_or(Error::Local)?.to_os_string();
@@ -72,37 +84,105 @@ impl Store {
         // No symlink/alias of the data filename or sidecar. Parent aliases
         // canonicalize to a single directory. This is cooperative locking,
         // not a hostile shared-directory sandbox.
-        let check = |path: &Path| match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_file() => Ok(()),
-            Ok(_) => Err(Error::Local),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(Error::Local),
-        };
-        check(&self.path)?;
-        let mut lock_name = name;
-        lock_name.push(".dotpool-lock");
-        let lock_path = parent.join(lock_name);
-        check(&lock_path)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            let directory: fs::File = at::open(
+                &parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| Error::Local)?
+            .into();
+            Self::check_regular_at(&directory, &name)?;
+            let lock_name = self.lock_name()?;
+            Self::check_regular_at(&directory, &lock_name)?;
+            let lease: fs::File = at::openat(
+                &directory,
+                &lock_name,
+                OFlags::RDWR
+                    | OFlags::CREATE
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC
+                    | OFlags::NONBLOCK,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|_| Error::Local)?
+            .into();
+            if !lease.metadata().map_err(|_| Error::Local)?.is_file() {
+                return Err(Error::Local);
+            }
+            lease.try_lock().map_err(|_| Error::WorkspaceLocked)?;
+            self.lease = Some(lease);
+            self.directory = Some(directory);
+            self.require_lock()?;
         }
-        let lease = options.open(lock_path).map_err(|_| Error::Local)?;
-        if !lease.metadata().map_err(|_| Error::Local)?.is_file() {
-            return Err(Error::Local);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let check = |path: &Path| match fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_file() => Ok(()),
+                Ok(_) => Err(Error::Local),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(Error::Local),
+            };
+            check(&self.path)?;
+            let mut lock_name = name;
+            lock_name.push(".dotpool-lock");
+            let lock_path = parent.join(lock_name);
+            check(&lock_path)?;
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let lease = options.open(lock_path).map_err(|_| Error::Local)?;
+            if !lease.metadata().map_err(|_| Error::Local)?.is_file() {
+                return Err(Error::Local);
+            }
+            lease.try_lock().map_err(|_| Error::WorkspaceLocked)?;
+            self.lease = Some(lease);
         }
-        lease.try_lock().map_err(|_| Error::WorkspaceLocked)?;
-        self.lease = Some(lease);
         Ok(self)
     }
-    fn require_lock(&self) -> Result<()> {
-        if self.lease.is_none() {
-            Err(Error::WorkspaceLocked)
-        } else {
-            Ok(())
+    pub(crate) fn require_lock(&self) -> Result<()> {
+        let lease = self.lease.as_ref().ok_or(Error::WorkspaceLocked)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let directory = self.directory.as_ref().ok_or(Error::WorkspaceLocked)?;
+            let parent = self.path.parent().ok_or(Error::Local)?;
+            let current_parent = fs::symlink_metadata(parent).map_err(|_| Error::Local)?;
+            let held_parent = directory.metadata().map_err(|_| Error::Local)?;
+            let current_lock =
+                fs::symlink_metadata(parent.join(self.lock_name()?)).map_err(|_| Error::Local)?;
+            let held_lock = lease.metadata().map_err(|_| Error::Local)?;
+            let same_inode =
+                |a: &fs::Metadata, b: &fs::Metadata| a.dev() == b.dev() && a.ino() == b.ino();
+            if !current_parent.is_dir()
+                || !same_inode(&current_parent, &held_parent)
+                || !current_lock.is_file()
+                || !same_inode(&current_lock, &held_lock)
+            {
+                return Err(Error::Local);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = lease;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    fn lock_name(&self) -> Result<std::ffi::OsString> {
+        let mut name = self.path.file_name().ok_or(Error::Local)?.to_os_string();
+        name.push(".dotpool-lock");
+        Ok(name)
+    }
+    #[cfg(target_os = "linux")]
+    fn check_regular_at(directory: &fs::File, name: &std::ffi::OsStr) -> Result<()> {
+        match at::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => Ok(()),
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            _ => Err(Error::Local),
         }
     }
     pub fn path(&self) -> &Path {
@@ -110,7 +190,23 @@ impl Store {
     }
     pub fn load(&self) -> Result<Snapshot> {
         self.require_lock()?;
-        let mut f = match fs::File::open(&self.path) {
+        #[cfg(target_os = "linux")]
+        let opened = {
+            let directory = self.directory.as_ref().ok_or(Error::WorkspaceLocked)?;
+            let name = self.path.file_name().ok_or(Error::Local)?;
+            Self::check_regular_at(directory, name)?;
+            at::openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map(fs::File::from)
+            .map_err(std::io::Error::from)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let opened = fs::File::open(&self.path);
+        let mut f = match opened {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Snapshot::default()),
             Err(_) => return Err(Error::Local),
@@ -220,37 +316,81 @@ impl Store {
         if b.len() as u64 > MAX_STORE_BYTES {
             return Err(Error::Limit);
         }
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent).map_err(|_| Error::Local)?;
-        let tmp = parent.join(format!(".conclave-{}.tmp", Uuid::new_v4()));
-        let result = (|| {
-            let mut options = OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut f = options.open(&tmp).map_err(|_| Error::Local)?;
-            f.write_all(&b)
-                .and_then(|_| f.sync_all())
-                .map_err(|_| Error::Local)?;
-            drop(f);
-            fs::rename(&tmp, &self.path).map_err(|_| Error::Local)?;
-            #[cfg(unix)]
-            {
-                fs::File::open(parent)
-                    .and_then(|f| f.sync_all())
+        #[cfg(target_os = "linux")]
+        {
+            self.save_linux(&b)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let parent = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs::create_dir_all(parent).map_err(|_| Error::Local)?;
+            let tmp = parent.join(format!(".conclave-{}.tmp", Uuid::new_v4()));
+            let result = (|| {
+                let mut options = OpenOptions::new();
+                options.create_new(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut f = options.open(&tmp).map_err(|_| Error::Local)?;
+                f.write_all(&b)
+                    .and_then(|_| f.sync_all())
                     .map_err(|_| Error::Local)?;
+                drop(f);
+                fs::rename(&tmp, &self.path).map_err(|_| Error::Local)?;
+                #[cfg(unix)]
+                {
+                    fs::File::open(parent)
+                        .and_then(|f| f.sync_all())
+                        .map_err(|_| Error::Local)?;
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&tmp);
             }
+            result
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn save_linux(&self, bytes: &[u8]) -> Result<()> {
+        // Check after validation/serialization as well, and again immediately
+        // before commit. All actual I/O (including cleanup) is anchored to the
+        // leased directory fd: moving the path cannot redirect an old writer
+        // to a different workspace. A concurrent move after the final check
+        // can still affect the original directory; this is not a hostile
+        // directory-mutation sandbox.
+        self.require_lock()?;
+        let directory = self.directory.as_ref().ok_or(Error::WorkspaceLocked)?;
+        let name = self.path.file_name().ok_or(Error::Local)?;
+        Self::check_regular_at(directory, name)?;
+        let tmp = format!(".conclave-{}.tmp", Uuid::new_v4());
+        let mut file: fs::File = at::openat(
+            directory,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| Error::Local)?
+        .into();
+        let result = (|| {
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| Error::Local)?;
+            drop(file);
+            self.require_lock()?;
+            Self::check_regular_at(directory, name)?;
+            at::renameat(directory, tmp.as_str(), directory, name).map_err(|_| Error::Local)?;
+            directory.sync_all().map_err(|_| Error::Local)?;
             Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_file(&tmp);
+            let _ = at::unlinkat(directory, tmp.as_str(), AtFlags::empty());
         }
         result
     }
@@ -355,6 +495,94 @@ mod tests {
         symlink(&path, real.join("other.json")).unwrap();
         assert!(Store::new(real.join("other.json")).lock().is_err());
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moved_workspace_cannot_read_or_overwrite_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let live = root.path().join("live");
+        let backup = root.path().join("backup");
+        let path = live.join("workspace.json");
+        let old = Store::new(path.clone()).lock().unwrap();
+        let mut a = Snapshot::default();
+        a.add_account(
+            Account::new("A", Provider::Hermes, "http://127.0.0.1:8642", "hermes").unwrap(),
+        )
+        .unwrap();
+        old.save(&a).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(live.join("workspace.json.dotpool-lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(old.load().unwrap().accounts[0].name, "A");
+
+        fs::rename(&live, &backup).unwrap();
+        assert!(old.load().is_err());
+        assert!(old.save(&a).is_err());
+        assert!(!live.exists());
+
+        let new = Store::new(path.clone()).lock().unwrap();
+        let mut b = Snapshot::default();
+        b.add_account(
+            Account::new("B", Provider::Hermes, "http://127.0.0.1:8642", "hermes").unwrap(),
+        )
+        .unwrap();
+        new.save(&b).unwrap();
+        let replacement = fs::read(&path).unwrap();
+        assert_ne!(original, replacement);
+        assert!(old.load().is_err());
+        assert!(old.save(&a).is_err());
+        assert_eq!(new.load().unwrap().accounts[0].name, "B");
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+        assert_eq!(fs::read(backup.join("workspace.json")).unwrap(), original);
+        assert_eq!(fs::read_dir(&live).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&backup).unwrap().count(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replaced_sidecar_and_data_symlinks_are_rejected() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("workspace.json");
+        let lock_path = root.path().join("workspace.json.dotpool-lock");
+        let old = Store::new(path.clone()).lock().unwrap();
+        old.save(&Snapshot::default()).unwrap();
+        let original = fs::read(&path).unwrap();
+        fs::rename(&lock_path, root.path().join("old-lock")).unwrap();
+        let new = Store::new(path.clone()).lock().unwrap();
+        assert!(old.load().is_err());
+        assert!(old.save(&Snapshot::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let untouched = root.path().join("untouched");
+        fs::rename(&path, &untouched).unwrap();
+        symlink(&untouched, &path).unwrap();
+        assert!(new.load().is_err());
+        assert!(new.save(&Snapshot::default()).is_err());
+        assert_eq!(fs::read(&untouched).unwrap(), original);
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        drop(new);
+        assert!(Store::new(path.clone()).lock().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&lock_path).unwrap();
+        symlink(root.path().join("old-lock"), &lock_path).unwrap();
+        assert!(Store::new(path).lock().is_err());
+    }
+
     #[test]
     fn rejects_corrupt_and_oversize() {
         let d = tempfile::tempdir().unwrap();
