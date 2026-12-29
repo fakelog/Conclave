@@ -2708,6 +2708,7 @@ fn exercise_eight_attachment_chips(width: f32, height: f32) {
     drop(opening);
     let view = cell.borrow_mut().take().unwrap();
     let caption = "Retain this caption exactly.";
+    let root = dir.path().display().to_string();
     let last = paths.last().unwrap();
     let raw =
         serde_json::to_vec(&(last.as_os_str().to_string_lossy(), long_name, "text/plain")).unwrap();
@@ -2746,6 +2747,8 @@ fn exercise_eight_attachment_chips(width: f32, height: f32) {
             v.dot_pane = DotPane::Chat;
             v.inspector = false;
             v.composer.update(cx, |i, cx| i.set_value(caption, w, cx));
+            v.workspace_root
+                .update(cx, |i, cx| i.set_value(&root, w, cx));
             cx.notify();
         });
         w.render_frame(cx);
@@ -2757,6 +2760,15 @@ fn exercise_eight_attachment_chips(width: f32, height: f32) {
         assert!(view.read(cx).dot_files.is_none());
         w.render_frame(cx);
         w.click("composer-attachment-review", cx);
+        w.render_frame(cx);
+        assert!(w.find("dot-files-review").visible());
+        assert_eq!(
+            w.find("dot-file-metadata-toggle").label(),
+            Some("Edit upload metadata")
+        );
+        assert!(w.try_find("dot-file-metadata-root").is_none());
+        assert!(w.try_find("dot-file-metadata-rows").is_none());
+        assert_eq!(view.read(cx).workspace_root.read(cx).value().as_ref(), root);
         for _ in 0..40 {
             let control = w.find("dot-files-review");
             let b = control.bounds();
@@ -2789,6 +2801,8 @@ fn exercise_eight_attachment_chips(width: f32, height: f32) {
             w.render_frame(cx);
             let v = view.read(cx);
             let reviewed = v.dot_files.as_ref().unwrap();
+            assert!(w.try_find("dot-file-metadata-root").is_none());
+            assert!(w.try_find("dot-file-metadata-rows").is_none());
             assert_eq!(
                 reviewed
                     .journal
@@ -2869,6 +2883,182 @@ fn exercise_eight_attachment_chips(width: f32, height: f32) {
     })
     .unwrap();
     capture(&mut cx, "last-removed");
+
+    let reveal = |w: &mut gpui_kit::Window, element: &'static str, cx: &mut gpui_kit::App| {
+        for _ in 0..40 {
+            w.render_frame(cx);
+            let target = w.find(element);
+            let b = target.bounds();
+            let pane = w.find("workbench-scroll").bounds();
+            if target.visible()
+                && b.origin.y >= pane.origin.y
+                && b.origin.y + b.size.height <= pane.origin.y + pane.size.height
+            {
+                return;
+            }
+            let delta = if b.origin.y < pane.origin.y {
+                160.
+            } else {
+                -160.
+            };
+            w.scroll(
+                "workbench-scroll",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(delta))),
+                cx,
+            );
+        }
+        panic!("Could not reveal {element}");
+    };
+    let edit_rows = |w: &mut gpui_kit::Window, rows: &str, cx: &mut gpui_kit::App| {
+        reveal(w, "dot-file-metadata-rows", cx);
+        w.click("dot-file-metadata-rows", cx);
+        w.press("ctrl-a", cx);
+        w.input(rows, cx);
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx).dot_files_input.read(cx).value().as_ref(),
+            rows
+        );
+    };
+    let remaining_rows = old_rows.lines().take(7).collect::<Vec<_>>().join("\n");
+    let renamed = format!("{} | renamed-Ω.md | text/markdown", paths[0].display());
+    let changed = std::iter::once(renamed.as_str())
+        .chain(remaining_rows.lines().skip(1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.update_window(handle, |_, w, cx| {
+        reveal(w, "dot-files-review", cx);
+        w.click("dot-files-review", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).dot_files.is_some());
+        reveal(w, "dot-file-metadata-toggle", cx);
+        w.click("dot-file-metadata-toggle", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("dot-file-metadata-root").is_none());
+        edit_rows(w, &changed, cx);
+        assert_eq!(w.find("dot-files-send").disabled(), Some(true));
+        assert_eq!(
+            view.read(cx).picked_dot_files.as_ref().unwrap().paths,
+            paths[..7]
+        );
+        reveal(w, "dot-file-metadata-toggle", cx);
+        w.click("dot-file-metadata-toggle", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("dot-file-metadata-rows").is_none());
+        assert_eq!(
+            view.read(cx).dot_files_input.read(cx).value().as_ref(),
+            changed
+        );
+        assert_eq!(view.read(cx).workspace_root.read(cx).value().as_ref(), root);
+        reveal(w, "dot-files-review", cx);
+        w.click("dot-files-review", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let tampered = format!(
+        "{} | renamed-Ω.md | text/markdown",
+        dir.path().join("never-granted.md").display()
+    );
+    let tampered = std::iter::once(tampered.as_str())
+        .chain(changed.lines().skip(1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        let review = v.dot_files.as_ref().unwrap();
+        assert_eq!(review.journal.files[0].name, "renamed-Ω.md");
+        assert_eq!(review.journal.files[0].mime_type, "text/markdown");
+        assert_eq!(review.journal.files.len(), 7);
+        assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, paths[..7]);
+        assert_eq!(v.composer.read(cx).value().as_ref(), caption);
+        // A malformed native row introduced while closed is forced visible.
+        // Correcting it through actual typing must keep the editor mounted.
+        view.update(cx, |v, cx| {
+            v.dot_files_input
+                .update(cx, |i, cx| i.set_value(&tampered, w, cx))
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("dot-file-metadata-rows").is_some());
+        assert!(w.try_find("dot-file-metadata-root").is_none());
+        assert_eq!(w.find("dot-file-metadata-toggle").disabled(), Some(true));
+        reveal(w, "dot-files-review", cx);
+        w.click("dot-files-review", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.dot_files.is_none());
+        assert!(v.status.contains("operation would violate workspace state"));
+        assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, paths[..7]);
+        edit_rows(w, &changed, cx);
+        assert!(
+            w.try_find("dot-file-metadata-rows").is_some(),
+            "correction must keep the editor open"
+        );
+        assert_ne!(w.find("dot-file-metadata-toggle").disabled(), Some(true));
+        reveal(w, "dot-file-metadata-toggle", cx);
+        w.click("dot-file-metadata-toggle", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("dot-file-metadata-rows").is_none());
+        view.update(cx, |v, cx| {
+            v.invalidate_picker_grant(Some(id));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("dot-file-metadata-rows").is_some());
+        assert!(w.try_find("dot-file-metadata-root").is_none());
+        assert_eq!(w.find("dot-files-review").disabled(), Some(true));
+        reveal(w, "dot-files-discard", cx);
+        w.click("dot-files-discard", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).picked_dot_files.is_none());
+        assert!(view.read(cx).dot_files_input.read(cx).value().is_empty());
+        assert_eq!(view.read(cx).workspace_root.read(cx).value().as_ref(), root);
+        assert_eq!(
+            w.find("dot-file-metadata-toggle").label(),
+            Some("Advanced local input")
+        );
+        assert!(w.try_find("dot-file-metadata-root").is_none());
+        reveal(w, "dot-file-metadata-toggle", cx);
+        w.click("dot-file-metadata-toggle", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("dot-file-metadata-root").is_some());
+        assert!(w.try_find("dot-file-metadata-rows").is_some());
+        edit_rows(
+            w,
+            &format!("{} | manual.txt | text/plain", paths[0].display()),
+            cx,
+        );
+        assert_eq!(w.find("dot-file-metadata-toggle").disabled(), Some(true));
+        reveal(w, "dot-files-review", cx);
+        w.click("dot-files-review", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.picked_dot_files.is_none());
+        assert_eq!(
+            v.dot_files.as_ref().unwrap().journal.files[0].name,
+            "manual.txt"
+        );
+        assert_eq!(v.composer.read(cx).value().as_ref(), caption);
+        assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
+        reveal(w, "dot-files-discard", cx);
+        w.click("dot-files-discard", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).dot_files.is_none());
+        assert_eq!(view.read(cx).workspace_root.read(cx).value().as_ref(), root);
+    })
+    .unwrap();
     println!(
         "Eight reviewed chips {width}x{height}: actual last card scrolled/reached/removed, retained seven exact grants and caption, old review invalidated."
     );
