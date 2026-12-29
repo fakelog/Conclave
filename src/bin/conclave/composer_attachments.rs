@@ -1,7 +1,7 @@
 //! Direct Dot composer attachment chips. Selection/preview are local only.
 //! The established Media review remains the sole route to an explicit send.
 use super::*;
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::{ActiveTheme, WindowExt as _, collapsible::Collapsible};
 
 #[derive(Clone, PartialEq, Eq)]
 struct FileChip {
@@ -53,6 +53,16 @@ fn matching_picker(picked: &PickedDotFiles, account: &Account, chips: &[FileChip
             .iter()
             .zip(chips)
             .all(|(path, chip)| path == &chip.path)
+}
+
+/// Local presentation only: no approval, path grant, file read or upload.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct MetadataDisclosureScope {
+    account: Account,
+    lifecycle: Option<Id>,
+    navigation: Id,
+    settings: Id,
+    native: bool,
 }
 
 /// Exact unreviewed native grant. A second chooser may extend it only
@@ -143,7 +153,118 @@ impl View {
             .map(|active| active.account())
             .filter(|a| a.provider == Provider::Dot)
     }
+    fn attachment_metadata_scope(&self, id: Id) -> Option<MetadataDisclosureScope> {
+        let account = self.composer_attachment_route(id)?.clone();
+        if self.dot_pane != DotPane::Media
+            || !self.inspector
+            || self.workbench_section_closed
+                == Some((self.selection, self.dot_pane, self.workbench_page))
+        {
+            return None;
+        }
+        Some(MetadataDisclosureScope {
+            account,
+            lifecycle: self.data.account_lifecycle_revision(id).ok()?,
+            navigation: self.profile_switch_route_generation,
+            settings: self.app_settings_scope_generation,
+            native: self.picked_dot_files.as_ref().is_some_and(|p| !p.image),
+        })
+    }
+    fn attachment_metadata_forced_open(&self, id: Id, cx: &App) -> bool {
+        let raw = self.dot_files_input.read(cx).value();
+        if let Some(picker) = self.picked_dot_files.as_ref().filter(|p| !p.image) {
+            // A malformed or invalidated native grant stays visible and
+            // native; never reinterpret its rows as a manual-root request.
+            !self.data.account(id).is_ok_and(|account| {
+                chips(&raw).is_ok_and(|rows| matching_picker(picker, account, &rows))
+            })
+        } else {
+            // A manual draft (even malformed/whitespace-only) is not hidden.
+            !raw.is_empty()
+        }
+    }
+    pub(super) fn attachment_metadata_controls(
+        &self,
+        id: Id,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let scope = self.attachment_metadata_scope(id);
+        let native = self.picked_dot_files.as_ref().is_some_and(|p| !p.image);
+        let forced = self.attachment_metadata_forced_open(id, cx);
+        let open = forced
+            || scope
+                .as_ref()
+                .is_some_and(|pin| self.attachment_metadata_open.as_ref() == Some(pin));
+        let label = if native {
+            "Edit upload metadata"
+        } else {
+            "Advanced local input"
+        };
+        let trigger =
+            Self::inspector_section_trigger("dot-file-metadata-toggle", label.into(), open, false)
+                .disabled(scope.is_none() || forced)
+                .tooltip(if forced {
+                    "Current input remains visible until corrected or discarded."
+                } else if native {
+                    "Show or hide upload name and MIME; chosen paths stay fixed."
+                } else {
+                    "Show or hide the existing approved-folder local input."
+                })
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    let Some(pin) = scope.as_ref() else { return };
+                    if w.has_active_dialog(cx)
+                        || w.has_active_sheet(cx)
+                        || w.has_active_prompt()
+                        || this.attachment_metadata_scope(id).as_ref() != Some(pin)
+                        || this.attachment_metadata_forced_open(id, cx)
+                        || (this.attachment_metadata_open.as_ref() == Some(pin)) != open
+                    {
+                        return;
+                    }
+                    this.attachment_metadata_open = if open { None } else { Some(pin.clone()) };
+                    cx.notify();
+                }));
+        Collapsible::new()
+            .w_full()
+            .open(open)
+            .child(trigger)
+            .content(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if native {
+                                "Chosen paths are fixed. Edit upload name or MIME only."
+                            } else {
+                                "Approved folder and rows: absolute path | upload name | MIME."
+                            }),
+                    )
+                    .when(!native, |body| {
+                        body.child(div().id("dot-file-metadata-root").test_support().child(
+                            Input::new(&self.workspace_root).aria_label("Approved local folder"),
+                        ))
+                    })
+                    .child(
+                        div().id("dot-file-metadata-rows").test_support().child(
+                            Textarea::new(&self.dot_files_input)
+                                .h(px(105.))
+                                .aria_label("Upload metadata rows"),
+                        ),
+                    ),
+            )
+    }
     pub(super) fn attachment_rows_changed(&mut self, force: bool, cx: &App) {
+        // Actual edit events (not programmatic picker installation) keep a
+        // visible metadata editor open through correction. In particular a
+        // forced-open malformed row must not disappear as it becomes valid.
+        if force
+            && let Selection::Account(id) = self.selection
+            && let Some(scope) = self.attachment_metadata_scope(id)
+        {
+            self.attachment_metadata_open = Some(scope);
+        }
         let rows = self.dot_files_input.read(cx).value();
         if force || rows != self.dot_files_observed_rows {
             self.dot_files_observed_rows = rows;
@@ -416,6 +537,7 @@ impl View {
         self.dot_files = None; // no partial reuse of reviewed bytes/digest
         if rows.is_empty() {
             self.picked_dot_files = None;
+            self.attachment_metadata_open = None;
         }
         let replacement = rows
             .iter()

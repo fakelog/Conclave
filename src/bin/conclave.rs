@@ -2105,6 +2105,7 @@ struct View {
     workspace_directory: Entity<InputState>,
     workspace_context_mode: workspace_context::ContextMode,
     dot_files_input: Entity<TextareaState>,
+    attachment_metadata_open: Option<composer_attachments::MetadataDisclosureScope>,
     dot_workspace_id: Entity<InputState>,
     dot_download_path: Entity<InputState>,
     dot_memory_path: Entity<InputState>,
@@ -3113,6 +3114,7 @@ impl View {
             workspace_directory,
             workspace_context_mode: workspace_context::ContextMode::File,
             dot_files_input,
+            attachment_metadata_open: None,
             dot_workspace_id,
             dot_download_path,
             dot_memory_path,
@@ -6762,6 +6764,7 @@ impl View {
             return;
         }
         self.dot_picker_request = None;
+        self.attachment_metadata_open = None;
         self.dot_files_selection_revision = Id::new_v4();
         if self.picked_image().is_some() {
             self.dot_image = None;
@@ -7086,6 +7089,7 @@ impl View {
         };
         self.picked_dot_files = None;
         self.dot_picker_request = None;
+        self.attachment_metadata_open = None;
         self.dot_files_input
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.restored_draft = None;
@@ -10586,6 +10590,7 @@ impl View {
             self.dot_image = None;
             self.picked_dot_files = None;
             self.dot_picker_request = None;
+            self.attachment_metadata_open = None;
             self.dot_files = None;
             self.dot_files_input
                 .update(cx, |i, cx| i.set_value("", w, cx));
@@ -17262,17 +17267,16 @@ impl View {
                             )))
                             .child(self.history_part_buttons(id,cx))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Choose 1–8 local files or one PNG/JPEG image separately; or manually set an approved absolute folder and rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Optional exact caption from the chat composer; leave it empty for files only."))
                             .child({let chooser_pin=self.attachment_chooser_action_pin(id,cx); Button::new("dot-files-choose").label(if self.dot_picker_request.is_some() {"Choosing files…"} else if self.attachment_append_pin(id,cx).is_some() {"Add more files…"} else {"Choose files…"})
                                 .tooltip(self.attachment_choose_reason(id,cx).unwrap_or("Choose exact local paths; no bytes read until review"))
                                 .disabled(self.attachment_choose_reason(id,cx).is_some()||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err())
                                 .on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=chooser_pin.as_ref(){this.choose_attachment_action(id,pin,w,cx)}))})
-                            .when_some(self.picked_dot_files.as_ref().filter(|p|!p.image),|p,picked|p.child(div().text_xs().child(if picked.paths.is_empty() {"Native selection invalidated. Discard it and choose again."} else {"Native selection: only chosen paths can be reviewed. Edit upload name or MIME, not path. Add more before review, up to 8 files."})))
-                            .child(Input::new(&self.workspace_root))
-                            .child(Textarea::new(&self.dot_files_input).h(px(105.)))
                             .child(v_flex().gap_1()
                                 .child(Button::new("dot-files-review").label("Review selected files").disabled(self.picked_image().is_some()||self.dot_picker_request.is_some()||self.picked_dot_files.as_ref().is_some_and(|p|p.paths.is_empty())||self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()).on_click(cx.listener(move|this,_,_,cx|this.prepare_dot_files(id,cx))))
                                 .child({let picker_token=self.dot_picker_request; let revision=self.dot_files_selection_revision; let rows=self.dot_files_input.read(cx).value(); Button::new("dot-files-discard").label(if picker_token.is_some() {"Ignore chooser result"} else {"Discard file selection"}).tooltip(if picker_token.is_some() {"Ignore the response in Conclave; the system chooser may remain open."}else{"Discard all selected generic files"}).disabled(self.proxy_locked(id)||!self.nonimage_generic_files_pending(cx)).on_click(cx.listener(move|this,_,w,cx|if let Some(token)=picker_token{this.cancel_attachment_chooser(token,cx)}else if this.dot_picker_request.is_none()&&this.dot_files_selection_revision==revision&&this.dot_files_input.read(cx).value()==rows{this.discard_dot_files(w,cx)}))}))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Up to 8 files · 16 MiB each · 32 MiB total. Raw files may contain private metadata. Review locally before upload; PNG/JPEG use sanitized preview. Caption from the composer is optional."))
+                            .when_some(self.picked_dot_files.as_ref().filter(|p|!p.image),|p,picked|p.child(div().text_xs().child(if picked.paths.is_empty() {"Native selection invalidated. Discard it and choose again."} else {"Only chosen paths may be reviewed."})))
+                            .child(self.attachment_metadata_controls(id,cx))
                             .when_some(self.dot_files.as_ref().filter(|d|d.prepared.target()==a), |panel,d| {
                                 let current=d.matches(a,&self.workspace_root.read(cx).value(),&self.dot_files_input.read(cx).value(),&self.composer.read(cx).value());
                                 panel.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("Review {} files • target {}",d.journal.files.len(),a.name)))
