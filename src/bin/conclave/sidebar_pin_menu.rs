@@ -25,6 +25,7 @@ struct Action {
     pin: Pin,
     opening: Id,
     rename: Option<room_rename::SidebarRoomRenamePin>,
+    account_title: Option<account_rename::SidebarTitlePin>,
 }
 
 impl View {
@@ -113,10 +114,15 @@ impl View {
             Row::Room(id) => self.sidebar_room_rename_pin(id, opening, cx),
             Row::Account(_) => None,
         };
+        let account_title = match pin.row {
+            Row::Account(id) => self.sidebar_account_title_pin(id, opening, cx),
+            Row::Room(_) => None,
+        };
         Some(Action {
             pin: pin.clone(),
             opening,
             rename,
+            account_title,
         })
     }
     fn sidebar_pin_dismiss(&mut self, opening: Id) {
@@ -155,6 +161,8 @@ impl View {
         }
         if let Some(rename) = &action.rename {
             self.open_sidebar_room_rename(rename, w, cx);
+        } else if let Some(title) = &action.account_title {
+            self.open_sidebar_account_title(title, w, cx);
         }
     }
     pub(super) fn sidebar_pin_menu(
@@ -207,18 +215,26 @@ impl View {
                         },
                     ),
                 );
-                if matches!(action.pin.row, Row::Room(_)) {
+                {
                     let action_owner = owner.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Rename")
-                            .disabled(action.rename.is_none())
-                            .on_click(move |_, w, cx| {
-                                if let Some(entity) = action_owner.upgrade() {
-                                    entity.update(cx, |view, cx| {
-                                        view.sidebar_rename_apply(&action, w, cx)
-                                    });
-                                }
-                            }),
+                        PopupMenuItem::new(
+                            if matches!(action.pin.row, Row::Account(_))
+                                && action.account_title.is_none()
+                            {
+                                "Rename (use Settings if unavailable)"
+                            } else {
+                                "Rename"
+                            },
+                        )
+                        .disabled(action.rename.is_none() && action.account_title.is_none())
+                        .on_click(move |_, w, cx| {
+                            if let Some(entity) = action_owner.upgrade() {
+                                entity.update(cx, |view, cx| {
+                                    view.sidebar_rename_apply(&action, w, cx)
+                                });
+                            }
+                        }),
                     );
                 }
                 menu

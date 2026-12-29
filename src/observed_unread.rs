@@ -181,6 +181,10 @@ impl RouteMarkers {
     }
 }
 impl ObservedUnread {
+    /// Retire only the exact local route; unrelated markers stay intact.
+    pub fn forget(&mut self, id: Id) {
+        self.routes.remove(&id);
+    }
     /// Reconcile after every successful owner/route/credential mutation,
     /// including temporary changes later reverted to an identical route.
     /// This permanently drops old direct markers on joining a group.

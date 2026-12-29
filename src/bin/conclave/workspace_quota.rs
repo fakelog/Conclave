@@ -89,6 +89,10 @@ impl Default for WorkspaceQuota {
     }
 }
 impl WorkspaceQuota {
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn has_observation_for_fixture(&self, id: Id) -> bool {
+        self.observations.contains_key(&id)
+    }
     pub(super) fn forget(&mut self, id: Id) {
         self.observations.remove(&id);
         self.revision = Id::new_v4();
