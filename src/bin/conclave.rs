@@ -1610,6 +1610,52 @@ mod direct_watch_lease_tests {
                     assert!(Arc::ptr_eq(&v.busy[&manual], &manual_flag));
                     assert!(!manual_flag.load(Ordering::Acquire));
                     assert!(v.credentials.is_empty());
+                    // Synthetic legacy owner change while a cancelling read
+                    // lease still exists. No credentials or network fixture.
+                    // A tick retires the local timer, not its actual worker.
+                    view.update(cx, |v, cx| {
+                        v.busy.remove(&auto);
+                        v.dot_watch_leases.remove(&auto);
+                        v.data
+                            .create_owned_room(
+                                "group fixture",
+                                vec![auto],
+                                conclave::RoomMode::Manual,
+                            )
+                            .unwrap();
+                        v.selection = Selection::Account(auto);
+                        v.dot_pane = DotPane::Chat;
+                        let stale = seed(v);
+                        // Exact synthetic key/generation, far-future timer,
+                        // and held fake worker ensure no transport even if
+                        // the route check were accidentally removed.
+                        v.credentials
+                            .set(auto, "synthetic-local-only".into())
+                            .unwrap();
+                        v.dot_watch.as_mut().unwrap().credential_generation =
+                            v.credentials.generation(auto).unwrap();
+                        v.dot_watch_tick(cx);
+                        v.credentials.remove(auto);
+                        assert!(v.dot_watch.is_none());
+                        assert!(stale.load(Ordering::Acquire));
+                        assert!(Arc::ptr_eq(&v.busy[&auto], &stale));
+                        assert!(Arc::ptr_eq(&v.busy[&manual], &manual_flag));
+                        assert!(!manual_flag.load(Ordering::Acquire));
+                        // Stop can still signal an existing exact local
+                        // timer even if its route is no longer operational.
+                        v.busy.remove(&auto);
+                        v.dot_watch_leases.remove(&auto);
+                        let stale = seed(v);
+                        v.toggle_dot_watch(auto, cx);
+                        assert!(stale.load(Ordering::Acquire));
+                        assert!(v.dot_watch.is_none());
+                        assert!(Arc::ptr_eq(&v.busy[&auto], &stale));
+                        v.busy.remove(&auto);
+                        v.dot_watch_leases.remove(&auto);
+                        v.toggle_dot_watch(auto, cx);
+                        assert!(v.dot_watch.is_none());
+                        assert!(v.credentials.is_empty());
+                    });
                 })
                 .unwrap();
             })
@@ -4997,11 +5043,6 @@ impl View {
         cancel_direct_watch_leases(&self.dot_watch_leases);
     }
     fn toggle_dot_watch(&mut self, id: Id, cx: &mut Context<Self>) {
-        if self.data.require_direct_owner(id).is_err() {
-            self.status = "This bot has no direct chat route while it belongs to a group.".into();
-            cx.notify();
-            return;
-        }
         if self.dot_live.is_some() {
             return;
         }
@@ -5016,6 +5057,14 @@ impl View {
             cx.notify();
             return;
         }
+        let Ok(active) = self
+            .data
+            .active_account(id, conclave::active_route::RouteUse::Direct)
+        else {
+            self.status = "This bot has no active direct route.".into();
+            cx.notify();
+            return;
+        };
         if self.selection != Selection::Account(id)
             || self.dot_pane != DotPane::Chat
             || self.app_settings_open
@@ -5024,15 +5073,13 @@ impl View {
             || self.room_creating
             || self.proxy_locked(id)
             || self.vault_busy
-            || self.credentials.get(id).is_none()
+            || !self.credentials.contains(id)
         {
             self.status = "Select a Dot and enter session credential first".into();
             cx.notify();
             return;
         }
-        let Ok(a) = self.data.account(id) else {
-            return;
-        };
+        let a = active.account();
         let Some(credential_generation) = self.credentials.generation(id) else {
             return;
         };
@@ -5052,7 +5099,10 @@ impl View {
         if let Some((target, flag)) = &self.dot_live {
             if self.selection != Selection::Account(target.id)
                 || self.dot_pane != DotPane::Chat
-                || self.data.account(target.id).ok() != Some(target)
+                || self
+                    .data
+                    .active_account_for(target, conclave::active_route::RouteUse::Direct)
+                    .is_err()
             {
                 flag.store(true, Ordering::Release);
             }
@@ -5068,8 +5118,10 @@ impl View {
             || self.app_settings_open
             || self.adding
             || self.room_creating
-            || self.data.require_direct_owner(id).is_err()
-            || !self.data.account(id).is_ok_and(|a| watch.matches(a))
+            || !self
+                .data
+                .active_account(id, conclave::active_route::RouteUse::Direct)
+                .is_ok_and(|active| watch.matches(active.account()))
             || self.credentials.generation(id) != Some(watch.credential_generation)
         {
             self.stop_dot_watch();

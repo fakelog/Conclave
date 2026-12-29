@@ -2,6 +2,7 @@
 //! transcript merging, implicit native thread creation, or retry.
 use super::*;
 use conclave::{
+    active_route::{RouteUse, WorkerRoutePin},
     dot_goal::{DotModelRoster, DotNativeModelSelection},
     dot_native::{NativeThreadObservation, NativeThreadTarget, NativeTurnDraft, NativeTurnEvent},
     dot_native_journal::{InterruptProgress, NativeMode, NativeRecord, NativeState},
@@ -24,6 +25,7 @@ struct Review {
     effort: String,
     prompt: String,
     credential_pin: Option<[u8; 32]>,
+    credential_generation: Option<Id>,
 }
 const JOURNAL_PAGE_SIZE: usize = 12;
 const JOURNAL_THREAD_LIMIT: usize = 40;
@@ -647,9 +649,8 @@ fn valid_option(s: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 fn supported_account(state: &Snapshot, id: Id) -> conclave::Result<Account> {
-    state.require_direct_owner(id)?;
-    let a = state.account(id)?;
-    a.validate()?;
+    let active = state.active_account(id, RouteUse::Direct)?;
+    let a = active.account();
     if a.provider != Provider::Dot || a.proxy.is_some() || a.dot_account_id.is_some() {
         return Err(Error::Unsupported);
     }
@@ -1123,6 +1124,7 @@ impl View {
             effort,
             prompt,
             credential_pin,
+            credential_generation: self.credentials.generation(id),
         })
     }
     fn native_review(&mut self, id: Id, intent: Intent, cx: &mut Context<Self>) {
@@ -1173,8 +1175,7 @@ impl View {
             Intent::Turn(mode) => self.native_dispatch(review, mode, w, cx),
         }
     }
-    fn native_begin_lease(&mut self, id: Id) -> Arc<AtomicBool> {
-        let flag = Arc::new(AtomicBool::new(false));
+    fn native_register_lease(&mut self, id: Id, flag: Arc<AtomicBool>) -> Arc<AtomicBool> {
         self.busy.insert(id, flag.clone());
         self.native.jobs.insert(id, flag.clone());
         flag
@@ -1184,8 +1185,9 @@ impl View {
         account: &Account,
         record: Id,
         target: NativeThreadTarget,
+        flag: Arc<AtomicBool>,
     ) -> Arc<AtomicBool> {
-        let flag = self.native_begin_lease(account.id);
+        let flag = self.native_register_lease(account.id, flag);
         if self
             .native
             .completion_watch
@@ -1214,6 +1216,37 @@ impl View {
                 .jobs
                 .get(&id)
                 .is_some_and(|f| Arc::ptr_eq(f, flag))
+    }
+    /// Journal events (including a real remote interrupt receipt after Stop)
+    /// may still arrive on a cancelled flag. The current route, credential
+    /// generation, exact journal record/target and both existing worker
+    /// leases are mandatory; local cancellation is not remote evidence.
+    fn native_turn_route_current(
+        &self,
+        account: &Account,
+        record: Id,
+        target: &NativeThreadTarget,
+        flag: &Arc<AtomicBool>,
+    ) -> bool {
+        let id = account.id;
+        self.native_lease_matches(id, flag)
+            && self
+                .data
+                .active_account_for(account, RouteUse::Direct)
+                .is_ok()
+            && self.native.turn_leases.get(&id).is_some_and(|lease| {
+                &lease.account == account
+                    && lease.record == record
+                    && &lease.target == target
+                    && Arc::ptr_eq(&lease.flag, flag)
+                    && lease.credential_generation.is_some()
+                    && lease.credential_generation == self.credentials.generation(id)
+                    && self
+                        .data
+                        .native_journal
+                        .get(record)
+                        .is_ok_and(|row| lease.matches_record(row))
+            })
     }
     fn native_end_lease(&mut self, id: Id, flag: &Arc<AtomicBool>) {
         if self.native_lease_matches(id, flag) {
@@ -1245,46 +1278,69 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         let id = a.id;
-        let Some(secret) = self.credentials.get(id) else {
+        if self.native_account(id).as_ref().ok() != Some(&a) {
+            return;
+        }
+        let Ok(pin) = WorkerRoutePin::capture(&self.data, &self.credentials, id, RouteUse::Direct)
+        else {
+            return;
+        };
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             self.status = "Enter Dot session credential in Settings.".into();
             cx.notify();
             return;
         };
         let expected = a.clone();
         let view_generation = self.native.view_generation;
-        let flag = self.native_begin_lease(id);
-        let cancel = flag.clone();
+        let credential_generation = self.credentials.generation(id);
+        let flag = self.native_register_lease(id, pin.cancellation());
         self.status = "One explicit native thread operation…".into();
         cx.notify();
         let job = cx.background_executor().spawn(async move {
-            let adapter = Adapter::for_account(&a)?;
-            match (target, model) {
-                (Some(t), None) => {
-                    adapter.dot_native_thread_read(&a, Some(secret.as_str()), &t, &cancel)
-                }
-                (Some(t), Some(m)) => {
-                    adapter.dot_native_thread_resume(&a, Some(secret.as_str()), &t, &m, &cancel)
-                }
-                (None, Some(m)) => {
-                    adapter.dot_native_thread_start(&a, Some(secret.as_str()), &m, &cancel)
-                }
+            let cancel = pin.cancellation();
+            let result = pin.adapter().and_then(|adapter| match (target, model) {
+                (Some(t), None) => adapter.dot_native_thread_read(
+                    pin.account(),
+                    Some(secret.as_str()),
+                    &t,
+                    &cancel,
+                ),
+                (Some(t), Some(m)) => adapter.dot_native_thread_resume(
+                    pin.account(),
+                    Some(secret.as_str()),
+                    &t,
+                    &m,
+                    &cancel,
+                ),
+                (None, Some(m)) => adapter.dot_native_thread_start(
+                    pin.account(),
+                    Some(secret.as_str()),
+                    &m,
+                    &cancel,
+                ),
                 _ => Err(Error::Conflict),
-            }
+            });
+            (pin, result)
         });
         cx.spawn(async move |weak, cx| {
-            let result = job.await;
+            let (pin, result) = job.await;
             let _ = weak.update(cx, |this, cx| {
                 if !this.native_lease_matches(id, &flag) {
                     return;
                 }
+                let current =
+                    pin.require_current_callback(&this.data, &this.credentials, this.busy.get(&id));
                 this.native_end_lease(id, &flag);
                 if this.selection == Selection::Account(id)
                     && this.dot_pane == DotPane::Native
                     && this.native.view_generation == view_generation
-                    && this.data.require_direct_owner(id).is_ok()
-                    && this.data.account(id).ok() == Some(&expected)
+                    && this
+                        .data
+                        .active_account_for(&expected, RouteUse::Direct)
+                        .is_ok()
+                    && this.credentials.generation(id) == credential_generation
                 {
-                    this.status = match result {
+                    this.status = match current.and(result) {
                         Ok(o) => {
                             this.native.observed = Some((expected, o));
                             "Native thread observed. New thread is NOT selected automatically."
@@ -1308,7 +1364,18 @@ impl View {
         cx: &mut Context<Self>,
     ) {
         let id = review.account.id;
-        let Some(secret) = self.credentials.get(id) else {
+        if self.native_account(id).as_ref().ok() != Some(&review.account)
+            || self.credentials.generation(id) != review.credential_generation
+        {
+            self.status = "Native review changed; prepare and approve again.".into();
+            cx.notify();
+            return;
+        }
+        let Ok(pin) = WorkerRoutePin::capture(&self.data, &self.credentials, id, RouteUse::Direct)
+        else {
+            return;
+        };
+        let Ok(Some(secret)) = pin.credential(&self.data, &self.credentials) else {
             self.status = "Enter Dot session credential in Settings.".into();
             cx.notify();
             return;
@@ -1346,7 +1413,7 @@ impl View {
             .update(cx, |i, cx| i.set_value("", w, cx));
         let expected = review.account.clone();
         let a = review.account;
-        let flag = self.native_begin_turn_lease(&a, local_id, target.clone());
+        let flag = self.native_begin_turn_lease(&a, local_id, target.clone(), pin.cancellation());
         let cancel = flag.clone();
         self.status = format!("Durable native claim {local_id}; no retry.");
         cx.notify();
@@ -1354,7 +1421,7 @@ impl View {
         // The adapter must not proceed to the next observation before that ack.
         let (tx, rx) = async_channel::bounded::<(NativeTurnEvent, async_channel::Sender<bool>)>(1);
         let job = cx.background_executor().spawn(async move {
-            let adapter = Adapter::for_account(&a)?;
+            let adapter = pin.adapter()?;
             let mut persistence_failed = false;
             let mut emit = |event| {
                 if persistence_failed {
@@ -1368,14 +1435,14 @@ impl View {
             };
             match claim.mode() {
                 NativeMode::ExistingThread => adapter.dot_native_turn(
-                    &a,
+                    pin.account(),
                     Some(secret.as_str()),
                     claim.draft(),
                     &cancel,
                     &mut emit,
                 ),
                 NativeMode::ExplicitResume => adapter.dot_native_turn_resumed(
-                    &a,
+                    pin.account(),
                     Some(secret.as_str()),
                     claim.draft(),
                     &cancel,
@@ -1387,7 +1454,7 @@ impl View {
             let mut failed=false;
             while let Ok((event,ack))=rx.recv().await{
                 let applied=weak.update(cx,|this,cx|->conclave::Result<()>{
-                    if !this.native_lease_matches(id,&flag){return Err(Error::Conflict);}
+                    if !this.native_turn_route_current(&expected,local_id,&target,&flag){return Err(Error::Conflict);}
                     let before = this.data.native_journal.get(local_id)?.state();
                     this.store.commit_native_event(&mut this.data,&expected,local_id,&target,event,conclave::now_ms())?;
                     this.native_watch_after_commit(&expected,local_id,&target,&flag,before,cx);
@@ -1403,7 +1470,7 @@ impl View {
             let _=weak.update(cx,|this,cx|{
                 if !this.native_lease_matches(id,&flag){return;}
                 let before=this.data.native_journal.get(local_id).ok().map(|r|r.state());
-                let outcome=if failed {
+                let outcome=if failed || !this.native_turn_route_current(&expected,local_id,&target,&flag) {
                     this.store.mark_native_unknown(&mut this.data,local_id,&target,conclave::now_ms())
                 }else {
                     match this.store.commit_native_finish(&mut this.data,&expected,local_id,&target,result,conclave::now_ms()){
@@ -2776,6 +2843,7 @@ impl View {
             .as_ref()
             .is_some_and(|(target, _)| target.id == id);
         let blocked = !supported
+            || self.data.active_account_for(a, RouteUse::Direct).is_err()
             || live_lease
             || self.proxy_locked(id)
             || self.data.native_journal.active_account(id);
@@ -3296,7 +3364,12 @@ mod tests {
                 v.credentials
                     .set(one, "fixture-not-a-real-token".into())
                     .unwrap();
-                v.native_begin_turn_lease(&a, worker, target.clone())
+                v.native_begin_turn_lease(
+                    &a,
+                    worker,
+                    target.clone(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )
             });
             w.render_frame(cx);
             // Calpico generic Stop cannot cross into the Native turn.
@@ -3369,6 +3442,26 @@ mod tests {
             w.click(button(worker), cx);
             w.render_frame(cx);
             assert!(flag.load(Ordering::Acquire));
+            view.update(cx, |v, _| {
+                // A user Stop may still yield exact remote interrupt or
+                // terminal evidence. Cancellation is not stale identity.
+                assert!(v.native_turn_route_current(&a, worker, &target, &flag));
+                assert!(!v.native_turn_route_current(
+                    &a,
+                    worker,
+                    &target,
+                    &Arc::new(std::sync::atomic::AtomicBool::new(false))
+                ));
+                let previous = v.credentials.clone();
+                v.credentials
+                    .set(one, "replacement-synthetic-only".into())
+                    .unwrap();
+                assert!(!v.native_turn_route_current(&a, worker, &target, &flag));
+                // Fixture restores exact previous in-memory map so the
+                // original real native journal assertions below continue.
+                v.credentials = previous;
+                assert!(v.native_turn_route_current(&a, worker, &target, &flag));
+            });
             {
                 let v = view.read(cx);
                 let l = v.native.turn_leases.get(&one).unwrap();
@@ -3520,7 +3613,12 @@ mod tests {
                         31,
                     )
                     .unwrap();
-                let flag = v.native_begin_turn_lease(&a, id, target.clone());
+                let flag = v.native_begin_turn_lease(
+                    &a,
+                    id,
+                    target.clone(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
                 (id, target, flag)
             });
             unknown_id = Some(second);
@@ -5182,7 +5280,12 @@ mod tests {
                     )
                     .unwrap();
                 let target = claim.draft().target().clone();
-                let flag = v.native_begin_turn_lease(&a, claim.id(), target.clone());
+                let flag = v.native_begin_turn_lease(
+                    &a,
+                    claim.id(),
+                    target.clone(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
                 v.native.observed = Some((
                     a.clone(),
                     NativeThreadObservation {
