@@ -251,6 +251,12 @@ impl Adapter {
     ) -> Result<Response> {
         self.check_route(a)?;
         let key = Self::cred(a, secret)?;
+        // A workspace can be explicitly configured after credential import.
+        // Apply the same local mismatch fence before any generic Dot HTTP
+        // request; hints never choose a workspace or prove authentication.
+        if a.provider == Provider::Dot && a.dot_account_id.is_some() {
+            crate::dot_room_proof::check_account_hint(a, key)?;
+        }
         let mut req = self
             .client
             .request(method, url)

@@ -1303,3 +1303,144 @@ fn direct_after_anchor_guard_refuses_deleted_or_unaccepted_boundary_before_and_a
         }
     }
 }
+
+fn workspace_hint_token(workspace: Option<&str>) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let payload = workspace.map_or_else(
+        || json!({}),
+        |id| json!({"https://api.openai.com/auth":{"chatgpt_account_id":id}}),
+    );
+    format!(
+        "{}.{}.synthetic-signature",
+        URL_SAFE_NO_PAD.encode("{}"),
+        URL_SAFE_NO_PAD.encode(payload.to_string())
+    )
+}
+
+#[derive(Clone, Copy)]
+enum WorkspaceHintRead {
+    Roster,
+    Profile,
+}
+
+/// The private DotHttp fixture exercises the exact generic HTTP sender. An
+/// accepted socket must be served so a preflight regression never hangs;
+/// completion with no socket is witnessed separately from a failed response.
+fn workspace_hint_read(
+    account: &Account,
+    token: Option<&str>,
+    operation: WorkspaceHintRead,
+) -> (Result<()>, Option<Request>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let root = url::Url::parse(&format!(
+        "http://{}/backend-api",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let (finished, done) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    let request = read_request(&mut socket);
+                    let profile = json!({"id":"fixture-profile","display_name":"Fixture","messaging_room_id":"fixture-room","status":"active"});
+                    let response = match operation {
+                        WorkspaceHintRead::Roster => json!({"items":[profile]}),
+                        WorkspaceHintRead::Profile => profile,
+                    };
+                    write_response(&mut socket, response);
+                    return Some(request);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // A synchronous request cannot finish its JSON response
+                    // before acceptance. Only then may the empty queue count
+                    // as evidence that no request reached the listener.
+                    if done.try_recv().is_ok() {
+                        return None;
+                    }
+                    assert!(Instant::now() < deadline, "workspace fixture timeout");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("workspace fixture accept: {e}"),
+            }
+        }
+    });
+    let adapter = Adapter::for_account(account).unwrap();
+    let http = DotHttp {
+        adapter: &adapter,
+        account,
+        secret: token,
+        root,
+    };
+    let result = match operation {
+        WorkspaceHintRead::Roster => http.profile_roster().map(|_| ()),
+        WorkspaceHintRead::Profile => http.profile("fixture-profile").map(|_| ()),
+    };
+    let _ = finished.send(());
+    (result, worker.join().unwrap())
+}
+
+#[test]
+fn workspace_change_after_raw_import_blocks_conflicting_hint_before_http() {
+    let token = workspace_hint_token(Some("workspace-a"));
+    let mut account =
+        Account::new("Fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+    let mut keys = crate::Credentials::default();
+    // A valid raw token hint never selects a workspace during import.
+    crate::dot_credentials::CredentialImport::prepare_access_token(&account, token.as_bytes())
+        .unwrap()
+        .install(&account, &mut keys, true)
+        .unwrap();
+    assert!(account.dot_account_id.is_none());
+    // The current UI permits explicit workspace selection before profile
+    // binding. A session credential can therefore predate the route.
+    account.set_dot_account_id("workspace-b").unwrap();
+    let secret = keys.get(account.id).unwrap();
+    for operation in [WorkspaceHintRead::Roster, WorkspaceHintRead::Profile] {
+        let (result, request) = workspace_hint_read(&account, Some(secret.as_str()), operation);
+        assert!(
+            request.is_none(),
+            "conflicting explicit workspace reached the fixture socket"
+        );
+        assert!(matches!(result, Err(Error::Conflict)));
+    }
+}
+
+#[test]
+fn workspace_hint_http_preflight_preserves_exact_and_unbound_routes() {
+    let matching = workspace_hint_token(Some("workspace-a"));
+    let missing = workspace_hint_token(None);
+    for (workspace, token) in [
+        (Some("workspace-a"), matching.as_str()),
+        (Some("workspace-b"), missing.as_str()),
+        (Some("workspace-b"), "opaque-fixture-access-token"),
+        (None, matching.as_str()),
+    ] {
+        let mut account =
+            Account::new("Fixture", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        if let Some(workspace) = workspace {
+            account.set_dot_account_id(workspace).unwrap();
+        }
+        for operation in [WorkspaceHintRead::Roster, WorkspaceHintRead::Profile] {
+            let (result, request) = workspace_hint_read(&account, Some(token), operation);
+            result.unwrap();
+            let request = request.expect("permitted fixture request");
+            assert_eq!(
+                request.line,
+                match operation {
+                    WorkspaceHintRead::Roster => "GET /backend-api/tbo?limit=25 HTTP/1.1",
+                    WorkspaceHintRead::Profile => "GET /backend-api/tbo/fixture-profile HTTP/1.1",
+                }
+            );
+            assert_eq!(request.headers["authorization"], format!("Bearer {token}"));
+            for name in ["chatgpt-account-id", "x-openai-expected-account-id"] {
+                assert_eq!(request.headers.get(name).map(String::as_str), workspace);
+            }
+        }
+        let (result, request) = workspace_hint_read(&account, None, WorkspaceHintRead::Roster);
+        assert!(request.is_none());
+        assert!(matches!(result, Err(Error::MissingCredential)));
+    }
+}
