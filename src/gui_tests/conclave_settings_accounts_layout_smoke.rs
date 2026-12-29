@@ -878,3 +878,279 @@ fn exercise_vault_save_unlock() {
         assert!(!path.exists());
     }
 }
+
+/// Vault Save does not replace session credentials. A successful save or a
+/// rejected passphrase must leave the exact unsent local attachment review
+/// intact when returning from Settings; no provider or portal is invoked.
+#[test]
+fn native_vault_save_preserves_current_attachment_reviews() {
+    std::thread::Builder::new()
+        .name("local-vault-save-attachment-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(exercise_vault_save_attachment_reviews)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_vault_save_attachment_reviews() {
+    use crate::{PickedDotFiles, PickedDotSelection};
+    const PASS: &str = "synthetic vault attachment passphrase";
+    const WRONG: &str = "synthetic wrong vault passphrase";
+    const CAPTION: &str = "Unsent local attachment caption";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let vault_path = dir.path().join("credentials.vault");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let mut account = Account::new(
+        "Local attachment fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    account.remote_profile = Some("fixture-attachment-profile".into());
+    account.remote_room = Some("fixture-attachment-room".into());
+    let aid = account.id;
+    data.add_account(account.clone()).unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let photo = dir.path().join("fixture.png");
+    image::RgbImage::from_pixel(48, 32, image::Rgb([42, 55, 68]))
+        .save(&photo)
+        .unwrap();
+    let file = dir.path().join("fixture.txt");
+    std::fs::write(&file, b"Synthetic reviewed local file contents").unwrap();
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |app| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            app,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    let generation = cx
+        .update_window(handle, |_, w, app| {
+            w.render_frame(app);
+            w.click(SharedString::from(format!("account-{aid}")), app);
+            view.update(app, |v, cx| {
+                // Install synthetic credentials after navigation. No observation
+                // clock advance or provider action is part of this test.
+                v.credentials.set(aid, "fixture-vault-only".into()).unwrap();
+                assert!(v.open_inspector_pane(aid, DotPane::Media, w, cx));
+                v.inspector = true;
+                v.composer.update(cx, |i, cx| i.set_value(CAPTION, w, cx));
+                cx.notify();
+                v.credentials.generation(aid).unwrap()
+            })
+        })
+        .unwrap();
+
+    for (selected, image) in [(photo, true), (file, false)] {
+        cx.update_window(handle, |_, w, app| {
+            view.update(app, |v, cx| {
+                // Same exact classification used by the real XDG picker
+                // completion, only the actual platform chooser is omitted.
+                match PickedDotFiles::classify(account.clone(), vec![selected.clone()]).unwrap() {
+                    PickedDotSelection::Image(picked) if image => {
+                        v.picked_dot_files = Some(picked);
+                    }
+                    PickedDotSelection::Generic(picked, rows) if !image => {
+                        v.picked_dot_files = Some(picked);
+                        v.dot_files_input
+                            .update(cx, |i, cx| i.set_value(rows, w, cx));
+                    }
+                    _ => panic!("unexpected fixture selection mode"),
+                }
+                cx.notify();
+            });
+            w.render_frame(app);
+            assert!(w.find("composer-attachments").visible());
+            w.click("composer-attachment-review", app);
+            let prepare = if image {
+                "dot-prepare-image"
+            } else {
+                "dot-files-review"
+            };
+            crate::reveal_inspector_section(w, prepare, app);
+            assert_ne!(w.find(prepare).disabled(), Some(true));
+            w.click(prepare, app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (image_review, file_review) = cx
+            .update_window(handle, |_, w, app| {
+                w.render_frame(app);
+                let v = view.read(app);
+                assert!(!v.busy.contains_key(&aid), "{}", v.status);
+                let image_review = v.dot_image.as_ref().map(|d| d.image.clone());
+                let file_review = v
+                    .dot_files
+                    .as_ref()
+                    .map(|d| (d.review_id, d.journal.clone()));
+                assert_eq!(image_review.is_some(), image, "{}", v.status);
+                assert_eq!(file_review.is_some(), !image, "{}", v.status);
+                assert!(v.picked_dot_files.as_ref().unwrap().paths == vec![selected.clone()]);
+                w.click("app-settings-open", app);
+                assert!(view.read(app).app_settings_open);
+                crate::app_settings::click_settings_page(w, "Password Vault", app);
+                (image_review, file_review)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        for (pass, success) in [(PASS, true), (WRONG, false)] {
+            let disk_before = std::fs::read(&vault_path).ok();
+            cx.update_window(handle, |_, w, app| {
+                assert!(view.read(app).vault_settings_visible(app));
+                let input = view.read(app).vault_pass.clone();
+                input.update(app, |i, cx| i.set_value(pass, w, cx));
+                w.render_frame(app);
+                assert!(w.find("vault-save").visible());
+                assert_ne!(w.find("vault-save").disabled(), Some(true));
+                w.click("vault-save", app);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|app| {
+                let v = view.read(app);
+                assert!(!v.vault_busy && v.busy.is_empty());
+                if success {
+                    assert!(v.status.contains("Encrypted vault saved"), "{}", v.status);
+                } else {
+                    assert!(v.status.starts_with("Vault:"), "{}", v.status);
+                }
+                assert_eq!(v.credentials.generation(aid), Some(generation));
+                assert_eq!(v.composer.read(app).value().as_ref(), CAPTION);
+                assert!(v.dot_picker_request.is_none());
+                let grant = v
+                    .picked_dot_files
+                    .as_ref()
+                    .expect("selection marker retained");
+                assert_eq!(grant.target, account);
+                assert_eq!(grant.image, image);
+                assert!(
+                    grant.paths == vec![selected.clone()],
+                    "Vault Save invalidated the selected path"
+                );
+                if let Some(expected) = &image_review {
+                    let current = v.dot_image.as_ref().expect("reviewed image retained");
+                    assert!(Arc::ptr_eq(expected, &current.image));
+                } else {
+                    let current = v.dot_files.as_ref().expect("reviewed files retained");
+                    let (expected_id, expected_journal) = file_review.as_ref().unwrap();
+                    assert_eq!(&current.review_id, expected_id);
+                    assert_eq!(&current.journal, expected_journal);
+                    assert_eq!(current.prepared.receipts(), &expected_journal.files);
+                    assert_eq!(current.prompt, CAPTION);
+                    assert_eq!(current.prepared.target(), &account);
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), baseline);
+                assert!(v.dot_live.is_none() && v.dot_watch.is_none());
+            });
+            let disk_after = std::fs::read(&vault_path).unwrap();
+            if !success {
+                assert!(
+                    disk_before
+                        .as_ref()
+                        .is_some_and(|before| before == &disk_after)
+                );
+            }
+        }
+        cx.update_window(handle, |_, w, app| {
+            w.render_frame(app);
+            w.click("app-settings-back", app);
+            w.render_frame(app);
+            let v = view.read(app);
+            assert!(!v.app_settings_open && v.selection == Selection::Account(aid));
+            assert!(w.find("composer-attachments").visible());
+            assert!(v.attachment_draft_pending(app));
+            // Save retains the existing draft even after returning to chat.
+            if let Some(expected) = &image_review {
+                assert!(Arc::ptr_eq(expected, &v.dot_image.as_ref().unwrap().image));
+            } else {
+                assert_eq!(
+                    v.dot_files.as_ref().unwrap().review_id,
+                    file_review.as_ref().unwrap().0
+                );
+            }
+            w.click("app-settings-open", app);
+            crate::app_settings::click_settings_page(w, "Password Vault", app);
+            w.render_frame(app);
+            // Unlock and explicit clear retain their distinct old invalidation
+            // behavior. This fixture never sends or reuses an invalid grant.
+            if image {
+                let input = view.read(app).vault_pass.clone();
+                input.update(app, |i, cx| i.set_value(PASS, w, cx));
+                w.render_frame(app);
+                w.click("vault-open", app);
+            } else {
+                w.click("vault-lock", app);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, app| {
+            let v = view.read(app);
+            assert!(
+                v.picked_dot_files
+                    .as_ref()
+                    .is_some_and(|grant| grant.paths.is_empty())
+            );
+            assert!(
+                v.dot_image.is_none() && v.dot_files.is_none() && v.dot_picker_request.is_none()
+            );
+            assert_eq!(v.composer.read(app).value().as_ref(), CAPTION);
+            if image {
+                assert!(
+                    v.status.contains("Vault unlocked into session"),
+                    "{}",
+                    v.status
+                );
+                assert_eq!(v.credentials.generation(aid), Some(generation));
+            } else {
+                assert!(
+                    v.status.contains("Session credentials cleared"),
+                    "{}",
+                    v.status
+                );
+                assert!(v.credentials.is_empty());
+            }
+            w.render_frame(app);
+            w.click("app-settings-back", app);
+            // Explicit fixture teardown, not a route change or send.
+            view.update(app, |v, cx| v.discard_dot_files(w, cx));
+        })
+        .unwrap();
+    }
+    cx.update(|app| {
+        let v = view.read(app);
+        assert_eq!(v.composer.read(app).value().as_ref(), CAPTION);
+        assert!(v.busy.is_empty() && v.dot_watch.is_none() && v.dot_live.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+    });
+}

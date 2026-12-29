@@ -3653,9 +3653,17 @@ impl View {
         self.invalidate_profile_create_scope();
         self.dot_delete_draft = None;
         self.invalidate_selected_runtime_scope();
-        self.dot_image = None;
-        self.invalidate_picker_grant(None);
-        self.dot_files = None;
+        if save {
+            // Saving the encrypted vault does not replace session credentials.
+            // Retire an outstanding chooser, but preserve completed local
+            // attachment grants and immutable reviews; their existing route
+            // and credential fences still apply when the chat is reopened.
+            self.dot_picker_request = None;
+        } else {
+            self.dot_image = None;
+            self.invalidate_picker_grant(None);
+            self.dot_files = None;
+        }
         self.dot_saved_preview = None;
         self.dots.clear();
         self.roomless_dots.clear();

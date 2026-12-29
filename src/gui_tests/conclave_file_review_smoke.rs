@@ -451,6 +451,31 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
             assert!(v.status.contains("chooser result discarded"));
             assert!(!stale_image.exists());
             assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            // Vault Save can preserve a completed local review, never an
+            // outstanding chooser that preceded the Settings scope.
+            v.choose_dot_files(id, w, cx);
+            assert!(v.dot_picker_request.is_some());
+            v.open_app_settings(w, cx);
+            v.vault_pass.update(cx, |i, cx| {
+                i.set_value("synthetic local vault passphrase", w, cx)
+            });
+            v.vault_action(true, w, cx);
+            assert!(v.dot_picker_request.is_none());
+            v.leave_app_settings(w, cx);
+        })
+        .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    let stale_save = dir.path().join("stale-vault-save.txt");
+    cx.simulate_path_prompt_response(|_| Some(vec![stale_save.clone()]));
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            assert!(v.dot_picker_request.is_none() && v.picked_dot_files.is_none());
+            assert!(v.dot_files.is_none() && v.dot_image.is_none() && v.busy.is_empty());
+            assert!(v.dot_files_input.read(cx).value().is_empty());
+            assert!(!stale_save.exists());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            assert!(!v.vault_busy);
             v.choose_dot_files(id, w, cx);
         })
         .unwrap();
