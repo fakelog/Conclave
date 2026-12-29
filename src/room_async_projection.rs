@@ -167,22 +167,7 @@ impl RoomProjection {
     ) -> Result<Merge> {
         self.owner_index(before)?;
         let index = self.owner_index(after)?;
-        let prior = remote_map(before.messages(self.member()))?;
-        // Copy only changed/new candidates; room update then does not borrow DM.
-        let observed = remote_map(after.messages(self.member()))?;
-        let mut candidates = Vec::new();
-        for (remote, current) in observed {
-            if after
-                .dot_message_deleted_at(self.member(), remote)
-                .is_some()
-            {
-                continue;
-            }
-            let old = prior.get(remote).copied();
-            if old != Some(current) {
-                candidates.push((old, current.clone()));
-            }
-        }
+        let mut candidates = changed_candidates(before, after, self.member())?;
         // Keep the source ordering for newly observed messages (same ordering
         // as the normal history merge, not sorted by random local/remote IDs).
         let order: BTreeMap<_, _> = after
@@ -261,6 +246,33 @@ impl RoomProjection {
         }
         Ok(group)
     }
+}
+/// Compare exact canonical rows before inspecting deletion evidence. An
+/// unchanged row was never a projection candidate, even if it is deleted.
+/// Build one borrowed exact-route index lazily only for actual changes.
+fn changed_candidates<'a>(
+    before: &'a Snapshot,
+    after: &Snapshot,
+    member: Id,
+) -> Result<Vec<(Option<&'a Message>, Message)>> {
+    let prior = remote_map(before.messages(member))?;
+    let observed = remote_map(after.messages(member))?;
+    let mut candidates = Vec::new();
+    let mut deleted = None;
+    for (remote, current) in observed {
+        let old = prior.get(remote).copied();
+        if old == Some(current) {
+            continue;
+        }
+        if deleted
+            .get_or_insert_with(|| after.dot_direct_deletion_index(member))
+            .contains(remote)
+        {
+            continue;
+        }
+        candidates.push((old, current.clone()));
+    }
+    Ok(candidates)
 }
 fn remote_map(messages: &[Message]) -> Result<BTreeMap<&str, &Message>> {
     let mut map = BTreeMap::new();
@@ -350,6 +362,108 @@ mod tests {
             },
         }
     }
+    // Exact pre-I578 candidate selection oracle (including validation order).
+    fn old_candidates<'a>(
+        before: &'a Snapshot,
+        after: &Snapshot,
+        member: Id,
+    ) -> Result<Vec<(Option<&'a Message>, Message)>> {
+        let prior = remote_map(before.messages(member))?;
+        let observed = remote_map(after.messages(member))?;
+        let mut candidates = Vec::new();
+        for (remote, current) in observed {
+            if after.dot_message_deleted_at(member, remote).is_some() {
+                continue;
+            }
+            let old = prior.get(remote).copied();
+            if old != Some(current) {
+                candidates.push((old, current.clone()));
+            }
+        }
+        Ok(candidates)
+    }
+    fn insert_tombstone(state: &mut Snapshot, account: &Account, remote: &str) {
+        let marker = crate::dot_tombstone::RemoteTombstone::from_wire(
+            account,
+            &serde_json::json!({"id":remote,"deleted_at":"2026-01-01T00:00:05Z"}),
+        )
+        .unwrap()
+        .unwrap();
+        state.dot_tombstones.insert(account, marker).unwrap();
+    }
+    #[test]
+    fn candidate_index_matches_old_with_unchanged_changed_deleted_and_scoped_rows() {
+        let (mut before, a, b, owner) = fixture();
+        let account = before.account(a).unwrap().clone();
+        let other = before.account(b).unwrap().clone();
+        let pin = capture_at(&mut before, a, owner, 10);
+        for id in [
+            "same",
+            "live-change",
+            "dead-change",
+            "foreign-marker",
+            "historical-marker",
+        ] {
+            before.append(a, message(id, "Original", 11)).unwrap();
+        }
+        let mut after = before.clone();
+        for row in &mut after.conversations.get_mut(&a).unwrap().messages[1..] {
+            row.text = "Changed".into();
+        }
+        after.append(a, message("live-new", "New", 12)).unwrap();
+        after
+            .append(a, message("dead-new", "New deleted", 12))
+            .unwrap();
+        for id in ["same", "dead-change", "dead-new"] {
+            insert_tombstone(&mut after, &account, id);
+        }
+        insert_tombstone(&mut after, &other, "foreign-marker");
+        let mut historical = account.clone();
+        historical.remote_room = Some("old-route".into());
+        insert_tombstone(&mut after, &historical, "historical-marker");
+        after.validate().unwrap();
+        let expected = old_candidates(&before, &after, a).unwrap();
+        let actual = changed_candidates(&before, &after, a).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual
+                .iter()
+                .map(|(_, m)| m.remote_id.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            vec![
+                "foreign-marker",
+                "historical-marker",
+                "live-change",
+                "live-new"
+            ]
+        );
+        // Actual scoped projection path: deleted and known-private rows
+        // never become public. Only the live newly observed row projects.
+        assert_eq!(
+            pin.project_verified_merge(&before, &mut after, false)
+                .unwrap()
+                .added,
+            1
+        );
+        assert_eq!(
+            after.rooms[0].messages[0].remote_id.as_deref(),
+            Some("live-new")
+        );
+        after.validate().unwrap();
+        for bad in ["same", "invalid id with spaces"] {
+            let mut malformed = after.clone();
+            malformed.append(a, message(bad, "Malformed", 13)).unwrap();
+            assert!(old_candidates(&before, &malformed, a).is_err());
+            assert!(changed_candidates(&before, &malformed, a).is_err());
+        }
+        // A stale route remains rejected at the real owner/projection gate.
+        after.account_mut(a).unwrap().remote_room = Some("other-route".into());
+        assert!(
+            pin.project_verified_merge(&before, &mut after, false)
+                .is_err()
+        );
+    }
+
     #[test]
     fn new_group_messages_and_private_history_without_causal_claim() {
         let (mut s, a, b, owner) = fixture();
