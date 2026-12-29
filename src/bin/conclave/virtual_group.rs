@@ -959,7 +959,7 @@ mod follow_tests {
             // Find and Goal reveal public rows only; neither changes account,
             // credentials, history, unread marker or group dispatch state.
             let v = view.read(cx);
-            assert_eq!(v.selection, Selection::Room(group));
+            assert!(v.selection == Selection::Room(group));
             assert!(v.credentials.is_empty() && v.busy.is_empty() && v.group_watch.is_none());
             assert!(v.data.require_group_owner(group, member).is_ok());
         })
