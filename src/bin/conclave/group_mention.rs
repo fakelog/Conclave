@@ -519,6 +519,135 @@ mod tests {
         assert!(mention_query("@", 1).is_some());
     }
 
+    #[::core::prelude::v1::test]
+    fn indexed_mention_choices_match_full_resolver_for_current_order_and_collisions() {
+        let mut state = Snapshot::default();
+        let mut members = Vec::new();
+        let names = [
+            "Same Bot",
+            "Same_Bot",
+            "Comma,",
+            "éLAN",
+            "Case",
+            "case",
+            "@not-a-candidate",
+            "???",
+            "[Leading",
+            "İstanbul",
+        ];
+        // The exact Store limit fixture remains small in bytes. Put selected
+        // members last in the roster, with distinct remote identities.
+        for i in 0..512 {
+            let name = if i >= 480 && i - 480 < names.len() {
+                names[i - 480].to_owned()
+            } else {
+                format!("Fixture {i:03}")
+            };
+            let mut a =
+                Account::new(&name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+            a.remote_profile = Some(format!("fixture-profile-{i}"));
+            a.remote_room = Some(format!("fixture-room-{i}"));
+            if i >= 480 {
+                members.push(a.id);
+            }
+            state.add_account(a).unwrap();
+        }
+        let group = state
+            .create_owned_room("Maximum roster", members.clone(), RoomMode::Manual)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        store.save(&state).unwrap();
+        let mut state = store.load().unwrap();
+        let baseline = std::fs::read(store.path()).unwrap();
+        let compare = |state: &Snapshot| {
+            let group_row = state.rooms.iter().find(|r| r.id == group).unwrap();
+            for query in ["", "same", "Case", "é", "comma", "?", "[", "istan", "zzz"] {
+                let expected =
+                    choices_linear(state, group, &group_row.members, &query.to_lowercase());
+                assert!(choices(state, group, query) == expected, "{query:?}");
+            }
+        };
+        compare(&state);
+        let rows = choices(&state, group, "");
+        let selected: Vec<_> = rows.iter().map(|c| c.member).collect();
+        assert_eq!(
+            selected,
+            members
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| (!matches!(i, 0 | 1 | 6 | 7)).then_some(*id))
+                .collect::<Vec<_>>()
+        );
+        assert!(choices(&state, group, "same").is_empty());
+        assert_eq!(choices(&state, group, "case").len(), 2);
+        assert_eq!(choices(&state, group, "comma")[0].alias, "Comma");
+        assert!(choices(&state, group, "zzz").is_empty());
+
+        // The active owner of an exact alias is never guessed, and an
+        // inactive collider must still poison its duplicate alias.
+        let active = members[4];
+        let mut conflict = state.clone();
+        conflict.rooms.push(
+            conclave::Room::new(
+                "Legacy duplicate owner",
+                vec![active, members[0]],
+                RoomMode::Manual,
+            )
+            .unwrap(),
+        );
+        compare(&conflict);
+        assert!(
+            !choices(&conflict, group, "")
+                .iter()
+                .any(|c| c.member == active)
+        );
+        assert!(choices(&conflict, group, "same").is_empty());
+
+        let mut duplicate = state.clone();
+        duplicate.rooms[0].members[31] = active;
+        compare(&duplicate);
+        assert!(
+            !choices(&duplicate, group, "")
+                .iter()
+                .any(|c| c.member == active)
+        );
+        let mut duplicate_account = state.clone();
+        duplicate_account
+            .accounts
+            .push(state.account(active).unwrap().clone());
+        compare(&duplicate_account);
+        assert!(
+            !choices(&duplicate_account, group, "")
+                .iter()
+                .any(|c| c.member == active)
+        );
+
+        let mut remote_alias = state.clone();
+        remote_alias.account_mut(active).unwrap().remote_profile =
+            state.accounts[0].remote_profile.clone();
+        compare(&remote_alias);
+        assert!(
+            !choices(&remote_alias, group, "")
+                .iter()
+                .any(|c| c.member == active)
+        );
+
+        // Valid order changes are reflected, not sorted or cached.
+        state.rooms[0].members.reverse();
+        compare(&state);
+        assert_eq!(choices(&state, group, "")[0].member, members[31]);
+        // A smaller roster and malformed oversized roster use the old path.
+        state.rooms[0].members.truncate(6);
+        compare(&state);
+        let mut oversized = store.load().unwrap();
+        oversized.rooms[0].members.push(active);
+        compare(&oversized);
+        assert_eq!(std::fs::read(store.path()).unwrap(), baseline);
+    }
+
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]
     #[::core::prelude::v1::test]
     fn native_group_mention_completion_exact_caret_and_roster() {
