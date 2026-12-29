@@ -1601,6 +1601,22 @@ mod tests {
             })
             .unwrap();
             app.run_until_parked();
+            if retained {
+                app.update_window(window, |_, w, cx| {
+                    view.update(cx, |v, cx| {
+                        v.toggle_direct_search(aid, w, cx);
+                        v.direct_search_query.update(cx, |input, cx| {
+                            input.set_value("Exact visible preview attachment", w, cx)
+                        });
+                        v.direct_search_changed(cx);
+                    });
+                    w.render_frame(cx);
+                    view.update(cx, |v, cx| v.toggle_direct_search(aid, w, cx));
+                    w.render_frame(cx);
+                })
+                .unwrap();
+                app.run_until_parked();
+            }
             let open = |app: &mut gpui_kit::HeadlessAppContext| {
                 app.update_window(window, |_, w, cx| {
                     w.set_view_retention(false);

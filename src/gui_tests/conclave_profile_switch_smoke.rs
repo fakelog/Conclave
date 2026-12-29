@@ -309,9 +309,39 @@ fn exercise_roundtrip() {
     .unwrap();
     b_row.remote_id = Some("cached-b".into());
     state.choose_dot(id, &roster[1]).unwrap();
+    for n in 0..=super::super::virtual_direct::VIRTUAL_THRESHOLD {
+        state
+            .append(
+                id,
+                Message::new(
+                    Role::Assistant,
+                    format!("Cached B earlier row {n}"),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
     state.append(id, b_row.clone()).unwrap();
+    let b_history = state.messages(id).to_vec();
     state.choose_dot(id, &roster[0]).unwrap();
+    for n in 0..40 {
+        state
+            .append(
+                id,
+                Message::new(
+                    Role::Assistant,
+                    format!("Cached A earlier row {n}"),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
     state.append(id, a_row.clone()).unwrap();
+    let a_history = state.messages(id).to_vec();
     store.save(&state).unwrap();
     let cell = Rc::new(RefCell::new(None::<Entity<View>>));
     let capture = cell.clone();
@@ -362,7 +392,10 @@ fn exercise_roundtrip() {
             })
         })
         .unwrap();
-    for (step, target, expected, hidden) in [(1, "b", &b_row, &a_row), (2, "a", &a_row, &b_row)] {
+    for (step, target, expected, hidden, expected_history, hidden_history) in [
+        (1, "b", &b_row, &a_row, &b_history, &a_history),
+        (2, "a", &a_row, &b_row, &a_history, &b_history),
+    ] {
         let button = SharedString::from(format!("dot-profile-{target}"));
         cx.update_window(handle, |_, w, cx| {
             view.update(cx, |v, cx| {
@@ -385,11 +418,11 @@ fn exercise_roundtrip() {
                 v.data.account(id).unwrap().remote_room.as_deref(),
                 Some(format!("room-{target}").as_str())
             );
-            assert_eq!(v.data.messages(id), std::slice::from_ref(expected));
+            assert_eq!(v.data.messages(id), expected_history.as_slice());
             assert!(w.try_find("dot-empty-history").is_none());
             assert!(
-                w.try_find(SharedString::from(format!("chat-message-{}", expected.id)))
-                    .is_some()
+                w.find(SharedString::from(format!("chat-message-{}", expected.id)))
+                    .visible()
             );
             assert!(
                 w.try_find(SharedString::from(format!("chat-message-{}", hidden.id)))
@@ -397,14 +430,31 @@ fn exercise_roundtrip() {
             );
             let saved: Snapshot =
                 serde_json::from_slice(&std::fs::read(v.store.path()).unwrap()).unwrap();
-            assert_eq!(saved.messages(id), std::slice::from_ref(expected));
+            assert_eq!(saved.messages(id), expected_history.as_slice());
             assert!(
                 saved
                     .saved_sessions
                     .values()
-                    .any(|c| c.messages == vec![hidden.clone()])
+                    .any(|c| c.messages == *hidden_history)
             );
             assert!(v.dot_watch.is_none());
+            assert!(v.direct_initial_tail.is_none());
+            if step == 1 {
+                assert!(
+                    v.virtual_direct
+                        .as_ref()
+                        .unwrap()
+                        .state()
+                        .read(cx)
+                        .is_following_tail()
+                );
+            } else {
+                assert!(v.virtual_direct.is_none());
+                assert!(
+                    v.direct_search_scroll.max_offset().y + v.direct_search_scroll.offset().y
+                        <= px(1.)
+                );
+            }
         })
         .unwrap();
     }

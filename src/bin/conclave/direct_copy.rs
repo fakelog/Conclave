@@ -1146,10 +1146,20 @@ mod code_copy_tests {
         .unwrap();
         cx.run_until_parked();
         if retained {
-            // The native MessageScroller deliberately starts at the oldest
-            // row. Twelve wheel ticks cannot reach the tail in 258 rows.
-            // Exercise the actual stock jump control, not a state shortcut.
+            // Fresh ordinary Dot chat now starts at the tail. Deliberately
+            // scroll away to exercise the actual stock Jump control.
             cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(
+                    view.read(cx)
+                        .virtual_direct
+                        .as_ref()
+                        .unwrap()
+                        .state()
+                        .read(cx)
+                        .is_following_tail()
+                );
+                w.scroll("messages", ScrollDelta::Pixels(point(px(0.), px(560.))), cx);
                 w.render_frame(cx);
                 let jump = ElementId::from((ElementId::from("direct-timeline"), "jump-to-latest"));
                 assert!(w.find(jump.clone()).visible());

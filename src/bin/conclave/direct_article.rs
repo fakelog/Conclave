@@ -422,6 +422,15 @@ mod tests {
                 w.click(el("account", aid), cx);
                 w.render_frame(cx);
                 assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+                view.update(cx, |v, cx| {
+                    v.toggle_direct_search(aid, w, cx);
+                    v.direct_search_query
+                        .update(cx, |input, cx| input.set_value("User text", w, cx));
+                    v.direct_search_changed(cx);
+                });
+                w.render_frame(cx);
+                view.update(cx, |v, cx| v.toggle_direct_search(aid, w, cx));
+                w.render_frame(cx);
                 for other in [user, short, unknown] {
                     assert!(w.try_find(el("direct-article", other)).is_none());
                 }

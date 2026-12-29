@@ -234,6 +234,7 @@ impl DirectTimeline {
         account: Account,
         projection: DirectProjection<'_>,
         eager_anchor: Option<ScrollRequest>,
+        fresh_tail: bool,
         cx: &mut Context<View>,
     ) -> Self {
         let DirectProjection {
@@ -279,18 +280,19 @@ impl DirectTimeline {
             full_projection_builds: 1,
         };
         // Explicit Find wins. A same-route transition keeps the last
-        // visible eager row; fresh navigation still starts at the top.
+        // visible eager row; only a fresh ordinary Dot route starts at tail.
         let eager_anchor = eager_anchor.filter(|anchor| {
             matches!(anchor, ScrollRequest::Position { message, .. }
                 if index_of(&result.messages, &result.indices, *message).is_some())
         });
-        result.apply_scroll(
-            request
-                .or(eager_anchor)
-                .or(current.map(ScrollRequest::Message))
-                .or(Some(ScrollRequest::Start)),
-            cx,
-        );
+        let explicit = request
+            .or(eager_anchor)
+            .or(current.map(ScrollRequest::Message));
+        if fresh_tail && explicit.is_none() {
+            result.state.update(cx, |state, cx| state.scroll_to_end(cx));
+        } else {
+            result.apply_scroll(explicit.or(Some(ScrollRequest::Start)), cx);
+        }
         result
     }
     fn apply_scroll(&self, request: Option<ScrollRequest>, cx: &mut Context<View>) {

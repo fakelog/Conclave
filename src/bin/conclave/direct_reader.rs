@@ -484,6 +484,15 @@ mod tests {
                 w.click(SharedString::from(format!("account-{account}")), cx);
                 w.render_frame(cx);
                 assert_eq!(view.read(cx).virtual_direct.is_some(), retained);
+                view.update(cx, |v, cx| {
+                    v.toggle_direct_search(account, w, cx);
+                    v.direct_search_query
+                        .update(cx, |input, cx| input.set_value("User-only row", w, cx));
+                    v.direct_search_changed(cx);
+                });
+                w.render_frame(cx);
+                view.update(cx, |v, cx| v.toggle_direct_search(account, w, cx));
+                w.render_frame(cx);
                 assert!(w.find("workbench-container").visible());
                 for id in [user, other] {
                     assert!(

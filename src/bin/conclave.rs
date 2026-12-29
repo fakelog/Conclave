@@ -2013,6 +2013,7 @@ struct View {
     direct_search: Option<DirectTranscriptSearch>,
     direct_search_scroll: ScrollHandle,
     direct_scroll_generation: Id,
+    direct_initial_tail: Option<short_direct_jump::InitialTailPin>,
     direct_reader: Option<direct_reader::DirectReader>,
     direct_article_expanded: BTreeMap<Id, direct_copy::DirectCopyPin>,
     selected_export_dialog: Option<selected_export::SelectedExportDialog>,
@@ -3019,6 +3020,7 @@ impl View {
             direct_search: None,
             direct_search_scroll: ScrollHandle::new(),
             direct_scroll_generation: Id::new_v4(),
+            direct_initial_tail: None,
             direct_reader: None,
             direct_article_expanded: BTreeMap::new(),
             selected_export_dialog: None,
@@ -4290,6 +4292,7 @@ impl View {
     }
     fn invalidate_profile_switch_route(&mut self) {
         self.profile_switch_route_generation = Id::new_v4();
+        self.direct_initial_tail = None;
         self.live_activity = None;
         self.clear_live_bell();
         self.clear_group_bell();
@@ -4479,6 +4482,18 @@ impl View {
                         this.last_dot_history_read=None;
                     }
                     this.invalidate_profile_switch_route();
+                    if this.data.account(id).is_ok_and(|current|
+                        current.remote_profile != expected.plan.account().remote_profile
+                            || current.remote_room != expected.plan.account().remote_room)
+                        && this.direct_search.is_none()
+                        && this.search_direct_reveal.is_none()
+                        && this.virtual_direct_request.is_none()
+                        && this.direct_settings_scroll.is_none()
+                    {
+                        this.reset_direct_scroll();
+                        this.virtual_direct=None;
+                        this.begin_fresh_direct_tail();
+                    }
                     this.reconcile_local_drafts();
                     this.native.invalidate_accounts(&BTreeSet::from([id]));
                     this.dot_image=None;
@@ -10550,6 +10565,9 @@ impl View {
         self.close_add_dialog(w, cx);
         self.room_creating = false;
         self.close_command_palette(w, cx);
+        if changed && mode == NavigationMode::Normal && !management {
+            self.begin_fresh_direct_tail();
+        }
         if selection == Selection::Search {
             self.search_query.read(cx).focus_handle(cx).focus(w, cx);
         }
@@ -13252,6 +13270,7 @@ impl View {
         let Some(account) = self.direct_search_account().filter(|a| a.id == id).cloned() else {
             return;
         };
+        self.direct_initial_tail = None;
         if self
             .direct_search
             .as_ref()
@@ -13370,6 +13389,13 @@ impl View {
         self.scroll_direct_search(None, cx);
     }
     fn sync_virtual_direct(&mut self, cx: &mut Context<Self>) {
+        if self
+            .direct_initial_tail
+            .as_ref()
+            .is_some_and(|pin| !pin.current(self))
+        {
+            self.direct_initial_tail = None;
+        }
         #[cfg(test)]
         if self.virtual_direct_disabled {
             self.virtual_direct = None;
@@ -13426,6 +13452,11 @@ impl View {
         let current = search.and_then(|pin| pin.selected);
         let filter = search.is_some_and(|pin| pin.filter) && !query.trim().is_empty();
         if messages.len() <= virtual_direct::VIRTUAL_THRESHOLD {
+            if messages.is_empty() {
+                // The empty conversation was its first local layout. Do not
+                // turn a later history refresh into an implicit fresh jump.
+                self.direct_initial_tail = None;
+            }
             let local_index = local_reveal.and_then(|id| messages.iter().position(|m| m.id == id));
             if self.virtual_direct.take().is_some() {
                 self.reset_direct_scroll();
@@ -13458,6 +13489,11 @@ impl View {
             .take()
             .filter(|_| search.is_some())
             .or(local_reveal.map(virtual_direct::ScrollRequest::Message));
+        let fresh_tail = self.direct_initial_tail.take().is_some()
+            && eager_anchor.is_none()
+            && request.is_none()
+            && current.is_none()
+            && !filter;
         let projection = virtual_direct::DirectProjection::new(
             &self.data,
             messages,
@@ -13482,6 +13518,7 @@ impl View {
                 account,
                 projection,
                 eager_anchor,
+                fresh_tail,
                 cx,
             ));
         }
