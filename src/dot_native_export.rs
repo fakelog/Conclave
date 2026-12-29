@@ -191,16 +191,20 @@ impl NativeExportPlan {
 // redacted. Arbitrary unlabeled sensitive prose can still exist, so the user
 // reviews a private export, rather than treating it as safe for publication.
 fn redact(text: &str, summary: &mut NativeExportSummary) -> Zeroizing<String> {
-    const LABELS: [&str; 15] = [
+    const LABELS: [&str; 19] = [
         "authorization",
         "api_key",
         "api-key",
         "apikey",
         "access_token",
         "access-token",
+        "accesstoken",
         "refresh_token",
+        "refreshtoken",
         "id_token",
+        "idtoken",
         "client_secret",
+        "clientsecret",
         "password",
         "passwd",
         "cookie",
@@ -210,80 +214,128 @@ fn redact(text: &str, summary: &mut NativeExportSummary) -> Zeroizing<String> {
     ];
     let mut out = Zeroizing::new(String::new());
     let mut pending = false;
+    // Basic is only an authorization scheme after a recognized auth label,
+    // never a bare token in otherwise ordinary prose. Cookie headers are
+    // independently scoped to one physical line, including continuations
+    // separated by spaces or semicolons.
+    let mut auth_pending = false;
+    let mut cookie_line = false;
+    let mut line_start = true;
+    let mut header_marker = false;
     for chunk in text.split_inclusive(char::is_whitespace) {
         let token = chunk.trim_end_matches(char::is_whitespace);
         let delim = &chunk[token.len()..];
-        if token.is_empty() {
-            out.push_str(delim);
-            continue;
-        }
-        let lower = Zeroizing::new(token.to_ascii_lowercase());
-        let bare =
-            lower.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'));
-        let bearer = bare == "bearer";
-        let standalone_label = LABELS.contains(&bare);
-        let separator = token
-            .chars()
-            .all(|c| matches!(c, '=' | ':' | '"' | '\'' | ','));
-        let uri = lower.contains("://")
-            || lower.contains("%3a%2f%2f")
-            || lower.contains("www.")
-            || [
-                "http:",
-                "https:",
-                "ws:",
-                "wss:",
-                "ftp:",
-                "data:",
-                "mailto:",
-                "javascript:",
-                "blob:",
-                "file:",
+        if !token.is_empty() {
+            let lower = Zeroizing::new(token.to_ascii_lowercase());
+            let bare =
+                lower.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'));
+            let bearer = bare == "bearer";
+            let basic = auth_pending && bare == "basic";
+            let standalone_label = LABELS.contains(&bare);
+            // A canonical header marker, not an arbitrary occurrence of
+            // "cookie" in prose. The shell --header= spelling can carry the
+            // label in the same token; -H/--header can precede a quoted label.
+            let header = lower
+                .strip_prefix("--header=")
+                .or_else(|| (line_start || header_marker).then_some(lower.as_str()))
+                .map(|s| s.trim_start_matches(['"', '\'']));
+            cookie_line |=
+                header.is_some_and(|h| h.starts_with("cookie:") || h.starts_with("set-cookie:"));
+            let separator = token
+                .chars()
+                .all(|c| matches!(c, '=' | ':' | '"' | '\'' | ','));
+            let uri = lower.contains("://")
+                || lower.contains("%3a%2f%2f")
+                || lower.contains("www.")
+                || [
+                    "http:",
+                    "https:",
+                    "ws:",
+                    "wss:",
+                    "ftp:",
+                    "data:",
+                    "mailto:",
+                    "javascript:",
+                    "blob:",
+                    "file:",
+                ]
+                .iter()
+                .any(|p| lower.contains(p));
+            let key_shape = [
+                "sk-",
+                "sk_",
+                "xoxb-",
+                "xapp-",
+                "ghp_",
+                "github_pat_",
+                "akia",
             ]
             .iter()
-            .any(|p| lower.contains(p));
-        let key_shape = [
-            "sk-",
-            "sk_",
-            "xoxb-",
-            "xapp-",
-            "ghp_",
-            "github_pat_",
-            "akia",
-        ]
-        .iter()
-        .any(|p| bare.starts_with(p) && bare.len() >= 12)
-            || (bare.starts_with("eyj") && bare.matches('.').count() >= 2);
-        let mut labeled = false;
-        let mut next = bearer || standalone_label || (pending && separator);
-        for label in LABELS {
-            for (pos, _) in lower.match_indices(label) {
-                if pos > 0 && lower.as_bytes()[pos - 1].is_ascii_alphanumeric() {
-                    continue;
-                }
-                let after = lower[pos + label.len()..].trim_start_matches(['"', '\'']);
-                if let Some(rest) = after.strip_prefix(['=', ':']) {
-                    labeled = true;
-                    if rest.trim_matches(['"', '\'', ',', ';']).is_empty()
-                        || rest.trim_matches(['"', '\'']) == "bearer"
-                    {
-                        next = true;
+            .any(|p| bare.starts_with(p) && bare.len() >= 12)
+                || (bare.starts_with("eyj") && bare.matches('.').count() >= 2);
+            let mut labeled = false;
+            let mut next = bearer || basic || standalone_label || (pending && separator);
+            let mut next_auth = bare == "authorization" || (auth_pending && separator);
+            for label in LABELS {
+                for (pos, _) in lower.match_indices(label) {
+                    if pos > 0 && lower.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+                        continue;
+                    }
+                    let after = lower[pos + label.len()..].trim_start_matches(['"', '\'']);
+                    if let Some(rest) = after.strip_prefix(['=', ':']) {
+                        labeled = true;
+                        let empty_value = rest.trim_matches(['"', '\'', ',', ';']).is_empty();
+                        let scheme = rest.trim_matches(['"', '\'']);
+                        if empty_value
+                            || scheme == "bearer"
+                            || (label == "authorization" && scheme == "basic")
+                        {
+                            next = true;
+                        }
+                        if label == "authorization" && empty_value {
+                            next_auth = true;
+                        }
                     }
                 }
             }
-        }
-        if pending || bearer || standalone_label || uri || key_shape || labeled {
-            summary.redacted_tokens += 1;
-            out.push_str(if uri {
-                "[redacted URL or data]"
+            if pending
+                || bearer
+                || basic
+                || standalone_label
+                || uri
+                || key_shape
+                || labeled
+                || cookie_line
+            {
+                summary.redacted_tokens += 1;
+                out.push_str(if uri {
+                    "[redacted URL or data]"
+                } else {
+                    "[redacted credential-like text]"
+                });
             } else {
-                "[redacted credential-like text]"
-            });
-        } else {
-            out.push_str(token);
+                out.push_str(token);
+            }
+            pending = next;
+            auth_pending = next_auth;
+            header_marker = matches!(token, "-H" | "--header");
+            line_start = false;
         }
-        pending = next;
         out.push_str(delim);
+        if delim
+            .chars()
+            .any(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+        {
+            if cookie_line {
+                // End an explicit header even when its value was empty or
+                // ended in another recognized credential label.
+                pending = false;
+                auth_pending = false;
+            }
+            cookie_line = false;
+            line_start = true;
+            header_marker = false;
+        }
     }
     out
 }
@@ -637,6 +689,115 @@ mod tests {
         }
         assert!(state.messages(a.id).is_empty());
         assert!(state.schedules.is_empty());
+    }
+    #[test]
+    fn reviewed_export_redacts_canonical_session_labels_auth_scheme_and_cookie_lines() {
+        let (mut state, a, _) = fixture();
+        let account = state.account_mut(a.id).unwrap();
+        account.remote_profile = Some("PRIVATE-PROFILE-FIXTURE".into());
+        account.remote_room = Some("PRIVATE-ROOM-FIXTURE".into());
+        account.dot_account_id = Some("PRIVATE-WORKSPACE-FIXTURE".into());
+        let a = account.clone();
+        let prompt = concat!(
+            "Before session JSON ",
+            r#"{"accessToken": "ACCESS_FIXTURE_CAMEL", "refreshToken":"REFRESH_FIXTURE_CAMEL", "idToken" : "ID_FIXTURE_CAMEL", "clientSecret": "CLIENT_FIXTURE_CAMEL"}"#,
+            " after session JSON\n",
+            "Authorization: Basic Zml4dHVyZTpwYXNz\n",
+            "After first handshake\n",
+            "Authorization:Basic INLINE_BASIC_FIXTURE\n",
+            "After inline header\n",
+            r#""Authorization" : "Basic QUOTED_BASIC_FIXTURE""#,
+            "\nBasic tutorial stays visible\n",
+            "accessToken: Basic unrelated next words stay\n",
+        );
+        let text = concat!(
+            "Before header examples\n",
+            "Cookie: fixture-session=COOKIE_FIRST_FIXTURE; fixture-csrf=COOKIE_SECOND_FIXTURE\r\n",
+            "After first header line\n",
+            "  Set-Cookie: session=SET_COOKIE_FIRST_FIXTURE; other=SET_COOKIE_SECOND_FIXTURE; Path=/; Secure\n",
+            "After second header line\n",
+            "curl -H 'Cookie: first=HEADER_FIRST_FIXTURE; second=HEADER_SECOND_FIXTURE'\n",
+            "After shell header line\n",
+            "--header='Set-Cookie: first=INLINE_COOKIE_FIRST_FIXTURE; second=INLINE_COOKIE_SECOND_FIXTURE'\n",
+            "After inline shell header\n",
+            "Cookie:\nHarmless next line remains\n",
+            "Inline prose Cookie: first=INLINE_PROSE_FIXTURE adjacent words stay\n",
+            "Ordinary Basic examples stay visible\n",
+        );
+        let id = complete(
+            &mut state,
+            &a,
+            "PRIVATE-THREAD-FIXTURE",
+            prompt,
+            text,
+            "PRIVATE-TURN-FIXTURE",
+        );
+        let before = serde_json::to_vec(&state).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native-redacted.md");
+        let plan =
+            NativeExportPlan::prepare(&state, a.id, "PRIVATE-THREAD-FIXTURE", &path).unwrap();
+        assert_eq!(plan.summary().records, 1);
+        assert_eq!(plan.summary().remote_terminal, 1);
+        assert_eq!(plan.summary().assistant_items, 1);
+        assert!(plan.summary().redacted_tokens >= 20);
+        assert!(!path.exists());
+        plan.save_reviewed(&state, plan.approval_sha256()).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, plan.markdown());
+        for forbidden in [
+            "ACCESS_FIXTURE_CAMEL",
+            "REFRESH_FIXTURE_CAMEL",
+            "ID_FIXTURE_CAMEL",
+            "CLIENT_FIXTURE_CAMEL",
+            "Zml4dHVyZTpwYXNz",
+            "INLINE_BASIC_FIXTURE",
+            "QUOTED_BASIC_FIXTURE",
+            "COOKIE_FIRST_FIXTURE",
+            "COOKIE_SECOND_FIXTURE",
+            "SET_COOKIE_FIRST_FIXTURE",
+            "SET_COOKIE_SECOND_FIXTURE",
+            "HEADER_FIRST_FIXTURE",
+            "HEADER_SECOND_FIXTURE",
+            "INLINE_COOKIE_FIRST_FIXTURE",
+            "INLINE_COOKIE_SECOND_FIXTURE",
+            "INLINE_PROSE_FIXTURE",
+            "PRIVATE-PROFILE-FIXTURE",
+            "PRIVATE-ROOM-FIXTURE",
+            "PRIVATE-WORKSPACE-FIXTURE",
+            "PRIVATE-THREAD-FIXTURE",
+            "PRIVATE-TURN-FIXTURE",
+            "PRIVATE-ITEM-ID",
+            "PRIVATE-TOOL-ID",
+            &a.id.to_string(),
+            &id.to_string(),
+        ] {
+            assert!(
+                !saved.contains(forbidden),
+                "unredacted synthetic fixture: {forbidden}"
+            );
+        }
+        for visible in [
+            "Before session JSON",
+            "after session JSON",
+            "After first handshake",
+            "After inline header",
+            "Basic tutorial stays visible",
+            "unrelated next words stay",
+            "Before header examples",
+            "After first header line",
+            "After second header line",
+            "After shell header line",
+            "After inline shell header",
+            "Harmless next line remains",
+            "adjacent words stay",
+            "Ordinary Basic examples stay visible",
+            "Local turn 1 — Completed",
+            "Other private text may remain; do not publish without review.",
+        ] {
+            assert!(saved.contains(visible), "overredacted fixture: {visible}");
+        }
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
     }
     #[cfg(target_os = "linux")]
     #[test]
