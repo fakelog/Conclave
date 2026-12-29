@@ -1783,6 +1783,25 @@ mod tests {
             .unwrap();
             cx.run_until_parked();
             assert!(!cx.did_prompt_for_new_path());
+            if retained {
+                // Fresh Direct navigation now starts at the latest rows.
+                // Deliberately reveal the exact earlier attachment before
+                // exercising its actual chooser, preserving all stale checks.
+                cx.update_window(window, |_, w, app| {
+                    view.update(app, |v, cx| {
+                        v.toggle_direct_search(id, w, cx);
+                        v.direct_search_query.update(cx, |input, cx| {
+                            input.set_value("Exact observed attachment", w, cx)
+                        });
+                        v.direct_search_changed(cx);
+                    });
+                    w.render_frame(app);
+                    view.update(app, |v, cx| v.toggle_direct_search(id, w, cx));
+                    w.render_frame(app);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
             let output = dir.path().join(format!("{suffix}-saved.txt"));
             let choose = |cx: &mut gpui_kit::TestAppContext, path: &std::path::Path| {
                 pick(cx);
