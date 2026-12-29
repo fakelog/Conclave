@@ -78,6 +78,7 @@ impl View {
             && !self.outbound_session_busy(id, false)
             && self.verified_memory_pending.is_none()
             && self.verified_memory_review.is_none()
+            && !self.memory_snapshot_choice_pending()
     }
     fn verified_memory_intent(&self, id: Id, cx: &App) -> Option<VerifiedMemoryIntent> {
         if !self.verified_memory_route(id) {
@@ -123,6 +124,7 @@ impl View {
     }
     pub(super) fn reconcile_verified_memory_path(&mut self, cx: &App) {
         self.reconcile_verified_memory_export();
+        self.reconcile_memory_snapshot_choice(cx);
         if self
             .verified_memory_pending
             .as_ref()
@@ -138,11 +140,13 @@ impl View {
     fn read_verified_memory_export(
         &mut self,
         intent: &VerifiedMemoryIntent,
+        action_revision: Id,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = intent.account.id;
-        if !intent.current(self, cx)
+        if action_revision != self.memory_snapshot_action_revision()
+            || !intent.current(self, cx)
             || !self.verified_memory_read_allowed(id)
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
@@ -281,6 +285,9 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.memory_snapshot_choice_pending() {
+            return;
+        }
         if w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
             || !self.verified_memory_review_current(operation, cx)
@@ -305,10 +312,11 @@ impl View {
     ) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let intent = self.verified_memory_intent(id, cx);
+        let action_revision = self.memory_snapshot_action_revision();
         v_flex().gap_1()
             .child(div().text_xs().text_color(muted).child(format!("Optional fresh verified direct DM text (one page, up to {} rows and 128 KiB, no pagination). Separate review before saving; no merge or send.",conclave::dot_memory_snapshot::VERIFIED_RECENT_ROOM_LIMIT)))
             .child(Button::new("dot-memory-snapshot-verified").label("Include verified recent room text").disabled(!self.verified_memory_read_allowed(id)||intent.is_none())
-                .on_click(cx.listener(move|this,_,w,cx|if let Some(intent)=intent.as_ref(){this.read_verified_memory_export(intent,w,cx)})))
+                .on_click(cx.listener(move|this,_,w,cx|if let Some(intent)=intent.as_ref(){this.read_verified_memory_export(intent,action_revision,w,cx)})))
             .when_some(self.verified_memory_pending.as_ref(),|p,pending|{
                 let operation=pending.id;
                 p.child(Button::new("dot-memory-verified-cancel-read").small().label("Cancel verified read")
@@ -343,7 +351,7 @@ impl View {
                     .child(div().id("dot-memory-verified-preview").max_h(px(180.)).overflow_y_scroll().child(div().text_xs().child(text[..end].to_owned())).test_support())
                     .when_some(room_preview,|p,room|p.child(div().text_xs().text_color(muted).child("Verified room section excerpt (up to 8 KiB)"))
                         .child(div().id("dot-memory-verified-room-excerpt").max_h(px(140.)).overflow_y_scroll().child(div().text_xs().child(room))))
-                    .child(Button::new("dot-memory-verified-confirm").primary().label("Save reviewed private .md").disabled(!self.verified_memory_review_current(operation,cx))
+                    .child(Button::new("dot-memory-verified-confirm").primary().label("Save reviewed private .md").disabled(self.memory_snapshot_choice_pending()||!self.verified_memory_review_current(operation,cx))
                         .on_click(cx.listener(move|this,_,w,cx|this.save_verified_memory_export(operation,w,cx))))
                     .child(Button::new("dot-memory-verified-discard").label("Discard preview").on_click(cx.listener(move|this,_,_,cx|{
                         if this.verified_memory_review.as_ref().is_some_and(|r|r.id==operation){
@@ -491,12 +499,18 @@ mod tests {
         cx.run_until_parked();
         // Retain the exact previously painted action and then edit its field.
         set_path(cx, path.to_str().unwrap());
-        let painted = cx.update(|app| view.read(app).verified_memory_intent(id, app).unwrap());
+        let painted = cx.update(|app| {
+            let v = view.read(app);
+            (
+                v.verified_memory_intent(id, app).unwrap(),
+                v.memory_snapshot_action_revision(),
+            )
+        });
         set_path(cx, replacement.to_str().unwrap());
         let adopted = cx
             .update_window(window, |_, w, app| {
                 view.update(app, |v, cx| {
-                    v.read_verified_memory_export(&painted, w, cx);
+                    v.read_verified_memory_export(&painted.0, painted.1, w, cx);
                     v.verified_memory_fixture_plan.is_some()
                 })
             })
@@ -570,6 +584,29 @@ mod tests {
             })
         });
         set_path(cx, valid.to_str().unwrap());
+        let painted = cx.update(|app| {
+            let v = view.read(app);
+            (
+                v.verified_memory_intent(id, app).unwrap(),
+                v.memory_snapshot_action_revision(),
+            )
+        });
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            crate::reveal_inspector_section(w, "dot-memory-snapshot-choose", app);
+            w.click("dot-memory-snapshot-choose", app);
+        })
+        .unwrap();
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.read_verified_memory_export(&painted.0, painted.1, w, cx);
+                assert!(v.verified_memory_fixture_plan.is_none() && v.busy.is_empty());
+            })
+        })
+        .unwrap();
         click_read(cx);
         complete(cx);
         cx.update_window(window, |_, w, app| {

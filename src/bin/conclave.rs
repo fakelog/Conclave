@@ -17324,10 +17324,10 @@ impl View {
                                 .child(Button::new("dot-memory-count").small().label("Read memories and show count").disabled(self.proxy_locked(id)).on_click(cx.listener(move|this,_,_,cx|this.read_dot_memory_count(id,cx))))
                                 .when(!self.group_management, |panel| panel.child(self.memory_organize_panel(id,cx)))
                                 .child(div().text_xs().child("Private fast snapshot: account-wide global memories, exact selected root goal only on supported route, recent local room text cache. Explicit local Markdown export only, never import/send/overwrite."))
-                                .child(div().id("dot-memory-snapshot-path").test_support().child(Input::new(&self.dot_memory_path)))
+                                .child(self.memory_snapshot_path_field(id,cx))
                                 .child({
                                     let intent=self.fast_memory_intent(id,cx);
-                                    Button::new("dot-memory-snapshot").label("Export private snapshot to new .md").disabled(self.proxy_locked(id)||intent.is_none())
+                                    Button::new("dot-memory-snapshot").label("Export private snapshot to new .md").disabled(self.proxy_locked(id)||intent.is_none()||self.memory_snapshot_choice_pending())
                                         .on_click(cx.listener(move|this,_,w,cx|if let Some(intent)=intent.as_ref(){this.export_dot_memory_snapshot(intent,w,cx)}))
                                 })
                                 .child(self.verified_memory_export_panel(id,cx))
