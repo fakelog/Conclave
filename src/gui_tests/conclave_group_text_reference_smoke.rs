@@ -414,3 +414,406 @@ fn exercise() {
     // No Send next or observation action in this fixture.
     cx.run_until_parked();
 }
+
+#[test]
+fn native_group_text_references_ordered_explicit_multi_review_and_local_queue() {
+    for (width, height) in [(1440., 900.), (1024., 768.)] {
+        for explicit_aliases in [false, true] {
+            std::thread::Builder::new()
+                .name("group-text-multi-fixture".into())
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise_multi(width, height, explicit_aliases))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+}
+
+fn exercise_multi(width: f32, height: f32, explicit_aliases: bool) {
+    use gpui_kit::{ParentElement as _, component::WindowExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = Store::new(path.clone()).lock().unwrap();
+    let mut data = Snapshot::default();
+    let many = width < 1200. && !explicit_aliases;
+    let mut all_names = vec!["Alpha", "Beta", "Gamma"];
+    if many {
+        all_names.extend(["Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India"]);
+    }
+    let mut ids = Vec::new();
+    for &name in &all_names {
+        let mut account =
+            Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        account.remote_profile = Some(format!("fixture-profile-{name}"));
+        account.remote_room = Some(format!("fixture-room-{name}"));
+        let id = account.id;
+        ids.push(id);
+        data.add_account(account).unwrap();
+        data.append(
+            id,
+            conclave::Message::new(
+                conclave::Role::User,
+                format!("PRIVATE-{name}-never-in-reference"),
+                None,
+                conclave::Delivery::Accepted,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    let group = data
+        .create_owned_room("Multi reference fixture", ids.clone(), RoomMode::Manual)
+        .unwrap();
+    store.save(&data).unwrap();
+    let baseline = std::fs::read(&path).unwrap();
+    let private_before = ids
+        .iter()
+        .map(|&id| serde_json::to_vec(data.messages(id)).unwrap())
+        .collect::<Vec<_>>();
+    let file = dir.path().join("references.txt");
+    let literal = "Exact local reference; @Gamma remains literal";
+    std::fs::write(&file, literal).unwrap();
+    let caption = if explicit_aliases {
+        "@Beta @Alpha exact caption"
+    } else {
+        ""
+    };
+    let mut targets = if explicit_aliases {
+        vec![b, a]
+    } else {
+        vec![a, b]
+    };
+    let mut names = if explicit_aliases {
+        vec!["Beta", "Alpha"]
+    } else {
+        vec!["Alpha", "Beta"]
+    };
+    if many {
+        targets.extend_from_slice(&ids[3..]);
+        names.extend_from_slice(&all_names[3..]);
+    }
+    let expected = format!(
+        "{}\n\n[Reference: references.txt]\n{literal}",
+        if explicit_aliases {
+            caption
+        } else {
+            conclave::group_text_reference::REFERENCE_ONLY_CAPTION
+        }
+    );
+    let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = slot.clone();
+    let mut app = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    app.update(gpui_kit::init);
+    let opening = app.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    app.run_until_parked();
+    let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = slot.borrow_mut().take().unwrap();
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(SharedString::from(format!("room-{group}")), cx);
+        view.update(cx, |v, cx| {
+            v.set_group_watch(None); // before synthetic credentials
+            v.inspector = false;
+            v.credentials.set(a, "synthetic-a-not-used".into()).unwrap();
+            v.credentials.set(b, "synthetic-b-not-used".into()).unwrap();
+            for id in &ids[3..] {
+                v.credentials
+                    .set(*id, "synthetic-extra-not-used".into())
+                    .unwrap();
+            }
+            // Gamma has no credential; never selected by the literal reference.
+            v.composer
+                .update(cx, |input, cx| input.set_value(caption, w, cx));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        if explicit_aliases {
+            // Caption @aliases intentionally override the unrelated chip.
+            w.click(SharedString::from(format!("group-recipient-{c}")), cx);
+        } else if many {
+            // The existing explicit All action, then remove Gamma before
+            // opening the dialog, gives eight checked recipients in roster order.
+            w.click("group-recipient-all", cx);
+            w.render_frame(cx);
+            w.click(SharedString::from(format!("group-recipient-{c}")), cx);
+        } else {
+            // Clicking B then A still follows existing checked roster order.
+            w.click(SharedString::from(format!("group-recipient-{b}")), cx);
+            w.click(SharedString::from(format!("group-recipient-{a}")), cx);
+        }
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx).group_recipients.as_ref().unwrap().selected,
+            if explicit_aliases {
+                std::collections::BTreeSet::from([c])
+            } else {
+                targets.iter().copied().collect()
+            }
+        );
+        w.click("group-text-reference-open", cx);
+        view.update(cx, |v, cx| {
+            v.group_text_fixture_choice(vec![file.clone()], cx)
+        });
+        w.render_frame(cx);
+        w.click("group-text-prepare", cx);
+    })
+    .unwrap();
+    app.run_until_parked();
+    let old = app
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).group_text_fixture_ids().len(), 1);
+            w.click("group-text-outbound-review", cx);
+            w.render_frame(cx);
+            assert!(w.find("group-text-outbound-body").visible());
+            let queue_label = format!("Queue text for {} recipients", targets.len());
+            assert_eq!(
+                w.find("group-text-queue-confirm").label(),
+                Some(queue_label.as_str())
+            );
+            let rendered = texts(w);
+            assert!(rendered.iter().any(|t| t.text() == expected));
+            let heading = format!("Recipients ({}) in dispatch order", targets.len());
+            assert!(rendered.iter().any(|t| t.text() == heading));
+            for (i, name) in names.iter().take(2).enumerate() {
+                let label = format!("{}. {} (Dot)", i + 1, name);
+                let route = format!("Profile: fixture-profile-{name} · Room: fixture-room-{name}");
+                assert!(rendered.iter().any(|t| t.text() == label));
+                assert!(rendered.iter().any(|t| t.text() == route));
+            }
+            let first = w.find(SharedString::from(format!(
+                "group-text-reviewed-target-{}",
+                targets[0]
+            )));
+            let second = w.find(SharedString::from(format!(
+                "group-text-reviewed-target-{}",
+                targets[1]
+            )));
+            assert!(first.visible() && second.visible());
+            assert!(first.bounds().bottom() <= second.bounds().top());
+            if many {
+                let last_id = SharedString::from(format!(
+                    "group-text-reviewed-target-{}",
+                    targets.last().unwrap()
+                ));
+                let list = w.find("group-text-reviewed-targets").bounds();
+                assert!(w.find(last_id.clone()).bounds().bottom() > list.bottom());
+                w.scroll(
+                    "group-text-reviewed-targets",
+                    gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-640.))),
+                    cx,
+                );
+                w.render_frame(cx);
+                let list = w.find("group-text-reviewed-targets").bounds();
+                let last = w.find(last_id);
+                assert!(
+                    last.visible()
+                        && last.bounds().top() >= list.top()
+                        && last.bounds().bottom() <= list.bottom(),
+                    "last reviewed route must be scrollable into view"
+                );
+                let name = names.last().unwrap();
+                let label = format!("{}. {} (Dot)", targets.len(), name);
+                let route = format!("Profile: fixture-profile-{name} · Room: fixture-room-{name}");
+                let rendered = texts(w);
+                assert!(rendered.iter().any(|t| t.text() == label && t.visible()));
+                assert!(rendered.iter().any(|t| t.text() == route && t.visible()));
+                assert!(w.find("group-text-queue-confirm").visible());
+            }
+            assert!(
+                w.try_find(SharedString::from(format!(
+                    "group-text-reviewed-target-{c}"
+                )))
+                .is_none()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+            view.read(cx).group_text_fixture_outbound_ids().unwrap()
+        })
+        .unwrap();
+    // A covered review cannot accept a held old painted confirmation.
+    app.update_window(handle, |_, w, cx| {
+        let cover = w.open_dialog(cx, |d, _, _| {
+            d.title("Synthetic cover").child(gpui_kit::div())
+        });
+        w.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.group_text_fixture_confirm(old.0, old.1, w, cx)
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        assert!(view.read(cx).group_text_fixture_outbound_ids() == Some(old));
+        w.close_dialog_by_id(cover, cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    app.advance_clock(std::time::Duration::from_secs(1));
+    app.run_until_parked();
+    // A real in-window GPUI prompt has its own focus and active marker.
+    // TestPlatform's default platform prompt is not an in-window marker,
+    // so install a synthetic renderable prompt for this guarded witness.
+    struct PromptProbe(gpui_kit::FocusHandle);
+    impl gpui_kit::Focusable for PromptProbe {
+        fn focus_handle(&self, _: &gpui_kit::App) -> gpui_kit::FocusHandle {
+            self.0.clone()
+        }
+    }
+    impl gpui_kit::EventEmitter<gpui_kit::PromptResponse> for PromptProbe {}
+    impl gpui_kit::Render for PromptProbe {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div().child("Synthetic prompt")
+        }
+    }
+    let prompt_slot = Rc::new(RefCell::new(None::<Entity<PromptProbe>>));
+    let capture_prompt = prompt_slot.clone();
+    app.update(|cx| {
+        cx.set_prompt_builder(move |_, _, _, _, handle, w, cx| {
+            let probe = cx.new(|cx| PromptProbe(cx.focus_handle()));
+            *capture_prompt.borrow_mut() = Some(probe.clone());
+            handle.with_view(probe, w, cx)
+        })
+    });
+    app.update_window(handle, |_, w, cx| {
+        let _pending = w.prompt(
+            gpui_kit::PromptLevel::Warning,
+            "Synthetic prompt",
+            None,
+            &["OK"],
+            cx,
+        );
+        assert!(w.has_active_prompt());
+        w.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.group_text_fixture_confirm(old.0, old.1, w, cx)
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        assert!(view.read(cx).group_text_fixture_outbound_ids() == Some(old));
+        let probe = prompt_slot.borrow_mut().take().unwrap();
+        probe.update(cx, |_, cx| cx.emit(gpui_kit::PromptResponse(0)));
+    })
+    .unwrap();
+    app.run_until_parked();
+    app.update(|cx| cx.reset_prompt_builder());
+    app.update_window(handle, |_, w, _| assert!(!w.has_active_prompt()))
+        .unwrap();
+    // Generation replacement on the non-head selected recipient invalidates
+    // the entire review, not a partial queue of the still-current first.
+    app.update_window(handle, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.credentials
+                .set(targets[1], "replacement-synthetic-not-used".into())
+                .unwrap();
+            v.group_text_fixture_confirm(old.0, old.1, w, cx);
+        });
+        w.render_frame(cx);
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        assert!(view.read(cx).group_text_dialog.is_none());
+    })
+    .unwrap();
+    app.advance_clock(std::time::Duration::from_secs(1));
+    app.run_until_parked();
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("group-text-reference-open", cx);
+        view.update(cx, |v, cx| {
+            v.group_text_fixture_choice(vec![file.clone()], cx)
+        });
+        w.render_frame(cx);
+        w.click("group-text-prepare", cx);
+    })
+    .unwrap();
+    app.run_until_parked();
+    app.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("group-text-outbound-review", cx);
+        w.render_frame(cx);
+        assert!(texts(w).iter().any(|t| t.text() == expected));
+        assert!(view.read(cx).group_text_fixture_outbound_ids() != Some(old));
+        // Held first review never consumes the replacement.
+        view.update(cx, |v, cx| {
+            v.group_text_fixture_confirm(old.0, old.1, w, cx)
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        w.click("group-text-queue-confirm", cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.group_text_dialog.is_none());
+        assert!(v.group_watch.is_none() && v.group_observation_leases.is_empty());
+        assert!(v.busy.is_empty());
+        assert!(v.composer.read(cx).value().is_empty());
+        let r = v.data.rooms.iter().find(|r| r.id == group).unwrap();
+        assert_eq!(r.queue.len(), targets.len());
+        assert!(r.active.is_none());
+        assert_eq!(r.messages.len(), 1);
+        assert_eq!(r.messages[0].text, expected);
+        assert!(r.member_deliveries.is_empty());
+        for (turn, target) in r.queue.iter().zip(targets.iter().copied()) {
+            assert_eq!(turn.member, target);
+            assert_eq!(turn.prompt, expected);
+            assert_eq!(turn.depth, 0);
+            assert!(turn.invoked_by.is_none());
+        }
+        assert_eq!(
+            ids.iter()
+                .map(|&id| serde_json::to_vec(v.data.messages(id)).unwrap())
+                .collect::<Vec<_>>(),
+            private_before
+        );
+        assert_ne!(std::fs::read(&path).unwrap(), baseline);
+        // Raw persisted queue and public row exactly match local admission.
+        // Store::load is recovery, not the raw state: it deliberately clears
+        // pending turns and pauses the room after restart, never auto-sends.
+        let saved: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved.validate().unwrap();
+        let saved_room = saved.rooms.iter().find(|r| r.id == group).unwrap();
+        assert_eq!(
+            saved_room
+                .queue
+                .iter()
+                .map(|t| t.member)
+                .collect::<Vec<_>>(),
+            targets
+        );
+        assert_eq!(saved_room.messages.len(), 1);
+        assert_eq!(saved_room.messages[0].text, expected);
+        let recovered = v.store.load().unwrap();
+        let recovered_room = recovered.rooms.iter().find(|r| r.id == group).unwrap();
+        assert!(recovered_room.queue.is_empty() && recovered_room.active.is_none());
+        assert_eq!(
+            recovered_room.paused,
+            Some(conclave::PauseReason::DeliveryUnknown)
+        );
+        assert_eq!(recovered_room.messages.len(), 1);
+        assert_eq!(recovered_room.messages[0].text, expected);
+    })
+    .unwrap();
+    // Never click Send next or start group observation.
+    app.run_until_parked();
+}
