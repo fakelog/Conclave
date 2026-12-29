@@ -168,6 +168,7 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     rail: bool,
+    revision: Id,
     plans: Vec<Plan>,
     entries: BTreeMap<Row, Entry>,
 }
@@ -200,11 +201,15 @@ impl Keyboard {
         let mut cache = self.cache.borrow_mut();
         if keys.len() != plans.len() {
             // Ambiguous local row identities never create a keyboard route.
+            cache.revision = Id::new_v4();
             cache.plans.clear();
             cache.entries.clear();
             return;
         }
         let changed = cache.plans != plans || cache.rail != rail;
+        if changed {
+            cache.revision = Id::new_v4();
+        }
         cache.entries.retain(|row, _| keys.contains(row));
         for plan in &plans {
             let entry = cache.entries.entry(plan.row).or_insert_with(|| Entry {
@@ -217,6 +222,24 @@ impl Keyboard {
         }
         cache.plans = plans;
         cache.rail = rail;
+    }
+    pub(super) fn menu_revision(&self) -> Id {
+        self.cache.borrow().revision
+    }
+    pub(super) fn menu_row_current(&self, roster: &Roster<'_>, row: Row, revision: Id) -> bool {
+        let cache = self.cache.borrow();
+        !cache.rail
+            && cache.revision == revision
+            && cache.plans == roster.plans(false)
+            && cache.plans.iter().filter(|p| p.row == row).count() == 1
+    }
+    #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+    pub(super) fn row_focus_for_fixture(&self, row: Row) -> Option<FocusHandle> {
+        self.cache
+            .borrow()
+            .entries
+            .get(&row)
+            .map(|entry| entry.focus.clone())
     }
     pub fn button(&self, row: Row, button: Button, cx: &mut Context<View>) -> Button {
         let cache = self.cache.borrow();

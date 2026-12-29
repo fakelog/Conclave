@@ -191,6 +191,8 @@ mod selected_export;
 mod short_direct_jump;
 #[path = "conclave/sidebar_keyboard.rs"]
 mod sidebar_keyboard;
+#[path = "conclave/sidebar_pin_menu.rs"]
+mod sidebar_pin_menu;
 #[path = "conclave/sidebar_preview.rs"]
 mod sidebar_preview;
 #[path = "conclave/signed_files.rs"]
@@ -1952,6 +1954,7 @@ struct View {
     sidebar_collapsed: bool,
     sidebar_toggle_focus: FocusHandle,
     sidebar_keyboard: sidebar_keyboard::Keyboard,
+    sidebar_pin_menu_open: Option<Id>,
     adding: bool,
     add_dialog: Option<gpui_kit::component::dialog::DialogId>,
     add_origin: Option<account_create::AddOrigin>,
@@ -2964,6 +2967,7 @@ impl View {
             sidebar_collapsed: false,
             sidebar_toggle_focus: cx.focus_handle(),
             sidebar_keyboard: sidebar_keyboard::Keyboard::default(),
+            sidebar_pin_menu_open: None,
             adding: false,
             add_dialog: None,
             add_origin: None,
@@ -11048,6 +11052,7 @@ impl View {
             cx.notify();
             return;
         }
+        self.sidebar_pin_menu_open = None;
         let pinned = !self.data.is_account_pinned(id);
         self.status = match self.store.save_account_pin(&mut self.data, id, pinned) {
             Ok(()) if pinned => "Pinned this account locally.".into(),
@@ -11072,6 +11077,7 @@ impl View {
         {
             return;
         }
+        self.sidebar_pin_menu_open = None;
         self.status = match self
             .store
             .save_room_pin(&mut self.data, id, expected, !expected)
@@ -11172,7 +11178,7 @@ impl View {
                     .button(sidebar_keyboard::Row::Room(id), button, cx)
             })
     }
-    fn pinned_room_tile(&self, r: &conclave::Room, cx: &mut Context<Self>) -> Button {
+    fn pinned_room_tile(&self, r: &conclave::Room, cx: &mut Context<Self>) -> AnyElement {
         let id = r.id;
         Button::new(SharedString::from(format!("room-{id}")))
             .flex_1()
@@ -11220,6 +11226,7 @@ impl View {
                 self.sidebar_keyboard
                     .button(sidebar_keyboard::Row::Room(id), button, cx)
             })
+            .map(|button| self.sidebar_pin_menu(sidebar_keyboard::Row::Room(id), true, button, cx))
     }
     // Keep the established sidebar hit frames separate from Button's
     // semantic icon scale. Sizable custom pixels also enlarge the glyph;
@@ -11581,7 +11588,9 @@ impl View {
                     self.sidebar_keyboard
                         .button(sidebar_keyboard::Row::Account(id), button, cx)
                 })
-                .into_any_element()
+                .map(|button| {
+                    self.sidebar_pin_menu(sidebar_keyboard::Row::Account(id), false, button, cx)
+                })
         };
         let sections = self.data.local_sections();
         let regular_rows: Vec<AnyElement> = if !named {
@@ -11766,6 +11775,7 @@ impl View {
                                                 .child(div().w_full().min_w_0().text_center().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(a.name.clone())))
                                             .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Account(id),w,cx)))
                                             .map(|button|self.sidebar_keyboard.button(sidebar_keyboard::Row::Account(id),button,cx))
+                                            .map(|button|self.sidebar_pin_menu(sidebar_keyboard::Row::Account(id),true,button,cx))
                                         }
                                     }))
                                     .children((row.len()..columns).map(|_|div().flex_1().min_w_0()))
@@ -11813,6 +11823,7 @@ impl View {
                                     .when_some(self.group_unread_summary(id),|row,summary|row.child(self.group_unread_tag(id,summary,false))))
                                 .on_click(cx.listener(move|this,_,w,cx|this.navigate(Selection::Room(id),w,cx)))
                                 .map(|button|self.sidebar_keyboard.button(sidebar_keyboard::Row::Room(id),button,cx))
+                                .map(|button|self.sidebar_pin_menu(sidebar_keyboard::Row::Room(id),false,button,cx))
                         })).test_support()))))
             .child(v_flex().flex_shrink_0().gap_1().px_2().py_2().border_t_1().border_color(cx.theme().sidebar_border)
                 .when(self.advanced_navigation,|footer|footer
