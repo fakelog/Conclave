@@ -2,7 +2,7 @@
 //! (MIT, src/shared/promptTemplates.ts) defines the token boundary.
 //! We never read context, expand variables implicitly, send or queue here.
 use super::*;
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, WindowExt as _};
 use std::{ops::Range, sync::OnceLock};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -54,6 +54,65 @@ pub(super) struct SlashPin {
     draft: String,
     cursor: usize,
     query: SlashQuery,
+}
+
+const MAX_VISIBLE_SLASH: usize = 50;
+
+/// Exact current rendered list, including the disabled rows and existing
+/// Library action. The keyboard cursor is local and never persisted.
+#[derive(PartialEq, Eq)]
+pub(super) struct SlashSuggestions {
+    pin: SlashPin,
+    items: Vec<conclave::prompts::PromptTemplate>,
+    count: usize,
+    selectable: Vec<usize>,
+    kinds: Vec<SlashKind>,
+    navigation: Id,
+    settings: Id,
+    draft_revision: Id,
+    lifecycle: Vec<(Id, Option<Id>)>,
+    pane: DotPane,
+    page: WorkbenchPage,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlashKind {
+    Invalid,
+    Literal,
+    Review,
+}
+#[derive(Default)]
+pub(super) struct SlashKeyboard {
+    scope: Option<Arc<SlashSuggestions>>,
+    index: usize,
+    scroll: ScrollHandle,
+}
+impl SlashKeyboard {
+    pub(super) fn paint_scope(&self) -> Option<Arc<SlashSuggestions>> {
+        self.scope
+            .as_ref()
+            .filter(|s| !s.selectable.is_empty())
+            .cloned()
+    }
+    pub(super) fn reset(&mut self) {
+        if self.scope.is_some() {
+            *self = Self::default();
+        }
+    }
+    fn sync(&mut self, fresh: Option<SlashSuggestions>) {
+        if self.scope.as_deref() != fresh.as_ref() {
+            *self = Self {
+                scope: fresh.map(Arc::new),
+                ..Self::default()
+            };
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) enum SlashKey {
+    Previous,
+    Next,
+    Insert,
+    Dismiss,
 }
 
 impl SlashPin {
@@ -195,6 +254,158 @@ impl View {
             .filter(|pin| self.slash_dismissed.as_ref() != Some(pin))
     }
 
+    fn slash_lifecycle(&self, pin: &SlashPin) -> Option<Vec<(Id, Option<Id>)>> {
+        let ids: Vec<_> = match &pin.route {
+            SlashRoute::Direct(account, _) => vec![account.id],
+            SlashRoute::Group { members, .. } => members.iter().map(|(a, _, _)| a.id).collect(),
+        };
+        ids.into_iter()
+            .map(|id| Some((id, self.data.account_lifecycle_revision(id).ok()?)))
+            .collect()
+    }
+    fn slash_suggestions(&self, cx: &App) -> Option<SlashSuggestions> {
+        // The group @ completion has priority in both the visible panel and
+        // action capture. The two token grammars are distinct; if a stale
+        // menu overlaps, fail closed rather than choose either candidate.
+        if self.mention_keyboard.paint_scope().is_some() || self.has_mention_suggestions(cx) {
+            return None;
+        }
+        let pin = self.visible_slash_pin(cx)?;
+        let lifecycle = self.slash_lifecycle(&pin)?;
+        let results = self.data.prompts.search(&pin.query.query).ok()?;
+        let count = results.len();
+        let items: Vec<_> = results
+            .into_iter()
+            .take(MAX_VISIBLE_SLASH)
+            .cloned()
+            .collect();
+        let kinds: Vec<_> = items
+            .iter()
+            .map(|t| match prompt_variables::Template::parse(&t.draft.body) {
+                Ok(parsed) if parsed.needs_review => SlashKind::Review,
+                Ok(_) => SlashKind::Literal,
+                Err(_) => SlashKind::Invalid,
+            })
+            .collect();
+        let selectable = kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, kind)| (*kind != SlashKind::Invalid).then_some(i))
+            .collect();
+        Some(SlashSuggestions {
+            pin,
+            items,
+            count,
+            selectable,
+            kinds,
+            lifecycle,
+            navigation: self.profile_switch_route_generation,
+            settings: self.app_settings_scope_generation,
+            draft_revision: self.dot_starter_draft_revision,
+            pane: self.dot_pane,
+            page: self.workbench_page,
+        })
+    }
+    pub(super) fn reconcile_slash_keyboard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let fresh = if w.has_active_dialog(cx) || w.has_active_sheet(cx) || w.has_active_prompt() {
+            None
+        } else {
+            self.slash_suggestions(cx)
+        };
+        self.slash_keyboard.sync(fresh);
+    }
+    pub(super) fn invalidate_slash_keyboard_on_input(&mut self, cx: &App) {
+        if self
+            .slash_keyboard
+            .scope
+            .as_ref()
+            .is_some_and(|scope| self.visible_slash_pin(cx).as_ref() != Some(&scope.pin))
+        {
+            self.slash_keyboard.reset();
+        }
+    }
+    fn slash_keyboard_current(&self, painted: &Arc<SlashSuggestions>, cx: &App) -> bool {
+        self.slash_keyboard
+            .scope
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, painted))
+            && self.mention_keyboard.paint_scope().is_none()
+            && !self.has_mention_suggestions(cx)
+            && self.profile_switch_route_generation == painted.navigation
+            && self.app_settings_scope_generation == painted.settings
+            && self.dot_starter_draft_revision == painted.draft_revision
+            && self.dot_pane == painted.pane
+            && self.workbench_page == painted.page
+            && self.visible_slash_pin(cx).as_ref() == Some(&painted.pin)
+            && self.slash_lifecycle(&painted.pin).as_ref() == Some(&painted.lifecycle)
+            && self
+                .data
+                .prompts
+                .search(&painted.pin.query.query)
+                .is_ok_and(|items| {
+                    items.len() == painted.count
+                        && items
+                            .into_iter()
+                            .take(MAX_VISIBLE_SLASH)
+                            .eq(painted.items.iter())
+                })
+    }
+    /// Capture the stock plain Input actions, before its normal edit handler.
+    /// No matching rows, modified/IME keys, or other focus retain ordinary
+    /// input behavior. Explicit selection calls the same existing review.
+    pub(super) fn keyboard_slash(
+        &mut self,
+        painted: &Arc<SlashSuggestions>,
+        key: SlashKey,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if w.default_prevented()
+            || w.modifiers().modified()
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+            || !self.composer.read(cx).focus_handle(cx).is_focused(w)
+            || !self.slash_keyboard_current(painted, cx)
+            || painted.selectable.is_empty()
+        {
+            return false;
+        }
+        let len = painted.selectable.len() + 1; // explicit existing Library, last
+        let index = self.slash_keyboard.index;
+        if index >= len {
+            return false;
+        }
+        match key {
+            SlashKey::Previous | SlashKey::Next => {
+                let next = match key {
+                    SlashKey::Previous => (index + len - 1) % len,
+                    SlashKey::Next => (index + 1) % len,
+                    _ => unreachable!(),
+                };
+                self.slash_keyboard.index = next;
+                if let Some(&row) = painted.selectable.get(next) {
+                    self.slash_keyboard.scroll.scroll_to_item(row);
+                }
+                cx.notify();
+            }
+            SlashKey::Insert => {
+                if let Some(&row) = painted.selectable.get(index) {
+                    self.select_slash_template(&painted.pin, &painted.items[row], w, cx);
+                } else {
+                    self.dismiss_slash_suggestions(cx);
+                    self.open_workbench_tool(WorkbenchPage::Prompts, w, cx);
+                }
+                self.slash_keyboard.reset();
+            }
+            SlashKey::Dismiss => {
+                self.dismiss_slash_suggestions(cx);
+                self.slash_keyboard.reset();
+            }
+        }
+        true
+    }
+
     pub(super) fn has_slash_suggestions(&self, cx: &App) -> bool {
         self.visible_slash_pin(cx).is_some()
     }
@@ -207,6 +418,7 @@ impl View {
 
     pub(super) fn dismiss_slash_suggestions(&mut self, cx: &mut Context<Self>) {
         self.slash_dismissed = self.composer_slash_pin(cx);
+        self.slash_keyboard.reset();
         cx.notify();
     }
 
@@ -276,9 +488,11 @@ impl View {
     }
 
     pub(super) fn composer_slash_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pin = Arc::new(self.visible_slash_pin(cx)?);
-        let items = self.data.prompts.search(&pin.query.query).ok()?;
-        let count = items.len();
+        let scope = self.slash_keyboard.scope.clone()?;
+        let count = scope.count;
+        let selected = self.slash_keyboard.index;
+        let selected_row = scope.selectable.get(selected).copied();
+        let library_selected = !scope.selectable.is_empty() && selected == scope.selectable.len();
         let (border, background, muted) = (
             cx.theme().border,
             cx.theme().background,
@@ -320,6 +534,8 @@ impl View {
                             .small()
                             .ghost()
                             .label("Library")
+                            .selected(library_selected)
+                            .aria_selected(library_selected)
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.dismiss_slash_suggestions(cx);
                                 this.open_workbench_tool(WorkbenchPage::Prompts, w, cx)
@@ -334,45 +550,45 @@ impl View {
             );
         } else {
             panel = panel.child(
-                div()
+                v_flex()
                     .id("composer-slash-list")
                     .max_h(px(132.))
                     .overflow_y_scroll()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .children(items.into_iter().take(50).map(|t| {
-                                let expected = t.clone();
-                                let parsed = prompt_variables::Template::parse(&t.draft.body);
-                                let valid = parsed.is_ok();
-                                let needs_review = parsed.is_ok_and(|parsed| parsed.needs_review);
-                                let pin = pin.clone();
-                                let label = match &t.draft.trigger {
-                                    Some(trigger) => format!("{}  /{}", t.draft.title, trigger),
-                                    None => t.draft.title.clone(),
-                                };
-                                let title = if needs_review {
-                                    format!("{label} · fill / review")
-                                } else {
-                                    label
-                                };
-                                Button::new(SharedString::from(format!("composer-slash-{}", t.id)))
-                                    .small()
-                                    .ghost()
-                                    .label(title)
-                                    .disabled(!valid)
-                                    .tooltip(if !valid {
-                                        "Template cannot be parsed safely"
-                                    } else if needs_review {
-                                        "Review the complete local draft with manually typed values"
-                                    } else {
-                                        "Replace only the slash token in the current draft"
-                                    })
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        this.select_slash_template(&pin, &expected, w, cx)
-                                    }))
-                            })),
-                    ),
+                    .track_scroll(&self.slash_keyboard.scroll)
+                    .gap_1()
+                    .children(scope.items.iter().enumerate().map(|(index, t)| {
+                        let kind = scope.kinds[index];
+                        let valid = kind != SlashKind::Invalid;
+                        let needs_review = kind == SlashKind::Review;
+                        let scope = scope.clone();
+                        let label = match &t.draft.trigger {
+                            Some(trigger) => format!("{}  /{}", t.draft.title, trigger),
+                            None => t.draft.title.clone(),
+                        };
+                        let title = if needs_review {
+                            format!("{label} · fill / review")
+                        } else {
+                            label
+                        };
+                        Button::new(SharedString::from(format!("composer-slash-{}", t.id)))
+                            .small()
+                            .ghost()
+                            .selected(selected_row == Some(index))
+                            .aria_selected(selected_row == Some(index))
+                            .label(title)
+                            .disabled(!valid)
+                            .tooltip(if !valid {
+                                "Template cannot be parsed safely"
+                            } else if needs_review {
+                                "Review the complete local draft with manually typed values"
+                            } else {
+                                "Replace only the slash token in the current draft"
+                            })
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.select_slash_template(&scope.pin, &scope.items[index], w, cx)
+                            }))
+                    }))
+                    .test_support(),
             );
         }
         Some(panel.test_support().into_any_element())

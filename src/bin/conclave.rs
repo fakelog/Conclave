@@ -2065,6 +2065,7 @@ struct View {
     prompt_delete_review: Option<prompt_actions::DeleteReview>,
     prompt_fill: Option<PromptFill>,
     slash_dismissed: Option<prompt_slash::SlashPin>,
+    slash_keyboard: prompt_slash::SlashKeyboard,
     mention_dismissed: Option<group_mention::MentionPin>,
     mention_keyboard: group_mention::MentionKeyboard,
     prompt_transfer_path: Entity<InputState>,
@@ -2718,6 +2719,7 @@ impl View {
                 this.mention_dismissed = None;
             }
             this.invalidate_mention_keyboard_on_input(cx);
+            this.invalidate_slash_keyboard_on_input(cx);
             cx.notify();
         })
         .detach();
@@ -2730,10 +2732,15 @@ impl View {
             if matches!(event, InputEvent::Change) {
                 this.dot_starter_draft_revision = Id::new_v4();
                 this.mention_keyboard.reset();
+                this.slash_keyboard.reset();
                 if this.retire_context_chooser_edit() {
                     cx.notify();
                 }
                 return;
+            }
+            if matches!(event, InputEvent::Blur) {
+                this.slash_keyboard.reset();
+                cx.notify();
             }
             if !matches!(
                 event,
@@ -3075,6 +3082,7 @@ impl View {
             prompt_delete_review: None,
             prompt_fill: None,
             slash_dismissed: None,
+            slash_keyboard: Default::default(),
             mention_dismissed: None,
             mention_keyboard: Default::default(),
             prompt_transfer_path,
@@ -10459,6 +10467,7 @@ impl View {
             self.slash_dismissed = None;
             self.mention_dismissed = None;
             self.mention_keyboard.reset();
+            self.slash_keyboard.reset();
             self.workspace_artifacts = false;
             self.workspace_quota.reset_page();
             self.clear_artifact_source();
@@ -14104,6 +14113,30 @@ impl View {
                             }))
                             .capture_action(cx.listener(move|this,_:&IndentInline,w,cx|{
                                 if this.keyboard_mention(&scope,MentionKey::Insert,w,cx){cx.stop_propagation();}
+                            }))
+                    })
+                    .when_some(self.slash_keyboard.paint_scope(),|panel,scope|{
+                        use gpui_kit::component::input::{MoveUp,MoveDown,Enter,IndentInline,Escape};
+                        use prompt_slash::SlashKey;
+                        let up=scope.clone();
+                        let down=scope.clone();
+                        let enter=scope.clone();
+                        let tab=scope.clone();
+                        panel
+                            .capture_action(cx.listener(move|this,_:&MoveUp,w,cx|{
+                                if this.keyboard_slash(&up,SlashKey::Previous,w,cx){cx.stop_propagation();}
+                            }))
+                            .capture_action(cx.listener(move|this,_:&MoveDown,w,cx|{
+                                if this.keyboard_slash(&down,SlashKey::Next,w,cx){cx.stop_propagation();}
+                            }))
+                            .capture_action(cx.listener(move|this,action:&Enter,w,cx|{
+                                if !action.secondary&&!action.shift&&this.keyboard_slash(&enter,SlashKey::Insert,w,cx){cx.stop_propagation();}
+                            }))
+                            .capture_action(cx.listener(move|this,_:&IndentInline,w,cx|{
+                                if this.keyboard_slash(&tab,SlashKey::Insert,w,cx){cx.stop_propagation();}
+                            }))
+                            .capture_action(cx.listener(move|this,_:&Escape,w,cx|{
+                                if this.keyboard_slash(&scope,SlashKey::Dismiss,w,cx){cx.stop_propagation();}
                             }))
                     })
                     .when_some(self.dot_reply_review.filter(|_|is_dot&&!room&&self.reply_intent_pending()),|panel,review|panel
@@ -18116,6 +18149,7 @@ impl Render for View {
         let group_find_paint = self.sync_group_find(cx);
         self.sync_virtual_group();
         self.reconcile_mention_keyboard(window, cx);
+        self.reconcile_slash_keyboard(window, cx);
         let center = if self.app_settings_open {
             self.app_settings_view(workbench_narrow, cx)
                 .into_any_element()
