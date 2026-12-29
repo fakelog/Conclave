@@ -278,7 +278,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let row_id = |id| SharedString::from(format!("chat-message-{id}"));
-        let (direct_button, group_button, old) = cx
+        let (direct_button, group_button, private_button, old) = cx
             .update_window(window, |_, w, app| {
                 w.render_frame(app);
                 let v = view.read(app);
@@ -296,53 +296,103 @@ mod tests {
                         .is_none()
                 );
                 let private_read = SharedString::from(format!("search-hit-{p}"));
-                assert!(w.find(private_read).visible());
+                assert!(w.find(private_read.clone()).visible());
                 let old = v.search_jump_pins(app)[d].clone().unwrap();
                 (
                     SharedString::from(format!("search-jump-{d}")),
                     SharedString::from(format!("search-jump-{g}")),
+                    private_read,
                     old,
                 )
             })
             .unwrap();
+        let fresh = cx
+            .update_window(window, |_, w, app| {
+                w.click(private_button, app);
+                w.render_frame(app);
+                assert_eq!(
+                    view.read(app).search_open,
+                    Some((Source::Account(member), private))
+                );
+                assert!(w.find("close-search-hit").visible());
+                w.click("close-search-hit", app);
+                assert!(view.read(app).search_open.is_none());
+                view.update(app, |v, cx| {
+                    v.composer
+                        .update(cx, |i, cx| i.set_value("keep draft", w, cx));
+                    assert!(!v.open_search_jump(&old, w, cx));
+                    assert!(v.selection == Selection::Search);
+                    assert_eq!(v.composer.read(cx).value().as_ref(), "keep draft");
+                    v.composer.update(cx, |i, cx| i.set_value("", w, cx));
+                    let original = v.data.messages(direct)[direct_index].text.clone();
+                    v.data.conversations.get_mut(&direct).unwrap().messages[direct_index]
+                        .text
+                        .push_str(" changed");
+                    assert!(!v.open_search_jump(&old, w, cx));
+                    v.data.conversations.get_mut(&direct).unwrap().messages[direct_index].text =
+                        original;
+                    cx.notify();
+                });
+                w.render_frame(app);
+                w.click(direct_button.clone(), app);
+                w.render_frame(app);
+                assert!(view.read(app).selection == Selection::Account(direct));
+                assert!(w.find(row_id(direct_hit)).visible());
+                assert!(view.read(app).group_watch.is_none());
+                assert!(view.read(app).dot_watch.is_none());
+                view.update(app, |v, cx| v.navigate(Selection::Search, w, cx));
+                w.render_frame(app);
+                view.update(app, |v, cx| assert!(!v.open_search_jump(&old, w, cx)));
+                w.render_frame(app);
+                w.click(group_button.clone(), app);
+                w.render_frame(app);
+                assert!(view.read(app).selection == Selection::Room(group));
+                assert!(w.find(row_id(group_hit)).visible());
+                assert!(!view.read(app).group_eager_follow);
+                assert!(w.find("group-jump-latest").visible());
+                assert!(view.read(app).group_watch.is_none());
+                assert!(view.read(app).group_observation_leases.is_empty());
+                assert!(view.read(app).dot_watch_leases.is_empty());
+                assert!(view.read(app).credentials.is_empty() && view.read(app).busy.is_empty());
+                view.update(app, |v, cx| v.navigate(Selection::Search, w, cx));
+                w.render_frame(app);
+                let fresh = {
+                    let v = view.read(app);
+                    let index = v
+                        .search_results
+                        .hits
+                        .iter()
+                        .position(|h| h.message == group_hit)
+                        .unwrap();
+                    v.search_jump_pins(app)[index].clone().unwrap()
+                };
+                w.click("global-search-query", app);
+                w.press("ctrl-a", app);
+                w.input("changed query", app);
+                fresh
+            })
+            .unwrap();
+        cx.run_until_parked();
         cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert_eq!(
+                view.read(app).search_query.read(app).value().as_ref(),
+                "changed query"
+            );
+            assert!(view.read(app).search_results.hits.is_empty());
+            w.press("ctrl-a", app);
+            w.input("needle", app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
             view.update(app, |v, cx| {
-                v.composer
-                    .update(cx, |i, cx| i.set_value("keep draft", w, cx));
-                assert!(!v.open_search_jump(&old, w, cx));
+                assert_eq!(v.search_query.read(cx).value().as_ref(), "needle");
+                assert!(v.search_results.hits.is_empty());
+                assert!(!v.open_search_jump(&fresh, w, cx));
                 assert!(v.selection == Selection::Search);
-                assert_eq!(v.composer.read(cx).value().as_ref(), "keep draft");
-                v.composer.update(cx, |i, cx| i.set_value("", w, cx));
-                let original = v.data.messages(direct)[direct_index].text.clone();
-                v.data.conversations.get_mut(&direct).unwrap().messages[direct_index]
-                    .text
-                    .push_str(" changed");
-                assert!(!v.open_search_jump(&old, w, cx));
-                v.data.conversations.get_mut(&direct).unwrap().messages[direct_index].text =
-                    original;
-                cx.notify();
             });
-            w.render_frame(app);
-            w.click(direct_button.clone(), app);
-            w.render_frame(app);
-            assert!(view.read(app).selection == Selection::Account(direct));
-            assert!(w.find(row_id(direct_hit)).visible());
-            assert!(view.read(app).group_watch.is_none());
-            assert!(view.read(app).dot_watch.is_none());
-            view.update(app, |v, cx| v.navigate(Selection::Search, w, cx));
-            w.render_frame(app);
-            view.update(app, |v, cx| assert!(!v.open_search_jump(&old, w, cx)));
-            w.render_frame(app);
-            w.click(group_button.clone(), app);
-            w.render_frame(app);
-            assert!(view.read(app).selection == Selection::Room(group));
-            assert!(w.find(row_id(group_hit)).visible());
-            assert!(!view.read(app).group_eager_follow);
-            assert!(w.find("group-jump-latest").visible());
-            assert!(view.read(app).group_watch.is_none());
-            assert!(view.read(app).group_observation_leases.is_empty());
-            assert!(view.read(app).dot_watch_leases.is_empty());
-            assert!(view.read(app).credentials.is_empty() && view.read(app).busy.is_empty());
             assert_eq!(std::fs::read(&path).unwrap(), baseline);
         })
         .unwrap();
