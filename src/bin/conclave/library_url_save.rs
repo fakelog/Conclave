@@ -23,8 +23,6 @@ struct LibraryUrlBase {
     owner: RoomOwner,
     epoch: Option<conclave::MemberEpoch>,
     management: bool,
-    raw_path: SharedString,
-    path_revision: Id,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct LibraryUrlScope {
@@ -82,7 +80,7 @@ pub(super) struct LibraryUrlReviewDialog {
     scope: LibraryUrlScope,
     target: LibrarySaveTarget,
     destination: PinnedOutput,
-    invalidated: bool,
+    focus: FocusHandle,
 }
 pub(super) struct LibraryUrlWorker {
     review_id: Id,
@@ -136,11 +134,7 @@ impl View {
             _ => Err(Error::Conflict),
         }
     }
-    fn library_url_base(
-        &self,
-        id: Id,
-        cx: &App,
-    ) -> conclave::Result<(LibraryUrlBase, &LibraryRoster)> {
+    fn library_url_base(&self, id: Id) -> conclave::Result<(LibraryUrlBase, &LibraryRoster)> {
         if !self.library_url_route(id) {
             return Err(Error::Conflict);
         }
@@ -159,7 +153,6 @@ impl View {
             .as_ref()
             .filter(|r| r.matches_credential(account, secret.as_str()))
             .ok_or(Error::Conflict)?;
-        let raw_path = self.dot_download_path.read(cx).value();
         Ok((
             LibraryUrlBase {
                 account: account.clone(),
@@ -171,25 +164,18 @@ impl View {
                 owner,
                 epoch,
                 management: self.group_management,
-                raw_path,
-                path_revision: self.library_url_path_revision,
             },
             roster,
         ))
     }
-    fn library_url_scope(
-        &self,
-        id: Id,
-        node: &LibraryNode,
-        cx: &App,
-    ) -> conclave::Result<LibraryUrlScope> {
+    fn library_url_scope(&self, id: Id, node: &LibraryNode) -> conclave::Result<LibraryUrlScope> {
         if node.file_id.is_none() && !node.url_only_downloadable {
             return Err(Error::Conflict);
         }
-        let (base, roster) = self.library_url_base(id, cx)?;
+        let (base, roster) = self.library_url_base(id)?;
         base.pin(roster, node)
     }
-    pub(super) fn library_url_paint_scope(&self, id: Id, cx: &App) -> Option<LibraryUrlPaintScope> {
+    pub(super) fn library_url_paint_scope(&self, id: Id) -> Option<LibraryUrlPaintScope> {
         let roster = self.dot_library_observed.as_ref()?;
         if !roster
             .items
@@ -198,14 +184,14 @@ impl View {
         {
             return None;
         }
-        let (base, _) = self.library_url_base(id, cx).ok()?;
+        let (base, _) = self.library_url_base(id).ok()?;
         Some(LibraryUrlPaintScope {
             base,
             enabled: self.library_url_review_dialog.is_none() && self.library_url_idle(id),
         })
     }
-    fn library_url_scope_current(&self, scope: &LibraryUrlScope, cx: &App) -> bool {
-        self.library_url_scope(scope.base.account.id, &scope.node, cx)
+    fn library_url_scope_current(&self, scope: &LibraryUrlScope) -> bool {
+        self.library_url_scope(scope.base.account.id, &scope.node)
             .is_ok_and(|fresh| fresh == *scope)
     }
     fn library_url_idle(&self, id: Id) -> bool {
@@ -270,8 +256,9 @@ impl View {
         if self.library_url_review_dialog.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
+            || w.has_active_prompt()
             || !self.library_url_idle(scope.base.account.id)
-            || !self.library_url_scope_current(scope, cx)
+            || !self.library_url_scope_current(scope)
         {
             return;
         }
@@ -339,8 +326,9 @@ impl View {
         if self.library_url_review_dialog.is_some()
             || w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
+            || w.has_active_prompt()
             || !self.library_url_idle(picker.scope.base.account.id)
-            || !self.library_url_scope_current(&picker.scope, cx)
+            || !self.library_url_scope_current(&picker.scope)
         {
             self.status = "Library Save chooser target changed. Nothing downloaded.".into();
             cx.notify();
@@ -373,40 +361,7 @@ impl View {
             cx.notify();
             return;
         };
-        let Some(value) = path.to_str() else {
-            self.status =
-                "Choose a path that can be represented exactly. Nothing downloaded.".into();
-            cx.notify();
-            return;
-        };
-        self.dot_download_path
-            .update(cx, |input, cx| input.set_value(value, w, cx));
-        if self.dot_download_path.read(cx).value().as_ref() != value {
-            self.dot_download_path.update(cx, |input, cx| {
-                input.set_value(picker.scope.base.raw_path.clone(), w, cx)
-            });
-            self.status =
-                "Choose a path that can be represented exactly. Nothing downloaded.".into();
-            cx.notify();
-            return;
-        }
-        // Keep the existing shared path's sticky manual-edit cancellation.
-        // Programmatic selection is recorded synchronously before the Review.
-        self.invalidate_library_url_path(cx);
-        let expected = LibraryUrlScope {
-            base: LibraryUrlBase {
-                raw_path: self.dot_download_path.read(cx).value(),
-                path_revision: self.library_url_path_revision,
-                ..picker.scope.base
-            },
-            node: picker.scope.node,
-        };
-        if !self.library_url_scope_current(&expected, cx) {
-            self.status = "Library Save chooser target changed. Nothing downloaded.".into();
-            cx.notify();
-            return;
-        }
-        self.show_library_url_review(expected, picker.target, destination, w, cx);
+        self.show_library_url_review(picker.scope, picker.target, destination, w, cx);
     }
     fn show_library_url_review(
         &mut self,
@@ -418,12 +373,13 @@ impl View {
     ) {
         let review_id = Id::new_v4();
         let weak = cx.weak_entity();
+        let previous_focus = w.focused(cx);
         let opening = std::rc::Rc::new(std::cell::Cell::new(None));
         let close_id = opening.clone();
         let handle=w.open_dialog(cx,move|dialog,window,app|{
             let Some(handle)=close_id.get() else{return dialog;};let Some(entity)=weak.upgrade() else{return dialog;};let v=entity.read(app);
             let Some(d)=v.library_url_review_dialog.as_ref().filter(|d|d.handle==handle&&d.review_id==review_id) else{return dialog;};
-            let current=v.library_url_review_current(d,app);
+            let current=v.library_url_review_current(d);
             let title=d.scope.node.title.clone();let node_id=d.scope.node.id.clone();let account=d.scope.base.account.name.clone();
             let workspace=d.scope.base.account.dot_account_id.as_deref().unwrap_or("Credential default (not inferred)").to_owned();
             let path=d.destination.path().to_string_lossy().into_owned();
@@ -452,20 +408,22 @@ impl View {
                 .on_close(move|_,_,app|{let _=closed.update(app,|v,cx|{if v.library_url_review_dialog.as_ref().is_some_and(|d|d.handle==handle&&d.review_id==review_id){v.library_url_review_dialog=None;cx.notify();}});})
         });
         opening.set(Some(handle));
+        let Some(focus) = w.focused(cx).filter(|f| previous_focus.as_ref() != Some(f)) else {
+            w.close_dialog_by_id(handle, cx);
+            return;
+        };
         self.library_url_review_dialog = Some(LibraryUrlReviewDialog {
             handle,
             review_id,
             scope,
             target,
             destination,
-            invalidated: false,
+            focus,
         });
         cx.notify();
     }
-    fn library_url_review_current(&self, d: &LibraryUrlReviewDialog, cx: &App) -> bool {
-        !d.invalidated
-            && self.library_url_idle(d.scope.base.account.id)
-            && self.library_url_scope_current(&d.scope, cx)
+    fn library_url_review_current(&self, d: &LibraryUrlReviewDialog) -> bool {
+        self.library_url_idle(d.scope.base.account.id) && self.library_url_scope_current(&d.scope)
     }
     fn close_library_url_review(
         &mut self,
@@ -501,38 +459,13 @@ impl View {
             cx.notify();
         }
     }
-    pub(super) fn invalidate_library_url_path(&mut self, cx: &App) {
-        self.reconcile_library_url_path(false, cx);
-    }
-    pub(super) fn reconcile_library_url_path(&mut self, user_change: bool, cx: &App) {
-        let raw = self.dot_download_path.read(cx).value();
-        if user_change || self.library_url_path_observed != raw {
-            self.library_url_path_observed = raw.clone();
-            self.library_url_path_revision = Id::new_v4();
-            if self.library_url_picker.take().is_some() {
-                self.status = "Output path changed. Nothing downloaded.".into();
-            }
-        }
-        if let Some(d) = self.library_url_review_dialog.as_mut()
-            && (d.scope.base.raw_path != raw
-                || d.scope.base.path_revision != self.library_url_path_revision)
-        {
-            d.invalidated = true;
-        }
-        if let Some(worker) = self.library_url_worker.as_ref()
-            && (worker.scope.base.raw_path != raw
-                || worker.scope.base.path_revision != self.library_url_path_revision)
-        {
-            worker.cancel.store(true, Ordering::Release);
-        }
-    }
     pub(super) fn invalidate_library_url_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         // Existing scoped overlay invalidation pattern: only react to an
-        // actual lost owner/pane/path/credential, never notify unconditionally.
+        // actual lost owner/pane/credential, never notify unconditionally.
         if self
             .library_url_picker
             .as_ref()
-            .is_some_and(|p| !self.library_url_scope_current(&p.scope, cx))
+            .is_some_and(|p| !self.library_url_scope_current(&p.scope))
         {
             self.library_url_picker = None;
             self.status = "Library Save chooser target changed. Nothing downloaded.".into();
@@ -541,13 +474,13 @@ impl View {
         if let Some((handle, id)) = self
             .library_url_review_dialog
             .as_ref()
-            .filter(|d| !self.library_url_scope_current(&d.scope, cx))
+            .filter(|d| !self.library_url_scope_current(&d.scope))
             .map(|d| (d.handle, d.review_id))
         {
             self.close_library_url_review(handle, id, w, cx);
         }
         if let Some(worker) = self.library_url_worker.as_ref()
-            && !self.library_url_scope_current(&worker.scope, cx)
+            && !self.library_url_scope_current(&worker.scope)
             && !worker.cancel.swap(true, Ordering::AcqRel)
         {
             cx.notify();
@@ -567,7 +500,12 @@ impl View {
         else {
             return;
         };
-        if !self.library_url_review_current(d, cx) {
+        if !self.library_url_review_current(d)
+            || !w.has_active_dialog(cx)
+            || !d.focus.contains_focused(w, cx)
+            || w.has_active_sheet(cx)
+            || w.has_active_prompt()
+        {
             return;
         }
         let id = d.scope.base.account.id;
@@ -700,10 +638,10 @@ impl View {
         let current = pin
             .require_current_callback(&self.data, &self.credentials, self.busy.get(&id))
             .is_ok()
-            && self.library_url_scope_current(&scope, cx);
+            && self.library_url_scope_current(&scope);
         // The bounded exclusive local commit is serialized with this exact
         // current UI state; no detached worker can write after navigation,
-        // path edit, credential replacement, or cancellation.
+        // credential replacement, or cancellation.
         self.status = if current {
             match result {
                 Ok(LibrarySaveDownloaded::Known(known))
@@ -903,17 +841,6 @@ mod tests {
             .unwrap();
             cx.run_until_parked();
         };
-        let set_path = |cx: &mut gpui_kit::TestAppContext, path: &Path| {
-            cx.update_window(window, |_, w, app| {
-                view.update(app, |v, cx| {
-                    v.dot_download_path.update(cx, |input, cx| {
-                        input.set_value(path.to_str().unwrap().to_owned(), w, cx)
-                    })
-                });
-            })
-            .unwrap();
-            cx.run_until_parked();
-        };
         let choose = |cx: &mut gpui_kit::TestAppContext| {
             cx.update_window(window, |_, w, app| {
                 w.render_frame(app);
@@ -948,7 +875,7 @@ mod tests {
                 let d = view.read(app).library_url_review_dialog.as_ref().unwrap();
                 assert_eq!(d.scope.base.account.id, id);
                 assert_eq!(d.destination.path(), path);
-                assert_eq!(d.scope.base.raw_path.as_ref(), path.to_str().unwrap());
+                assert!(view.read(app).dot_download_path.read(app).value().is_empty());
                 if known {
                     assert_eq!(d.scope.node.id,"known-fixture");
                     assert_eq!(d.scope.node.file_id.as_deref(),Some("file_known_fixture"));
@@ -1039,28 +966,28 @@ mod tests {
                     v.data.rooms.push(conclave::Room::new(&format!("fixture group {i}"), chunk.to_vec(), conclave::RoomMode::Manual).unwrap());
                 }
                 v.data.validate().unwrap();
-                let assert_scope = |v: &View, cx: &App| {
+                let assert_scope = |v: &View| {
                     let roster = v.dot_library_observed.as_ref().unwrap();
-                    let paint = v.library_url_paint_scope(id, cx).unwrap();
+                    let paint = v.library_url_paint_scope(id).unwrap();
                     assert_eq!(paint.enabled, v.library_url_review_dialog.is_none() && v.library_url_idle(id));
                     for node in &roster.items {
-                        assert!(paint.pin(roster,node) == v.library_url_scope(id,node,cx).ok());
+                        assert!(paint.pin(roster,node) == v.library_url_scope(id,node).ok());
                     }
                     let mut changed = roster.items[0].clone();
                     changed.title.push_str(" changed");
                     assert!(paint.pin(roster,&changed).is_none());
-                    assert!(v.library_url_scope(id,&changed,cx).is_err());
+                    assert!(v.library_url_scope(id,&changed).is_err());
                     paint.pin(roster,&roster.items[0]).unwrap()
                 };
-                let old_scope = assert_scope(v,cx);
+                let old_scope = assert_scope(v);
                 let roster = v.dot_library_observed.as_ref().unwrap();
                 let direct = || roster.items.iter().map(|node| {
-                    let pin = v.library_url_scope(id,node,cx).ok();
+                    let pin = v.library_url_scope(id,node).ok();
                     let enabled = v.library_url_review_dialog.is_none() && v.library_url_idle(id) && pin.is_some();
                     (pin,enabled)
                 }).collect::<Vec<_>>();
                 let shared = || {
-                    let paint = v.library_url_paint_scope(id,cx).unwrap();
+                    let paint = v.library_url_paint_scope(id).unwrap();
                     roster.items.iter().map(|node| {
                         let pin = paint.pin(roster,node);
                         let enabled = paint.enabled && pin.is_some();
@@ -1086,29 +1013,29 @@ mod tests {
                 // logical rows in a tampered display roster.
                 v.dot_library_observed.as_mut().unwrap().items.push(full_roster.items[0].clone());
                 let roster=v.dot_library_observed.as_ref().unwrap();
-                let paint=v.library_url_paint_scope(id,cx).unwrap();
+                let paint=v.library_url_paint_scope(id).unwrap();
                 assert!(paint.pin(roster,&roster.items[0]).is_none());
-                assert!(v.library_url_scope(id,&roster.items[0],cx).is_err());
+                assert!(v.library_url_scope(id,&roster.items[0]).is_err());
                 v.dot_library_observed=Some(full_roster);
                 // Fresh observation with identical display rows must
                 // invalidate an old painted click before a chooser opens.
                 v.dot_library_observed=Some(conclave::dot::library_url_only_roster_batch_for_desktop_fixture(&a, SECRET, 25).unwrap());
-                assert!(!v.library_url_scope_current(&old_scope,cx));
+                assert!(!v.library_url_scope_current(&old_scope));
                 v.choose_library_url_output(&old_scope,w,cx);
                 assert!(v.library_url_picker.is_none());
                 // Group management still binds the current exact member epoch.
                 v.data.rooms.push(conclave::Room::new("Managed group",vec![id],conclave::RoomMode::Manual).unwrap());
                 let group=v.data.rooms.last().unwrap().id;
                 v.group_management=true;
-                let grouped=assert_scope(v,cx);
+                let grouped=assert_scope(v);
                 assert_eq!(grouped.base.owner,RoomOwner::Group(group));
                 assert_eq!(grouped.base.epoch,Some(v.data.rooms.last().unwrap().member_epoch(id).unwrap()));
-                assert!(!v.library_url_scope_current(&old_scope,cx));
+                assert!(!v.library_url_scope_current(&old_scope));
                 v.group_management=false;
-                assert!(v.library_url_paint_scope(id,cx).is_none());
+                assert!(v.library_url_paint_scope(id).is_none());
                 v.data=original;
                 v.dot_library_observed=Some(original_roster);
-                assert!(!v.library_url_scope_current(&grouped,cx));
+                assert!(!v.library_url_scope_current(&grouped));
                 cx.notify();
             });
         }).unwrap();
@@ -1155,23 +1082,63 @@ mod tests {
                     .is_empty()
             )
         });
-        // Shared path edits retire the exact pending chooser even after ABA.
+        // A cancelled chooser's exact opening may not fill a replacement,
+        // even when its source and destination are identical.
         choose(cx);
-        set_path(cx, &other);
+        let old_token = cx
+            .update_window(window, |_, w, app| {
+                view.update(app, |v, cx| {
+                    let token = v.library_url_picker.as_ref().unwrap().token;
+                    v.cancel_library_url_scope(w, cx);
+                    token
+                })
+            })
+            .unwrap();
+        answer(cx, Some(stale.clone()));
+        choose(cx);
         cx.update_window(window, |_, w, app| {
             view.update(app, |v, cx| {
-                v.dot_download_path
-                    .update(cx, |i, cx| i.set_value("", w, cx))
+                let replacement = v.library_url_picker.as_ref().unwrap().token;
+                assert_ne!(replacement, old_token);
+                v.finish_library_url_choice(old_token, Ok(Some(first.clone())), w, cx);
+                assert_eq!(v.library_url_picker.as_ref().unwrap().token, replacement);
+                assert!(v.library_url_review_dialog.is_none());
             });
         })
         .unwrap();
-        cx.run_until_parked();
+        answer(cx, None);
+        // Pane ABA retires the exact old route before any output pin.
+        choose(cx);
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                assert!(v.open_inspector_pane(id, DotPane::Media, w, cx));
+                assert!(v.open_inspector_pane(id, DotPane::Library, w, cx));
+                cx.notify();
+            });
+        })
+        .unwrap();
         answer(cx, Some(stale.clone()));
         cx.update(|app| {
             let v = view.read(app);
-            assert!(v.dot_download_path.read(app).value().is_empty());
             assert!(v.library_url_review_dialog.is_none() && v.library_url_test_pending.is_none());
         });
+        // The typed PathBuf still has the shared PinnedOutput's strict
+        // absolute/UTF-8/control/filename validation.
+        for invalid in [
+            std::path::PathBuf::from("relative.txt"),
+            dir.path().join("bad\nname"),
+        ] {
+            choose(cx);
+            answer(cx, Some(invalid));
+            cx.update(|app| {
+                let v = view.read(app);
+                assert!(
+                    v.library_url_review_dialog.is_none()
+                        && v.library_url_test_pending.is_none()
+                        && v.busy.is_empty()
+                );
+            });
+        }
         // Same account/node metadata in a replacement observation is not the
         // painted source. Reject old chooser without touching the path.
         choose(cx);
@@ -1203,45 +1170,54 @@ mod tests {
         })
         .unwrap();
         motion(cx);
-        let stale_path = open(cx, &first);
-        set_path(cx, &other);
+        let replacement = open(cx, &other);
+        assert_ne!(replacement, old_review);
         cx.update_window(window, |_, w, app| {
-            view.update(app, |v, cx| {
-                v.confirm_library_url_save(stale_path.0, stale_path.1, w, cx)
-            });
-            let v = view.read(app);
-            assert!(v.library_url_test_pending.is_none() && v.busy.is_empty());
-            assert!(!first.exists() && !other.exists());
-        })
-        .unwrap();
-        motion(cx);
-        set_path(cx, &first);
-        let fresh = open(cx, &first);
-        assert_ne!(fresh.1, old_review.1);
-        cx.update_window(window, |_, w, app| {
+            // A previously painted confirmation cannot take the new typed
+            // destination, and even a current handle cannot act beneath
+            // an unrelated modal.
             view.update(app, |v, cx| {
                 v.confirm_library_url_save(old_review.0, old_review.1, w, cx)
             });
-            assert!(view.read(app).library_url_test_pending.is_none());
-        })
-        .unwrap();
-        confirm(cx);
-        assert!(!first.exists());
-        // Change then restore the input; cancellation remains sticky and the
-        // original pinned path receives no bytes after a delayed completion.
-        set_path(cx, &other);
-        set_path(cx, &first);
-        cx.update(|app| {
+            let top = w.open_dialog(app, |dialog, _, _| {
+                dialog.title("Synthetic covering dialog")
+            });
+            view.update(app, |v, cx| {
+                v.confirm_library_url_save(replacement.0, replacement.1, w, cx)
+            });
             let v = view.read(app);
-            assert!(
-                v.library_url_worker
+            assert!(v.library_url_test_pending.is_none() && v.busy.is_empty());
+            assert_eq!(
+                v.library_url_review_dialog
                     .as_ref()
                     .unwrap()
-                    .cancel
-                    .load(Ordering::Acquire)
+                    .destination
+                    .path(),
+                other.as_path()
             );
-            assert!(v.busy.contains_key(&id));
-        });
+            assert!(!first.exists() && !other.exists());
+            w.close_dialog_by_id(top, app);
+        })
+        .unwrap();
+        motion(cx);
+        // Current review still works after cover dismissal; explicitly
+        // cancel its own scope while the synthetic completion is held.
+        confirm(cx);
+        assert!(!other.exists());
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.cancel_library_url_scope(w, cx);
+                assert!(
+                    v.library_url_worker
+                        .as_ref()
+                        .unwrap()
+                        .cancel
+                        .load(Ordering::Acquire)
+                );
+                assert!(v.busy.contains_key(&id));
+            });
+        })
+        .unwrap();
         finish(cx);
         assert!(!first.exists() && !other.exists());
         cx.update(|app| {
@@ -1277,7 +1253,6 @@ mod tests {
         })
         .unwrap();
         select_library(cx);
-        set_path(cx, &first);
         finish(cx);
         assert!(!first.exists());
         // Exact credential generation and current node metadata are both
@@ -1342,8 +1317,7 @@ mod tests {
         finish(cx);
         assert!(!child.exists() && !moved.join("report.bin").exists());
         // Successful explicit current completion saves the exact test bytes
-        // only after the shared worker/lease/path callback checks.
-        set_path(cx, &first);
+        // only after the exact worker/lease/typed destination callback checks.
         let _ = open(cx, &first);
         confirm(cx);
         assert!(!first.exists());
@@ -1377,7 +1351,7 @@ mod tests {
                     v.data.validate().unwrap();
                     v.group_management = true;
                     let node = v.dot_library_observed.as_ref().unwrap().items[0].clone();
-                    let scope = v.library_url_scope(id, &node, cx).unwrap();
+                    let scope = v.library_url_scope(id, &node).unwrap();
                     assert!(matches!(scope.base.owner, RoomOwner::Group(_)));
                     v.choose_library_url_output(&scope, w, cx);
                     assert!(v.library_url_picker.is_some());

@@ -2254,8 +2254,6 @@ struct View {
     goal_editor_fixture_last: Option<(conclave::dot_goal::GoalObservation, Option<String>)>,
     dot_library_observed: Option<conclave::dot::LibraryRoster>,
     library_url_picker: Option<library_url_save::LibraryUrlPicker>,
-    library_url_path_observed: SharedString,
-    library_url_path_revision: Id,
     library_url_review_dialog: Option<library_url_save::LibraryUrlReviewDialog>,
     library_url_worker: Option<library_url_save::LibraryUrlWorker>,
     account_file_picker: Option<account_file_save::AccountFilePicker>,
@@ -2831,18 +2829,6 @@ impl View {
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional ChatGPT workspace ID"));
         let dot_download_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("Explicit new output file path"));
-        cx.observe(&dot_download_path, |this, _, cx| {
-            this.invalidate_library_url_path(cx);
-            cx.notify();
-        })
-        .detach();
-        cx.subscribe(&dot_download_path, |this, _, event, cx| {
-            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
-                this.reconcile_library_url_path(true, cx);
-                cx.notify();
-            }
-        })
-        .detach();
         let dot_memory_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("New absolute private .md path"));
         cx.observe(&dot_memory_path, |this, _, cx| {
@@ -3265,8 +3251,6 @@ impl View {
             goal_editor_fixture_last: None,
             dot_library_observed: None,
             library_url_picker: None,
-            library_url_path_observed: SharedString::default(),
-            library_url_path_revision: Id::new_v4(),
             library_url_review_dialog: None,
             library_url_worker: None,
             account_file_picker: None,
@@ -17311,7 +17295,7 @@ impl View {
                             panel = panel.child(self.selected_runtime_panel(id, cx));
                         }
                         if self.dot_pane == DotPane::Library {
-                            let url_paint = self.library_url_paint_scope(id, cx);
+                            let url_paint = self.library_url_paint_scope(id);
                             let preview_paint = self.library_preview_paint_scope(id);
                             panel=panel
                             .child(div().text_sm().child("Account Pages and Files"))
