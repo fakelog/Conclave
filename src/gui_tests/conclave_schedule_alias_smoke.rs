@@ -2,7 +2,45 @@
 //! scheduled provider call is installed by this fixture.
 use super::{Selection, View};
 use conclave::{Account, Provider, Snapshot, Store};
-use std::sync::{Arc, atomic::AtomicBool};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, WindowOptions};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+// Use the real Kit application window, including its Base Root/component
+// WindowState. A bare TestAppContext::add_window(View) does not install
+// the overlay state required by ordinary View::render.
+fn open_fixture(
+    cx: &mut gpui_kit::TestAppContext,
+    store: Store,
+    state: Snapshot,
+) -> (AnyWindowHandle, Entity<View>) {
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
+    cx.update(gpui_kit::init);
+    let opening = cx.update(move |app| {
+        gpui_kit::open_window(
+            WindowOptions {
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            app,
+            move |w, cx| {
+                let v = cx.new(move |cx| View::new(store, state, w, cx));
+                *capture.borrow_mut() = Some(v.clone());
+                v
+            },
+        )
+    });
+    cx.run_until_parked();
+    let handle = cx.update(|app| app.windows().last().copied()).unwrap();
+    drop(opening);
+    let view = cell.borrow_mut().take().unwrap();
+    (handle, view)
+}
 
 #[test]
 fn schedule_alias_ui_respects_reply_observer_and_cancelled_worker_leases() {
@@ -33,10 +71,9 @@ fn schedule_alias_ui_respects_reply_observer_and_cancelled_worker_leases() {
             let (a, b, c) = (accounts[0].clone(), accounts[1].id, accounts[2].id);
             store.save(&state).unwrap();
             let before = std::fs::read(store.path()).unwrap();
-            cx.update(gpui_kit::init);
-            let window = cx.add_window(move |w, cx| View::new(store, state, w, cx));
-            window
-                .update(&mut cx, |v, _, cx| {
+            let (window, view) = open_fixture(&mut cx, store, state);
+            cx.update_window(window, |_, _, cx| {
+                view.update(cx, |v, cx| {
                     assert!(!v.schedule_route_busy(b));
                     assert!(!v.schedule_route_busy(c));
                     v.selection = Selection::Account(a.id);
@@ -65,7 +102,8 @@ fn schedule_alias_ui_respects_reply_observer_and_cancelled_worker_leases() {
                     assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
                     cx.notify();
                 })
-                .unwrap();
+            })
+            .unwrap();
             cx.run_until_parked();
             cx.quit();
             cx.run_until_parked();
@@ -102,10 +140,9 @@ fn reverse_direct_alias_gate_preserves_text_and_reviewed_media() {
             store.save(&state).unwrap();
             let before = std::fs::read(store.path()).unwrap();
             std::fs::write(dir.path().join("fixture.txt"), "local fixture").unwrap();
-            cx.update(gpui_kit::init);
-            let window = cx.add_window(move |w, cx| View::new(store, state, w, cx));
-            window
-                .update(&mut cx, |v, w, cx| {
+            let (window, view) = open_fixture(&mut cx, store, state);
+            cx.update_window(window, |_, w, cx| {
+                view.update(cx, |v, cx| {
                     v.selection = Selection::Account(b.id);
                     // An exact same-account observer may coexist with ordinary text,
                     // but never with media or a duplicate local route.
@@ -169,7 +206,8 @@ fn reverse_direct_alias_gate_preserves_text_and_reviewed_media() {
                     assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
                     assert!(v.busy.contains_key(&a.id));
                 })
-                .unwrap();
+            })
+            .unwrap();
             cx.run_until_parked();
             cx.quit();
             cx.run_until_parked();
