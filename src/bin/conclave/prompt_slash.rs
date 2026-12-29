@@ -1170,6 +1170,13 @@ mod keyboard_tests {
                 w.render_frame(cx);
                 assert!(w.find("composer-slash-suggestions").visible());
                 assert!(view.read(cx).slash_keyboard.paint_scope().is_none());
+                let empty = view.read(cx).slash_keyboard.scope.as_ref().unwrap().clone();
+                w.render_frame(cx);
+                assert!(Arc::ptr_eq(
+                    &empty,
+                    view.read(cx).slash_keyboard.scope.as_ref().unwrap(),
+                ));
+                assert!(view.read(cx).slash_keyboard.paint_scope().is_none());
                 w.press("enter", cx);
                 w.render_frame(cx);
                 assert!(view.read(cx).composer.read(cx).value().contains('\n'));
@@ -1184,8 +1191,13 @@ mod keyboard_tests {
                     set("/scroll", 7, w, cx);
                     w.render_frame(cx);
                     assert_eq!(w.find(row(scroll_ids[0])).selected(), Some(true));
+                    let unchanged = view.read(cx).slash_keyboard.paint_scope().unwrap();
                     w.press("up", cx);
                     w.render_frame(cx);
+                    assert!(Arc::ptr_eq(
+                        &unchanged,
+                        &view.read(cx).slash_keyboard.paint_scope().unwrap(),
+                    ));
                     assert_eq!(w.find("composer-slash-library").selected(), Some(true));
                     w.press("up", cx);
                     w.render_frame(cx);
@@ -1203,6 +1215,88 @@ mod keyboard_tests {
                     w.render_frame(cx);
                     assert_eq!(w.find(row(scroll_ids[0])).selected(), Some(true));
                     assert_eq!(view.read(cx).slash_keyboard.scroll.offset().y, px(0.));
+                    assert!(Arc::ptr_eq(
+                        &unchanged,
+                        &view.read(cx).slash_keyboard.paint_scope().unwrap(),
+                    ));
+                    // The current query/draft is unchanged. Body and usage
+                    // metadata equality are nevertheless required for reuse.
+                    // These are in-memory fixture changes, not user writes.
+                    let original_prompts = view.read(cx).data.prompts.clone();
+                    view.update(cx, |v, cx| {
+                        let mut changed = v.data.prompts.get(scroll_ids[0]).unwrap().draft.clone();
+                        changed.body = invalid_body.clone();
+                        v.data.prompts.update(scroll_ids[0], changed, 2).unwrap();
+                        cx.notify();
+                    });
+                    w.render_frame(cx);
+                    let changed = view.read(cx).slash_keyboard.paint_scope().unwrap();
+                    assert!(!Arc::ptr_eq(&unchanged, &changed));
+                    assert_eq!(w.find(row(scroll_ids[0])).disabled(), Some(true));
+                    assert_eq!(w.find(row(scroll_ids[1])).selected(), Some(true));
+                    view.update(cx, |v, cx| {
+                        assert!(!v.keyboard_slash(&unchanged, SlashKey::Insert, w, cx));
+                        v.data.prompts = original_prompts.clone();
+                        cx.notify();
+                    });
+                    w.render_frame(cx);
+                    let restored = view.read(cx).slash_keyboard.paint_scope().unwrap();
+                    assert!(!Arc::ptr_eq(&unchanged, &restored));
+                    assert!(!Arc::ptr_eq(&changed, &restored));
+                    assert_ne!(w.find(row(scroll_ids[0])).disabled(), Some(true));
+                    assert_eq!(w.find(row(scroll_ids[0])).selected(), Some(true));
+
+                    view.update(cx, |v, cx| {
+                        let exact = v.data.prompts.get(scroll_ids[0]).unwrap().clone();
+                        v.data.prompts.record_reviewed_selection(&exact).unwrap();
+                        cx.notify();
+                    });
+                    w.render_frame(cx);
+                    let usage = view.read(cx).slash_keyboard.paint_scope().unwrap();
+                    assert!(!Arc::ptr_eq(&restored, &usage));
+                    assert_eq!(
+                        restored.items.iter().map(|t| t.id).collect::<Vec<_>>(),
+                        usage.items.iter().map(|t| t.id).collect::<Vec<_>>(),
+                    );
+                    view.update(cx, |v, cx| {
+                        assert!(!v.keyboard_slash(&restored, SlashKey::Insert, w, cx));
+                        v.data.prompts = original_prompts.clone();
+                        cx.notify();
+                    });
+                    w.render_frame(cx);
+                    let before_count = view.read(cx).slash_keyboard.paint_scope().unwrap();
+                    view.update(cx, |v, cx| {
+                        v.data
+                            .prompts
+                            .create(
+                                PromptDraft::new(
+                                    "Scroll extra",
+                                    "Local additional fixture",
+                                    None,
+                                    None,
+                                    Some("scroll-extra".into()),
+                                )
+                                .unwrap(),
+                                2,
+                            )
+                            .unwrap();
+                        cx.notify();
+                    });
+                    w.render_frame(cx);
+                    let after_count = view.read(cx).slash_keyboard.paint_scope().unwrap();
+                    assert!(!Arc::ptr_eq(&before_count, &after_count));
+                    assert_eq!(after_count.count, before_count.count + 1);
+                    view.update(cx, |v, cx| {
+                        assert!(!v.keyboard_slash(&before_count, SlashKey::Insert, w, cx));
+                        v.data.prompts = original_prompts;
+                        cx.notify();
+                    });
+                    w.render_frame(cx);
+                    assert!(!Arc::ptr_eq(
+                        &before_count,
+                        &view.read(cx).slash_keyboard.paint_scope().unwrap(),
+                    ));
+                    assert_eq!(std::fs::read(&path).unwrap(), used);
                     w.press("escape", cx);
                     w.render_frame(cx);
                     assert!(w.try_find("composer-slash-suggestions").is_none());
