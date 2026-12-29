@@ -1,6 +1,6 @@
 //! One local direct chat sidebar snippet, corresponding to BotArk's
 //! BotListItem previewText. No remote activity inference or attachment fetch.
-use conclave::{Id, Message, Role, Snapshot, export, export_html::TranscriptTarget};
+use conclave::{DirectDisplayAccount, Id, Message, Role, export, export_html::TranscriptTarget};
 
 /// Preserve the existing bounded one-line sanitizer. Also used by the
 /// unchanged group preview; a hidden member DM is never read there.
@@ -87,8 +87,9 @@ fn attachment_label(id: Id, row: &Message) -> Option<String> {
     None
 }
 
-pub(super) fn direct(state: &Snapshot, id: Id) -> Option<String> {
-    state.require_direct_owner(id).ok()?;
+pub(super) fn direct(entry: DirectDisplayAccount<'_>) -> Option<String> {
+    let state = entry.snapshot();
+    let id = entry.account().id;
     let row = state.messages(id).last()?;
     let target = TranscriptTarget::DirectAccount(id);
     if export::is_remote_deleted(state, target, row) {
@@ -114,9 +115,17 @@ pub(super) fn direct(state: &Snapshot, id: Id) -> Option<String> {
 mod tests {
     use super::*;
     use conclave::{
-        Account, Delivery, Provider, RoomMode, attachment::ImageReceipt, dot::RemoteAttachment,
-        dot_upload::FileReceipt, model::DotFileJournal,
+        Account, Delivery, Provider, RoomMode, Snapshot, attachment::ImageReceipt,
+        dot::RemoteAttachment, dot_upload::FileReceipt, model::DotFileJournal,
     };
+
+    fn preview_for(state: &Snapshot, id: Id) -> Option<String> {
+        let entry = state
+            .direct_display_roster()
+            .into_iter()
+            .find(|row| row.account().id == id)?;
+        direct(entry)
+    }
 
     fn fixture() -> (Snapshot, Vec<Id>) {
         let mut data = Snapshot::default();
@@ -190,9 +199,9 @@ mod tests {
             "You: Literal caption",
             export::REMOTE_DELETED_NOTICE,
         ]) {
-            assert_eq!(direct(&data, *id).as_deref(), Some(expected));
+            assert_eq!(preview_for(&data, *id).as_deref(), Some(expected));
         }
-        assert_eq!(direct(&data, ids[4]), None);
+        assert_eq!(preview_for(&data, ids[4]), None);
     }
 
     #[test]
@@ -210,7 +219,10 @@ mod tests {
             mime_type: Some("text/plain".into()),
         }];
         let row_id = data.append(id, row).unwrap();
-        assert_eq!(direct(&data, id).as_deref(), Some("Attachment · notes.txt"));
+        assert_eq!(
+            preview_for(&data, id).as_deref(),
+            Some("Attachment · notes.txt")
+        );
         let row = data
             .conversations
             .get_mut(&id)
@@ -220,7 +232,7 @@ mod tests {
             .find(|m| m.id == row_id)
             .unwrap();
         row.dot_attachments[0].name = Some("https://secret.invalid/token".into());
-        assert_eq!(direct(&data, id).as_deref(), Some("Local message"));
+        assert_eq!(preview_for(&data, id).as_deref(), Some("Local message"));
         assert_eq!(safe_name("name\u{202e}.pdf"), None);
         let row = data
             .conversations
@@ -231,7 +243,7 @@ mod tests {
             .find(|m| m.id == row_id)
             .unwrap();
         row.dot_attachments[0].name = None;
-        assert_eq!(direct(&data, id).as_deref(), Some("Attachment"));
+        assert_eq!(preview_for(&data, id).as_deref(), Some("Attachment"));
     }
 
     #[cfg(all(feature = "desktop-smoke", target_os = "linux"))]

@@ -10515,15 +10515,20 @@ impl View {
                 .into_any_element()
         }
     }
-    fn collapsed_account_button(&self, a: &Account, cx: &mut Context<Self>) -> Button {
+    fn collapsed_account_button(
+        &self,
+        row: conclave::DirectDisplayAccount<'_>,
+        cx: &mut Context<Self>,
+    ) -> Button {
         use gpui_kit::component::avatar::Avatar;
+        let a = row.account();
         let id = a.id;
         Button::new(SharedString::from(format!("account-{id}")))
             .ghost()
             .size(px(44.))
             .p_0()
             .rounded(px(11.))
-            .accessibility_label(self.unread_account_label(a, self.data.is_account_pinned(id)))
+            .accessibility_label(self.unread_account_label(a, row.pinned()))
             .accessibility_id(format!("conclave.sidebar.account.{id}"))
             .aria_selected(self.selection == Selection::Account(id))
             .tooltip(a.name.clone())
@@ -10616,14 +10621,9 @@ impl View {
             .partition(|r| self.data.is_room_pinned(r.id));
         let (pinned_direct, direct_accounts): (Vec<_>, Vec<_>) = self
             .data
-            .accounts
-            .iter()
-            .filter(|a| {
-                self.data
-                    .active_account_for(a, conclave::active_route::RouteUse::Direct)
-                    .is_ok()
-            })
-            .partition(|a| self.data.is_account_pinned(a.id));
+            .direct_display_roster()
+            .into_iter()
+            .partition(|row| row.pinned());
         v_flex()
             .id("sidebar-collapsed-rail")
             .test_support()
@@ -10825,26 +10825,15 @@ impl View {
             Icon, IconName,
             avatar::{Avatar, AvatarGroup},
         };
-        let accounts: Vec<_> = self
-            .data
-            .accounts
-            .iter()
-            .filter(|a| {
-                self.data
-                    .active_account_for(a, conclave::active_route::RouteUse::Direct)
-                    .is_ok()
-            })
-            .cloned()
-            .collect();
+        let accounts = self.data.direct_display_roster();
         let (pinned_rooms, rooms): (Vec<_>, Vec<_>) = self
             .data
             .rooms
             .iter()
             .partition(|r| self.data.is_room_pinned(r.id));
         let direct_count = accounts.len();
-        let (pinned, accounts): (Vec<_>, Vec<_>) = accounts
-            .into_iter()
-            .partition(|a| self.data.is_account_pinned(a.id));
+        let (pinned, accounts): (Vec<_>, Vec<_>) =
+            accounts.into_iter().partition(|row| row.pinned());
         // BotArk BotList.tsx: pinned local bots, then pinned groups; no
         // duplicated regular row or hidden grid when every bot is grouped.
         enum PinnedTile<'a> {
@@ -10853,7 +10842,7 @@ impl View {
         }
         let pinned_tiles: Vec<_> = pinned
             .iter()
-            .map(PinnedTile::Account)
+            .map(|row| PinnedTile::Account(row.account()))
             .chain(pinned_rooms.iter().copied().map(PinnedTile::Room))
             .collect();
         let columns = if pinned_tiles.len() <= 2 { 2 } else { 3 };
@@ -10883,15 +10872,16 @@ impl View {
         // the exact already-filtered regular direct accounts: never render a
         // grouped DM or duplicate a pinned account from the mixed pin grid.
         // Reuse the same Button, ID, accessibility label and 54px hitbox.
-        let render_regular = |a: Account, cx: &mut Context<Self>| {
+        let render_regular = |row: conclave::DirectDisplayAccount<'_>, cx: &mut Context<Self>| {
+            let a = row.account();
             let id = a.id;
             let selected = self.selection == Selection::Account(id);
             let last = self.data.messages(id).last();
             let stamp = last
                 .map(|m| short_time(m.created_at_ms))
                 .unwrap_or_default();
-            let secondary = sidebar_preview::direct(&self.data, id)
-                .unwrap_or_else(|| "No local messages".into());
+            let secondary =
+                sidebar_preview::direct(row).unwrap_or_else(|| "No local messages".into());
             let muted = if selected {
                 cx.theme().button_primary_foreground
             } else {
@@ -10904,7 +10894,7 @@ impl View {
                 .h(px(54.))
                 .px_2()
                 .rounded(px(11.))
-                .accessibility_label(self.unread_account_label(&a, false))
+                .accessibility_label(self.unread_account_label(a, false))
                 .accessibility_id(format!("conclave.sidebar.account.{id}"))
                 .aria_selected(selected)
                 .tooltip(a.name.clone())
@@ -10938,7 +10928,7 @@ impl View {
                                                 .text_sm()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .truncate()
-                                                .child(a.name),
+                                                .child(a.name.clone()),
                                         )
                                         .when(!stamp.is_empty(), |row| {
                                             row.child(
@@ -10975,16 +10965,20 @@ impl View {
                 .map(|a| render_regular(a, cx))
                 .collect()
         } else {
-            let mut by_section = BTreeMap::<Option<Id>, Vec<Account>>::new();
+            let mut by_section =
+                BTreeMap::<Option<Id>, Vec<conclave::DirectDisplayAccount<'_>>>::new();
             for a in accounts {
                 let section = sections
-                    .assigned_section(a.id)
+                    .assigned_section(a.account().id)
                     .filter(|id| sections.section(*id).is_some());
                 by_section.entry(section).or_default().push(a);
             }
             let mut rows = Vec::new();
             let mut render_section =
-                |id: Option<Id>, name: &str, collapsed: bool, accounts: Vec<Account>| {
+                |id: Option<Id>,
+                 name: &str,
+                 collapsed: bool,
+                 accounts: Vec<conclave::DirectDisplayAccount<'_>>| {
                     let element_id = id.map_or_else(
                         || "sidebar-section-default".to_owned(),
                         |id| format!("sidebar-section-{id}"),
@@ -11095,7 +11089,9 @@ impl View {
                             .enumerate()
                             .map(|(i, id)| (id, i))
                             .collect();
-                        accounts.sort_by_key(|a| ranks.get(&a.id).copied().unwrap_or(usize::MAX));
+                        accounts.sort_by_key(|a| {
+                            ranks.get(&a.account().id).copied().unwrap_or(usize::MAX)
+                        });
                     }
                     rows.push(render_section(
                         Some(section.id()),

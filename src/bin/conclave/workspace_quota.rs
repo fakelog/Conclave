@@ -24,6 +24,13 @@ impl QuotaAccountPin {
             .active_account(id, conclave::active_route::RouteUse::Direct)
             .ok()?
             .account();
+        Self::eligible_account(a, credentials)
+    }
+    // Account checks shared by the paint roster and the exact singleton gate.
+    fn eligible_account<'a>(
+        a: &'a Account,
+        credentials: &Credentials,
+    ) -> Option<(&'a Account, Id)> {
         if a.provider != Provider::Dot
             || a.base_url != Provider::Dot.default_url()
             || a.proxy.is_some()
@@ -39,7 +46,7 @@ impl QuotaAccountPin {
         {
             return None;
         }
-        Some((a, credentials.generation(id)?))
+        Some((a, credentials.generation(a.id)?))
     }
     pub(super) fn capture(data: &Snapshot, credentials: &Credentials, id: Id) -> Option<Self> {
         let (a, generation) = Self::eligible(data, credentials, id)?;
@@ -120,11 +127,11 @@ impl WorkspaceQuota {
     }
     fn rows<'a>(&'a self, data: &'a Snapshot, credentials: &Credentials) -> Vec<QuotaRow<'a>> {
         let mut rows: Vec<_> = data
-            .accounts
-            .iter()
+            .direct_display_roster()
+            .into_iter()
             .filter_map(|candidate| {
                 let (account, generation) =
-                    QuotaAccountPin::eligible(data, credentials, candidate.id)?;
+                    QuotaAccountPin::eligible_account(candidate.account(), credentials)?;
                 let observation = self.observations.get(&account.id).filter(|row| {
                     row.pin.account == *account && row.pin.credential_generation == generation
                 });
@@ -145,9 +152,9 @@ impl WorkspaceQuota {
         rows
     }
     pub(super) fn has_eligible(&self, data: &Snapshot, credentials: &Credentials) -> bool {
-        data.accounts
-            .iter()
-            .any(|a| QuotaAccountPin::eligible(data, credentials, a.id).is_some())
+        data.direct_display_roster()
+            .into_iter()
+            .any(|row| QuotaAccountPin::eligible_account(row.account(), credentials).is_some())
     }
     pub(super) fn limits(
         &self,
@@ -259,7 +266,11 @@ impl View {
             .skip(page.page * PAGE_ROWS)
             .take(PAGE_ROWS)
             .find(|row| row.account.id == id)?;
-        Some(Self::workspace_quota_action_for(row, page))
+        let action = Self::workspace_quota_action_for(row, page);
+        action
+            .pin
+            .current(&self.data, &self.credentials)
+            .then_some(action)
     }
     fn workspace_quota_change_page(
         &mut self,

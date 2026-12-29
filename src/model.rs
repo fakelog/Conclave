@@ -894,6 +894,25 @@ pub struct Conversation {
     pub account: Id,
     pub messages: Vec<Message>,
 }
+/// A borrowed display-only row, bound to the snapshot used for eligibility.
+/// Private fields prevent creating one for a hidden/archived direct route.
+#[derive(Clone, Copy)]
+pub struct DirectDisplayAccount<'a> {
+    snapshot: &'a Snapshot,
+    account: &'a Account,
+    pinned: bool,
+}
+impl<'a> DirectDisplayAccount<'a> {
+    pub fn snapshot(self) -> &'a Snapshot {
+        self.snapshot
+    }
+    pub fn account(self) -> &'a Account {
+        self.account
+    }
+    pub fn pinned(self) -> bool {
+        self.pinned
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
@@ -1287,6 +1306,62 @@ impl Snapshot {
             .find(|a| a.id == id)
             .ok_or(Error::NotFound)
     }
+    /// Ephemeral, ordered direct-chat presentation rows. This avoids
+    /// reconstructing the whole membership map for each account on paint.
+    /// Never use a displayed row to authorize a later operation: callbacks
+    /// still reacquire active_account/active_account_for from current state.
+    pub fn direct_display_roster(&self) -> Vec<DirectDisplayAccount<'_>> {
+        let mut seen = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        let mut blocked: BTreeSet<_> = self
+            .rooms
+            .iter()
+            .flat_map(|r| r.members.iter().copied())
+            .collect();
+        for account in &self.accounts {
+            if !seen.insert(account.id) {
+                duplicates.insert(account.id);
+            } else if self.is_account_archived(account.id) {
+                blocked.insert(account.id);
+            }
+        }
+        // For a direct (not archived/group-owned) account, an exact Dot
+        // alias only blocks if the OTHER identity is archived or grouped.
+        // Include even malformed/duplicate other accounts just as the
+        // singleton fences do; do not require their Account validation.
+        let mut profiles = BTreeSet::new();
+        let mut rooms = BTreeSet::new();
+        for account in &self.accounts {
+            if account.provider == Provider::Dot && blocked.contains(&account.id) {
+                profiles.extend(account.remote_profile.as_deref());
+                rooms.extend(account.remote_room.as_deref());
+            }
+        }
+        let pins: BTreeSet<_> = self.pinned_accounts.iter().copied().collect();
+        self.accounts
+            .iter()
+            .filter(|account| {
+                !duplicates.contains(&account.id)
+                    && !blocked.contains(&account.id)
+                    && (account.provider != Provider::Dot
+                        || (!account
+                            .remote_profile
+                            .as_deref()
+                            .is_some_and(|p| profiles.contains(p))
+                            && !account
+                                .remote_room
+                                .as_deref()
+                                .is_some_and(|r| rooms.contains(r))))
+                    && account.validate().is_ok()
+            })
+            .map(|account| DirectDisplayAccount {
+                snapshot: self,
+                account,
+                pinned: pins.contains(&account.id),
+            })
+            .collect()
+    }
+
     /// Whether the exact local account belongs in the pinned direct-bot
     /// grid. Group ownership and ambiguous aliases always hide the tile;
     /// neither changes nor transfers its stored local preference.
@@ -2036,5 +2111,157 @@ mod account_pin_tests {
         assert!(reopened.is_account_pinned(id));
         store.save_account_pin(&mut reopened, id, false).unwrap();
         assert!(!store.load().unwrap().is_account_pinned(id));
+    }
+}
+
+#[cfg(test)]
+mod direct_display_roster_tests {
+    use super::*;
+    use crate::{Room, RoomMode, active_route::RouteUse};
+
+    fn account(name: &str) -> Account {
+        let mut a = Account::new(name, Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        a.remote_profile = Some(format!("profile-{name}"));
+        a.remote_room = Some(format!("room-{name}"));
+        a
+    }
+
+    fn lifecycle(state: &mut Snapshot, id: Id, revision: Id, value: &str) {
+        state.account_lifecycle.push(
+            serde_json::from_value(serde_json::json!({
+                "account": id,
+                "revision": revision,
+                "state": value,
+            }))
+            .unwrap(),
+        );
+    }
+
+    fn oracle(state: &Snapshot) -> Vec<(Id, bool)> {
+        state
+            .accounts
+            .iter()
+            .filter(|a| state.active_account_for(a, RouteUse::Direct).is_ok())
+            .map(|a| (a.id, state.is_account_pinned(a.id)))
+            .collect()
+    }
+
+    fn compare(state: &Snapshot) -> Vec<(Id, bool)> {
+        let actual = state
+            .direct_display_roster()
+            .into_iter()
+            .map(|row| {
+                assert!(std::ptr::eq(row.snapshot(), state));
+                (row.account().id, row.pinned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, oracle(state));
+        actual
+    }
+
+    #[test]
+    fn direct_display_roster_matches_gate_for_aliases_lifecycle_and_invalid_records() {
+        let mut state = Snapshot::default();
+        let (a, mut b, c, d, e, f, g, h) = (
+            account("a"),
+            account("b"),
+            account("c"),
+            account("d"),
+            account("e"),
+            account("f"),
+            account("g"),
+            account("h"),
+        );
+        b.remote_profile = a.remote_profile.clone();
+        state.accounts = vec![
+            a.clone(),
+            b.clone(),
+            c.clone(),
+            d.clone(),
+            e.clone(),
+            f.clone(),
+            g.clone(),
+            h.clone(),
+        ];
+        state.pinned_accounts.extend([a.id, b.id, c.id, d.id, g.id]);
+        state.validate().unwrap();
+        // Separate direct aliases remain visible, existing exact direct-owned
+        // pins remain in stable account order.
+        assert_eq!(compare(&state).len(), 8);
+        // Grouped alias is hidden from all direct surfaces including pinned.
+        let mut grouped = state.clone();
+        grouped
+            .rooms
+            .push(Room::new("group", vec![a.id], RoomMode::Manual).unwrap());
+        grouped.validate().unwrap();
+        assert_eq!(compare(&grouped).len(), 6);
+        // Malformed repeated same-group membership or second group cannot
+        // resurrect a grouped account or its alias.
+        grouped.rooms[0].members.push(a.id);
+        compare(&grouped);
+        grouped
+            .rooms
+            .push(Room::new("duplicate group", vec![a.id], RoomMode::Manual).unwrap());
+        compare(&grouped);
+        // Archive and restored revisions, with intentionally malformed
+        // lifecycle records. Alias matching remains exact profile OR room.
+        let mut archived = state.clone();
+        lifecycle(&mut archived, c.id, Id::new_v4(), "archived");
+        lifecycle(&mut archived, d.id, Id::new_v4(), "active");
+        archived.validate().unwrap();
+        assert_eq!(compare(&archived).len(), 7);
+        archived.accounts[4].remote_room = c.remote_room.clone();
+        archived.accounts[4].dot_account_id = Some("other-workspace".into());
+        assert_eq!(compare(&archived).len(), 6);
+        lifecycle(&mut archived, d.id, Id::new_v4(), "active");
+        lifecycle(&mut archived, f.id, Id::nil(), "active");
+        archived.accounts[6].remote_profile = f.remote_profile.clone();
+        archived.accounts[7].name.clear();
+        assert_eq!(compare(&archived), vec![(a.id, true), (b.id, true)]);
+        // Duplicate IDs excluded as candidate but still participate as
+        // OTHER aliases when they have a blocking membership/lifecycle.
+        let mut duplicate = state.clone();
+        let mut dup = c.clone();
+        dup.remote_profile = a.remote_profile.clone();
+        duplicate.accounts.push(dup);
+        assert_eq!(compare(&duplicate).len(), 7);
+        duplicate
+            .rooms
+            .push(Room::new("group", vec![c.id, Id::new_v4()], RoomMode::Manual).unwrap());
+        assert_eq!(compare(&duplicate).len(), 5);
+        // Non-Dot account with overlapping profile is not a Dot alias.
+        let mut non_dot = state;
+        non_dot.accounts[1].provider = Provider::MetaMuse;
+        non_dot
+            .rooms
+            .push(Room::new("group", vec![a.id], RoomMode::Manual).unwrap());
+        assert_eq!(compare(&non_dot).len(), 7);
+    }
+
+    #[test]
+    fn direct_display_roster_valid_limit_fixture_includes_exact_pin_order() {
+        let mut state = Snapshot::default();
+        for n in 0..512 {
+            let a = account(&format!("bot-{n}"));
+            if n < 256 {
+                state
+                    .rooms
+                    .push(Room::new(&format!("group-{n}"), vec![a.id], RoomMode::Manual).unwrap());
+            }
+            if n % 3 == 0 {
+                // Retained hidden preferences can also stay pinned.
+                state.pinned_accounts.push(a.id);
+            }
+            if (256..320).contains(&n) {
+                lifecycle(&mut state, a.id, Id::new_v4(), "archived");
+            }
+            state.accounts.push(a);
+        }
+        state.validate().unwrap();
+        let expected = compare(&state);
+        assert_eq!(expected.len(), 192);
+        assert_eq!(expected.first().unwrap().0, state.accounts[320].id);
+        assert_eq!(expected.last().unwrap().0, state.accounts[511].id);
+        assert_eq!(expected.iter().filter(|(_, p)| *p).count(), 64);
     }
 }
