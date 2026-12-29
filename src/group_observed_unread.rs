@@ -1012,6 +1012,15 @@ mod tests {
     #[test]
     fn group_marker_index_isolates_identical_remote_ids_across_members_and_routes() {
         let (mut state, mut credentials, group, first, mut unread) = indexed_fixture(12, 4);
+        // Verified normalization owns source order; use an actually marked
+        // first-member remote key rather than guessing the last wire ID.
+        let shared_remote = unread.markers[&group]
+            .rows
+            .values()
+            .next()
+            .unwrap()
+            .remote_id
+            .clone();
         let mut second = Account::new(
             "synthetic second",
             Provider::Dot,
@@ -1032,9 +1041,8 @@ mod tests {
             .unwrap()
             .joined_at_ms = 100_000;
         let epoch = state.rooms[0].member_epoch(second.id).unwrap();
-        let mut items: Vec<_> = (8..12)
-            .map(|n| wire(&format!("fixture-{n}"), 100_200 + n))
-            .collect();
+        let mut items = vec![wire(&shared_remote, 100_200)];
+        items.extend((1..4).map(|n| wire(&format!("second-only-{n}"), 100_200 + n)));
         for item in &mut items {
             item["room_id"] = json!("second-room");
             item["content"]["text"] = json!("second member fixture");
@@ -1054,7 +1062,7 @@ mod tests {
             projected.final_deliverable = false;
             projected.dot_observation = None;
             // First member has four markers; second has just one.
-            if stamp.remote_id == "fixture-8" {
+            if stamp.remote_id == shared_remote {
                 markers.rows.insert(projected.id, stamp.clone());
             }
             state.rooms[0]
@@ -1077,7 +1085,7 @@ mod tests {
         let shared = |member| {
             let (&id, stamp) = visible
                 .iter()
-                .find(|(_, stamp)| stamp.member == member && stamp.remote_id == "fixture-8")
+                .find(|(_, stamp)| stamp.member == member && stamp.remote_id == shared_remote)
                 .unwrap();
             (id, stamp.clone())
         };
@@ -1101,8 +1109,8 @@ mod tests {
 
         let mut deleted = state.clone();
         deleted.dot_tombstones = serde_json::from_value(json!({"rows":[
-            deletion(&first, "fixture-8", "fixture-room"),
-            deletion(&second, "fixture-8", "other-historical-room")
+            deletion(&first, &shared_remote, "fixture-room"),
+            deletion(&second, &shared_remote, "other-historical-room")
         ]}))
         .unwrap();
         deleted.validate().unwrap();
