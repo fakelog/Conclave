@@ -6481,10 +6481,17 @@ impl View {
         cx.notify();
     }
     fn choose_dot_files(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if self.reply_files_local_active()
+        use gpui_kit::component::WindowExt as _;
+        if w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+            || self.reply_files_local_active()
             || self.selection != Selection::Account(id)
             || self.group_management
             || self.app_settings_open
+            || self.adding
+            || self.room_creating
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
             || self.install_account_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
@@ -6518,6 +6525,15 @@ impl View {
             return;
         }
         self.inspector = true;
+        // Scope is captured after the intentional Media transition. The
+        // asynchronous system picker must not survive a same-account
+        // details/Settings round trip. Local selection still needs no secret.
+        let route_generation = self.profile_switch_route_generation;
+        let settings_generation = self.app_settings_scope_generation;
+        let credential_generation = self.credentials.generation(id);
+        let Ok(lifecycle_revision) = self.data.account_lifecycle_revision(id) else {
+            return;
+        };
         let mixed_pin = self.mixed_picker_pin(id, cx);
         let token = Id::new_v4();
         self.dot_picker_request = Some(token);
@@ -6535,6 +6551,12 @@ impl View {
                 if this.dot_picker_request!=Some(token) {return;}
                 this.dot_picker_request=None;
                 if this.selection!=Selection::Account(id) || this.group_management || this.app_settings_open
+                    || this.adding || this.room_creating || this.command_palette.is_some() || this.saved_document.is_some()
+                    || w.has_active_dialog(cx) || w.has_active_sheet(cx)
+                    || this.profile_switch_route_generation!=route_generation
+                    || this.app_settings_scope_generation!=settings_generation
+                    || this.credentials.generation(id)!=credential_generation
+                    || this.data.account_lifecycle_revision(id).ok()!=Some(lifecycle_revision)
                     || this.dot_pane!=DotPane::Media || !this.inspector
                     || this.install_account_dialog.is_some() || this.clear_account_dialog.is_some() || this.remove_unused_dialog.is_some() || this.account_lifecycle_dialog.is_some() || this.archived_history_dialog.is_some() || this.sections_dialog.is_some() || this.rename_dialog.is_some()
                     || this.workbench_tool.is_some()

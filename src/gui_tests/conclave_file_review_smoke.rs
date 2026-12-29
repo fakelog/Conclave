@@ -346,8 +346,51 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
     let selected = vec![path.clone(), second.clone()];
     let id = ids[0];
     let other = ids[1];
+    // Use the real Kit Root so dialog/sheet checks have the same owner as
+    // the production chooser even though the OS response is simulated.
+    struct PickerWindow {
+        handle: gpui_kit::AnyWindowHandle,
+        view: Entity<View>,
+    }
+    impl PickerWindow {
+        fn update<R>(
+            &self,
+            cx: &mut gpui_kit::TestAppContext,
+            update: impl FnOnce(&mut View, &mut gpui_kit::Window, &mut gpui_kit::Context<View>) -> R,
+        ) -> gpui_kit::Result<R> {
+            cx.update_window(self.handle, |_, w, cx| {
+                self.view.update(cx, |v, cx| update(v, w, cx))
+            })
+        }
+    }
+    let cell = Rc::new(RefCell::new(None::<Entity<View>>));
+    let capture = cell.clone();
     cx.update(gpui_kit::init);
-    let window = cx.add_window(move |w, cx| View::new(store, data, w, cx));
+    let opening = cx.update(move |cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1440.), px(900.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |w, cx| {
+                let view = cx.new(move |cx| View::new(store, data, w, cx));
+                *capture.borrow_mut() = Some(view.clone());
+                view
+            },
+        )
+    });
+    cx.run_until_parked();
+    let window = PickerWindow {
+        handle: cx.update(|cx| cx.windows().last().copied()).unwrap(),
+        view: cell.borrow_mut().take().unwrap(),
+    };
+    drop(opening);
     window
         .update(cx, |v, w, cx| {
             v.navigate(Selection::Account(id), w, cx);
@@ -363,6 +406,51 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
     window
         .update(cx, |v, w, cx| {
             assert!(v.picked_dot_files.is_none() && v.dot_picker_request.is_none());
+            v.choose_dot_files(id, w, cx);
+            let generation = v.profile_switch_route_generation;
+            v.toggle_conversation_details(w, cx);
+            assert!(!v.inspector);
+            v.toggle_conversation_details(w, cx);
+            assert!(v.inspector && v.dot_pane == DotPane::Media);
+            assert_ne!(generation, v.profile_switch_route_generation);
+        })
+        .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            assert!(v.selection == Selection::Account(id));
+            assert!(v.dot_picker_request.is_none() && v.picked_dot_files.is_none());
+            assert!(v.dot_files.is_none() && v.dot_image.is_none() && v.busy.is_empty());
+            assert!(v.dot_files_input.read(cx).value().is_empty());
+            assert!(v.status.contains("chooser result discarded"));
+            assert!(!path.exists());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            // The same endpoint is selected throughout a Settings round
+            // trip. The native response must not restore the old grant.
+            v.choose_dot_files(id, w, cx);
+            let generation = v.app_settings_scope_generation;
+            v.open_app_settings(w, cx);
+            assert!(v.app_settings_open);
+            v.leave_app_settings(w, cx);
+            assert!(!v.app_settings_open);
+            assert_ne!(generation, v.app_settings_scope_generation);
+        })
+        .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    let stale_image = dir.path().join("stale-settings.png");
+    cx.simulate_path_prompt_response(|_| Some(vec![stale_image.clone()]));
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            assert!(v.selection == Selection::Account(id) && v.inspector);
+            assert!(v.dot_picker_request.is_none() && v.picked_dot_files.is_none());
+            assert!(v.dot_files.is_none() && v.dot_image.is_none() && v.busy.is_empty());
+            assert!(v.dot_files_input.read(cx).value().is_empty());
+            assert!(v.status.contains("chooser result discarded"));
+            assert!(!stale_image.exists());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
             v.choose_dot_files(id, w, cx);
         })
         .unwrap();
