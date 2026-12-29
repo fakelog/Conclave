@@ -92,7 +92,7 @@ mod tests {
     use super::*;
     use crate::*;
     use conclave::{dot::RemoteAttachment, dot_media_rows::observed_media_rows};
-    use gpui_kit::test::{TestQueryExt, TestWindowExt};
+    use gpui_kit::test::TestWindowExt;
     use std::{cell::RefCell, rc::Rc};
 
     fn fixture(base: &Snapshot, account: Id, other: Id, count: usize) -> Snapshot {
