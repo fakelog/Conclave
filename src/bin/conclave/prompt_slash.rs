@@ -98,10 +98,15 @@ impl SlashKeyboard {
             *self = Self::default();
         }
     }
-    fn sync(&mut self, fresh: Option<SlashSuggestions>) {
-        if self.scope.as_deref() != fresh.as_ref() {
+    fn sync(&mut self, fresh: Option<Arc<SlashSuggestions>>) {
+        let unchanged = match (&self.scope, &fresh) {
+            (None, None) => true,
+            (Some(previous), Some(current)) => Arc::ptr_eq(previous, current),
+            _ => false,
+        };
+        if !unchanged {
             *self = Self {
-                scope: fresh.map(Arc::new),
+                scope: fresh,
                 ..Self::default()
             };
         }
@@ -263,7 +268,7 @@ impl View {
             .map(|id| Some((id, self.data.account_lifecycle_revision(id).ok()?)))
             .collect()
     }
-    fn slash_suggestions(&self, cx: &App) -> Option<SlashSuggestions> {
+    fn slash_suggestions(&self, cx: &App) -> Option<Arc<SlashSuggestions>> {
         // The group @ completion has priority in both the visible panel and
         // action capture. The two token grammars are distinct; if a stale
         // menu overlaps, fail closed rather than choose either candidate.
@@ -274,6 +279,28 @@ impl View {
         let lifecycle = self.slash_lifecycle(&pin)?;
         let results = self.data.prompts.search(&pin.query.query).ok()?;
         let count = results.len();
+        // Reacquire every exact route/draft field and current search result
+        // before reusing the existing owned slate. An unchanged Arrow-key
+        // repaint need not clone or parse up to 50 complete template bodies.
+        // Classification is a pure function of the identical full bodies;
+        // action-time validation and review still run afresh.
+        if let Some(current) = self.slash_keyboard.scope.as_ref().filter(|scope| {
+            scope.pin == pin
+                && scope.lifecycle == lifecycle
+                && scope.navigation == self.profile_switch_route_generation
+                && scope.settings == self.app_settings_scope_generation
+                && scope.draft_revision == self.dot_starter_draft_revision
+                && scope.pane == self.dot_pane
+                && scope.page == self.workbench_page
+                && scope.count == count
+                && results
+                    .iter()
+                    .copied()
+                    .take(MAX_VISIBLE_SLASH)
+                    .eq(scope.items.iter())
+        }) {
+            return Some(current.clone());
+        }
         let items: Vec<_> = results
             .into_iter()
             .take(MAX_VISIBLE_SLASH)
@@ -292,7 +319,7 @@ impl View {
             .enumerate()
             .filter_map(|(i, kind)| (*kind != SlashKind::Invalid).then_some(i))
             .collect();
-        Some(SlashSuggestions {
+        Some(Arc::new(SlashSuggestions {
             pin,
             items,
             count,
@@ -304,7 +331,7 @@ impl View {
             draft_revision: self.dot_starter_draft_revision,
             pane: self.dot_pane,
             page: self.workbench_page,
-        })
+        }))
     }
     pub(super) fn reconcile_slash_keyboard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let fresh = if w.has_active_dialog(cx) || w.has_active_sheet(cx) || w.has_active_prompt() {
