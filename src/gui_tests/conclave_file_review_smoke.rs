@@ -3209,8 +3209,14 @@ fn exercise_received_download_section(width: f32, height: f32) {
             cx.notify();
         });
         w.render_frame(app);
-        assert_eq!(w.find("dot-download-0").label(), Some("Save fixture.txt…"));
-        assert_eq!(w.find("dot-download-1").label(), Some("Save opaque.txt…"));
+        assert_eq!(
+            w.find("dot-download-0").label(),
+            Some("Save room attachment fixture.txt (file_fixture)")
+        );
+        assert_eq!(
+            w.find("dot-download-1").label(),
+            Some("Save room attachment opaque.txt (CalpicoFile_fixture)")
+        );
         assert!(w.try_find("dot-download-2").is_none());
         assert!(w.try_find(known_alternative.clone()).is_some());
         assert!(w.try_find(known_history.clone()).is_some());
