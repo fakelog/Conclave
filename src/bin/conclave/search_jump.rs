@@ -17,6 +17,11 @@ pub(super) struct ArtifactJumpPin {
     final_revision: Id,
     key: JumpKey,
 }
+#[derive(Clone, PartialEq, Eq)]
+struct WorkspaceDeliveryJumpPin {
+    header: WorkspaceHeaderPin,
+    key: JumpKey,
+}
 pub(super) struct DirectReveal {
     key: JumpKey,
     navigation: Id,
@@ -82,6 +87,64 @@ impl View {
             && !self.attachment_draft_pending(cx)
             && self.dot_picker_request.is_none()
             && self.group_forward.is_none()
+    }
+    fn workspace_delivery_jump_ready(&self, cx: &App) -> bool {
+        !self.workspace_artifacts
+            && self.local_history_jump_ready(cx)
+            && !self.quick_brief.lifecycle_draft_pending(cx)
+            && !self.room_file_save_active()
+            && !self.account_file_save_active()
+            && !self.history_media_save_active()
+            && self.library_url_picker.is_none()
+    }
+    fn workspace_delivery_jump_pin_for_key(
+        &self,
+        key: JumpKey,
+        cx: &App,
+    ) -> Option<WorkspaceDeliveryJumpPin> {
+        self.workspace_delivery_jump_ready(cx)
+            .then_some(WorkspaceDeliveryJumpPin {
+                header: self.workspace_header_pin()?,
+                key,
+            })
+    }
+    fn workspace_delivery_jump_pin(&self, id: Id, cx: &App) -> Option<WorkspaceDeliveryJumpPin> {
+        self.workspace_delivery_jump_pin_for_key(
+            conclave::workspace_status::latest_direct_delivery_jump(&self.data, id)?,
+            cx,
+        )
+    }
+    fn open_workspace_delivery_jump(
+        &mut self,
+        pin: &WorkspaceDeliveryJumpPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Source::Account(id) = *pin.key.source() else {
+            return false;
+        };
+        if !self.workspace_header_current(&pin.header, w, cx)
+            || !self.workspace_jump_available(w, cx)
+            || self.workspace_delivery_jump_pin(id, cx).as_ref() != Some(pin)
+        {
+            return false;
+        }
+        self.open_local_history_jump(&pin.key, w, cx)
+    }
+    pub(super) fn workspace_delivery_record_button(
+        &self,
+        id: Id,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        let key = conclave::workspace_status::latest_direct_delivery_jump(&self.data, id)?;
+        let pin = self.workspace_delivery_jump_pin_for_key(key, cx);
+        Some(Button::new(SharedString::from(format!("workspace-delivery-{id}")))
+            .small().outline().label("Open latest delivery record")
+            .tooltip("Reveal the latest eligible local Failed or unreviewed Unknown message. No retry, acknowledgement or observation.")
+            .disabled(pin.is_none())
+            .on_click(cx.listener(move|v,_,w,cx|{
+                if let Some(pin)=pin.as_ref(){v.open_workspace_delivery_jump(pin,w,cx);}
+            })))
     }
     pub(super) fn artifact_jump_pin(
         &self,
@@ -193,6 +256,277 @@ mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt;
     use std::{cell::RefCell, rc::Rc};
+    #[::core::prelude::v1::test]
+    fn native_workspace_latest_delivery_record_reveals_exact_local_row() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            for count in [24, 600] {
+                std::thread::Builder::new()
+                    .name(format!("workspace-delivery-{width}-{count}"))
+                    .stack_size(64 * 1024 * 1024)
+                    .spawn(move || exercise_delivery_record(width, height, count))
+                    .unwrap()
+                    .join()
+                    .unwrap();
+            }
+        }
+    }
+    fn exercise_delivery_record(width: f32, height: f32, count: usize) {
+        use gpui_kit::component::WindowExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut account = Account::new(
+            "Direct delivery",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        account.remote_profile = Some("fixture-profile".into());
+        account.remote_room = Some("fixture-room".into());
+        let direct = account.id;
+        data.add_account(account.clone()).unwrap();
+        let member = Account::new(
+            "Grouped private delivery",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let member_id = member.id;
+        data.add_account(member).unwrap();
+        data.append(
+            member_id,
+            Message::new(
+                Role::User,
+                "Grouped journal".into(),
+                None,
+                Delivery::Unknown,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        data.create_owned_room("Group", vec![member_id], RoomMode::Manual)
+            .unwrap();
+        let other = Account::new(
+            "Non-Dot",
+            Provider::OpenAiCompatible,
+            Provider::OpenAiCompatible.default_url(),
+            "fixture",
+        )
+        .unwrap();
+        let other_id = other.id;
+        data.add_account(other).unwrap();
+        data.append(
+            other_id,
+            Message::new(
+                Role::User,
+                "Other provider failure".into(),
+                None,
+                Delivery::Failed,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let index = count / 3;
+        let mut target = None;
+        let mut previous = None;
+        for i in 0..count {
+            let (role, delivery) = if i == 2 {
+                (Role::User, Delivery::Failed)
+            } else if i == index {
+                (Role::User, Delivery::Unknown)
+            } else {
+                (Role::Assistant, Delivery::Accepted)
+            };
+            let mut row = Message::new(role, format!("Synthetic row {i}"), None, delivery).unwrap();
+            row.created_at_ms = i as u64 + 1;
+            if i == index {
+                row.remote_id = Some("fixture-unknown".into());
+                target = Some(row.id);
+            }
+            if i == 2 {
+                previous = Some(row.id);
+            }
+            data.append(direct, row).unwrap();
+        }
+        let target = target.unwrap();
+        let previous = previous.unwrap();
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        cx.update(gpui_kit::init);
+        let opening = cx.update(move |app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                app,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        cx.run_until_parked();
+        let window = cx.update(|app| app.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let button = SharedString::from(format!("workspace-delivery-{direct}"));
+        let old = cx
+            .update_window(window, |_, w, app| {
+                view.update(app, |v, cx| v.navigate(Selection::Workspace, w, cx));
+                w.render_frame(app);
+                assert!(
+                    w.try_find(SharedString::from(format!(
+                        "workspace-route-Account({direct})"
+                    )))
+                    .is_some()
+                );
+                assert!(
+                    w.try_find(SharedString::from(format!(
+                        "workspace-delivery-{member_id}"
+                    )))
+                    .is_none()
+                );
+                assert!(
+                    w.try_find(SharedString::from(format!("workspace-delivery-{other_id}")))
+                        .is_none()
+                );
+                let old = view
+                    .read(app)
+                    .workspace_delivery_jump_pin(direct, app)
+                    .unwrap();
+                assert_eq!(old.key.message(), target);
+                old
+            })
+            .unwrap();
+        cx.update_window(window,|_,w,app|{
+            view.update(app,|v,cx|{
+                let original=v.data.clone();
+                let row=Message::new(Role::User,"New failure".into(),None,Delivery::Failed).unwrap();
+                v.data.append(direct,row).unwrap();
+                assert!(!v.open_workspace_delivery_jump(&old,w,cx));
+                v.data=original.clone();
+                v.data.conversations.get_mut(&direct).unwrap().messages[index].outbox_reviewed_at_ms=Some(1);
+                assert_eq!(v.workspace_delivery_jump_pin(direct,cx).unwrap().key.message(),previous);
+                assert!(!v.open_workspace_delivery_jump(&old,w,cx));
+                v.data=original.clone();
+                v.data.merge_dot_page(direct,conclave::dot::tombstone_page_for_desktop_fixture(&account,"fixture-unknown").unwrap()).unwrap();
+                assert_eq!(v.workspace_delivery_jump_pin(direct,cx).unwrap().key.message(),previous);
+                assert!(!v.open_workspace_delivery_jump(&old,w,cx));
+                v.data=original.clone();
+                let mut alias=account.clone();alias.id=Id::new_v4();alias.name="Alias".into();v.data.add_account(alias).unwrap();
+                assert!(!v.open_workspace_delivery_jump(&old,w,cx));
+                v.data=original.clone();
+                v.data.create_owned_room("Changed group",vec![direct],RoomMode::Manual).unwrap();
+                assert!(!v.open_workspace_delivery_jump(&old,w,cx));
+                v.data=original.clone();
+                let mut json=serde_json::to_value(&v.data).unwrap();
+                json["account_lifecycle"]=serde_json::json!([{"account":direct,"revision":Id::new_v4(),"state":"active"}]);
+                v.data=serde_json::from_value(json).unwrap();v.data.validate().unwrap();
+                assert!(!v.open_workspace_delivery_jump(&old,w,cx));
+                v.data=original;
+                v.composer.update(cx,|i,cx|i.set_value("keep unrelated draft",w,cx));
+                assert!(!v.open_workspace_delivery_jump(&old,w,cx));
+                assert_eq!(v.composer.read(cx).value().as_ref(),"keep unrelated draft");
+                v.composer.update(cx,|i,cx|i.set_value("",w,cx));
+                assert!(v.selection==Selection::Workspace);
+                cx.notify();
+            });
+            w.render_frame(app);w.click("quick-brief-input",app);w.input("Keep quick brief",app);
+            w.render_frame(app);
+            assert_eq!(w.find(button.clone()).disabled(),Some(true));
+            view.update(app,|v,cx|assert!(!v.open_workspace_delivery_jump(&old,w,cx)));
+            assert!(view.read(app).quick_brief.lifecycle_draft_pending(app));
+            w.press("ctrl-a",app);w.press("backspace",app);
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            w.render_frame(app);
+            assert!(!view.read(app).quick_brief.lifecycle_draft_pending(app));
+            let modal = w.open_dialog(app, |d, _, _| d.title("Synthetic covering decision"));
+            view.update(app, |v, cx| {
+                assert!(!v.open_workspace_delivery_jump(&old, w, cx))
+            });
+            w.close_dialog_by_id(modal, app);
+        })
+        .unwrap();
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, app| {
+            view.update(app, |v, cx| {
+                v.navigate(Selection::Search, w, cx);
+                v.navigate(Selection::Workspace, w, cx);
+                assert!(!v.open_workspace_delivery_jump(&old, w, cx));
+            });
+            w.render_frame(app);
+            // Real pointer wheel, not only registered or clipped visibility.
+            for _ in 0..20 {
+                let row = w.find(button.clone());
+                let pane = w.find("workspace-overview-scroll").bounds();
+                let center = row.bounds().center();
+                if row.visible()
+                    && center.y > pane.origin.y + px(2.)
+                    && center.y < pane.origin.y + pane.size.height - px(2.)
+                {
+                    break;
+                }
+                let delta = (pane.center().y - center.y).clamp(px(-180.), px(180.));
+                w.scroll(
+                    "workspace-overview-scroll",
+                    ScrollDelta::Pixels(point(px(0.), delta)),
+                    app,
+                );
+                w.render_frame(app);
+            }
+            let row = w.find(button.clone());
+            let pane = w.find("workspace-overview-scroll").bounds();
+            assert!(
+                row.visible()
+                    && row.bounds().center().y > pane.origin.y
+                    && row.bounds().center().y < pane.origin.y + pane.size.height
+            );
+            assert_ne!(row.disabled(), Some(true));
+            w.click(button, app);
+            w.render_frame(app);
+            let v = view.read(app);
+            assert!(v.selection == Selection::Account(direct));
+            assert!(
+                w.find(SharedString::from(format!("chat-message-{target}")))
+                    .visible()
+            );
+            assert_eq!(v.data.messages(direct)[index].delivery, Delivery::Unknown);
+            assert!(
+                v.data.messages(direct)[index]
+                    .outbox_reviewed_at_ms
+                    .is_none()
+            );
+            assert!(v.dot_watch.is_none() && v.dot_live.is_none() && v.group_watch.is_none());
+            assert!(
+                v.dot_watch_leases.is_empty()
+                    && v.group_observation_leases.is_empty()
+                    && v.busy.is_empty()
+            );
+            assert!(v.credentials.is_empty() && v.data.messages(member_id).len() == 1);
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        })
+        .unwrap();
+    }
     #[::core::prelude::v1::test]
     fn native_global_search_reveals_exact_local_direct_and_public_group() {
         for (width, height, count) in [(1440., 900., 600), (1024., 768., 24)] {

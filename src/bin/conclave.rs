@@ -12706,10 +12706,15 @@ impl View {
                 .when(
                     status.unresolved_delivery + status.failed_delivery > 0,
                     |row| {
+                        let exact = match target {
+                            Target::Account(id) => self.workspace_delivery_record_button(*id, cx),
+                            _ => None,
+                        };
                         row.child(div().text_xs().child(format!(
                             "Delivery: {} unknown · {} failed",
                             status.unresolved_delivery, status.failed_delivery
                         )))
+                        .when_some(exact, |row, button| row.child(button))
                     },
                 )
                 .when(status.native_unresolved > 0, |row| {

@@ -150,7 +150,8 @@ impl View {
         }
         true
     }
-    fn workspace_jump_available(&self, w: &mut Window, cx: &mut App) -> bool {
+    // Shared preflight for explicit local Workspace message-navigation actions.
+    pub(super) fn workspace_jump_available(&self, w: &mut Window, cx: &mut App) -> bool {
         if w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
             || w.has_active_prompt()
