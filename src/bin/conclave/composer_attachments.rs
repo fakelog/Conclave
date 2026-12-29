@@ -55,6 +55,75 @@ fn matching_picker(picked: &PickedDotFiles, account: &Account, chips: &[FileChip
             .all(|(path, chip)| path == &chip.path)
 }
 
+/// Exact unreviewed native grant. A second chooser may extend it only
+/// after revalidating the full original route, caption and raw row metadata.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct AppendPin {
+    picked: PickedDotFiles,
+    rows: SharedString,
+    revision: Id,
+    caption: SharedString,
+    caption_revision: Id,
+    root: SharedString,
+    lifecycle: Option<Id>,
+    credential: Option<Id>,
+    navigation: Id,
+    settings: Id,
+    pane: DotPane,
+    inspector: bool,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ChooserActionPin {
+    account: Account,
+    lifecycle: Option<Id>,
+    credential: Option<Id>,
+    navigation: Id,
+    settings: Id,
+    pane: DotPane,
+    inspector: bool,
+    rows_revision: Id,
+    append: Option<AppendPin>,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct DropPin {
+    route: conclave::local_drafts::RoutePin,
+    append: Option<AppendPin>,
+}
+fn append_selection(
+    pin: &AppendPin,
+    paths: Vec<std::path::PathBuf>,
+) -> conclave::Result<(PickedDotFiles, String)> {
+    if paths.is_empty()
+        || paths.len() > conclave::dot_upload::MAX_FILES.saturating_sub(pin.picked.paths.len())
+        || paths.iter().any(|p| p.as_os_str().len() > 4096)
+    {
+        return Err(Error::Limit);
+    }
+    let PickedDotSelection::Generic(mut added, new_rows) =
+        PickedDotFiles::classify(pin.picked.target.clone(), paths)?
+    else {
+        return Err(Error::Invalid(
+            "add generic files only; images and mixed batches need a separate selection",
+        ));
+    };
+    let mut combined = pin.picked.clone();
+    let mut unique = combined.paths.iter().cloned().collect::<BTreeSet<_>>();
+    if !added.paths.iter().all(|p| unique.insert(p.clone())) {
+        return Err(Error::Conflict);
+    }
+    combined.paths.append(&mut added.paths);
+    let rows = format!(
+        "{}{}{}",
+        pin.rows,
+        if pin.rows.ends_with('\n') { "" } else { "\n" },
+        new_rows
+    );
+    let parsed = chips(&rows)?;
+    if !matching_picker(&combined, &combined.target, &parsed) {
+        return Err(Error::Conflict);
+    }
+    Ok((combined, rows))
+}
 impl View {
     fn composer_attachment_route(&self, id: Id) -> Option<&Account> {
         if self.selection != Selection::Account(id)
@@ -74,20 +143,154 @@ impl View {
             .map(|active| active.account())
             .filter(|a| a.provider == Provider::Dot)
     }
-    /// The composer accepts external paths only while an exact direct Dot
-    /// draft destination is visible and there is no existing attachment grant
-    /// or review to replace. A file-manager drop grants the listed paths,
-    /// never their parent directory.
-    pub(super) fn composer_drop_pin(
+    pub(super) fn attachment_rows_changed(&mut self, force: bool, cx: &App) {
+        let rows = self.dot_files_input.read(cx).value();
+        if force || rows != self.dot_files_observed_rows {
+            self.dot_files_observed_rows = rows;
+            self.dot_files_selection_revision = Id::new_v4();
+        }
+    }
+    pub(super) fn attachment_append_pin(&self, id: Id, cx: &App) -> Option<AppendPin> {
+        let account = self.composer_attachment_route(id)?;
+        if self.dot_picker_request.is_some()
+            || self.dot_files.is_some()
+            || self.dot_image.is_some()
+            || self.signed_files_dialog.is_some()
+            || self.mixed_attachment_active()
+            || self.reply_files_local_active()
+            || self.reply_intent_pending()
+            || self.native.has_draft(cx)
+            || self.prompt_fill.is_some()
+            || self.restored_draft_stale()
+            || self.dot_pane == DotPane::Native
+            || self.command_palette.is_some()
+            || self.saved_document.is_some()
+            || self.rename_dialog.is_some()
+            || self.memory_migration_dialog.is_some()
+            || self.direct_dot_send_blocked(id)
+        {
+            return None;
+        }
+        let picked = self.picked_dot_files.as_ref()?;
+        if picked.image || picked.paths.len() >= conclave::dot_upload::MAX_FILES {
+            return None;
+        }
+        let rows = self.dot_files_input.read(cx).value();
+        if !matching_picker(picked, account, &chips(&rows).ok()?) {
+            return None;
+        }
+        Some(AppendPin {
+            picked: picked.clone(),
+            rows,
+            revision: self.dot_files_selection_revision,
+            caption: self.composer.read(cx).value(),
+            caption_revision: self.dot_starter_draft_revision,
+            root: self.workspace_root.read(cx).value(),
+            lifecycle: self.data.account_lifecycle_revision(id).ok()?,
+            credential: self.credentials.generation(id),
+            navigation: self.profile_switch_route_generation,
+            settings: self.app_settings_scope_generation,
+            pane: self.dot_pane,
+            inspector: self.inspector,
+        })
+    }
+    pub(super) fn attachment_choose_reason(&self, id: Id, cx: &App) -> Option<&'static str> {
+        if self.composer_attachment_route(id).is_none()
+            || self.proxy_locked(id)
+            || self.reply_intent_pending()
+            || self.reply_files_local_active()
+        {
+            return Some("Attachment selection unavailable for this route or active work.");
+        }
+        if self.dot_picker_request.is_some() {
+            return Some("Finish or cancel the current file chooser.");
+        }
+        if (self.generic_files_pending(cx) || self.dot_image.is_some())
+            && self.attachment_append_pin(id, cx).is_none()
+        {
+            return Some(
+                "Review or discard the existing selection before choosing another batch (maximum 8 files).",
+            );
+        }
+        None
+    }
+    pub(super) fn attachment_chooser_action_pin(
         &self,
         id: Id,
         cx: &App,
-    ) -> Option<conclave::local_drafts::RoutePin> {
+    ) -> Option<ChooserActionPin> {
+        if self.attachment_choose_reason(id, cx).is_some() {
+            return None;
+        }
+        let account = self.composer_attachment_route(id)?.clone();
+        Some(ChooserActionPin {
+            account,
+            lifecycle: self.data.account_lifecycle_revision(id).ok()?,
+            credential: self.credentials.generation(id),
+            navigation: self.profile_switch_route_generation,
+            settings: self.app_settings_scope_generation,
+            pane: self.dot_pane,
+            inspector: self.inspector,
+            rows_revision: self.dot_files_selection_revision,
+            append: self.attachment_append_pin(id, cx),
+        })
+    }
+    pub(super) fn choose_attachment_action(
+        &mut self,
+        id: Id,
+        pin: &ChooserActionPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.attachment_chooser_action_pin(id, cx).as_ref() == Some(pin) {
+            self.choose_dot_files(id, w, cx);
+        }
+    }
+    pub(super) fn append_attachment_paths(
+        &mut self,
+        id: Id,
+        pin: &AppendPin,
+        paths: Vec<std::path::PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        if self.attachment_append_pin(id, cx).as_ref() != Some(pin) {
+            return "Add files discarded because the target or selection changed. Existing selection unchanged.".into();
+        }
+        match append_selection(pin, paths) {
+            Ok((picked, rows)) => {
+                self.dot_files_selection_revision = Id::new_v4();
+                self.dot_files_input
+                    .update(cx, |i, cx| i.set_value(rows.clone(), w, cx));
+                if self.dot_files_input.read(cx).value().as_ref() != rows {
+                    self.dot_files_input
+                        .update(cx, |i, cx| i.set_value(pin.rows.clone(), w, cx));
+                    return "No files added: exact row text could not be retained. Existing path grant unchanged; nothing read or uploaded.".into();
+                }
+                self.picked_dot_files = Some(picked);
+                "Files added to the existing selection. Review all files before sending; nothing read or uploaded.".into()
+            }
+            Err(e) => format!("No files added: {e}. Existing selection unchanged."),
+        }
+    }
+    pub(super) fn cancel_attachment_chooser(&mut self, expected: Id, cx: &mut Context<Self>) {
+        if self.dot_picker_request == Some(expected) {
+            self.dot_picker_request = None;
+            self.status =
+                "File chooser cancelled locally. Existing selection unchanged; nothing uploaded."
+                    .into();
+            cx.notify();
+        }
+    }
+    /// An exact direct Dot route accepts an initial selection or an append
+    /// to its unreviewed native generic grant. A file-manager drop grants
+    /// only the listed paths, never their parent directory.
+    pub(super) fn composer_drop_pin(&self, id: Id, cx: &App) -> Option<DropPin> {
         self.composer_attachment_route(id)?;
+        let append = self.attachment_append_pin(id, cx);
         if self.proxy_locked(id)
             || self.reply_intent_pending()
-            || self.generic_files_pending(cx)
-            || self.dot_image.is_some()
+            || ((self.generic_files_pending(cx) || self.dot_image.is_some()) && append.is_none())
             || self.restored_draft_stale()
             || self.rename_dialog.is_some()
             || self.command_palette.is_some()
@@ -96,18 +299,25 @@ impl View {
         {
             return None;
         }
-        self.current_draft_pin().ok()
+        Some(DropPin {
+            route: self.current_draft_pin().ok()?,
+            append,
+        })
     }
 
     pub(super) fn drop_composer_paths(
         &mut self,
         id: Id,
-        expected: &conclave::local_drafts::RoutePin,
+        expected: &DropPin,
         paths: &ExternalPaths,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.composer_drop_pin(id, cx).as_ref() != Some(expected) {
+            return;
+        }
+        use gpui_kit::component::WindowExt as _;
+        if w.has_active_dialog(cx) || w.has_active_sheet(cx) {
             return;
         }
         // Bound the incoming payload before cloning. The existing classifier
@@ -124,11 +334,17 @@ impl View {
             cx.notify();
             return;
         }
+        if let Some(pin) = expected.append.as_ref() {
+            self.status = self.append_attachment_paths(id, pin, paths.paths().to_vec(), w, cx);
+            cx.notify();
+            return;
+        }
         let Some(account) = self.composer_attachment_route(id).cloned() else {
             return;
         };
         self.status = match PickedDotFiles::classify(account, paths.paths().to_vec()) {
             Ok(PickedDotSelection::Generic(picked, rows)) => {
+                self.dot_files_selection_revision = Id::new_v4();
                 self.picked_dot_files = Some(picked);
                 self.dot_files_input
                     .update(cx, |input, cx| input.set_value(rows, w, cx));
@@ -165,6 +381,7 @@ impl View {
         &mut self,
         id: Id,
         expected_selection: &str,
+        revision: Id,
         chip: &FileChip,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -173,6 +390,7 @@ impl View {
             || self.dot_picker_request.is_some()
             || self.dot_image.is_some()
             || self.picked_image().is_some()
+            || self.dot_files_selection_revision != revision
             || self.dot_files_input.read(cx).value().as_ref() != expected_selection
         {
             return;
@@ -188,6 +406,7 @@ impl View {
             picked.paths.remove(index);
         }
         rows.remove(index);
+        self.dot_files_selection_revision = Id::new_v4();
         self.dot_files = None; // no partial reuse of reviewed bytes/digest
         if rows.is_empty() {
             self.picked_dot_files = None;
@@ -243,7 +462,8 @@ impl View {
         let border = cx.theme().border;
         let account = self.composer_attachment_route(id);
         let idle = account.is_some() && !self.proxy_locked(id);
-        let path_picker_pending = self.dot_picker_request.is_some();
+        let picker_token = self.dot_picker_request;
+        let path_picker_pending = picker_token.is_some();
         let image_picker = self.picked_image();
         let image_review = self
             .dot_image
@@ -257,7 +477,7 @@ impl View {
                 .as_ref()
                 .is_some_and(|d| account != Some(&d.target));
         let selection = self.dot_files_input.read(cx).value().to_string();
-        let file_rows = if image_mode || path_picker_pending {
+        let file_rows = if image_mode || (path_picker_pending && self.picked_dot_files.is_none()) {
             None
         } else {
             self.composer_attachment_chips(id, cx).ok()
@@ -278,7 +498,11 @@ impl View {
             file_rows.as_ref().map_or(0, Vec::len)
         };
         let heading = if path_picker_pending {
-            "Choosing attachments…".into()
+            if self.picked_dot_files.is_some() {
+                "Choosing more attachments…".into()
+            } else {
+                "Choosing attachments…".into()
+            }
         } else if count > 0 {
             format!("{count} attachment{}", if count == 1 { "" } else { "s" })
         } else {
@@ -443,6 +667,7 @@ impl View {
                             };
                             let remove = chip.stable_id();
                             let expected = selection.clone();
+                            let revision = self.dot_files_selection_revision;
                             h_flex()
                                 .id(SharedString::from(format!("composer-chip-{remove}")))
                                 .gap_2()
@@ -477,9 +702,11 @@ impl View {
                                         .ghost()
                                         .label("Remove")
                                         .accessibility_label(format!("Remove {name}"))
-                                        .disabled(!idle)
+                                        .disabled(!idle || path_picker_pending)
                                         .on_click(cx.listener(move |this, _, w, cx| {
-                                            this.remove_composer_file(id, &expected, &chip, w, cx)
+                                            this.remove_composer_file(
+                                                id, &expected, revision, &chip, w, cx,
+                                            )
                                         })),
                                 )
                                 .test_support()
@@ -490,6 +717,8 @@ impl View {
         } else if !path_picker_pending {
             panel=panel.child(div().text_xs().text_color(muted).child("Selection is invalid or changed. Open Media to inspect or discard it; no bytes are approved."));
         }
+        let discard_revision = self.dot_files_selection_revision;
+        let discard_rows = selection.clone();
         panel
             .when(!image_mode, |p| {
                 p.child(
@@ -497,7 +726,7 @@ impl View {
                         .small()
                         .ghost()
                         .label(if path_picker_pending {
-                            "Cancel selection"
+                            "Cancel chooser"
                         } else {
                             "Discard all"
                         })
@@ -506,7 +735,15 @@ impl View {
                             if this.composer_attachment_route(id).is_some()
                                 && !this.proxy_locked(id)
                             {
-                                this.discard_dot_files(w, cx);
+                                if let Some(token) = picker_token {
+                                    this.cancel_attachment_chooser(token, cx);
+                                } else if this.dot_picker_request.is_none()
+                                    && this.dot_files_selection_revision == discard_revision
+                                    && this.dot_files_input.read(cx).value().as_ref()
+                                        == discard_rows
+                                {
+                                    this.discard_dot_files(w, cx);
+                                }
                             }
                         })),
                 )

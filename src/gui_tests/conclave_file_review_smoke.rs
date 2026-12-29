@@ -498,6 +498,111 @@ fn exercise_native_picker_context(cx: &mut gpui_kit::TestAppContext) {
                     .contains("chosen.txt | text/plain")
             );
             assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            let edited = v
+                .dot_files_input
+                .read(cx)
+                .value()
+                .replace("chosen.txt | text/plain", "renamed.log | text/plain");
+            v.dot_files_input
+                .update(cx, |i, cx| i.set_value(edited, w, cx));
+            v.composer
+                .update(cx, |i, cx| i.set_value("kept caption", w, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let original = window
+        .update(cx, |v, w, cx| {
+            let raw = v.dot_files_input.read(cx).value();
+            v.choose_dot_files(id, w, cx);
+            assert!(v.dot_picker_request.is_some());
+            raw
+        })
+        .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.multiple);
+        None
+    });
+    cx.run_until_parked();
+    let appended = dir.path().join("another-folder").join("extra.json");
+    window
+        .update(cx, |v, w, cx| {
+            assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, selected);
+            assert_eq!(v.dot_files_input.read(cx).value(), original);
+            v.choose_dot_files(id, w, cx);
+        })
+        .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![appended.clone()]));
+    cx.run_until_parked();
+    let all = vec![path.clone(), second.clone(), appended.clone()];
+    let combined = window
+        .update(cx, |v, w, cx| {
+            assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, all);
+            let raw = v.dot_files_input.read(cx).value();
+            assert!(raw.starts_with(original.as_ref()));
+            assert!(raw.contains("extra.json | application/json"));
+            assert_eq!(v.composer.read(cx).value().as_ref(), "kept caption");
+            assert!(v.dot_files.is_none() && v.busy.is_empty() && !appended.exists());
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            v.choose_dot_files(id, w, cx);
+            raw
+        })
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, all);
+            assert_eq!(v.dot_files_input.read(cx).value(), combined);
+            assert!(v.status.contains("No files added"));
+            v.choose_dot_files(id, w, cx);
+        })
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![dir.path().join("unsupported.png")]));
+    cx.run_until_parked();
+    let invalidated = dir.path().join("stale.txt");
+    window
+        .update(cx, |v, w, cx| {
+            assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, all);
+            assert!(v.status.contains("No files added"));
+            v.choose_dot_files(id, w, cx);
+            v.dot_files_input.update(cx, |i, cx| {
+                i.set_value(combined.replace("renamed.log", "changed.log"), w, cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            v.dot_files_input
+                .update(cx, |i, cx| i.set_value(combined.clone(), w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.simulate_path_prompt_response(|_| Some(vec![invalidated.clone()]));
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, all);
+            assert_eq!(v.dot_files_input.read(cx).value(), combined);
+            assert!(v.status.contains("selection changed"));
+            v.choose_dot_files(id, w, cx);
+            let token = v.dot_picker_request.unwrap();
+            v.cancel_attachment_chooser(token, cx);
+            assert!(v.dot_picker_request.is_none());
+            assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, all);
+        })
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![invalidated.clone()]));
+    cx.run_until_parked();
+    window
+        .update(cx, |v, w, cx| {
+            assert_eq!(v.picked_dot_files.as_ref().unwrap().paths, all);
+            assert_eq!(v.dot_files_input.read(cx).value(), combined);
+            assert_eq!(v.composer.read(cx).value().as_ref(), "kept caption");
+            assert_eq!(std::fs::read(v.store.path()).unwrap(), before);
+            v.composer.update(cx, |i, cx| i.set_value("", w, cx));
             // Revoking a picker grant must not reinterpret the existing
             // rows as manual paths, even if a broad root were typed.
             v.invalidate_picker_grant(Some(id));
@@ -898,7 +1003,22 @@ fn exercise_composer_attachment_chips(width: f32, height: f32) {
         assert_eq!(v.data.account(id).unwrap(), &a);
         assert_eq!(std::fs::read(v.store.path()).unwrap(), baseline);
         w.render_frame(cx);
-        // Pending selection cannot silently be replaced by another drop.
+        // An unreviewed prior native grant can append another generic
+        // drop without reading; remove just the added row to retain baseline.
+        let extra = dir.path().join("other-folder").join("three.txt");
+        platform_composer_drop(w, cx, vec![extra.clone()]);
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx).picked_dot_files.as_ref().unwrap().paths,
+            vec![p.clone(), q.clone(), extra.clone()]
+        );
+        assert!(view.read(cx).dot_files.is_none() && !extra.exists());
+        w.click(remove_id(&extra, "three.txt", "text/plain"), cx);
+        assert_eq!(
+            view.read(cx).picked_dot_files.as_ref().unwrap().paths,
+            vec![p.clone(), q.clone()]
+        );
+        // Pending selection cannot silently be replaced by an image drop.
         platform_composer_drop(w, cx, vec![photo.clone()]);
         assert_eq!(
             view.read(cx).picked_dot_files.as_ref().unwrap().paths,

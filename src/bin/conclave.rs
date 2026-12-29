@@ -748,7 +748,7 @@ fn system_chooser_failure_status(failure: SystemChooserFailure) -> String {
 
 /// Session-only exact paths returned by the native picker, never a parent
 /// folder grant. The editable row text may change name/MIME, not path.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct PickedDotFiles {
     target: Account,
     paths: Vec<std::path::PathBuf>,
@@ -2190,6 +2190,8 @@ struct View {
     dot_files: Option<DotFilesDraft>,
     picked_dot_files: Option<PickedDotFiles>,
     dot_picker_request: Option<Id>,
+    dot_files_selection_revision: Id,
+    dot_files_observed_rows: SharedString,
     mixed_attachment_dialog: Option<mixed_attachment::MixedDialog>,
     mixed_attachment_worker: Option<(Id, Id)>,
     mixed_send_lease: Option<mixed_attachment::MixedSendLease>,
@@ -2769,8 +2771,16 @@ impl View {
                 .placeholder("/absolute/file | report.pdf | application/pdf")
         });
         cx.observe(&dot_files_input, |this, _, cx| {
+            this.attachment_rows_changed(false, cx);
             this.invalidate_signed_fields(cx);
             cx.notify();
+        })
+        .detach();
+        cx.subscribe(&dot_files_input, |this, _, event, cx| {
+            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.attachment_rows_changed(true, cx);
+                cx.notify();
+            }
         })
         .detach();
         let dot_create_name = cx.new(|cx| InputState::new(window, cx).placeholder("New Dot name"));
@@ -3179,6 +3189,8 @@ impl View {
             dot_files: None,
             picked_dot_files: None,
             dot_picker_request: None,
+            dot_files_selection_revision: Id::new_v4(),
+            dot_files_observed_rows: Default::default(),
             mixed_attachment_dialog: None,
             mixed_attachment_worker: None,
             mixed_send_lease: None,
@@ -6713,6 +6725,7 @@ impl View {
             && account.is_none_or(|id| picked.target.id == id)
         {
             picked.paths.clear();
+            self.dot_files_selection_revision = Id::new_v4();
             self.dot_files = None;
             if picked.image {
                 self.dot_image = None;
@@ -6749,6 +6762,7 @@ impl View {
             return;
         }
         self.dot_picker_request = None;
+        self.dot_files_selection_revision = Id::new_v4();
         if self.picked_image().is_some() {
             self.dot_image = None;
         }
@@ -6761,6 +6775,12 @@ impl View {
     }
     fn choose_dot_files(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
+        if let Some(reason) = self.attachment_choose_reason(id, cx) {
+            self.status = reason.into();
+            cx.notify();
+            return;
+        }
+        let append_requested = self.attachment_append_pin(id, cx).is_some();
         if w.has_active_dialog(cx)
             || w.has_active_sheet(cx)
             || self.reply_files_local_active()
@@ -6784,8 +6804,7 @@ impl View {
                 .active_account(id, conclave::active_route::RouteUse::Direct)
                 .is_err()
             || self.proxy_locked(id)
-            || self.generic_files_pending(cx)
-            || self.dot_image.is_some()
+            || ((self.generic_files_pending(cx) || self.dot_image.is_some()) && !append_requested)
         {
             return;
         }
@@ -6813,6 +6832,12 @@ impl View {
         let Ok(lifecycle_revision) = self.data.account_lifecycle_revision(id) else {
             return;
         };
+        let append_pin = self.attachment_append_pin(id, cx);
+        if append_requested && append_pin.is_none() {
+            self.status = "Existing selection changed; no files added.".into();
+            cx.notify();
+            return;
+        }
         let mixed_pin = self.mixed_picker_pin(id, cx);
         let token = Id::new_v4();
         self.dot_picker_request = Some(token);
@@ -6820,9 +6845,21 @@ impl View {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Choose files".into()),
+            prompt: Some(
+                if append_requested {
+                    "Add more files"
+                } else {
+                    "Choose files"
+                }
+                .into(),
+            ),
         });
-        self.status = "Choose local files. No file content is read or uploaded yet.".into();
+        self.status = if append_requested {
+            "Choose more generic files. Existing selection stays intact; no bytes read."
+        } else {
+            "Choose local files. No file content is read or uploaded yet."
+        }
+        .into();
         cx.notify();
         cx.spawn_in(w,async move |weak,cx| {
             let result=response.await;
@@ -6840,15 +6877,25 @@ impl View {
                     || this.install_account_dialog.is_some() || this.clear_account_dialog.is_some() || this.remove_unused_dialog.is_some() || this.account_lifecycle_dialog.is_some() || this.archived_history_dialog.is_some() || this.sections_dialog.is_some() || this.rename_dialog.is_some()
                     || this.workbench_tool.is_some()
                     || this.data.active_account_for(&account,conclave::active_route::RouteUse::Direct).is_err()
-                    || this.proxy_locked(id) || this.generic_files_pending(cx) || this.dot_image.is_some()
+                    || this.proxy_locked(id) || (append_pin.is_none() && (this.generic_files_pending(cx) || this.dot_image.is_some()))
                 {
                     this.status="File chooser result discarded because the target or selection changed.".into();
+                    cx.notify();
+                    return;
+                }
+                if let Some(pin)=append_pin.as_ref(){
+                    this.status=match result {
+                        Ok(Ok(Some(paths)))=>this.append_attachment_paths(id,pin,paths,w,cx),
+                        Ok(Ok(None))=>"Add files cancelled. Existing selection unchanged.".into(),
+                        _=>format!("{} Existing selection unchanged.",system_chooser_failure_status(SystemChooserFailure::Select)),
+                    };
                     cx.notify();
                     return;
                 }
                 this.status=match result {
                     Ok(Ok(Some(paths)))=>match PickedDotFiles::classify(account,paths) {
                         Ok(PickedDotSelection::Generic(picked,rows))=>{
+                            this.dot_files_selection_revision=Id::new_v4();
                             this.picked_dot_files=Some(picked);
                             this.dot_files_input.update(cx,|i,cx|i.set_value(rows,w,cx));
                             "Files chosen. Review exact names, MIME and bytes before sending; nothing uploaded.".into()
@@ -14123,17 +14170,14 @@ impl View {
                             })
                             .when(room,|bar|bar.child(self.group_text_reference_button(id,cx)))
                             .when(is_dot, |bar| {
+                                let chooser_pin=self.attachment_chooser_action_pin(id,cx);
                                 bar.child(
                                     Button::new("chat-attach-image")
-                                        .icon(IconName::Plus).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Attach files or drop them onto the composer").accessibility_label("Attach files")
-                                        .disabled(dot_unready || busy || self.reply_intent_pending())
-                                        .on_click(cx.listener(move|this, _, w, cx| {
-                                            if this.open_inspector_pane(id,DotPane::Media,w,cx) {
-                                                this.inspector=true;
-                                                this.choose_dot_files(id,w,cx);
-                                                cx.notify();
-                                            }
-                                        })),
+                                        .icon(IconName::Plus).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.))
+                                        .tooltip(self.attachment_choose_reason(id,cx).unwrap_or(if self.attachment_append_pin(id,cx).is_some(){"Add more generic files or drop them onto the composer"}else{"Attach files or drop them onto the composer"}))
+                                        .accessibility_label(if self.attachment_append_pin(id,cx).is_some(){"Add more files"}else{"Attach files"})
+                                        .disabled(dot_unready || busy || self.attachment_choose_reason(id,cx).is_some())
+                                        .on_click(cx.listener(move|this, _, w, cx| if let Some(pin)=chooser_pin.as_ref(){this.choose_attachment_action(id,pin,w,cx)})),
                                 )
                             })
                             .child(Button::new("workbench-prompts").icon(IconName::BookOpen).small().ghost().rounded(px(16.)).w(px(32.)).h(px(32.)).tooltip("Prompt library").accessibility_label("Prompt library").on_click(cx.listener(|this,_,w,cx|this.open_workbench_tool(WorkbenchPage::Prompts,w,cx))))
@@ -17195,15 +17239,16 @@ impl View {
                             .child(self.history_part_buttons(id,cx))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Attach generic raw files (direct Dot only)"))
                             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Choose 1–8 local files or one PNG/JPEG image separately; or manually set an approved absolute folder and rows: absolute path | chosen upload name | MIME. 16 MiB/file, 32 MiB total. Raw files may contain private metadata; images use the separate sanitized workflow. Optional exact caption from the chat composer; leave it empty for files only."))
-                            .child(Button::new("dot-files-choose").label(if self.dot_picker_request.is_some() {"Choosing files…"} else {"Choose files…"})
-                                .disabled(self.proxy_locked(id)||self.generic_files_pending(cx)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some())
-                                .on_click(cx.listener(move|this,_,w,cx|this.choose_dot_files(id,w,cx))))
-                            .when_some(self.picked_dot_files.as_ref().filter(|p|!p.image),|p,picked|p.child(div().text_xs().child(if picked.paths.is_empty() {"Native selection invalidated. Discard it and choose again."} else {"Native selection: only the chosen paths can be reviewed. Edit upload name or MIME, not path. Discard to choose again."})))
+                            .child({let chooser_pin=self.attachment_chooser_action_pin(id,cx); Button::new("dot-files-choose").label(if self.dot_picker_request.is_some() {"Choosing files…"} else if self.attachment_append_pin(id,cx).is_some() {"Add more files…"} else {"Choose files…"})
+                                .tooltip(self.attachment_choose_reason(id,cx).unwrap_or("Choose exact local paths; no bytes read until review"))
+                                .disabled(self.attachment_choose_reason(id,cx).is_some()||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err())
+                                .on_click(cx.listener(move|this,_,w,cx|if let Some(pin)=chooser_pin.as_ref(){this.choose_attachment_action(id,pin,w,cx)}))})
+                            .when_some(self.picked_dot_files.as_ref().filter(|p|!p.image),|p,picked|p.child(div().text_xs().child(if picked.paths.is_empty() {"Native selection invalidated. Discard it and choose again."} else {"Native selection: only chosen paths can be reviewed. Edit upload name or MIME, not path. Add more before review, up to 8 files."})))
                             .child(Input::new(&self.workspace_root))
                             .child(Textarea::new(&self.dot_files_input).h(px(105.)))
                             .child(v_flex().gap_1()
                                 .child(Button::new("dot-files-review").label("Review selected files").disabled(self.picked_image().is_some()||self.dot_picker_request.is_some()||self.picked_dot_files.as_ref().is_some_and(|p|p.paths.is_empty())||self.proxy_locked(id)||a.remote_profile.is_none()||a.remote_room.is_none()||self.data.require_direct_owner(id).is_err()||self.dot_image.is_some()).on_click(cx.listener(move|this,_,_,cx|this.prepare_dot_files(id,cx))))
-                                .child(Button::new("dot-files-discard").label("Discard file selection").disabled(self.proxy_locked(id)||!self.nonimage_generic_files_pending(cx)).on_click(cx.listener(|this,_,w,cx|this.discard_dot_files(w,cx)))))
+                                .child({let picker_token=self.dot_picker_request; let revision=self.dot_files_selection_revision; let rows=self.dot_files_input.read(cx).value(); Button::new("dot-files-discard").label(if picker_token.is_some() {"Cancel chooser"} else {"Discard file selection"}).disabled(self.proxy_locked(id)||!self.nonimage_generic_files_pending(cx)).on_click(cx.listener(move|this,_,w,cx|if let Some(token)=picker_token{this.cancel_attachment_chooser(token,cx)}else if this.dot_picker_request.is_none()&&this.dot_files_selection_revision==revision&&this.dot_files_input.read(cx).value()==rows{this.discard_dot_files(w,cx)}))}))
                             .when_some(self.dot_files.as_ref().filter(|d|d.prepared.target()==a), |panel,d| {
                                 let current=d.matches(a,&self.workspace_root.read(cx).value(),&self.dot_files_input.read(cx).value(),&self.composer.read(cx).value());
                                 panel.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(format!("Review {} files • target {}",d.journal.files.len(),a.name)))
