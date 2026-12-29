@@ -92,6 +92,77 @@ pub(crate) fn fresh_live_dot_message_ids(
         .collect()
 }
 
+/// Exact fresh Assistant suffix for the local Jump latest badge. The caller
+/// must supply an already verified live observation and the instant the
+/// current exact viewport was first measured away from its tail. This is
+/// not a generic history-diff primitive or a read receipt.
+pub fn fresh_live_dot_tail_ids(
+    before: &Snapshot,
+    after: &Snapshot,
+    id: Id,
+    started_ms: u64,
+    away_since_ms: u64,
+    now_ms: u64,
+) -> Vec<Id> {
+    let old = before.messages(id);
+    let new = after.messages(id);
+    let Some(lower) = started_ms.max(away_since_ms).checked_add(1) else {
+        return vec![];
+    };
+    // Do not infer an append from a change in length, a partial suffix,
+    // or a previously empty/unmeasured conversation.
+    if started_ms == 0
+        || away_since_ms == 0
+        || lower > now_ms
+        || old.is_empty()
+        || new.len() <= old.len()
+        || new.len() - old.len() > MAX_ROWS_PER_ROUTE
+        || !old.iter().zip(new).all(|(a, b)| {
+            a.id == b.id && a.remote_id == b.remote_id && a.role == b.role && a.member == b.member
+        })
+    {
+        return vec![];
+    }
+    let Ok(route) = before.active_account(id, RouteUse::Direct) else {
+        return vec![];
+    };
+    let account = route.account();
+    if after.active_account_for(account, RouteUse::Direct).is_err()
+        || before.account_lifecycle_revision(id).ok() != after.account_lifecycle_revision(id).ok()
+        || [before, after].iter().any(|state| {
+            state
+                .accounts
+                .iter()
+                .any(|other| crate::room_dispatch_fence::dot_alias(account, other))
+        })
+    {
+        return vec![];
+    }
+    // Even a malformed duplicate introduced wholly within the new suffix
+    // must not become two locally counted messages.
+    let mut local = BTreeSet::new();
+    let mut remote = BTreeSet::new();
+    if new.iter().any(|row| {
+        !local.insert(row.id) || row.remote_id.as_deref().is_some_and(|r| !remote.insert(r))
+    }) {
+        return vec![];
+    }
+    let fresh = fresh_live_dot_message_ids(before, after, id, lower, now_ms);
+    // Reject the entire delta if any suffix row is unidentified, old,
+    // unverified, deleted or otherwise ineligible. Never count a mixed
+    // historical catch-up as fresh append.
+    if fresh.len() == new.len() - old.len()
+        && fresh
+            .iter()
+            .copied()
+            .eq(new[old.len()..].iter().map(|row| row.id))
+    {
+        fresh
+    } else {
+        vec![]
+    }
+}
+
 /// The live callback has already checked its exact registered cancellation
 /// lease and room/actor proof. No secret or message content is stored here.
 pub struct Observation<'a> {
@@ -446,6 +517,121 @@ mod tests {
         .unwrap()
         .unwrap();
         state.dot_tombstones.insert(a, tombstone).unwrap();
+    }
+
+    #[test]
+    fn fresh_tail_is_exact_bounded_and_rejects_mixed_or_ambiguous_deltas() {
+        let (mut before, a, _) = fixture();
+        let id = a.id;
+        before
+            .append(id, row("old", 99_900, Role::Assistant, Delivery::Accepted))
+            .unwrap();
+        let mut after = before.clone();
+        let first = row("new-a", 100_020, Role::Assistant, Delivery::Accepted);
+        let second = row("new-b", 100_030, Role::Assistant, Delivery::Accepted);
+        after.append(id, first.clone()).unwrap();
+        after.append(id, second.clone()).unwrap();
+        let check = |before: &Snapshot, after: &Snapshot| {
+            fresh_live_dot_tail_ids(before, after, id, 100_000, 100_010, 100_100)
+        };
+        let expected = vec![first.id, second.id];
+        assert_eq!(check(&before, &after), expected);
+        assert!(check(&after, &after).is_empty());
+        assert!(check(&Snapshot::default(), &after).is_empty());
+
+        // Text edits neither create messages nor invalidate real independent
+        // new identities. The historical record must remain in its place.
+        let mut edited = before.clone();
+        edited.conversations.get_mut(&id).unwrap().messages[0].text = "updated".into();
+        assert!(check(&before, &edited).is_empty());
+        edited.append(id, first.clone()).unwrap();
+        edited.append(id, second.clone()).unwrap();
+        assert_eq!(check(&before, &edited), expected);
+
+        for bad in [
+            row("same-away-ms", 100_010, Role::Assistant, Delivery::Accepted),
+            row("old-history", 99_999, Role::Assistant, Delivery::Accepted),
+            row("undated", 0, Role::Assistant, Delivery::Accepted),
+            row("user", 100_035, Role::User, Delivery::Accepted),
+            row("future", 100_101, Role::Assistant, Delivery::Accepted),
+        ] {
+            let mut mixed = after.clone();
+            mixed.append(id, bad).unwrap();
+            assert!(check(&before, &mixed).is_empty());
+        }
+        let mut prepended = after.clone();
+        prepended
+            .conversations
+            .get_mut(&id)
+            .unwrap()
+            .messages
+            .swap(0, 1);
+        assert!(check(&before, &prepended).is_empty());
+        let mut reordered = before.clone();
+        reordered
+            .append(
+                id,
+                row("other-old", 99_950, Role::Assistant, Delivery::Accepted),
+            )
+            .unwrap();
+        let mut reordered_after = reordered.clone();
+        reordered_after.append(id, first.clone()).unwrap();
+        reordered_after
+            .conversations
+            .get_mut(&id)
+            .unwrap()
+            .messages
+            .swap(0, 1);
+        assert!(check(&reordered, &reordered_after).is_empty());
+
+        for duplicate in [
+            first.clone(),
+            row("new-a", 100_040, Role::Assistant, Delivery::Accepted),
+        ] {
+            let mut malformed = after.clone();
+            malformed
+                .conversations
+                .get_mut(&id)
+                .unwrap()
+                .messages
+                .push(duplicate);
+            assert!(check(&before, &malformed).is_empty());
+        }
+        let mut deleted = after.clone();
+        insert_deletion(&mut deleted, &a, "new-b");
+        assert!(check(&before, &deleted).is_empty());
+        let mut replaced = after.clone();
+        replaced.conversations.get_mut(&id).unwrap().messages[0].remote_id =
+            Some("other-old-id".into());
+        assert!(check(&before, &replaced).is_empty());
+
+        let mut alias = after.clone();
+        let mut other =
+            Account::new("alias", Provider::Dot, Provider::Dot.default_url(), "").unwrap();
+        other.remote_profile = a.remote_profile.clone();
+        other.remote_room = Some("different-room".into());
+        alias.add_account(other).unwrap();
+        assert!(check(&before, &alias).is_empty());
+        let mut too_many = before.clone();
+        for n in 0..=MAX_ROWS_PER_ROUTE {
+            too_many
+                .append(
+                    id,
+                    row(
+                        &format!("many-{n}"),
+                        100_050,
+                        Role::Assistant,
+                        Delivery::Accepted,
+                    ),
+                )
+                .unwrap();
+        }
+        assert!(check(&before, &too_many).is_empty());
+        too_many.conversations.get_mut(&id).unwrap().messages.pop();
+        assert_eq!(check(&before, &too_many).len(), MAX_ROWS_PER_ROUTE);
+        assert!(
+            fresh_live_dot_tail_ids(&before, &after, id, 100_000, u64::MAX, 100_100).is_empty()
+        );
     }
 
     #[test]
