@@ -358,3 +358,467 @@ impl View {
         }));
     }
 }
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[::core::prelude::v1::test]
+    fn eager_layout_evidence_has_fixed_serialized_byte_budget() {
+        use std::io::Write as _;
+        let mut writer = DigestWriter {
+            digest: ring::digest::Context::new(&ring::digest::SHA256),
+            remaining: MAX_EAGER_LAYOUT_BYTES,
+        };
+        for _ in 0..(MAX_EAGER_LAYOUT_BYTES / 1024) {
+            writer.write_all(&[b'a'; 1024]).unwrap();
+        }
+        assert_eq!(writer.remaining, 0);
+        assert!(writer.write_all(b"x").is_err());
+        assert_eq!(writer.remaining, 0);
+
+        let mut data = Snapshot::default();
+        let a = Account::new(
+            "bounded local fixture",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let id = a.id;
+        data.add_account(a).unwrap();
+        data.append(
+            id,
+            Message::new(Role::Assistant, "short".into(), None, Delivery::Accepted).unwrap(),
+        )
+        .unwrap();
+        let first = eager_layout_digest(&data, id).unwrap();
+        data.conversations.get_mut(&id).unwrap().messages[0].text = "changed".into();
+        assert_ne!(eager_layout_digest(&data, id).unwrap(), first);
+        for _ in 0..16 {
+            data.append(
+                id,
+                Message::new(
+                    Role::Assistant,
+                    "x".repeat(150_000),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        assert!(eager_layout_digest(&data, id).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn native_direct_tail_badge_tracks_only_committed_new_verified_suffix() {
+        for (width, height) in [(1440., 900.), (1024., 768.)] {
+            for count in [24, 600] {
+                std::thread::Builder::new()
+                    .name(format!("tail-badge-{width}-{count}"))
+                    .stack_size(64 * 1024 * 1024)
+                    .spawn(move || exercise(width, height, count))
+                    .unwrap()
+                    .join()
+                    .unwrap();
+            }
+        }
+    }
+    fn fixture(a: &Account, remote: &str, millis: u64) -> Message {
+        let t = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+            .unwrap();
+        let stamp = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            t.year(),
+            u8::from(t.month()),
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second(),
+            t.millisecond()
+        );
+        conclave::dot::verified_message_for_desktop_fixture(
+            a,
+            &serde_json::json!({
+                "id":remote,"room_id":a.remote_room,"account_user_id":"fixture-dot-member",
+                "created_at":stamp,"text":"synthetic local observed body"
+            }),
+        )
+        .unwrap()
+    }
+    fn exercise(width: f32, height: f32, count: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let live_dir = dir.path().join("live");
+        std::fs::create_dir(&live_dir).unwrap();
+        let path = live_dir.join("workspace.json");
+        let store = Store::new(path.clone()).lock().unwrap();
+        let mut data = Snapshot::default();
+        let mut a = Account::new(
+            "Synthetic direct tail",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        a.remote_profile = Some("fixture-profile".into());
+        a.remote_room = Some("fixture-room".into());
+        let id = a.id;
+        data.add_account(a.clone()).unwrap();
+        for n in 0..count {
+            data.append(
+                id,
+                Message::new(
+                    Role::Assistant,
+                    format!("Synthetic history {n:03}\n\nLocal retained text line"),
+                    None,
+                    Delivery::Accepted,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        store.save(&data).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let handle = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let jump = if count > virtual_direct::VIRTUAL_THRESHOLD {
+            ElementId::from((ElementId::from("direct-timeline"), "jump-to-latest"))
+        } else {
+            ElementId::from("short-direct-jump-latest")
+        };
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                // Navigate with no credential, then install only inert synthetic
+                // lease; no transport, watcher, worker, or notification backend.
+                v.navigate(Selection::Account(id), w, cx);
+                v.inspector = false;
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.credentials
+                    .set(id, "fixture-not-a-real-token".into())
+                    .unwrap();
+                // Navigating without credentials intentionally opens
+                // Connection & credentials. Move to the ordinary Chat pane
+                // through the existing local route action before the lease.
+                assert!(v.open_inspector_pane(id, DotPane::Chat, w, cx));
+                v.dot_live = Some((a.clone(), Arc::new(AtomicBool::new(false))));
+                assert!(v.dot_watch.is_none());
+                assert!(v.live_bell_pin(id).is_some());
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.direct_tail_badge.is_none() && v.live_bell_pin(id).is_some());
+            let scope = v.tail_badge_scope(id).unwrap();
+            assert!(v.tail_layout_evidence(&scope).is_some());
+            if count <= virtual_direct::VIRTUAL_THRESHOLD {
+                assert!(v.direct_search_scroll.max_offset().y > px(120.));
+                assert!(
+                    v.direct_search_scroll.max_offset().y + v.direct_search_scroll.offset().y
+                        <= px(1.)
+                );
+            } else {
+                assert!(
+                    v.virtual_direct
+                        .as_ref()
+                        .unwrap()
+                        .scroller()
+                        .read(cx)
+                        .is_following_tail()
+                );
+            }
+            w.scroll("messages", ScrollDelta::Pixels(point(px(0.), px(560.))), cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        let (away, generation, scope) = app
+            .update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                let v = view.read(cx);
+                let scope_probe=v.tail_badge_scope(id);
+                let evidence_probe=scope_probe.as_ref().and_then(|scope|v.tail_layout_evidence(scope));
+                let geometry_probe=scope_probe.as_ref().zip(evidence_probe.as_ref()).and_then(|(scope,evidence)|v.tail_badge_geometry(scope,evidence,cx));
+                assert!(v.direct_tail_badge.is_some(),
+                    "actual away measurement missing: retained={} scope={} evidence={} geometry={:?} measured={} max={:?} offset={:?} bounds={:?} children={} initial={} live_pin={} jump={:?}",
+                    v.virtual_direct.is_some(),scope_probe.is_some(),evidence_probe.is_some(),geometry_probe,v.direct_tail_layout.is_some(),v.direct_search_scroll.max_offset().y,v.direct_search_scroll.offset().y,v.direct_search_scroll.bounds(),v.direct_search_scroll.children_count(),v.direct_initial_tail.is_some(),v.live_bell_pin(id).is_some(),w.try_find(jump.clone()).map(|e|e.visible()));
+                let b=v.direct_tail_badge.as_ref().unwrap();
+                assert!(b.rows.is_empty() && w.find(jump.clone()).visible());
+                (
+                    b.away_since_ms,
+                    v.credentials.generation(id).unwrap(),
+                    b.scope.clone(),
+                )
+            })
+            .unwrap();
+        let observation = || conclave::observed_unread::Observation {
+            account: &a,
+            generation,
+            started_ms: away.saturating_sub(1),
+            now_ms: away + 100,
+            window_inactive: false,
+        };
+        // Same-ms, synthetic old history, duplicate no-op and edits never add.
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                let mut next = v.data.clone();
+                next.append(id, fixture(&a, "same-ms", away)).unwrap();
+                v.commit_live_observation(next, true, observation(), cx)
+                    .unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.direct_tail_badge.as_ref().unwrap().rows.is_empty());
+                let mut old = v.data.clone();
+                old.append(id, fixture(&a, "old", away - 1)).unwrap();
+                // Actual prepend/reorder of old identity; no suffix contribution.
+                old.conversations
+                    .get_mut(&id)
+                    .unwrap()
+                    .messages
+                    .rotate_right(1);
+                v.commit_live_observation(old, true, observation(), cx)
+                    .unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.direct_tail_badge.as_ref().unwrap().rows.is_empty());
+                let mut next = v.data.clone();
+                next.append(id, fixture(&a, "new-a", away + 1)).unwrap();
+                next.append(id, fixture(&a, "new-b", away + 2)).unwrap();
+                let moved = dir.path().join("moved");
+                std::fs::rename(&live_dir, &moved).unwrap();
+                std::fs::create_dir(&live_dir).unwrap();
+                assert!(
+                    v.commit_live_observation(next.clone(), true, observation(), cx)
+                        .is_err()
+                );
+                assert!(v.direct_tail_badge.as_ref().unwrap().rows.is_empty());
+                std::fs::remove_dir(&live_dir).unwrap();
+                std::fs::rename(&moved, &live_dir).unwrap();
+                v.commit_live_observation(next, true, observation(), cx)
+                    .unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).tail_badge_label(id).as_deref(),
+                Some("2 new observed messages")
+            );
+            assert_eq!(
+                w.find(jump.clone()).label(),
+                Some("Jump to latest · 2 new observed messages")
+            );
+            view.update(cx, |v, cx| {
+                let known = v.data.clone();
+                v.commit_live_observation(known, true, observation(), cx)
+                    .unwrap();
+                let mut changed = v.data.clone();
+                changed
+                    .conversations
+                    .get_mut(&id)
+                    .unwrap()
+                    .messages
+                    .last_mut()
+                    .unwrap()
+                    .text
+                    .push_str(" local edit");
+                let old_measure = v.direct_tail_layout.clone().unwrap();
+                v.commit_live_observation(changed, false, observation(), cx)
+                    .unwrap();
+                // Canonical body changed, but no layout has run. Stale
+                // measurement is neither a return-to-tail nor permission to
+                // count a second successful commit.
+                assert_eq!(
+                    v.tail_badge_geometry(&old_measure.scope, &old_measure.evidence, cx),
+                    None
+                );
+                let mut another = v.data.clone();
+                another
+                    .append(id, fixture(&a, "new-while-layout-stale", away + 3))
+                    .unwrap();
+                v.commit_live_observation(another, true, observation(), cx)
+                    .unwrap();
+                v.measure_tail_badge(&old_measure.scope, &old_measure.evidence, w, cx);
+                assert_eq!(
+                    v.tail_badge_label(id).as_deref(),
+                    Some("2 new observed messages")
+                );
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            assert_eq!(
+                view.read(cx).tail_badge_label(id).as_deref(),
+                Some("2 new observed messages")
+            );
+            view.update(cx, |v, cx| {
+                let mut deleted = v.data.clone();
+                deleted
+                    .merge_dot_page(
+                        id,
+                        conclave::dot::tombstone_page_for_desktop_fixture(&a, "new-a").unwrap(),
+                    )
+                    .unwrap();
+                v.commit_live_observation(deleted, false, observation(), cx)
+                    .unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(
+                v.tail_badge_label(id).as_deref(),
+                Some("1 new observed message")
+            );
+            assert!(v.unread_summary(id).is_none() && v.live_bell.is_none());
+            let before = std::fs::read(&path).unwrap();
+            w.click(jump.clone(), cx);
+            w.render_frame(cx);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(
+                view.read(cx).tail_badge_label(id).is_none()
+                    && view.read(cx).direct_tail_badge.is_none()
+            );
+            w.scroll("messages", ScrollDelta::Pixels(point(px(0.), px(560.))), cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            view.update(cx, |v, cx| {
+                let badge = v.direct_tail_badge.as_ref().unwrap();
+                assert!(badge.rows.is_empty());
+                let second_away = badge.away_since_ms;
+                let mut next = v.data.clone();
+                next.append(id, fixture(&a, "new-after-return", second_away + 1))
+                    .unwrap();
+                v.commit_live_observation(
+                    next,
+                    true,
+                    conclave::observed_unread::Observation {
+                        account: &a,
+                        generation,
+                        started_ms: second_away.saturating_sub(1),
+                        now_ms: second_away + 100,
+                        window_inactive: true,
+                    },
+                    cx,
+                )
+                .unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                view.read(cx).tail_badge_label(id).as_deref(),
+                Some("1 new observed message")
+            );
+            assert_eq!(view.read(cx).unread_summary(id).unwrap().count, 1);
+            w.click(jump.clone(), cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(view.read(cx).direct_tail_badge.is_none());
+            assert_eq!(view.read(cx).unread_summary(id).unwrap().count, 1);
+            w.scroll("messages", ScrollDelta::Pixels(point(px(0.), px(560.))), cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        app.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            view.update(cx, |v, cx| {
+                assert!(v.direct_tail_badge.as_ref().unwrap().rows.is_empty());
+                // A prior navigation/credential pin can never arm again.
+                v.credentials
+                    .set(id, "fixture-replaced-token".into())
+                    .unwrap();
+                if let Some(measured) = v.direct_tail_layout.clone() {
+                    v.measure_tail_badge(&scope, &measured.evidence, w, cx);
+                }
+                assert!(v.tail_badge_label(id).is_none());
+                v.dot_live = None;
+                v.clear_tail_badge();
+                cx.notify();
+            });
+            assert!(view.read(cx).dot_watch.is_none());
+        })
+        .unwrap();
+    }
+}
