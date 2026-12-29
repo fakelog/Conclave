@@ -4834,10 +4834,10 @@ impl View {
                                 .on_click(cx.listener({
                                     let pin = pin.clone();
                                     move |this, _, w, cx| {
-                                        if let Some(pin) = pin.as_ref() {
-                                            if this.local_memory_action_current(pin, w, cx) {
-                                                this.clear_dot_memory_edit(w, cx);
-                                            }
+                                        if let Some(pin) = pin.as_ref()
+                                            && this.local_memory_action_current(pin, w, cx)
+                                        {
+                                            this.clear_dot_memory_edit(w, cx);
                                         }
                                     }
                                 })),
