@@ -88,6 +88,8 @@ impl View {
         self.group_find_query
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.group_find_scroll = ScrollHandle::new();
+        self.group_eager_follow = true;
+        self.group_scroll_intent = Id::new_v4();
         self.virtual_group = None;
         self.group_eager_map = None;
         self.group_scroll_request = None;
@@ -544,6 +546,15 @@ mod tests {
             if long {
                 let timeline = view.read(cx).virtual_group.as_ref().unwrap();
                 assert!(timeline.painted_keys().len() < 600);
+                assert!(timeline.state().is_following_tail());
+                assert!(w.find(node(last)).visible());
+                // This fixture intends to exercise retained history at the
+                // beginning before Find; explicitly move there.
+                timeline.state().scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+                w.render_frame(cx);
                 assert!(w.try_find(node(last)).is_none());
                 assert!(w.try_find(node(deleted)).is_none());
                 assert!(w.try_find(node(private)).is_none());

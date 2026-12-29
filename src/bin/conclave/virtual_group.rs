@@ -6,6 +6,7 @@ use conclave::{
     artifact_gallery::{GroupAttachmentFrameIndex, GroupReplyScope},
     group_timeline::{GroupItemKey, GroupItemMap, VIRTUAL_GROUP_THRESHOLD},
 };
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{FollowMode, ListAlignment, ListState, list};
 use group_transcript_rows::{GroupAttachmentIndex, GroupPublicPaint, GroupRowActions};
 use std::rc::Rc;
@@ -227,11 +228,11 @@ pub(super) struct GroupTimeline {
     painted: Rc<std::cell::RefCell<BTreeSet<GroupItemKey>>>,
 }
 impl GroupTimeline {
-    fn new(frame: GroupFrame, anchor: Option<ListOffset>) -> Self {
+    fn new(frame: GroupFrame, anchor: Option<ListOffset>, following: bool) -> Self {
         let state = ListState::new(frame.map.keys().len(), ListAlignment::Top, px(400.));
-        // Match the old group ScrollHandle: no automatically followed tail.
-        state.set_follow_mode(FollowMode::Normal);
-        if let Some(anchor) = anchor {
+        if following {
+            state.set_follow_mode(FollowMode::Tail);
+        } else if let Some(anchor) = anchor {
             state.scroll_to(anchor);
         }
         Self {
@@ -246,11 +247,15 @@ impl GroupTimeline {
     }
     fn reveal(&self, message: Id) {
         if let Some(index) = self.frame.map.public_position(message) {
+            // Explicit Find/Goal wins even if its row happens to be last.
+            // Resume only on an actual scroll near the tail or Jump latest.
+            self.state.set_follow_mode(FollowMode::Normal);
             self.state.scroll_to_reveal_item(index);
         }
     }
     fn sync(&mut self, next: GroupFrame) {
         let old = &self.frame;
+        let following = self.state.is_following_tail();
         let offset = self.state.logical_scroll_top();
         let old_key = old.map.keys().get(offset.item_ix).copied();
         let old_len = old.map.keys().len();
@@ -294,7 +299,9 @@ impl GroupTimeline {
                     }
                 }
             }
-            if let Some(index) = next.map.anchor_after_change(&old.map, offset.item_ix) {
+            if following {
+                self.state.scroll_to_end();
+            } else if let Some(index) = next.map.anchor_after_change(&old.map, offset.item_ix) {
                 let keep_offset = old_key == next.map.keys().get(index).copied()
                     && same_shape(offset.item_ix, index);
                 self.state.scroll_to(ListOffset {
@@ -442,8 +449,206 @@ impl GroupTimeline {
     }
 }
 
+#[derive(Clone)]
+struct GroupLatestPin {
+    room: Id,
+    navigation: Id,
+    settings: Id,
+    scroll_intent: Id,
+    scope: GroupReplyScope,
+}
+impl GroupLatestPin {
+    fn capture(view: &View, room: Id) -> Option<Self> {
+        let pin = Self {
+            room,
+            navigation: view.profile_switch_route_generation,
+            settings: view.app_settings_scope_generation,
+            scroll_intent: view.group_scroll_intent,
+            scope: GroupReplyScope::capture(&view.data, room)?,
+        };
+        pin.current(view).then_some(pin)
+    }
+    fn current(&self, view: &View) -> bool {
+        view.selection == Selection::Room(self.room)
+            && !view.group_management
+            && !view.app_settings_open
+            && !view.room_creating
+            && !view.adding
+            && view.workbench_tool.is_none()
+            && view.command_palette.is_none()
+            && view.saved_document.is_none()
+            && view.profile_switch_route_generation == self.navigation
+            && view.app_settings_scope_generation == self.settings
+            && view.group_scroll_intent == self.scroll_intent
+            && GroupReplyScope::capture(&view.data, self.room).as_ref() == Some(&self.scope)
+    }
+}
+const NEAR_TAIL: Pixels = px(120.);
+fn eager_near_tail(scroll: &ScrollHandle) -> bool {
+    scroll.max_offset().y + scroll.offset().y < NEAR_TAIL
+}
+fn virtual_near_tail(state: &ListState) -> bool {
+    state
+        .item_count()
+        .checked_sub(1)
+        .and_then(|last| state.bounds_for_item(last))
+        .is_some_and(|bounds| bounds.bottom() - state.viewport_bounds().bottom() < NEAR_TAIL)
+}
+
 impl View {
+    fn group_is_following(&self, room: Id) -> bool {
+        self.virtual_group
+            .as_ref()
+            .filter(|t| t.group() == room)
+            .map_or(self.group_eager_follow, |t| t.state.is_following_tail())
+    }
+    fn jump_group_latest(
+        &mut self,
+        pin: &GroupLatestPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !pin.current(self)
+            || self.group_is_following(pin.room)
+            || w.has_active_dialog(cx)
+            || w.has_active_sheet(cx)
+        {
+            return false;
+        }
+        self.group_scroll_request = None;
+        self.group_scroll_intent = Id::new_v4();
+        if let Some(timeline) = self
+            .virtual_group
+            .as_ref()
+            .filter(|t| t.group() == pin.room)
+        {
+            timeline.state.set_follow_mode(FollowMode::Tail);
+        } else {
+            self.group_eager_follow = true;
+            self.group_find_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+        true
+    }
+    // Actual wheel/touch movement only. Deferral runs after GPUI applies
+    // scrolling; layout changes and explicit search reveals cannot resume.
+    fn group_user_scrolled(
+        &mut self,
+        pin: &GroupLatestPin,
+        virtual_list: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !pin.current(self) {
+            return;
+        }
+        if virtual_list {
+            let Some(timeline) = self
+                .virtual_group
+                .as_ref()
+                .filter(|t| t.group() == pin.room)
+            else {
+                return;
+            };
+            if !timeline.state.is_following_tail() && virtual_near_tail(&timeline.state) {
+                timeline.state.set_follow_mode(FollowMode::Tail);
+            }
+            cx.notify();
+        } else if self.virtual_group.is_none() {
+            let follow = eager_near_tail(&self.group_find_scroll);
+            if follow != self.group_eager_follow {
+                self.group_eager_follow = follow;
+                cx.notify();
+            }
+        }
+    }
+    pub(super) fn group_follow_view(
+        &self,
+        room: Id,
+        list: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(pin) = GroupLatestPin::capture(self, room) else {
+            return list;
+        };
+        // A local public timeline can be empty; retained private sections do
+        // not create a Jump affordance or count as new group messages.
+        if self
+            .data
+            .rooms
+            .iter()
+            .find(|r| r.id == room)
+            .is_none_or(|r| r.messages.is_empty())
+        {
+            return list;
+        }
+        let following = self.group_is_following(room);
+        let pin = Rc::new(pin);
+        let owner = cx.weak_entity();
+        let observed = pin.clone();
+        let virtual_list = self.virtual_group.as_ref().filter(|t| t.group() == room);
+        if let Some(timeline) = virtual_list {
+            // Stock ListState handles wheel scrolling and pauses tail mode;
+            // never reborrow its state from inside the scroll callback.
+            let weak = owner.clone();
+            let pin = observed.clone();
+            timeline.state.set_scroll_handler(move |_, w, app| {
+                let weak = weak.clone();
+                let pin = pin.clone();
+                w.defer(app, move |_, app| {
+                    let _ = weak.update(app, |v, cx| v.group_user_scrolled(&pin, true, cx));
+                });
+            });
+        }
+        v_flex()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(list)
+            .when(!following, |viewport| {
+                viewport.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(rems(1.))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            Button::new("group-jump-latest")
+                                .secondary()
+                                .small()
+                                .rounded_full()
+                                .icon(gpui_kit::assets::IconName::ArrowDown)
+                                .tooltip("Jump to latest group messages")
+                                .accessibility_label("Jump to latest group messages")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.jump_group_latest(&pin, w, cx);
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+    pub(super) fn group_eager_scroll_listener(
+        &self,
+        room: Id,
+        cx: &Context<Self>,
+    ) -> impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static {
+        let pin = GroupLatestPin::capture(self, room).map(Rc::new);
+        let owner = cx.weak_entity();
+        move |_, w, app| {
+            let Some(pin) = pin.clone() else {
+                return;
+            };
+            let owner = owner.clone();
+            w.defer(app, move |_, app| {
+                let _ = owner.update(app, |v, cx| v.group_user_scrolled(&pin, false, cx));
+            });
+        }
+    }
     pub(super) fn request_group_reveal(&mut self, room: Id, message: Id, cause: GroupReveal) {
+        self.group_scroll_intent = Id::new_v4();
         self.group_scroll_request = Some(GroupScrollRequest {
             room,
             message,
@@ -464,9 +669,12 @@ impl View {
     pub(super) fn sync_virtual_group(&mut self) {
         let request = self.group_scroll_request.take().filter(|r| r.current(self));
         let group = match self.selection {
-            Selection::Room(id)
-                if !self.app_settings_open && !self.room_creating && !self.group_management =>
-            {
+            Selection::Room(id) => {
+                // Settings/tool overlays do not change the selected room.
+                // Keep its existing local scroll owner until real navigation.
+                if self.app_settings_open || self.room_creating || self.group_management {
+                    return;
+                }
                 id
             }
             _ => {
@@ -499,26 +707,263 @@ impl View {
                         item_ix,
                         offset_in_item: old_offset,
                     });
-                self.virtual_group = Some(GroupTimeline::new(frame, anchor));
+                self.virtual_group = Some(GroupTimeline::new(
+                    frame,
+                    anchor,
+                    self.group_eager_follow && request.is_none(),
+                ));
             }
             self.group_eager_map = None;
             if let (Some(timeline), Some(request)) = (self.virtual_group.as_ref(), request) {
+                self.group_eager_follow = false;
                 timeline.reveal(request.message);
             }
         } else {
             // Small or invalid/ambiguous groups keep the exact eager layout.
             // Do not hide existing history when a conflicting owner needs repair.
-            self.virtual_group = None;
-            self.group_eager_map = self.eager_group_map(room);
+            if let Some(old) = self.virtual_group.take() {
+                self.group_eager_follow = old.state.is_following_tail();
+            }
+            let next_map = self.eager_group_map(room);
+            let changed = self.group_eager_map != next_map;
+            self.group_eager_map = next_map;
             if let Some(request) = request {
                 let public_position = self
                     .group_eager_map
                     .as_ref()
                     .and_then(|map| map.public_position(request.message));
                 if let Some(index) = public_position {
+                    self.group_eager_follow = false;
                     self.group_find_scroll.scroll_to_item(index);
                 }
+            } else if changed
+                && self.group_eager_follow
+                && self.group_eager_map.is_some()
+                && !room.messages.is_empty()
+            {
+                self.group_find_scroll.scroll_to_bottom();
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
+mod follow_tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use std::cell::RefCell;
+    #[::core::prelude::v1::test]
+    fn native_group_latest_follow_short_virtual_and_threshold() {
+        for (count, cross_away) in [
+            (40, false),
+            (600, false),
+            (VIRTUAL_GROUP_THRESHOLD, true),
+            (VIRTUAL_GROUP_THRESHOLD, false),
+        ] {
+            std::thread::Builder::new()
+                .name(format!("group-follow-{count}-{cross_away}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || exercise(count, cross_away))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+    fn fixture_row(n: usize) -> Message {
+        Message::new(
+            Role::System,
+            format!("Synthetic public group row {n}"),
+            None,
+            Delivery::Accepted,
+        )
+        .unwrap()
+    }
+    fn exercise(count: usize, cross_away: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("workspace.json"))
+            .lock()
+            .unwrap();
+        let path = store.path().to_owned();
+        let mut data = Snapshot::default();
+        let account = Account::new(
+            "Synthetic group member",
+            Provider::Dot,
+            Provider::Dot.default_url(),
+            "",
+        )
+        .unwrap();
+        let member = account.id;
+        data.add_account(account).unwrap();
+        let group = data
+            .create_owned_room("Synthetic latest group", vec![member], RoomMode::Manual)
+            .unwrap();
+        for n in 0..count {
+            data.rooms[0].messages.push(fixture_row(n));
+        }
+        let first = data.rooms[0].messages[0].id;
+        let last = data.rooms[0].messages[count - 1].id;
+        store.save(&data).unwrap();
+        let baseline = std::fs::read(&path).unwrap();
+        let slot = Rc::new(RefCell::new(None::<Entity<View>>));
+        let capture = slot.clone();
+        let mut app = gpui_kit::HeadlessAppContext::with_platform(
+            gpui_kit::platform::current_platform(true).text_system(),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        app.update(gpui_kit::init);
+        let opening = app.update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1440.), px(900.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |w, cx| {
+                    let v = cx.new(move |cx| View::new(store, data, w, cx));
+                    *capture.borrow_mut() = Some(v.clone());
+                    v
+                },
+            )
+        });
+        app.run_until_parked();
+        let window = app.update(|cx| cx.windows().last().copied()).unwrap();
+        drop(opening);
+        let view = slot.borrow_mut().take().unwrap();
+        let row = |id: Id| SharedString::from(format!("chat-message-{id}"));
+        let top = |v: &View| {
+            v.virtual_group
+                .as_ref()
+                .and_then(GroupTimeline::top_key)
+                .or_else(|| {
+                    v.group_eager_map
+                        .as_ref()?
+                        .keys()
+                        .get(v.group_find_scroll.logical_scroll_top().0)
+                        .copied()
+                })
+        };
+        app.update_window(window, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate(Selection::Room(group), w, cx);
+                v.set_group_watch(None);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).group_is_following(group));
+            assert!(w.find(row(last)).visible());
+            assert!(w.try_find("group-jump-latest").is_none());
+        })
+        .unwrap();
+        app.run_until_parked();
+        // Crossing the eager threshold while still following should keep the
+        // appended latest row visible in the new virtual viewport.
+        if count == VIRTUAL_GROUP_THRESHOLD && !cross_away {
+            let new = app
+                .update_window(window, |_, w, cx| {
+                    let id = view.update(cx, |v, cx| {
+                        let message = fixture_row(count);
+                        let id = message.id;
+                        v.data.rooms[0].messages.push(message);
+                        cx.notify();
+                        id
+                    });
+                    w.render_frame(cx);
+                    id
+                })
+                .unwrap();
+            app.run_until_parked();
+            app.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(view.read(cx).virtual_group.is_some());
+                assert!(view.read(cx).group_is_following(group));
+                assert!(w.find(row(new)).visible());
+            })
+            .unwrap();
+        }
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.scroll("messages", ScrollDelta::Pixels(point(px(0.), px(560.))), cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        let anchor = app
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(!view.read(cx).group_is_following(group));
+                assert!(w.find("group-jump-latest").visible());
+                top(view.read(cx)).unwrap()
+            })
+            .unwrap();
+        let new = app
+            .update_window(window, |_, w, cx| {
+                let id = view.update(cx, |v, cx| {
+                    let message = fixture_row(count + 1);
+                    let id = message.id;
+                    v.data.rooms[0].messages.push(message);
+                    cx.notify();
+                    id
+                });
+                w.render_frame(cx);
+                id
+            })
+            .unwrap();
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(!view.read(cx).group_is_following(group));
+            assert_eq!(top(view.read(cx)), Some(anchor));
+            if count >= VIRTUAL_GROUP_THRESHOLD {
+                assert!(view.read(cx).virtual_group.is_some());
+            }
+            assert!(w.find("group-jump-latest").visible());
+            w.click("group-jump-latest", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).group_is_following(group));
+            assert!(w.find(row(new)).visible());
+        })
+        .unwrap();
+        app.run_until_parked();
+        let next = app
+            .update_window(window, |_, w, cx| {
+                let id = view.update(cx, |v, cx| {
+                    let message = fixture_row(count + 2);
+                    let id = message.id;
+                    v.data.rooms[0].messages.push(message);
+                    cx.notify();
+                    id
+                });
+                w.render_frame(cx);
+                id
+            })
+            .unwrap();
+        app.run_until_parked();
+        app.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find(row(next)).visible());
+            let old = GroupLatestPin::capture(view.read(cx), group).unwrap();
+            view.update(cx, |v, cx| {
+                v.request_group_reveal(group, first, GroupReveal::Goal);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find(row(first)).visible());
+            assert!(!view.read(cx).group_is_following(group));
+            view.update(cx, |v, cx| assert!(!v.jump_group_latest(&old, w, cx)));
+            assert!(w.find("group-jump-latest").visible());
+            // Find and Goal reveal public rows only; neither changes account,
+            // credentials, history, unread marker or group dispatch state.
+            let v = view.read(cx);
+            assert_eq!(v.selection, Selection::Room(group));
+            assert!(v.credentials.is_empty() && v.busy.is_empty() && v.group_watch.is_none());
+            assert!(v.data.require_group_owner(group, member).is_ok());
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), baseline);
     }
 }

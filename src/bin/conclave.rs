@@ -12,14 +12,14 @@ mod account_install;
 mod app_settings;
 #[path = "conclave/details_shortcut.rs"]
 mod details_shortcut;
-#[path = "conclave/find_shortcut.rs"]
-mod find_shortcut;
 #[path = "conclave/dot_batch_dialog.rs"]
 mod dot_batch_dialog;
 #[path = "conclave/dot_delete_ui.rs"]
 mod dot_delete_ui;
 #[path = "conclave/dot_starters.rs"]
 mod dot_starters;
+#[path = "conclave/find_shortcut.rs"]
+mod find_shortcut;
 #[path = "conclave/group_observed_unread_ui.rs"]
 mod group_observed_unread_ui;
 #[path = "conclave/live_notices.rs"]
@@ -215,7 +215,10 @@ use std::{
     },
 };
 
-gpui_kit::actions!(conclave_nav, [OpenPalette, OpenSearch, ToggleDetails, FindTranscript]);
+gpui_kit::actions!(
+    conclave_nav,
+    [OpenPalette, OpenSearch, ToggleDetails, FindTranscript]
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
@@ -1748,6 +1751,8 @@ struct View {
     group_find: Option<group_find::GroupFind>,
     group_goal_expanded: Option<Id>,
     group_find_scroll: ScrollHandle,
+    group_eager_follow: bool,
+    group_scroll_intent: Id,
     virtual_group: Option<virtual_group::GroupTimeline>,
     group_eager_map: Option<conclave::group_timeline::GroupItemMap>,
     group_scroll_request: Option<virtual_group::GroupScrollRequest>,
@@ -2592,6 +2597,8 @@ impl View {
             group_find: None,
             group_goal_expanded: None,
             group_find_scroll: ScrollHandle::new(),
+            group_eager_follow: true,
+            group_scroll_intent: Id::new_v4(),
             virtual_group: None,
             group_eager_map: None,
             group_scroll_request: None,
@@ -12986,7 +12993,7 @@ impl View {
             ))
             .when(room, |p|p.when_some(self.group_find_panel(id,cx),|p,find|p.child(find)))
             .when(room, |p|p.when_some(self.group_goal_strip(id,cx),|p,strip|p.child(strip)))
-            .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone(),copy_action.clone()).into_any_element()}else if let Some(timeline)=virtual_group {timeline.render(cx.weak_entity())}else{
+            .child(if let Some(timeline)=virtual_timeline {timeline.render(reply_action.clone(),copy_action.clone()).into_any_element()}else if let Some(timeline)=virtual_group {self.group_follow_view(id,timeline.render(cx.weak_entity()),cx)}else{
                 let list = v_flex()
                     .id("messages")
                     .gap(px(0.))
@@ -12997,7 +13004,7 @@ impl View {
                     .px(px(32.)).py(px(if room {20.} else {24.}))
                     .when(!room,|list|list.track_scroll(&self.direct_search_scroll))
                     .when_some(starter_pin,|list,pin|list.justify_center().child(self.dot_starter_panel(pin,cx)))
-                    .when(room,|list|list.track_scroll(&self.group_find_scroll))
+                    .when(room,|list|list.track_scroll(&self.group_find_scroll).on_scroll(self.group_eager_scroll_listener(id,cx)))
                         .when(room,|list|{
                             let room_data=self.data.rooms.iter().find(|r|r.id==id);
                             list.children(room_data.into_iter().flat_map(|r|r.members.iter().map(move|member|(r,*member))).filter_map(|(r,member)|{
@@ -13015,7 +13022,7 @@ impl View {
                             self.render_group_public_row(index,m,messages.get(index.saturating_sub(1)),&group_public_paint,&group_row_actions,cx)
                         },
                     ));
-                if room {list.test_support().into_any_element()} else { self.short_direct_jump_view(id,messages,list.test_support().into_any_element(),cx) }
+                if room {self.group_follow_view(id,list.test_support().into_any_element(),cx)} else { self.short_direct_jump_view(id,messages,list.test_support().into_any_element(),cx) }
             })
             .when_some(self.group_forward.as_ref().filter(|review|room&&review.draft().room()==id),|p,review|{
                 let review_id=review.id();

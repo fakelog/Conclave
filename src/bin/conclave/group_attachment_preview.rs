@@ -1098,6 +1098,9 @@ mod tests {
                 assert!(indexed.is_some() && indexed == fresh);
                 assert!(index.resolve(room, private).is_none());
                 assert!(index.resolve(room, source).is_none());
+                // Attachment fixture targets the first public row, not the
+                // newly followed tail in the long timeline.
+                v.request_group_reveal(room, public, virtual_group::GroupReveal::Goal);
                 cx.notify();
             });
         })

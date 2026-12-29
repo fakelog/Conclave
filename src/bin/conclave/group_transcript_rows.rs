@@ -627,6 +627,21 @@ mod markdown_tests {
             });
             w.render_frame(cx);
             assert_eq!(view.read(cx).virtual_group.is_some(), long);
+            // This fixture explicitly inspects the retained section at the
+            // beginning of the transcript before testing its public row.
+            view.update(cx, |v, cx| {
+                if let Some(t) = v.virtual_group.as_ref() {
+                    t.state().scroll_to(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    });
+                } else {
+                    v.group_eager_follow = false;
+                    v.group_find_scroll.set_offset(point(px(0.), px(0.)));
+                }
+                cx.notify();
+            });
+            w.render_frame(cx);
             assert!(
                 w.find(SharedString::from(format!("group-retained-row-{private}")))
                     .visible()
