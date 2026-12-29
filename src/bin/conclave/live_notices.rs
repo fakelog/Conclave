@@ -478,6 +478,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         let mut gate = conclave::local_settings::LiveNoticeGate::default();
         cx.update(|app| {
+            app.set_app_identity(APP_ID, "Conclave");
             assert!(app.active_window().is_none());
             emit_live_notice(&mut gate, true, false, app);
             emit_live_notice(&mut gate, true, true, app);
