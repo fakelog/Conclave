@@ -1170,8 +1170,9 @@ impl DownloadTarget {
 }
 impl Snapshot {
     pub fn dot_download_target(&self, id: Id, message: &str, file: &str) -> Result<DownloadTarget> {
-        self.require_direct_owner(id)?;
-        let a = self.account(id)?;
+        let a = self
+            .active_account(id, crate::active_route::RouteUse::Direct)?
+            .account();
         target(a)?;
         // Room file identities are opaque (including CalpicoFile_*).
         // Authorization comes from the exact observed row, not a prefix.
@@ -1243,6 +1244,7 @@ pub struct AccountFileDownloadPlan {
     role: Role,
     attachment: RemoteAttachment,
     generation: Id,
+    lifecycle_revision: Option<Id>,
     credential_sha: ring::digest::Digest,
 }
 impl AccountFileDownloadPlan {
@@ -1300,6 +1302,7 @@ impl AccountFileDownloadPlan {
             role: row.role,
             attachment: attachment.clone(),
             generation: credentials.generation(id).ok_or(Error::MissingCredential)?,
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
             credential_sha: ring::digest::digest(&ring::digest::SHA256, credential.as_bytes()),
         })
     }
@@ -1334,6 +1337,7 @@ impl AccountFileDownloadPlan {
                 && fresh.role == self.role
                 && fresh.attachment == self.attachment
                 && fresh.generation == self.generation
+                && fresh.lifecycle_revision == self.lifecycle_revision
                 && fresh.credential_sha.as_ref() == self.credential_sha.as_ref()
         })
     }
@@ -2531,11 +2535,14 @@ pub struct OtherProfileRuntimeDraft {
     account: Account,
     before: Profile,
     desired_paused: bool,
+    lifecycle_revision: Option<Id>,
     credential_digest: ring::digest::Digest,
 }
 impl OtherProfileRuntimeDraft {
     pub fn new(state: &Snapshot, owner: Id, observed: &Profile, secret: &str) -> Result<Self> {
-        let account = state.account(owner)?;
+        let account = state
+            .active_account(owner, crate::active_route::RouteUse::Direct)?
+            .account();
         state.check_unpinned_profile_runtime(account, observed)?;
         let credential = Adapter::cred(account, Some(secret))?;
         let paused = observed.paused.ok_or(Error::Protocol)?;
@@ -2543,6 +2550,7 @@ impl OtherProfileRuntimeDraft {
             account: account.clone(),
             before: observed.clone(),
             desired_paused: !paused,
+            lifecycle_revision: state.account_lifecycle_revision(owner)?,
             credential_digest: ring::digest::digest(&ring::digest::SHA256, credential.as_bytes()),
         })
     }
@@ -2566,6 +2574,9 @@ impl OtherProfileRuntimeDraft {
         state.account(self.account.id).is_ok_and(|account| {
             self.matches(account, Some(secret))
                 && state
+                    .account_lifecycle_revision(account.id)
+                    .is_ok_and(|r| r == self.lifecycle_revision)
+                && state
                     .check_unpinned_profile_runtime(account, &self.before)
                     .is_ok()
         })
@@ -2576,10 +2587,10 @@ impl Snapshot {
     /// schedule, not merely the selected alias. A locally pinned profile is
     /// managed from its exact selected account instead of this roster route.
     pub fn check_unpinned_profile_runtime(&self, owner: &Account, profile: &Profile) -> Result<()> {
-        if owner.provider != Provider::Dot || self.account(owner.id)? != owner {
+        if owner.provider != Provider::Dot {
             return Err(Error::Conflict);
         }
-        self.require_direct_owner(owner.id)?;
+        self.active_account_for(owner, crate::active_route::RouteUse::Direct)?;
         profile.validate()?;
         if profile.paused.is_none()
             || self
@@ -2743,6 +2754,7 @@ pub struct LibraryUrlOnlyPreviewPlan {
     target: LibraryUrlOnlyTarget,
     observation: Id,
     generation: Id,
+    lifecycle_revision: Option<Id>,
     nonce: Id,
 }
 impl LibraryUrlOnlyPreviewPlan {
@@ -2796,6 +2808,7 @@ impl LibraryUrlOnlyPreviewPlan {
             target: roster.url_only_target(account, node_id)?,
             observation: roster.observation_id(),
             generation,
+            lifecycle_revision: state.account_lifecycle_revision(account_id)?,
             nonce,
         })
     }
@@ -2831,6 +2844,7 @@ impl LibraryUrlOnlyPreviewPlan {
                 && fresh.target.workspace_pin == self.target.workspace_pin
                 && fresh.target.credential_pin.0.as_ref() == self.target.credential_pin.0.as_ref()
                 && fresh.generation == self.generation
+                && fresh.lifecycle_revision == self.lifecycle_revision
         })
     }
     fn sanitize(&self, download: LibraryUrlOnlyDownloaded) -> Result<LibraryUrlOnlyPreview> {
@@ -3309,6 +3323,7 @@ impl Snapshot {
     /// UI/CLI must not delete a profile still pinned by any local account or
     /// local schedule, even under another alias. This cannot fence another app.
     pub fn check_dot_delete_unpinned(&self, draft: &DeleteDraft) -> Result<()> {
+        self.active_account_for(&draft.account, crate::active_route::RouteUse::Management)?;
         if let DeleteObservation::Profile(p, _) = &draft.target
             && self
                 .accounts
@@ -4957,6 +4972,9 @@ impl Adapter {
     ) -> Result<crate::dot_history_older::OlderHistoryPage> {
         let a = scope.account().clone();
         let (secret, generation) = credential.for_account(&a)?;
+        if credential.lifecycle_revision() != scope.lifecycle_revision() {
+            return Err(Error::Conflict);
+        }
         DotHttp::new(self, &a, Some(secret))?.older_history_page(scope, generation, cancel)
     }
     /// One bounded read chain with exact credential-generation pin. No
@@ -4969,7 +4987,9 @@ impl Adapter {
         cancel: &AtomicBool,
     ) -> Result<crate::dot_history_cursor::HistoryCatchUp> {
         let (secret, generation) = credential.for_account(a)?;
-        DotHttp::new(self, a, Some(secret))?.history_catch_up(after, generation, cancel)
+        Ok(DotHttp::new(self, a, Some(secret))?
+            .history_catch_up(after, generation, cancel)?
+            .with_lifecycle_revision(credential.lifecycle_revision()))
     }
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -4979,9 +4999,10 @@ pub struct Merge {
 }
 impl Snapshot {
     pub fn choose_dot(&mut self, id: Id, p: &Profile) -> Result<()> {
-        self.require_direct_owner(id)?;
+        let a = self
+            .active_account(id, crate::active_route::RouteUse::Direct)?
+            .account();
         p.validate()?;
-        let a = self.account(id)?;
         if a.provider != Provider::Dot {
             return Err(Error::Unsupported);
         }
@@ -5002,12 +5023,16 @@ impl Snapshot {
             return Err(Error::Conflict);
         }
         let old = a.remote_room.clone();
+        let mut candidate = a.clone();
+        candidate.remote_profile = Some(p.id.clone());
+        candidate.remote_room = Some(p.room.clone());
+        self.require_no_archived_alias(&candidate)?;
         let mut next = self.clone();
         next.switch_remote(id, old.as_deref(), &p.room)?;
         let a = next.account_mut(id)?;
         a.remote_profile = Some(p.id.clone());
         a.remote_room = Some(p.room.clone());
-        next.require_direct_owner(id)?;
+        next.active_account(id, crate::active_route::RouteUse::Direct)?;
         next.reconcile_unsent_routes();
         next.validate()?;
         *self = next;
@@ -5018,7 +5043,11 @@ impl Snapshot {
         id: Id,
         event: crate::dot_celsius::CelsiusObservation,
     ) -> Result<Merge> {
-        let a = self.account(id)?;
+        // A group-owned account may still merge its canonical observation.
+        // Historical lookup alone cannot authorize an archived account.
+        let a = self
+            .active_account(id, crate::active_route::RouteUse::Management)?
+            .account();
         let (profile, room) = target(a)?;
         if event.account != id || event.profile != profile || event.room != room {
             return Err(Error::Conflict);
@@ -5073,7 +5102,7 @@ impl Snapshot {
         page: HistoryPage,
         counts: &BTreeMap<Id, usize>,
     ) -> Result<Merge> {
-        self.require_direct_owner(id)?;
+        self.active_account(id, crate::active_route::RouteUse::Direct)?;
         self.merge_dot_page_inner(id, page, Some(counts))
     }
     fn merge_dot_page_inner(
@@ -5082,7 +5111,12 @@ impl Snapshot {
         page: HistoryPage,
         reply_counts: Option<&BTreeMap<Id, usize>>,
     ) -> Result<Merge> {
-        let a = self.account(id)?;
+        // Valid direct and group canonical history use this same merge.
+        // The caller's specific route proof remains separate; never let
+        // already-fetched rows or tombstones mutate an archived account.
+        let a = self
+            .active_account(id, crate::active_route::RouteUse::Management)?
+            .account();
         let (profile, room) = target(a)?;
         if id != page.account || profile != page.profile || room != page.room {
             return Err(Error::Conflict);
@@ -5278,6 +5312,135 @@ impl Snapshot {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archived_account_rejects_fetched_updates_and_tombstones_without_mutation() {
+        use crate::{
+            Credentials, RoomMode, Store,
+            account_facts::AccountFactScope,
+            account_lifecycle::{LifecycleReview, LifecycleState},
+            account_notes::AccountNoteScope,
+            dot_celsius::{CelsiusEvent, CelsiusObservation},
+            dot_memory_snapshot::FastMemoryPlan,
+        };
+        use std::collections::BTreeSet;
+        let (mut state, id) = fixture();
+        let a = state.account(id).unwrap().clone();
+        let mut keys = Credentials::default();
+        keys.set(id, "synthetic-token".into()).unwrap();
+        let page = |text: &str| {
+            parse_page(&a,None,32,&json!({"items":[{
+            "id":"known", "role":"assistant", "content":{"text":text,"attachments":[{"file_id":"file-known"}]}
+        }]})).unwrap()
+        };
+        state.merge_dot_page(id, page("Before archive")).unwrap();
+        let update = page("Fetched before archive");
+        let deleted = parse_page(
+            &a,
+            None,
+            32,
+            &json!({"items":[{
+                "id":"known","room_id":a.remote_room,"deleted_at":"2026-01-01T00:00:05Z"
+            }]}),
+        )
+        .unwrap();
+        assert_eq!(deleted.tombstones().len(), 1);
+        let event = || CelsiusObservation {
+            account: id,
+            profile: a.remote_profile.clone().unwrap(),
+            room: a.remote_room.clone().unwrap(),
+            event: CelsiusEvent::Message {
+                message: Box::new(update.messages()[0].clone()),
+                update: true,
+            },
+        };
+        let credential = crate::dot_history_cursor::HistoryCredential::capture(
+            &state,
+            &keys,
+            id,
+            crate::active_route::RouteUse::Direct,
+        )
+        .unwrap();
+        // Build the same passive read-chain result using the pure fixture
+        // seam; the actual adapter binds this captured lifecycle revision.
+        let mut scan = crate::dot_history_cursor::ForwardScan::new(
+            &a,
+            credential.for_account(&a).unwrap().1,
+            None,
+        )
+        .unwrap();
+        assert!(scan.accept(update.clone()).unwrap().is_none());
+        let scan = scan
+            .finish()
+            .unwrap()
+            .with_lifecycle_revision(credential.lifecycle_revision());
+        let memory = FastMemoryPlan::new(&state, id).unwrap();
+        let note = AccountNoteScope::capture(&state, id).unwrap();
+        let facts = AccountFactScope::capture(&state, id).unwrap();
+        let switch = crate::dot_profile_switch::ProfileSwitchPlan::new(
+            &state,
+            id,
+            "prospective",
+            Some("prospective-room"),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().join("state.json")).lock().unwrap();
+        let commit = |s: &mut Snapshot, desired| {
+            let r = LifecycleReview::prepare(s, &keys, id, desired, &BTreeSet::new()).unwrap();
+            let review_id = r.id();
+            store
+                .confirm_account_lifecycle(s, &keys, r, review_id, &BTreeSet::new())
+                .unwrap();
+        };
+        commit(&mut state, LifecycleState::Archived);
+        let before = serde_json::to_vec(&state).unwrap();
+        assert!(
+            crate::dot_history_cursor::HistoryCredential::capture(
+                &state,
+                &keys,
+                id,
+                crate::active_route::RouteUse::Direct,
+            )
+            .is_err()
+        );
+        assert!(state.merge_dot_page(id, update.clone()).is_err());
+        assert!(state.merge_dot_page(id, deleted).is_err());
+        assert!(state.merge_celsius_observation(id, event()).is_err());
+        assert!(
+            state
+                .dot_download_target(id, "known", "file-known")
+                .is_err()
+        );
+        assert!(
+            state
+                .choose_dot(id, &profile("other", "other-room"))
+                .is_err()
+        );
+        assert!(!memory.matches(&state, id));
+        assert!(!note.matches(&state));
+        assert!(!facts.matches(&state));
+        assert!(!switch.matches_current(&state, &BTreeSet::new()));
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        assert!(state.dot_message_deleted_at(id, "known").is_none());
+        assert_eq!(state.messages(id)[0].text, "Before archive");
+
+        commit(&mut state, LifecycleState::Active);
+        let restored = serde_json::to_vec(&state).unwrap();
+        assert!(scan.merge_direct(&mut state, &keys).is_err());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), restored);
+        assert!(!memory.matches(&state, id));
+        assert!(!note.matches(&state));
+        assert!(!facts.matches(&state));
+        assert!(!switch.matches_current(&state, &BTreeSet::new()));
+        assert!(state.dot_download_target(id, "known", "file-known").is_ok());
+        state
+            .create_owned_room("Current group", vec![id], RoomMode::Manual)
+            .unwrap();
+        assert!(state.merge_dot_page(id, update).is_ok());
+        assert_eq!(state.messages(id)[0].text, "Fetched before archive");
+    }
+
     #[test]
     fn exact_saved_wav_candidate_no_path_reread_or_generic_mime() {
         // One silent mono PCM16 frame at 8kHz; no audio is played/generated.

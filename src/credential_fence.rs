@@ -32,6 +32,7 @@ impl Credentials {
 pub struct ClearSessionReview {
     account: Account,
     generation: Id,
+    lifecycle_revision: Option<Id>,
     owner: crate::room_ownership::RoomOwner,
     membership: Option<crate::MemberEpoch>,
 }
@@ -39,12 +40,13 @@ pub struct ClearSessionReview {
 impl ClearSessionReview {
     pub fn prepare(state: &Snapshot, credentials: &Credentials, id: Id) -> Result<Self> {
         use crate::room_ownership::RoomOwner;
-        let account = state.account(id)?.clone();
+        let active = state.active_account(id, crate::active_route::RouteUse::Management)?;
+        let account = active.account().clone();
         if account.provider != crate::Provider::Dot {
             return Err(Error::Conflict);
         }
         let generation = credentials.generation(id).ok_or(Error::MissingCredential)?;
-        let owner = state.room_owner(id)?;
+        let owner = active.owner();
         let membership = match owner {
             RoomOwner::Direct => None,
             RoomOwner::Group(room) => Some(
@@ -59,6 +61,7 @@ impl ClearSessionReview {
         Ok(Self {
             account,
             generation,
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
             owner,
             membership,
         })
@@ -76,6 +79,7 @@ impl ClearSessionReview {
         Self::prepare(state, credentials, self.account.id).is_ok_and(|fresh| {
             fresh.account == self.account
                 && fresh.generation == self.generation
+                && fresh.lifecycle_revision == self.lifecycle_revision
                 && fresh.owner == self.owner
                 && fresh.membership == self.membership
         })
@@ -99,6 +103,7 @@ impl ClearSessionReview {
 pub struct InstallSessionReview {
     import: crate::dot_credentials::CredentialImport,
     generation: Option<Id>,
+    lifecycle_revision: Option<Id>,
     owner: crate::room_ownership::RoomOwner,
     membership: Option<crate::MemberEpoch>,
 }
@@ -194,6 +199,7 @@ impl InstallSessionReview {
         Ok(Self {
             import,
             generation,
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
             owner,
             membership,
         })
@@ -215,6 +221,9 @@ impl InstallSessionReview {
             .is_ok()
             && credentials.contains(id) == self.generation.is_some()
             && credentials.generation(id) == self.generation
+            && state
+                .account_lifecycle_revision(id)
+                .is_ok_and(|r| r == self.lifecycle_revision)
             && Self::ownership(state, id).is_ok_and(|p| p == (self.owner, self.membership))
     }
 

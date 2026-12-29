@@ -129,6 +129,7 @@ pub(super) struct SettingsAccountRowPin {
     membership: Option<conclave::MemberEpoch>,
     group_name: Option<String>,
     credential_generation: Option<Id>,
+    lifecycle_revision: Option<Id>,
 }
 impl SettingsAccountRowPin {
     pub(super) fn account_id(&self) -> Id {
@@ -153,6 +154,8 @@ pub(super) fn settings_click(
 /// and action guard from these same labels, never from provider secrets or
 /// remote route IDs. A session credential is not verified sign-in status.
 struct SettingsAccountInfo {
+    archived: bool,
+    archive_visible: bool,
     owner_label: String,
     grouped: bool,
     conflict: bool,
@@ -170,10 +173,11 @@ impl SettingsAccountInfo {
         }
     }
     fn clear_visible(&self, a: &Account) -> bool {
-        a.provider == Provider::Dot && self.has_credential
+        !self.archived && a.provider == Provider::Dot && self.has_credential
     }
     fn remove_visible(&self, a: &Account) -> bool {
-        a.provider == Provider::Dot
+        !self.archived
+            && a.provider == Provider::Dot
             && a.remote_room.is_none()
             && a.remote_profile.is_none()
             && a.local_session.is_none()
@@ -191,10 +195,21 @@ impl SettingsAccountInfo {
             format!("{} · {}", a.provider.label(), self.owner_label).into(),
             self.state.clone().into(),
             format!("Local ID: {}", a.id).into(),
-            self.open_label().into(),
-            "Settings".into(),
-            "Rename locally".into(),
         ];
+        if self.archived {
+            words.push("Read local history".into());
+            words.push("Review restore".into());
+            if let Some(section) = &self.section_label {
+                words.push(section.clone().into());
+            }
+            return words;
+        }
+        words.push(self.open_label().into());
+        words.push("Settings".into());
+        words.push("Rename locally".into());
+        if self.archive_visible {
+            words.push("Review archive".into());
+        }
         if self.clear_visible(a) {
             words.push("Clear session credential".into());
         }
@@ -242,6 +257,7 @@ impl View {
     pub(super) fn leave_app_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.close_dot_batch_dialog(w, cx);
         self.close_remove_unused_review(w, cx);
+        self.close_account_lifecycle_dialogs(w, cx);
         self.close_sections_review(w, cx);
         if self.app_settings_open {
             self.discard_vault_passphrase(w, cx);
@@ -260,6 +276,8 @@ impl View {
             && self.rename_dialog.is_none()
             && self.clear_account_dialog.is_none()
             && self.remove_unused_dialog.is_none()
+            && self.account_lifecycle_dialog.is_none()
+            && self.archived_history_dialog.is_none()
             && self.sections_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.metadata_dialog.is_none()
@@ -292,23 +310,30 @@ impl View {
     }
     fn settings_account_info(&self, a: &Account) -> SettingsAccountInfo {
         let id = a.id;
+        let archived = self.data.is_account_archived(id);
         let owner = self.data.room_owner(id);
         let conflict = owner.is_err();
         let grouped = matches!(owner, Ok(RoomOwner::Group(_)));
-        let owner_label = match owner {
-            Ok(RoomOwner::Direct) => "Direct account".into(),
-            Ok(RoomOwner::Group(room)) => format!(
-                "Group-owned · {}",
-                self.data
-                    .rooms
-                    .iter()
-                    .find(|r| r.id == room)
-                    .map_or("Unknown group", |r| r.name.as_str())
-            ),
-            Err(_) => "Ownership conflict — routing blocked".into(),
+        let owner_label = if archived {
+            "Archived local account".into()
+        } else {
+            match owner {
+                Ok(RoomOwner::Direct) => "Direct account".into(),
+                Ok(RoomOwner::Group(room)) => format!(
+                    "Group-owned · {}",
+                    self.data
+                        .rooms
+                        .iter()
+                        .find(|r| r.id == room)
+                        .map_or("Unknown group", |r| r.name.as_str())
+                ),
+                Err(_) => "Ownership conflict — routing blocked".into(),
+            }
         };
-        let has_credential = self.credentials.contains(id);
-        let mut state = if has_credential {
+        let has_credential = !archived && self.credentials.contains(id);
+        let mut state = if archived {
+            "Local history retained · no active conversation".to_owned()
+        } else if has_credential {
             "Session credential present".to_owned()
         } else {
             "No session credential".to_owned()
@@ -335,7 +360,9 @@ impl View {
                 .assigned_section(id)
                 .and_then(|section| sections.section(section))
                 .map_or("Bots (default)", |s| s.name());
-            if grouped {
+            if archived {
+                format!("Section after restore: {name}")
+            } else if grouped {
                 format!("Section after leaving group: {name}")
             } else if self.data.is_account_pinned(id) {
                 format!("Section when unpinned: {name}")
@@ -344,6 +371,8 @@ impl View {
             }
         });
         SettingsAccountInfo {
+            archived,
+            archive_visible: self.archive_used_direct_account(id),
             owner_label,
             grouped,
             conflict,
@@ -423,6 +452,7 @@ impl View {
             membership,
             group_name,
             credential_generation: self.credentials.generation(id),
+            lifecycle_revision: self.data.account_lifecycle_revision(id).ok()?,
         })
     }
     pub(super) fn settings_account_row_current(
@@ -439,6 +469,8 @@ impl View {
             && self.rename_dialog.is_none()
             && self.clear_account_dialog.is_none()
             && self.remove_unused_dialog.is_none()
+            && self.account_lifecycle_dialog.is_none()
+            && self.archived_history_dialog.is_none()
             && self.sections_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.metadata_dialog.is_none()
@@ -520,6 +552,7 @@ impl View {
     ) {
         self.close_dot_batch_dialog(w, cx);
         self.close_remove_unused_review(w, cx);
+        self.close_account_lifecycle_dialogs(w, cx);
         self.close_sections_review(w, cx);
         self.clear_quarantine_settings();
         self.app_settings_scope_generation = Id::new_v4();
@@ -628,7 +661,13 @@ impl View {
             .data
             .accounts
             .iter()
-            .filter(|a| self.credentials.contains(a.id))
+            .filter(|a| !self.data.is_account_archived(a.id) && self.credentials.contains(a.id))
+            .count();
+        let archived = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| self.data.is_account_archived(a.id))
             .count();
         let mut workspace = SettingGroup::new().title("Workspace").items([
             Self::settings_count("Accounts", self.data.accounts.len()),
@@ -638,6 +677,9 @@ impl View {
         ]);
         if conflicts > 0 {
             workspace = workspace.item(Self::settings_count("Ownership conflicts", conflicts));
+        }
+        if archived > 0 {
+            workspace = workspace.item(Self::settings_count("Archived local accounts", archived));
         }
         let create_weak = weak.clone();
         let actions = SettingGroup::new()
@@ -753,6 +795,35 @@ impl View {
                             .child(format!("Local ID: {id}")),
                     ),
             );
+        if info.archived {
+            return div()
+                .flex()
+                .id(SharedString::from(format!("app-account-row-{id}")))
+                .map(|p| {
+                    if matches!(options.layout(), Axis::Vertical) {
+                        p.flex_col()
+                    } else {
+                        p.flex_row().items_center()
+                    }
+                })
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .p_2()
+                .child(information)
+                .when_some(
+                    self.lifecycle_settings_actions(
+                        id,
+                        &accessible_name,
+                        options.is_disabled() || self.vault_busy,
+                        weak,
+                        app,
+                    ),
+                    |p, actions| p.child(actions),
+                )
+                .test_support()
+                .into_any_element();
+        }
         let remove_pin = row_pin.clone();
         let section_pin = row_pin.clone();
         let actions = div()
@@ -830,6 +901,10 @@ impl View {
                     weak,
                 ))
             })
+            .when_some(
+                self.lifecycle_settings_actions(id, &accessible_name, disabled, weak, app),
+                |p, actions| p.child(actions),
+            )
             .when(info.remove_visible(a), |p| {
                 p.child(
                     Button::new(SharedString::from(format!(

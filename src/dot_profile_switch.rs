@@ -16,14 +16,16 @@ pub struct ProfileSwitchPlan {
     source: Account,
     profile: String,
     expected_room: Option<String>,
-    aliases: Vec<Account>,
+    lifecycle_revision: Option<Id>,
+    aliases: Vec<(Account, Option<Id>)>,
 }
 fn candidate_aliases(
     state: &Snapshot,
     source: &Account,
     candidate: &Account,
     blocked: &BTreeSet<Id>,
-) -> Result<Vec<Account>> {
+) -> Result<Vec<(Account, Option<Id>)>> {
+    state.require_no_archived_alias(candidate)?;
     require_direct_write_idle(state, source.id)?;
     if blocked.contains(&source.id) {
         return Err(Error::Conflict);
@@ -56,7 +58,7 @@ fn candidate_aliases(
         {
             return Err(Error::Conflict);
         }
-        aliases.push(other.clone());
+        aliases.push((other.clone(), state.account_lifecycle_revision(other.id)?));
     }
     Ok(aliases)
 }
@@ -94,6 +96,7 @@ impl ProfileSwitchPlan {
             source,
             profile: profile.to_owned(),
             expected_room: expected_room.map(str::to_owned),
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
             aliases,
         })
     }

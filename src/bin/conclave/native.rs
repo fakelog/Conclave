@@ -415,7 +415,7 @@ fn removal_candidate(
         return Err(Error::Conflict);
     }
     let mut next = state.clone();
-    next.native_journal.remove(review.record.id())?;
+    next.remove_native_journal_record(account.id, review.record.id())?;
     next.validate()?;
     Ok(next)
 }
@@ -559,6 +559,16 @@ impl NativeViewState {
     #[cfg(all(test, feature = "desktop-smoke", target_os = "linux"))]
     pub(super) fn details_open_for_test(&self) -> bool {
         self.details_open
+    }
+    pub(super) fn lifecycle_work_pending(&self, cx: &App) -> bool {
+        self.has_jobs()
+            || !self.turn_leases.is_empty()
+            || self.has_draft(cx)
+            || self.review.is_some()
+            || self.removal_review.is_some()
+            || self.export_review.is_some()
+            || self.completion_watch.is_some()
+            || self.item_reader.is_some()
     }
     pub(super) fn has_jobs(&self) -> bool {
         !self.jobs.is_empty()

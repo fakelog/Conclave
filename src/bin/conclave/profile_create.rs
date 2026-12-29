@@ -64,6 +64,11 @@ pub(super) struct ProfileCreateEditor {
     preview_generation: Id,
     pending: Option<ProfileCreatePending>,
 }
+impl ProfileCreateEditor {
+    pub(super) fn lifecycle_work_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
 impl Default for ProfileCreateEditor {
     fn default() -> Self {
         Self {

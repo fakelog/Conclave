@@ -120,6 +120,7 @@ struct HistoryUrlPlan {
     role: Role,
     part: RemoteAttachment,
     credential_generation: Id,
+    lifecycle_revision: Option<Id>,
     credential_sha: ring::digest::Digest,
 }
 
@@ -247,6 +248,7 @@ impl HistoryUrlPlan {
             role: row.role,
             part: part.clone(),
             credential_generation: credentials.generation(id).ok_or(Error::MissingCredential)?,
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
             credential_sha: ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
         })
     }
@@ -320,6 +322,7 @@ impl HistoryUrlPlan {
                 && p.role == self.role
                 && p.part == self.part
                 && p.credential_generation == self.credential_generation
+                && p.lifecycle_revision == self.lifecycle_revision
                 && p.credential_sha.as_ref() == self.credential_sha.as_ref()
         })
     }

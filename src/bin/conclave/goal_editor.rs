@@ -63,6 +63,11 @@ pub(super) struct GoalEditor {
     form_revision: Id,
     form_literal: String,
 }
+impl GoalEditor {
+    pub(super) fn lifecycle_work_pending(&self) -> bool {
+        self.pending.is_some() || self.review.is_some()
+    }
+}
 impl Default for GoalEditor {
     fn default() -> Self {
         Self {

@@ -1,7 +1,6 @@
 //! Centralized active-route lookup for operations, distinct from historical
-//! account lookup. This stage deliberately does NOT persist an archive flag:
-//! GUI, detached worker leases, vault restoration and store-level admission
-//! still require a complete audit before an actual deactivation is possible.
+//! account lookup. Local archival is independent of historical ownership.
+//! A lifecycle revision also fences detached pins across Archive/Restore.
 use crate::{
     Account, Adapter, Credentials, Error, Id, MemberEpoch, Result, Snapshot,
     room_ownership::RoomOwner,
@@ -53,7 +52,7 @@ impl<'a> ActiveAccount<'a> {
     }
 }
 impl Snapshot {
-    /// The single future archive eligibility seam for account operations.
+    /// The central lifecycle eligibility seam for account operations.
     /// Historical lookup via account() stays unchanged for validation,
     /// local search, provenance and read-only export.
     pub fn active_account(&self, id: Id, purpose: RouteUse) -> Result<ActiveAccount<'_>> {
@@ -63,6 +62,8 @@ impl Snapshot {
             return Err(Error::Conflict);
         }
         account.validate()?;
+        self.require_active_lifecycle(id)?;
+        self.require_no_archived_alias(account)?;
         let owner = self.room_owner(id)?;
         match purpose {
             RouteUse::Management => {}
@@ -105,6 +106,7 @@ pub struct WorkerRoutePin {
     owner: RoomOwner,
     epoch: Option<MemberEpoch>,
     credential_generation: Option<Id>,
+    lifecycle_revision: Option<Id>,
     cancel: Arc<AtomicBool>,
 }
 impl WorkerRoutePin {
@@ -122,6 +124,7 @@ impl WorkerRoutePin {
             owner: active.owner(),
             epoch,
             credential_generation: credentials.generation(id),
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
             cancel: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -143,6 +146,7 @@ impl WorkerRoutePin {
         if current.owner() != self.owner
             || worker_member_epoch(state, self.account.id, current.owner())? != self.epoch
             || credentials.generation(self.account.id) != self.credential_generation
+            || state.account_lifecycle_revision(self.account.id)? != self.lifecycle_revision
         {
             return Err(Error::Conflict);
         }
@@ -314,14 +318,17 @@ fn worker_member_epoch(state: &Snapshot, id: Id, owner: RoomOwner) -> Result<Opt
 /// Central command inventory for the synchronous, locked workspace CLI.
 /// Every command is classified explicitly. Unknown commands fail closed
 /// before the command dispatcher, so a newly added provider branch cannot
-/// accidentally skip the gate. Local history/cleanup intentionally does
-/// not imply an active route; existing scoped local checks still apply.
+/// accidentally skip the gate. Local history is readable while archived;
+/// explicit local cleanup does not require an exact active route, but may
+/// not modify records belonging to the archived account or historical pin.
 pub fn preflight_cli_route(state: &Snapshot, args: &[&str]) -> Result<()> {
     let Some(command) = args.first().copied() else {
         return Ok(());
     };
     enum Target {
         Local,
+        LocalAccountWrite,
+        LocalScheduleWrite,
         Account(RouteUse),
         Schedule(RouteUse),
     }
@@ -338,7 +345,6 @@ pub fn preflight_cli_route(state: &Snapshot, args: &[&str]) -> Result<()> {
         | "transcript-json-preview"
         | "transcript-json-export"
         | "dot-outbox"
-        | "dot-outbox-archive"
         | "chats"
         | "search"
         | "prompts"
@@ -349,12 +355,11 @@ pub fn preflight_cli_route(state: &Snapshot, args: &[&str]) -> Result<()> {
         | "prompt-delete"
         | "schedules"
         | "schedule-history"
-        | "schedule-pause"
-        | "schedule-delete"
         | "dot-native-journal"
         | "dot-native-export-preview"
-        | "dot-native-export"
-        | "dot-native-forget" => Target::Local,
+        | "dot-native-export" => Target::Local,
+        "dot-outbox-archive" | "dot-native-forget" => Target::LocalAccountWrite,
+        "schedule-pause" | "schedule-delete" => Target::LocalScheduleWrite,
         "dot-auth-status"
         | "dot-workspace"
         | "dots"
@@ -422,6 +427,25 @@ pub fn preflight_cli_route(state: &Snapshot, args: &[&str]) -> Result<()> {
     };
     match target {
         Target::Local => Ok(()),
+        Target::LocalAccountWrite => {
+            let raw = args.get(1).ok_or(Error::Invalid("account id"))?;
+            let id = Id::parse_str(raw).map_err(|_| Error::Invalid("account id"))?;
+            state.require_active_lifecycle(id)?;
+            if let Ok(account) = state.account(id) {
+                state.require_no_archived_alias(account)?;
+            }
+            Ok(())
+        }
+        Target::LocalScheduleWrite => {
+            let raw = args.get(1).ok_or(Error::Invalid("schedule id"))?;
+            let id = Id::parse_str(raw).map_err(|_| Error::Invalid("schedule id"))?;
+            let schedule = state
+                .schedules
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or(Error::NotFound)?;
+            state.require_schedule_history_writable(&schedule.target)
+        }
         Target::Account(purpose) => {
             let raw = args.get(1).ok_or(Error::Invalid("account id"))?;
             let id = Id::parse_str(raw).map_err(|_| Error::Invalid("account id"))?;
@@ -820,6 +844,20 @@ mod tests {
                 Message::new(Role::Assistant, "history".into(), None, Delivery::Accepted).unwrap(),
             )
             .unwrap();
+        let schedule_id = state
+            .add_schedule(
+                crate::schedule::Schedule::new(
+                    state.account(a).unwrap().clone(),
+                    "Fixture",
+                    "Paused local history",
+                    0,
+                    1,
+                    Some(5),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let schedule_arg = schedule_id.to_string();
         let group = state
             .create_owned_room("group", vec![a], RoomMode::Manual)
             .unwrap();
@@ -883,9 +921,14 @@ mod tests {
             "search",
             "transcript-json-preview",
             "schedule-history",
-            "schedule-pause",
         ] {
             assert!(preflight_cli_route(&state, &[cmd, &id]).is_ok(), "{cmd}");
+        }
+        for cmd in ["schedule-pause", "schedule-delete"] {
+            assert!(
+                preflight_cli_route(&state, &[cmd, &schedule_arg]).is_ok(),
+                "{cmd}"
+            );
         }
         assert!(preflight_cli_route(&state, &["new-unknown-provider-command", &id]).is_err());
         assert_eq!(state.messages(a)[0].text, "history");

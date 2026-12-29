@@ -52,6 +52,11 @@ pub(super) struct SelectedRuntimeEditor {
     preview_generation: Id,
     review: Option<RuntimeReviewPin>,
 }
+impl SelectedRuntimeEditor {
+    pub(super) fn lifecycle_work_pending(&self) -> bool {
+        self.pending.is_some() || self.review.is_some()
+    }
+}
 impl Default for SelectedRuntimeEditor {
     fn default() -> Self {
         Self {

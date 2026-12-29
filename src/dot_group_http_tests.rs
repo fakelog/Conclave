@@ -620,13 +620,18 @@ fn opaque_next_only_empty_page_overlap_and_tombstone_forward_merge() {
     credentials
         .set(a.id, "fixture-cursor-token".into())
         .unwrap();
-    let generation = HistoryCredential::capture(&credentials, a.id)
-        .unwrap()
-        .for_account(&a)
-        .unwrap()
-        .1;
     let mut state = Snapshot::default();
     state.add_account(a.clone()).unwrap();
+    let generation = HistoryCredential::capture(
+        &state,
+        &credentials,
+        a.id,
+        crate::active_route::RouteUse::Direct,
+    )
+    .unwrap()
+    .for_account(&a)
+    .unwrap()
+    .1;
     let mut anchor = Message::new(Role::User, "anchor".into(), None, Delivery::Accepted).unwrap();
     anchor.remote_id = Some("anchor".into());
     anchor.created_at_ms = 1;

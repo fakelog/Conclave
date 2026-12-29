@@ -56,6 +56,11 @@ pub(super) struct PageEditor {
     preview_generation: Id,
     pending: Option<PagePending>,
 }
+impl PageEditor {
+    pub(super) fn lifecycle_work_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
 impl Default for PageEditor {
     fn default() -> Self {
         Self {

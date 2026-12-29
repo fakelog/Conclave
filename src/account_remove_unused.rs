@@ -18,6 +18,9 @@ pub fn unused_dot_account<'a>(
     let account = matches.next().ok_or(Error::NotFound)?;
     if matches.next().is_some()
         || account.provider != Provider::Dot
+        // Retain lifecycle revisions across restoration. The initial
+        // archive feature is not a path to destructive record removal.
+        || state.account_lifecycle_revision(id)?.is_some()
         || account.remote_profile.is_some()
         || account.remote_room.is_some()
         || account.local_session.is_some()

@@ -791,3 +791,152 @@ fn one_pasted_existing_credential_never_infers_or_replaces_workspace() {
     assert_eq!(credentials.generation(explicit.id), old_generation);
     assert_eq!(state.account(explicit.id).unwrap(), &explicit);
 }
+
+#[test]
+fn lifecycle_roundtrip_rejects_stale_per_account_credential_reviews_and_preserves_dormant_map() {
+    use crate::account_lifecycle::{LifecycleReview, LifecycleState};
+    use crate::{Account, Credentials, Provider, Snapshot, Store};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("state.json")).lock().unwrap();
+    let mut state = Snapshot::default();
+    let account = Account::new(
+        "Dormant fixture",
+        Provider::Dot,
+        Provider::Dot.default_url(),
+        "",
+    )
+    .unwrap();
+    state.add_account(account.clone()).unwrap();
+    store.save(&state).unwrap();
+    let mut credentials = Credentials::default();
+    credentials
+        .set(account.id, "synthetic-original-token".into())
+        .unwrap();
+    let generation = credentials.generation(account.id);
+    let clear = super::ClearSessionReview::prepare(&state, &credentials, account.id).unwrap();
+    let install = super::InstallSessionReview::prepare(
+        &state,
+        &credentials,
+        account.id,
+        b"synthetic-new-token",
+        false,
+    )
+    .unwrap();
+    let protected = std::collections::BTreeSet::new();
+    let archive = LifecycleReview::prepare(
+        &state,
+        &credentials,
+        account.id,
+        LifecycleState::Archived,
+        &protected,
+    )
+    .unwrap();
+    let approval = archive.id();
+    store
+        .confirm_account_lifecycle(&mut state, &credentials, archive, approval, &protected)
+        .unwrap();
+    assert!(state.is_account_archived(account.id));
+    assert_eq!(credentials.generation(account.id), generation);
+    assert_eq!(
+        credentials.get(account.id).unwrap().as_str(),
+        "synthetic-original-token"
+    );
+    assert!(!clear.matches(&state, &credentials));
+    assert!(!install.matches(&state, &credentials));
+    assert!(super::ClearSessionReview::prepare(&state, &credentials, account.id).is_err());
+    assert!(
+        super::InstallSessionReview::prepare(
+            &state,
+            &credentials,
+            account.id,
+            b"synthetic-new-token",
+            false
+        )
+        .is_err()
+    );
+    // Explicit global vault maintenance is still historical: load/clear/merge
+    // may preserve dormant account bytes, never authorizing their use.
+    let unchanged = credentials.clone();
+    let expected = state.accounts.clone();
+    store
+        .replace_credentials_fenced(
+            &mut state,
+            &mut credentials,
+            unchanged,
+            &expected,
+            &protected,
+        )
+        .unwrap();
+    assert_eq!(credentials.generation(account.id), generation);
+    let restore = LifecycleReview::prepare(
+        &state,
+        &credentials,
+        account.id,
+        LifecycleState::Active,
+        &protected,
+    )
+    .unwrap();
+    let approval = restore.id();
+    store
+        .confirm_account_lifecycle(&mut state, &credentials, restore, approval, &protected)
+        .unwrap();
+    assert!(!state.is_account_archived(account.id));
+    assert_eq!(credentials.generation(account.id), generation);
+    assert_eq!(state.account(account.id).unwrap(), &account);
+    assert!(clear.candidate(&state, &credentials).is_err());
+    assert!(install.candidate(&state, &credentials, true).is_err());
+    assert!(
+        super::ClearSessionReview::prepare(&state, &credentials, account.id)
+            .unwrap()
+            .matches(&state, &credentials)
+    );
+    assert!(
+        super::InstallSessionReview::prepare(
+            &state,
+            &credentials,
+            account.id,
+            b"synthetic-new-token",
+            false
+        )
+        .unwrap()
+        .matches(&state, &credentials)
+    );
+    // A separate explicit global Clear and later vault-like merge remains
+    // available for historical account IDs. It cannot activate the route.
+    let archive = LifecycleReview::prepare(
+        &state,
+        &credentials,
+        account.id,
+        LifecycleState::Archived,
+        &protected,
+    )
+    .unwrap();
+    let approval = archive.id();
+    store
+        .confirm_account_lifecycle(&mut state, &credentials, archive, approval, &protected)
+        .unwrap();
+    let dormant = credentials.clone();
+    store
+        .replace_credentials_fenced(
+            &mut state,
+            &mut credentials,
+            Credentials::default(),
+            &expected,
+            &protected,
+        )
+        .unwrap();
+    assert!(credentials.is_empty());
+    store
+        .replace_credentials_fenced(&mut state, &mut credentials, dormant, &expected, &protected)
+        .unwrap();
+    assert_eq!(
+        credentials.get(account.id).unwrap().as_str(),
+        "synthetic-original-token"
+    );
+    assert!(state.is_account_archived(account.id));
+    assert!(
+        state
+            .active_account(account.id, crate::active_route::RouteUse::Management)
+            .is_err()
+    );
+}

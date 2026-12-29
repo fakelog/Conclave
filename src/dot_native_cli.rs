@@ -422,16 +422,9 @@ pub fn handle_native_cli(state: &mut Snapshot, store: &Store, args: &[&str]) -> 
         }
         ["dot-native-forget", raw, record, "confirm-delete"] => {
             let id = parse_id(raw)?;
-            state.require_direct_owner(id)?;
-            if state.account(id)?.provider != Provider::Dot {
-                return Err(Error::Unsupported);
-            }
             let record = parse_id(record)?;
-            if state.native_journal.get(record)?.account() != id {
-                return Err(Error::Conflict);
-            }
             let mut candidate = state.clone();
-            candidate.native_journal.remove(record)?;
+            candidate.remove_native_journal_record(id, record)?;
             commit_candidate(state, store, candidate)?;
         }
         _ => return Err(Error::Invalid("native CLI command; see usage")),

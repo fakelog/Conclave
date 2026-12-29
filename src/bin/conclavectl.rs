@@ -777,8 +777,12 @@ fn run() -> conclave::Result<()> {
                 .ok_or(conclave::Error::MissingCredential)?;
             let mut credentials = conclave::Credentials::default();
             credentials.set(id, secret.to_string())?;
-            let credential =
-                conclave::dot_history_cursor::HistoryCredential::capture(&credentials, id)?;
+            let credential = conclave::dot_history_cursor::HistoryCredential::capture(
+                &data,
+                &credentials,
+                id,
+                RouteUse::Direct,
+            )?;
             let scan = data
                 .adapter_for_active(&a, RouteUse::Direct)?
                 .dot_history_catch_up(&a, &credential, after, &AtomicBool::new(false))?;

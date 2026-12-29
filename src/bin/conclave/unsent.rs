@@ -10,6 +10,11 @@ pub(super) struct UnsentUi {
     review: Option<QueueReview>,
     cancel: Option<(Id, Id)>,
 }
+impl UnsentUi {
+    pub(super) fn lifecycle_review_pending(&self) -> bool {
+        self.review.is_some() || self.cancel.is_some()
+    }
+}
 impl View {
     fn unsent_account(&self, id: Id) -> Option<&Account> {
         if self.selection != Selection::Account(id)

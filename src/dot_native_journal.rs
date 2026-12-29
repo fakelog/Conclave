@@ -560,7 +560,7 @@ impl NativeJournal {
         }
     }
     /// Explicit deletion of terminal local evidence only. No server action.
-    pub fn remove(&mut self, id: Id) -> Result<()> {
+    fn remove(&mut self, id: Id) -> Result<()> {
         let index = self
             .records
             .iter()
@@ -571,6 +571,25 @@ impl NativeJournal {
         }
         self.records.remove(index);
         Ok(())
+    }
+}
+
+impl crate::Snapshot {
+    /// Explicit local deletion of terminal evidence for an exact nonarchived
+    /// direct Dot account. The bare NativeJournal does not own lifecycle state;
+    /// callers must go through this state-scoped mutation boundary.
+    pub fn remove_native_journal_record(&mut self, account: Id, record: Id) -> Result<()> {
+        self.require_active_lifecycle(account)?;
+        self.require_direct_owner(account)?;
+        let current = self.account(account)?;
+        if current.provider != crate::Provider::Dot {
+            return Err(Error::Unsupported);
+        }
+        self.require_no_archived_alias(current)?;
+        if self.native_journal.get(record)?.account() != account {
+            return Err(Error::Conflict);
+        }
+        self.native_journal.remove(record)
     }
 }
 

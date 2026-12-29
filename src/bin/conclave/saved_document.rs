@@ -191,6 +191,18 @@ pub(super) struct SavedDocumentDialog {
 }
 
 impl View {
+    /// Draining decoder/playback/PDF leases survive a closed viewer.
+    pub(super) fn saved_document_worker_active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.audio_worker_lease.active() {
+            return true;
+        }
+        #[cfg(all(feature = "pdf-preview", target_os = "linux", target_arch = "x86_64"))]
+        if self.pdf_worker_lease.active() {
+            return true;
+        }
+        false
+    }
     fn pinned_saved_preview(&self, pin: &Pin) -> Option<&SavedPreview> {
         if self.selection != Selection::Account(pin.target.id)
             || self.group_management

@@ -36,7 +36,12 @@ impl RoutePin {
             hash.update(&(bytes.len() as u64).to_be_bytes());
             hash.update(bytes);
         }
-        fn member(hash: &mut Context, account: &Account, credentials: &Credentials) -> Result<()> {
+        fn member(
+            hash: &mut Context,
+            state: &Snapshot,
+            account: &Account,
+            credentials: &Credentials,
+        ) -> Result<()> {
             account.validate()?;
             if account.provider != Provider::Dot
                 || !account
@@ -58,6 +63,9 @@ impl RoutePin {
                 &serde_json::to_vec(account).map_err(|_| Error::Local)?,
             );
             part(hash, generation.as_bytes());
+            if let Some(revision) = state.account_lifecycle_revision(account.id)? {
+                part(hash, revision.as_bytes());
+            }
             Ok(())
         }
         let label = match target {
@@ -66,7 +74,7 @@ impl RoutePin {
                     .active_account(id, crate::active_route::RouteUse::Direct)?
                     .account();
                 part(&mut hash, b"direct");
-                member(&mut hash, account, credentials)?;
+                member(&mut hash, state, account, credentials)?;
                 account.name.clone()
             }
             DraftTarget::Group(id) => {
@@ -93,7 +101,7 @@ impl RoutePin {
                     let epoch = room.member_epoch(*id)?;
                     part(&mut hash, epoch.id.as_bytes());
                     part(&mut hash, &epoch.joined_at_ms.to_be_bytes());
-                    member(&mut hash, account, credentials)?;
+                    member(&mut hash, state, account, credentials)?;
                 }
                 room.name.clone()
             }

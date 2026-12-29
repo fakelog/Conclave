@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRenameReview {
     account: Account,
+    lifecycle_revision: Option<Id>,
     owner: RoomOwner,
     members: Vec<(Id, String)>,
     label: String,
@@ -42,8 +43,9 @@ fn require_idle(state: &Snapshot, id: Id, busy: &BTreeSet<Id>) -> Result<()> {
 
 impl AccountRenameReview {
     pub fn prepare(state: &Snapshot, id: Id, raw_label: &str, busy: &BTreeSet<Id>) -> Result<Self> {
-        let account = state.account(id)?.clone();
-        let owner = state.room_owner(id)?;
+        let active = state.active_account(id, crate::active_route::RouteUse::Management)?;
+        let account = active.account().clone();
+        let owner = active.owner();
         if raw_label.chars().any(char::is_control) {
             return Err(Error::Invalid("account name"));
         }
@@ -104,6 +106,7 @@ impl AccountRenameReview {
         quarantined_queue.sort_unstable();
         Ok(Self {
             account,
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
             owner,
             members,
             label: candidate.name,

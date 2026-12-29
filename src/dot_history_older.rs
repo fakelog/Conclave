@@ -98,6 +98,7 @@ pub fn oldest_direct_history_anchor_revision(state: &Snapshot, account: Id) -> R
 pub struct OlderHistoryScope {
     account: Account,
     generation: Id,
+    lifecycle_revision: Option<Id>,
     anchor: Message,
     request: Zeroizing<String>,
     chain: OlderChain,
@@ -131,6 +132,7 @@ pub struct OlderHistoryProgress {
     revision: Id,
     account: Account,
     generation: Id,
+    lifecycle_revision: Option<Id>,
     anchor: Message,
     chain: OlderChain,
     next: Option<Zeroizing<String>>,
@@ -149,6 +151,9 @@ impl OlderHistoryProgress {
                 .active_account_for(&self.account, RouteUse::Direct)
                 .is_ok()
             && credentials.generation(account) == Some(self.generation)
+            && state
+                .account_lifecycle_revision(account)
+                .is_ok_and(|r| r == self.lifecycle_revision)
             && oldest_anchor(state, account).is_ok_and(|anchor| anchor == &self.anchor)
     }
     pub fn can_continue(&self) -> bool {
@@ -176,7 +181,8 @@ impl OlderHistoryProgress {
         if !self.chain.requested.insert(cursor_key(request.as_str())) {
             return Err(Error::Conflict);
         }
-        let credential = HistoryCredential::capture(credentials, self.account.id)?;
+        let credential =
+            HistoryCredential::capture(state, credentials, self.account.id, RouteUse::Direct)?;
         let (_, generation) = credential.for_account(&self.account)?;
         if generation != self.generation {
             return Err(Error::Conflict);
@@ -185,6 +191,7 @@ impl OlderHistoryProgress {
             OlderHistoryScope {
                 account: self.account,
                 generation,
+                lifecycle_revision: self.lifecycle_revision,
                 anchor: self.anchor,
                 request,
                 chain: self.chain,
@@ -204,7 +211,7 @@ impl OlderHistoryScope {
             .account()
             .clone();
         let anchor = oldest_anchor(state, account)?.clone();
-        let credential = HistoryCredential::capture(credentials, account)?;
+        let credential = HistoryCredential::capture(state, credentials, account, RouteUse::Direct)?;
         let (_, generation) = credential.for_account(&a)?;
         let request = Zeroizing::new(anchor.remote_id.clone().ok_or(Error::Conflict)?);
         let mut chain = OlderChain::default();
@@ -213,6 +220,7 @@ impl OlderHistoryScope {
             Self {
                 account: a,
                 generation,
+                lifecycle_revision: state.account_lifecycle_revision(account)?,
                 anchor,
                 request,
                 chain,
@@ -222,6 +230,9 @@ impl OlderHistoryScope {
     }
     pub fn account(&self) -> &Account {
         &self.account
+    }
+    pub(crate) fn lifecycle_revision(&self) -> Option<Id> {
+        self.lifecycle_revision
     }
     pub(crate) fn before(&self, a: &Account, generation: Id) -> Result<&str> {
         if a != &self.account || generation != self.generation || generation.is_nil() {
@@ -238,6 +249,7 @@ impl OlderHistoryScope {
             revision: Id::new_v4(),
             account: self.account.clone(),
             generation: self.generation,
+            lifecycle_revision: self.lifecycle_revision,
             anchor: self.anchor.clone(),
             chain: self.chain.clone(),
             next: None,
@@ -248,6 +260,7 @@ impl OlderHistoryScope {
     fn validate_current(&self, state: &Snapshot, credentials: &Credentials) -> Result<()> {
         state.active_account_for(&self.account, RouteUse::Direct)?;
         if credentials.generation(self.account.id) != Some(self.generation)
+            || state.account_lifecycle_revision(self.account.id)? != self.lifecycle_revision
             || oldest_anchor(state, self.account.id)? != &self.anchor
         {
             return Err(Error::Conflict);
@@ -397,6 +410,7 @@ impl OlderHistoryPage {
             revision: Id::new_v4(),
             account: self.scope.account,
             generation: self.scope.generation,
+            lifecycle_revision: self.scope.lifecycle_revision,
             anchor,
             chain,
             next: if stop.is_none() { previous } else { None },

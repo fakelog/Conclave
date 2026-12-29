@@ -27,7 +27,7 @@ use std::sync::{
 #[derive(Default)]
 pub(crate) struct AudioWorkerLease(Option<Id>);
 impl AudioWorkerLease {
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.0.is_some()
     }
     fn reserve(&mut self, nonce: Id) -> bool {

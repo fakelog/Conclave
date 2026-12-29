@@ -70,6 +70,7 @@ pub(super) struct WorkspaceAccountSetupPin {
     account: Account,
     owner: SetupOwnerPin,
     credential_generation: Option<Id>,
+    lifecycle_revision: Option<Id>,
     issues: SetupIssues,
 }
 
@@ -146,7 +147,10 @@ impl View {
     ) -> Option<WorkspaceAccountSetupPin> {
         let scope = self.workspace_setup_scope(cx)?;
         let issues = self.workspace_setup_issues(account, conflict.is_some());
-        if account.provider != Provider::Dot || !issues.needs_setup() {
+        if account.provider != Provider::Dot
+            || self.data.is_account_archived(account.id)
+            || !issues.needs_setup()
+        {
             return None;
         }
         Some(WorkspaceAccountSetupPin {
@@ -154,6 +158,7 @@ impl View {
             account: account.clone(),
             owner: self.workspace_setup_owner(account.id, conflict)?,
             credential_generation: self.credentials.generation(account.id),
+            lifecycle_revision: self.data.account_lifecycle_revision(account.id).ok()?,
             issues,
         })
     }
@@ -204,7 +209,7 @@ impl View {
             .data
             .accounts
             .iter()
-            .filter(|a| a.provider == Provider::Dot)
+            .filter(|a| a.provider == Provider::Dot && !self.data.is_account_archived(a.id))
             .filter_map(|a| {
                 let conflict = conflicts.iter().find(|c| c.account == a.id);
                 let issues = self.workspace_setup_issues(a, conflict.is_some());
@@ -216,7 +221,7 @@ impl View {
             .data
             .accounts
             .iter()
-            .filter(|a| a.provider == Provider::Dot)
+            .filter(|a| a.provider == Provider::Dot && !self.data.is_account_archived(a.id))
             .count();
         let count = needs.len();
         let ready = total - count;

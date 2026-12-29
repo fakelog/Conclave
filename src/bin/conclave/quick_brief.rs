@@ -72,6 +72,17 @@ impl QuickBriefState {
             error: None,
         }
     }
+    pub(super) fn lifecycle_draft_pending(&self, cx: &App) -> bool {
+        !self.input.read(cx).value().trim().is_empty()
+    }
+    // Retire pre-transition choices without touching the user's text or
+    // selecting a restored account. The next workspace render rebuilds choices.
+    pub(super) fn invalidate_lifecycle_choices(&mut self, w: &mut Window, cx: &mut Context<View>) {
+        self.revision = Id::new_v4();
+        self.error = None;
+        self.choices.clear();
+        self.select = cx.new(|cx| SelectState::new(Vec::<BriefChoice>::new(), None, w, cx));
+    }
     fn selected(&self, cx: &App) -> Option<&BriefChoice> {
         let selected = self.select.read(cx).selected_value()?;
         self.choices

@@ -1249,7 +1249,8 @@ impl Store {
 
 /// Session-local review of a destructive operation on one exact inactive
 /// schedule. This is not a remote deletion or a credential-scoped action;
-/// stale historical routes may still be removed explicitly.
+/// stale historical routes may still be removed explicitly unless the
+/// target or its retained remote identity is archived.
 pub struct ScheduleDeleteReview {
     original: Schedule,
 }
@@ -1260,6 +1261,7 @@ impl ScheduleDeleteReview {
         if rows.next().is_some() || original.next_at_ms.is_some() || original.pending() {
             return Err(Error::Conflict);
         }
+        state.require_schedule_history_writable(&original.target)?;
         original.validate()?;
         Ok(Self {
             original: original.clone(),
@@ -1274,6 +1276,9 @@ impl ScheduleDeleteReview {
             && rows.next().is_none()
             && self.original.next_at_ms.is_none()
             && !self.original.pending()
+            && state
+                .require_schedule_history_writable(&self.original.target)
+                .is_ok()
     }
 }
 impl Store {
@@ -1842,14 +1847,25 @@ impl Snapshot {
         self.schedules[i] = candidate;
         Ok(())
     }
+    /// Historical cleanup does not require a present or matching active
+    /// route, but an archived account's retained schedule records are
+    /// read-only. Compare the historical remote pin too: it can belong
+    /// to a retired profile/room even after its local UUID was repointed.
+    pub(crate) fn require_schedule_history_writable(&self, target: &Account) -> Result<()> {
+        self.require_active_lifecycle(target.id)?;
+        self.require_no_archived_alias(target)
+    }
+
     /// Explicit pause can stop future slots even during a pending claim.
     /// It cannot cancel or alter a dispatch that is already in flight.
     pub fn pause_schedule(&mut self, id: Id) -> Result<()> {
-        self.schedules
-            .iter_mut()
-            .find(|s| s.id == id)
-            .ok_or(Error::NotFound)?
-            .pause();
+        let index = self
+            .schedules
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(Error::NotFound)?;
+        self.require_schedule_history_writable(&self.schedules[index].target)?;
+        self.schedules[index].pause();
         Ok(())
     }
     /// Reauthorize the exact pinned target and seek a fresh future slot;
@@ -1907,6 +1923,7 @@ impl Snapshot {
             .position(|s| s.id == id)
             .ok_or(Error::NotFound)?;
         let schedule = &self.schedules[i];
+        self.require_schedule_history_writable(&schedule.target)?;
         if schedule.next_at_ms.is_some() || schedule.pending() {
             return Err(Error::Conflict);
         }

@@ -62,6 +62,9 @@ impl SealedMemoryUi {
             clear_passphrase: false,
         }
     }
+    pub(super) fn lifecycle_work_pending(&self, cx: &App) -> bool {
+        self.worker.is_some() || self.has_scope(cx)
+    }
     pub(super) fn has_scope(&self, cx: &App) -> bool {
         self.seal.is_some()
             || self.unlocked.is_some()

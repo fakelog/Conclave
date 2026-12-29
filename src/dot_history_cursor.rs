@@ -24,24 +24,35 @@ const MAX_CURSOR_BYTES: usize = 2048;
 /// Ephemeral exact credential and random generation from one Credentials
 /// snapshot. No secret or generation is serialized or printed.
 pub struct HistoryCredential {
-    account: Id,
+    account: Account,
     generation: Id,
+    lifecycle_revision: Option<Id>,
     secret: Zeroizing<String>,
 }
 impl HistoryCredential {
-    pub fn capture(credentials: &Credentials, account: Id) -> Result<Self> {
+    pub fn capture(
+        state: &Snapshot,
+        credentials: &Credentials,
+        account: Id,
+        purpose: RouteUse,
+    ) -> Result<Self> {
+        let active = state.active_account(account, purpose)?;
         let generation = credentials
             .generation(account)
             .ok_or(Error::MissingCredential)?;
         let secret = credentials.get(account).ok_or(Error::MissingCredential)?;
         Ok(Self {
-            account,
+            account: active.account().clone(),
             generation,
+            lifecycle_revision: state.account_lifecycle_revision(account)?,
             secret,
         })
     }
+    pub(crate) fn lifecycle_revision(&self) -> Option<Id> {
+        self.lifecycle_revision
+    }
     pub(crate) fn for_account(&self, a: &Account) -> Result<(&str, Id)> {
-        if a.id != self.account || self.generation.is_nil() {
+        if a != &self.account || self.generation.is_nil() {
             return Err(Error::Conflict);
         }
         Ok((self.secret.as_str(), self.generation))
@@ -112,6 +123,7 @@ pub struct GroupHistoryScope {
     owner: Id,
     members: Vec<(Account, MemberEpoch)>,
     generation: Id,
+    lifecycle_revision: Option<Id>,
     boundary: RoomWatchCursor,
 }
 fn group_members(state: &Snapshot, owner: Id) -> Result<Vec<(Account, MemberEpoch)>> {
@@ -147,7 +159,8 @@ impl GroupHistoryScope {
             .account()
             .clone();
         let members = group_members(state, owner)?;
-        let credential = HistoryCredential::capture(credentials, member)?;
+        let credential =
+            HistoryCredential::capture(state, credentials, member, RouteUse::Group(owner))?;
         let (_, generation) = credential.for_account(&account)?;
         let r = state
             .rooms
@@ -181,6 +194,7 @@ impl GroupHistoryScope {
                 owner,
                 members,
                 generation,
+                lifecycle_revision: credential.lifecycle_revision(),
                 boundary,
             },
             credential,
@@ -195,6 +209,7 @@ impl GroupHistoryScope {
     fn validate(&self, state: &Snapshot, credentials: &Credentials) -> Result<()> {
         state.active_account_for(&self.account, RouteUse::Group(self.owner))?;
         if credentials.generation(self.account.id) != Some(self.generation)
+            || state.account_lifecycle_revision(self.account.id)? != self.lifecycle_revision
             || group_members(state, self.owner)? != self.members
             || self
                 .after()
@@ -340,12 +355,17 @@ pub struct ObservedDeletion {
 pub struct HistoryCatchUp {
     account: Account,
     generation: Id,
+    lifecycle_revision: Option<Id>,
     pages: Vec<HistoryPage>,
     ids: BTreeSet<String>,
     deletions: BTreeMap<String, u64>,
     report: CatchUpReport,
 }
 impl HistoryCatchUp {
+    pub(crate) fn with_lifecycle_revision(mut self, revision: Option<Id>) -> Self {
+        self.lifecycle_revision = revision;
+        self
+    }
     pub fn report(&self) -> &CatchUpReport {
         &self.report
     }
@@ -367,7 +387,9 @@ impl HistoryCatchUp {
     pub fn merge_direct(self, state: &mut Snapshot, credentials: &Credentials) -> Result<Merge> {
         let id = self.account.id;
         state.active_account_for(&self.account, RouteUse::Direct)?;
-        if credentials.generation(id) != Some(self.generation) {
+        if credentials.generation(id) != Some(self.generation)
+            || state.account_lifecycle_revision(id)? != self.lifecycle_revision
+        {
             return Err(Error::Conflict);
         }
         if let Some(anchor) = self.pages.first().and_then(HistoryPage::after) {
@@ -416,6 +438,7 @@ impl HistoryCatchUp {
     ) -> Result<GroupCatchUpMerge> {
         if self.account != scope.account
             || self.generation != scope.generation
+            || self.lifecycle_revision != scope.lifecycle_revision
             || self
                 .pages
                 .first()
@@ -518,6 +541,7 @@ impl ForwardScan {
             result: HistoryCatchUp {
                 account: a.clone(),
                 generation,
+                lifecycle_revision: None,
                 pages: vec![],
                 ids: BTreeSet::new(),
                 deletions: BTreeMap::new(),

@@ -118,14 +118,16 @@ impl Snapshot {
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccountNoteScope {
     account: Account,
+    lifecycle_revision: Option<Id>,
     prior: Option<AccountNoteRecord>,
 }
 impl AccountNoteScope {
     pub fn capture(state: &Snapshot, account: Id) -> Result<Self> {
-        state.require_direct_owner(account)?;
+        let active = state.active_account(account, crate::active_route::RouteUse::Direct)?;
         let prior = state.account_note_record(account)?.cloned();
         Ok(Self {
-            account: state.account(account)?.clone(),
+            account: active.account().clone(),
+            lifecycle_revision: state.account_lifecycle_revision(account)?,
             prior,
         })
     }

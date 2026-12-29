@@ -899,6 +899,10 @@ pub struct Conversation {
 pub struct Snapshot {
     pub schema: u32,
     pub accounts: Vec<Account>,
+    /// Local reversible lifecycle, deliberately outside the Account identity
+    /// used by historical journals, schedules, and group provenance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) account_lifecycle: Vec<crate::account_lifecycle::LifecycleRecord>,
     /// Local display preference, independent of Account's exact route identity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned_accounts: Vec<Id>,
@@ -972,6 +976,7 @@ impl Default for Snapshot {
         Self {
             schema: SCHEMA,
             accounts: vec![],
+            account_lifecycle: vec![],
             pinned_accounts: vec![],
             local_sections: Default::default(),
             conversations: BTreeMap::new(),
@@ -1226,6 +1231,7 @@ impl Snapshot {
         self.dot_tombstones.validate_for_snapshot(self)?;
         self.group_pending.validate_for_snapshot(self)?;
         self.dot_unsent.validate_for_snapshot(self)?;
+        crate::account_lifecycle::validate_for_snapshot(self)?;
         if self
             .native_journal
             .records()
@@ -1264,10 +1270,11 @@ impl Snapshot {
         }
         if self.accounts.iter().any(|b| {
             crate::room_dispatch_fence::dot_alias(&a, b)
-                && !matches!(
-                    self.room_owner(b.id),
-                    Ok(crate::room_ownership::RoomOwner::Direct)
-                )
+                && (self.is_account_archived(b.id)
+                    || !matches!(
+                        self.room_owner(b.id),
+                        Ok(crate::room_ownership::RoomOwner::Direct)
+                    ))
         }) {
             return Err(Error::Conflict);
         }
@@ -1348,6 +1355,7 @@ impl Snapshot {
     }
     pub fn append(&mut self, id: Id, m: Message) -> Result<Id> {
         self.account(id)?;
+        self.require_active_lifecycle(id)?;
         let c = self
             .conversations
             .entry(id)
@@ -1363,6 +1371,7 @@ impl Snapshot {
         Ok(mid)
     }
     pub fn transition(&mut self, account: Id, message: Id, next: Delivery) -> Result<()> {
+        self.require_active_lifecycle(account)?;
         let m = self
             .conversations
             .get_mut(&account)

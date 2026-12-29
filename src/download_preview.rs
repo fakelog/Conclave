@@ -230,6 +230,7 @@ pub type SavedPdfPane = SavedMediaPane;
 pub struct SavedMediaScope {
     account: crate::Account,
     generation: crate::Id,
+    lifecycle_revision: Option<crate::Id>,
     credential_sha: ring::digest::Digest,
     message: Option<String>,
     library_node: Option<String>,
@@ -254,6 +255,7 @@ impl SavedMediaScope {
         if account.provider != crate::Provider::Dot || !crate::dot::valid_id(&file) {
             return Err(crate::Error::Conflict);
         }
+        state.active_account_for(account, crate::active_route::RouteUse::Direct)?;
         let secret = credentials
             .get(account.id)
             .ok_or(crate::Error::MissingCredential)?;
@@ -262,6 +264,7 @@ impl SavedMediaScope {
             generation: credentials
                 .generation(account.id)
                 .ok_or(crate::Error::MissingCredential)?,
+            lifecycle_revision: state.account_lifecycle_revision(account.id)?,
             credential_sha: ring::digest::digest(&ring::digest::SHA256, secret.as_bytes()),
             message,
             library_node,
@@ -306,7 +309,10 @@ impl SavedMediaScope {
         pane: SavedMediaPane,
     ) -> crate::Result<()> {
         state.active_account_for(&self.account, crate::active_route::RouteUse::Direct)?;
-        if pane != self.pane || credentials.generation(self.account.id) != Some(self.generation) {
+        if pane != self.pane
+            || credentials.generation(self.account.id) != Some(self.generation)
+            || state.account_lifecycle_revision(self.account.id)? != self.lifecycle_revision
+        {
             return Err(crate::Error::Conflict);
         }
         if let Some(message) = &self.message {

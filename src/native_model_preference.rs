@@ -182,6 +182,7 @@ impl Snapshot {
 #[derive(Clone, PartialEq, Eq)]
 pub struct NativeModelPreferenceScope {
     account: Account,
+    lifecycle_revision: Option<Id>,
     route: Route,
     prior: Option<NativeModelPreferenceRecord>,
 }
@@ -199,6 +200,7 @@ impl NativeModelPreferenceScope {
         }
         Ok(Self {
             account: account.clone(),
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
             route,
             prior,
         })

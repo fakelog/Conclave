@@ -35,6 +35,7 @@ struct HistoryRow {
 /// preparation time. Private text and account routing are never Debug/Serialize.
 pub struct FastMemoryPlan {
     account: Account,
+    lifecycle_revision: Option<Id>,
     captured_at_ms: u64,
     history_total: usize,
     history: Vec<HistoryRow>,
@@ -89,6 +90,7 @@ impl FastMemoryPlan {
         history.reverse();
         Ok(Self {
             account: a.clone(),
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
             captured_at_ms: now_ms(),
             history_total: messages.len(),
             history,
@@ -99,7 +101,12 @@ impl FastMemoryPlan {
     /// account no longer exactly matches the one explicitly approved.
     pub fn matches(&self, state: &Snapshot, selected: Id) -> bool {
         selected == self.account.id
-            && state.account(selected).ok() == Some(&self.account)
+            && state
+                .active_account_for(&self.account, crate::active_route::RouteUse::Management)
+                .is_ok()
+            && state
+                .account_lifecycle_revision(selected)
+                .is_ok_and(|revision| revision == self.lifecycle_revision)
             && self
                 .history_deletion_pin
                 .iter()

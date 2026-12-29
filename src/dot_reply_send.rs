@@ -280,6 +280,7 @@ pub struct ReplyDraft {
     account: Account,
     target: Message,
     generation: Id,
+    lifecycle_revision: Option<Id>,
 }
 impl ReplyDraft {
     pub fn prepare(
@@ -298,6 +299,7 @@ impl ReplyDraft {
             account,
             target,
             generation,
+            lifecycle_revision: state.account_lifecycle_revision(id)?,
         })
     }
     pub(crate) fn account(&self) -> &Account {
@@ -317,6 +319,9 @@ impl ReplyDraft {
     }
     pub fn current(&self, state: &Snapshot, credentials: &Credentials) -> bool {
         credentials.generation(self.account.id) == Some(self.generation)
+            && state
+                .account_lifecycle_revision(self.account.id)
+                .is_ok_and(|r| r == self.lifecycle_revision)
             && exact_target(state, &self.account, self.target.id).is_ok_and(|m| m == &self.target)
     }
 }

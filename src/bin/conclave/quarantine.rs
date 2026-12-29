@@ -16,6 +16,11 @@ pub(super) struct QuarantineSettings {
     open: Option<GroupPin>,
     remove: Option<UnsentItem>,
 }
+impl QuarantineSettings {
+    pub(super) fn lifecycle_review_pending(&self) -> bool {
+        self.remove.is_some()
+    }
+}
 impl View {
     pub(super) fn clear_quarantine_settings(&mut self) {
         self.quarantine_settings = QuarantineSettings::default();

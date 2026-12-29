@@ -46,6 +46,10 @@ mod account_clear;
 
 #[path = "conclave/account_facts.rs"]
 mod account_facts;
+#[path = "conclave/account_lifecycle_runtime.rs"]
+mod account_lifecycle_runtime;
+#[path = "conclave/account_lifecycle_ui.rs"]
+mod account_lifecycle_ui;
 #[path = "conclave/account_notes.rs"]
 mod account_notes;
 #[path = "conclave/account_remove_unused.rs"]
@@ -249,7 +253,10 @@ fn group_mode_label(mode: RoomMode, has_dot: bool) -> &'static str {
 }
 fn route_chat_selection(data: &Snapshot, selection: Selection) -> conclave::Result<Selection> {
     match selection {
-        Selection::Account(account) => match data.room_owner(account)? {
+        Selection::Account(account) => match data
+            .active_account(account, conclave::active_route::RouteUse::Management)?
+            .owner()
+        {
             conclave::room_ownership::RoomOwner::Direct => Ok(selection),
             conclave::room_ownership::RoomOwner::Group(room) => Ok(Selection::Room(room)),
         },
@@ -2144,6 +2151,8 @@ struct View {
     rename_dialog: Option<account_rename::RenameDialog>,
     clear_account_dialog: Option<account_clear::ClearAccountDialog>,
     remove_unused_dialog: Option<account_remove_unused::RemoveUnusedAccountDialog>,
+    account_lifecycle_dialog: Option<account_lifecycle_ui::AccountLifecycleDialog>,
+    archived_history_dialog: Option<account_lifecycle_ui::ArchivedHistoryDialog>,
     sections_dialog: Option<sections_dialog::SectionsDialog>,
     install_account_dialog: Option<account_install::InstallAccountDialog>,
 }
@@ -2362,6 +2371,7 @@ impl View {
                 this.clear_quarantine_settings();
                 this.close_dot_batch_dialog(window, cx);
                 this.close_remove_unused_review(window, cx);
+                this.close_account_lifecycle_dialogs(window, cx);
                 this.close_sections_review(window, cx);
                 cx.notify();
             }
@@ -2977,6 +2987,8 @@ impl View {
             rename_dialog: None,
             clear_account_dialog: None,
             remove_unused_dialog: None,
+            account_lifecycle_dialog: None,
+            archived_history_dialog: None,
             sections_dialog: None,
             install_account_dialog: None,
         }
@@ -3058,6 +3070,8 @@ impl View {
             || self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
+            || self.account_lifecycle_dialog.is_some()
+            || self.archived_history_dialog.is_some()
             || self.sections_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
             || self.group_queue_removal_dialog.is_some()
@@ -3924,6 +3938,8 @@ impl View {
             && self.install_account_dialog.is_none()
             && self.clear_account_dialog.is_none()
             && self.remove_unused_dialog.is_none()
+            && self.account_lifecycle_dialog.is_none()
+            && self.archived_history_dialog.is_none()
             && self.rename_dialog.is_none()
             && self.sections_dialog.is_none()
             && self.metadata_dialog.is_none()
@@ -5274,16 +5290,20 @@ impl View {
             cx.notify();
             return;
         }
-        let credential =
-            match conclave::dot_history_cursor::HistoryCredential::capture(&self.credentials, id) {
-                Ok(credential) => credential,
-                Err(e) => {
-                    self.status = format!("Dot history not read: {e}");
-                    self.stop_dot_watch();
-                    cx.notify();
-                    return;
-                }
-            };
+        let credential = match conclave::dot_history_cursor::HistoryCredential::capture(
+            &self.data,
+            &self.credentials,
+            id,
+            conclave::active_route::RouteUse::Direct,
+        ) {
+            Ok(credential) => credential,
+            Err(e) => {
+                self.status = format!("Dot history not read: {e}");
+                self.stop_dot_watch();
+                cx.notify();
+                return;
+            }
+        };
         if auto
             && !self.dot_watch.as_ref().is_some_and(|w| {
                 w.matches(&a) && self.credentials.generation(id) == Some(w.credential_generation)
@@ -6468,6 +6488,8 @@ impl View {
             || self.install_account_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
+            || self.account_lifecycle_dialog.is_some()
+            || self.archived_history_dialog.is_some()
             || self.sections_dialog.is_some()
             || self.rename_dialog.is_some()
             || self.workbench_tool.is_some()
@@ -6514,7 +6536,7 @@ impl View {
                 this.dot_picker_request=None;
                 if this.selection!=Selection::Account(id) || this.group_management || this.app_settings_open
                     || this.dot_pane!=DotPane::Media || !this.inspector
-                    || this.install_account_dialog.is_some() || this.clear_account_dialog.is_some() || this.remove_unused_dialog.is_some() || this.sections_dialog.is_some() || this.rename_dialog.is_some()
+                    || this.install_account_dialog.is_some() || this.clear_account_dialog.is_some() || this.remove_unused_dialog.is_some() || this.account_lifecycle_dialog.is_some() || this.archived_history_dialog.is_some() || this.sections_dialog.is_some() || this.rename_dialog.is_some()
                     || this.workbench_tool.is_some()
                     || this.data.active_account_for(&account,conclave::active_route::RouteUse::Direct).is_err()
                     || this.proxy_locked(id) || this.generic_files_pending(cx) || this.dot_image.is_some()
@@ -9879,6 +9901,12 @@ impl View {
             .test_support()
     }
     fn navigate(&mut self, selection: Selection, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(selection, Selection::Account(id) if self.data.is_account_archived(id)) {
+            self.status =
+                "This account is archived locally; it has no active conversation route.".into();
+            cx.notify();
+            return;
+        }
         let selection = match route_chat_selection(&self.data, selection) {
             Ok(selection) => selection,
             Err(e) => {
@@ -9914,6 +9942,20 @@ impl View {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Internal callers must not bypass the same lifecycle admission as
+        // sidebar/palette navigation. Reject before dismissing current drafts.
+        if let Selection::Account(id) = selection {
+            let purpose = if management {
+                conclave::active_route::RouteUse::Management
+            } else {
+                conclave::active_route::RouteUse::Direct
+            };
+            if self.data.active_account(id, purpose).is_err() {
+                self.status = "Account has no active route; current view unchanged.".into();
+                cx.notify();
+                return;
+            }
+        }
         self.cancel_library_url_scope(w, cx);
         self.cancel_account_file_scope(w, cx);
         self.cancel_remote_preview_scope(w, cx);
@@ -10090,6 +10132,8 @@ impl View {
             || self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
+            || self.account_lifecycle_dialog.is_some()
+            || self.archived_history_dialog.is_some()
             || self.sections_dialog.is_some()
             || self.room_remove_empty_dialog.is_some()
             || self.group_queue_removal_dialog.is_some()
@@ -10359,6 +10403,7 @@ impl View {
                             |(index, hit)| {
                                 let source = hit.source.clone();
                                 let id = hit.message;
+                                let archived = matches!(&source, conclave::search::Source::Account(id) if self.data.is_account_archived(*id));
                                 v_flex()
                                     .gap_1()
                                     .p_3()
@@ -10368,7 +10413,7 @@ impl View {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!("{} • {}", hit.title, hit.sender)),
+                                            .child(format!("{} • {}{}", hit.title, hit.sender, if archived { " · Archived local account" } else { "" })),
                                     )
                                     .child(div().text_sm().child(hit.snippet.clone()))
                                     .child(
@@ -10394,7 +10439,10 @@ impl View {
     fn toggle_account_pin(&mut self, id: Id, cx: &mut Context<Self>) {
         if self.selection != Selection::Account(id)
             || self.group_management
-            || self.data.require_direct_owner(id).is_err()
+            || self
+                .data
+                .active_account(id, conclave::active_route::RouteUse::Direct)
+                .is_err()
         {
             self.status = "Select a direct account before changing its local pin.".into();
             cx.notify();
@@ -10570,7 +10618,11 @@ impl View {
             .data
             .accounts
             .iter()
-            .filter(|a| self.data.require_direct_owner(a.id).is_ok())
+            .filter(|a| {
+                self.data
+                    .active_account_for(a, conclave::active_route::RouteUse::Direct)
+                    .is_ok()
+            })
             .partition(|a| self.data.is_account_pinned(a.id));
         v_flex()
             .id("sidebar-collapsed-rail")
@@ -10748,7 +10800,9 @@ impl View {
         // modified by this display preference.
         if self.sidebar_collapsed
             || !self.data.accounts.iter().any(|a| {
-                self.data.require_direct_owner(a.id).is_ok()
+                self.data
+                    .active_account_for(a, conclave::active_route::RouteUse::Direct)
+                    .is_ok()
                     && !self.data.is_account_pinned(a.id)
                     && self.data.local_sections().assigned_section(a.id) == Some(section)
             })
@@ -10775,7 +10829,11 @@ impl View {
             .data
             .accounts
             .iter()
-            .filter(|a| self.data.require_direct_owner(a.id).is_ok())
+            .filter(|a| {
+                self.data
+                    .active_account_for(a, conclave::active_route::RouteUse::Direct)
+                    .is_ok()
+            })
             .cloned()
             .collect();
         let (pinned_rooms, rooms): (Vec<_>, Vec<_>) = self
@@ -11348,7 +11406,12 @@ impl View {
         let selected: Vec<_> = self
             .room_members
             .iter()
-            .filter_map(|id| self.data.account(*id).ok())
+            .filter_map(|id| {
+                self.data
+                    .active_account(*id, conclave::active_route::RouteUse::Direct)
+                    .ok()
+                    .map(|route| route.account())
+            })
             .collect();
         let caps = conclave::room::RelayCaps::default();
         let line = cx.theme().border;
@@ -11441,6 +11504,8 @@ impl View {
             && self.rename_dialog.is_none()
             && self.clear_account_dialog.is_none()
             && self.remove_unused_dialog.is_none()
+            && self.account_lifecycle_dialog.is_none()
+            && self.archived_history_dialog.is_none()
             && self.sections_dialog.is_none()
             && self.install_account_dialog.is_none()
             && self.saved_document.is_none()
@@ -11779,7 +11844,7 @@ impl View {
                     .child(Button::new("artifact-back").small().label("Back to artifacts")
                         .on_click(cx.listener(|this,_,_,cx|{this.clear_artifact_source();cx.notify();})))
                     .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child("Exact source message · read-only"))
-                    .when(message.is_some(),|bar|bar.child(Button::new("artifact-open-conversation").small().label("Open conversation")
+                    .when(message.is_some() && match key.source { Source::Direct(id) => self.data.active_account(id,conclave::active_route::RouteUse::Direct).is_ok(), Source::Group(_) => true },|bar|bar.child(Button::new("artifact-open-conversation").small().label("Open conversation")
                         .on_click(cx.listener(move|this,_,w,cx|{
                             if !this.artifact_route_ok() || this.artifact_open.as_ref()!=Some(&route_key) || gallery::resolve(&this.data,&route_key).is_none(){
                                 this.clear_artifact_source();
@@ -11847,6 +11912,29 @@ impl View {
     fn dashboard_overview(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         use conclave::workspace_status::{Target, summarize, upcoming_schedules};
         let mut summary = summarize(&self.data, self.busy.keys().copied());
+        // Archived history/terminal outcomes remain in the local model,
+        // but are not actionable live Workspace routes.
+        summary.routes.retain(|target, _| match target {
+            Target::Account(id) | Target::Conflict(id) => !self.data.is_account_archived(*id),
+            Target::Group(_) => true,
+        });
+        summary.active_routes = summary
+            .routes
+            .values()
+            .filter(|status| status.active())
+            .count();
+        summary.attention_records = summary
+            .routes
+            .values()
+            .map(|status| status.attention())
+            .sum();
+        let active_accounts = self
+            .data
+            .accounts
+            .iter()
+            .filter(|a| !self.data.is_account_archived(a.id))
+            .count();
+        let archived_accounts = self.data.accounts.len() - active_accounts;
         let unread: BTreeMap<_, _> = self
             .data
             .accounts
@@ -12365,9 +12453,10 @@ impl View {
             .child(v_flex().min_w_0().gap_3().p_4()
                 .child(h_flex().gap_2().items_center()
                     .child(div().id("workspace-overview-summary").test_support().flex_1().min_w_0().text_sm().text_color(muted).child(format!(
-                            "{} account{} · {} group{} · {} active local route{} · {} local review record{}",
-                            self.data.accounts.len(),
-                            if self.data.accounts.len()==1{""}else{"s"},
+                            "{} account{}{} · {} group{} · {} active local route{} · {} local review record{}",
+                            active_accounts,
+                            if active_accounts==1{""}else{"s"},
+                            if archived_accounts==0{String::new()}else{format!(" · {archived_accounts} archived")},
                             self.data.rooms.len(),
                             if self.data.rooms.len()==1{""}else{"s"},
                             summary.active_routes,
@@ -12487,10 +12576,13 @@ impl View {
         let Selection::Account(id) = self.selection else {
             return None;
         };
-        if self.group_management || self.data.require_direct_owner(id).is_err() {
+        if self.group_management {
             return None;
         }
-        self.data.account(id).ok()
+        self.data
+            .active_account(id, conclave::active_route::RouteUse::Direct)
+            .ok()
+            .map(|active| active.account())
     }
     fn direct_search_changed(&mut self, cx: &mut Context<Self>) {
         let Some(pin) = self.direct_search.as_ref() else {
@@ -14612,6 +14704,8 @@ impl View {
         if self.rename_dialog.is_some()
             || self.clear_account_dialog.is_some()
             || self.remove_unused_dialog.is_some()
+            || self.account_lifecycle_dialog.is_some()
+            || self.archived_history_dialog.is_some()
             || self.sections_dialog.is_some()
             || self.install_account_dialog.is_some()
             || self.metadata_dialog.is_some()
@@ -16881,11 +16975,42 @@ impl Render for View {
         {
             self.prompt_fill = None;
         }
+        let inactive_selected_account = match self.selection {
+            Selection::Account(id) => self
+                .data
+                .active_account(
+                    id,
+                    if self.group_management {
+                        conclave::active_route::RouteUse::Management
+                    } else {
+                        conclave::active_route::RouteUse::Direct
+                    },
+                )
+                .is_err(),
+            _ => false,
+        };
         let center = if self.app_settings_open {
             self.app_settings_view(workbench_narrow, cx)
                 .into_any_element()
         } else if self.room_creating {
             self.room_form(cx).into_any_element()
+        } else if inactive_selected_account {
+            v_flex()
+                .id("inactive-account-route")
+                .p_5()
+                .gap_2()
+                .size_full()
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("No active conversation route"),
+                )
+                .child(div().text_sm().child(
+                    "This account is unavailable for active chat. Its local records are preserved.",
+                ))
+                .test_support()
+                .into_any_element()
         } else if self.group_management {
             let account = match self.selection {
                 Selection::Account(id) => Some(id),
@@ -17010,13 +17135,17 @@ impl Render for View {
                                     })
                                     .test_support(),
                             )
-                            .when_some(self.direct_reader.as_ref(), |main, reader| {
-                                main.child(self.direct_reader_panel(reader, cx))
-                            }),
+                            .when_some(
+                                self.direct_reader
+                                    .as_ref()
+                                    .filter(|_| !inactive_selected_account),
+                                |main, reader| main.child(self.direct_reader_panel(reader, cx)),
+                            ),
                     )
                     .when(
                         !self.app_settings_open
                             && !self.room_creating
+                            && !inactive_selected_account
                             // Workspace (Overview and Artifacts) is its own
                             // canvas, not a selected conversation. Preserve
                             // the inspector preference for the next chat.

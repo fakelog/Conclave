@@ -163,7 +163,8 @@ impl Store {
         if !explicit_confirm {
             return Err(Error::Conflict);
         }
-        selected_dot(state, account)?;
+        state.require_active_lifecycle(account)?;
+        state.require_no_archived_alias(selected_dot(state, account)?)?;
         let row = state
             .messages(account)
             .iter()

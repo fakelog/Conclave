@@ -97,7 +97,11 @@ fn runs(data: &Snapshot) -> (Vec<RunRow>, usize) {
         });
     }
     for account in &data.accounts {
-        if account.provider != Provider::Dot || data.require_direct_owner(account.id).is_err() {
+        if account.provider != Provider::Dot
+            || data
+                .active_account_for(account, conclave::active_route::RouteUse::Direct)
+                .is_err()
+        {
             continue;
         }
         for message in data.messages(account.id).iter().rev() {
@@ -130,7 +134,11 @@ fn runs(data: &Snapshot) -> (Vec<RunRow>, usize) {
         let Ok(account) = data.account(record.account()) else {
             continue;
         };
-        if account.provider != Provider::Dot || data.require_direct_owner(account.id).is_err() {
+        if account.provider != Provider::Dot
+            || data
+                .active_account_for(account, conclave::active_route::RouteUse::Direct)
+                .is_err()
+        {
             continue;
         }
         let Some(label) = native_label(record.state()) else {
