@@ -10,6 +10,8 @@ mod account_install;
 
 #[path = "conclave/app_settings.rs"]
 mod app_settings;
+#[path = "conclave/artifact_author.rs"]
+mod artifact_author;
 #[path = "conclave/details_shortcut.rs"]
 mod details_shortcut;
 #[path = "conclave/dot_batch_dialog.rs"]
@@ -1976,6 +1978,7 @@ struct View {
     quick_brief: quick_brief::QuickBriefState,
     artifact_query: Entity<InputState>,
     artifact_kind: Option<conclave::artifact_gallery::Kind>,
+    artifact_author: artifact_author::AuthorFilter,
     artifact_open: Option<conclave::artifact_gallery::Key>,
     group_final_dialog: Option<group_reply::GroupFinalDialog>,
     metadata_dialog: Option<workspace_metadata_dialog::MetadataDialog>,
@@ -2984,6 +2987,7 @@ impl View {
             quick_brief: quick_brief::QuickBriefState::new(window, cx),
             artifact_query,
             artifact_kind: None,
+            artifact_author: artifact_author::AuthorFilter::new(),
             artifact_open: None,
             group_final_dialog: None,
             metadata_dialog: None,
@@ -10552,6 +10556,7 @@ impl View {
             self.workspace_quota.reset_page();
             self.clear_artifact_source();
             self.artifact_kind = None;
+            self.artifact_author.reset();
             self.artifact_query
                 .update(cx, |input, cx| input.set_value("", w, cx));
             self.workbench_page = WorkbenchPage::Chat;
@@ -12558,7 +12563,10 @@ impl View {
         let rows: Vec<_> = results
             .items
             .iter()
-            .filter(|item| item.matches(self.artifact_kind, &query))
+            .filter(|item| {
+                item.matches_author(self.artifact_author.selected())
+                    && item.matches(self.artifact_kind, &query)
+            })
             .collect();
         let mut panel=v_flex().id("workspace-artifact-gallery").test_support().size_full().min_h_0().min_w_0().p_4().gap_3()
             .child(h_flex().items_center().gap_2()
@@ -12592,10 +12600,18 @@ impl View {
         }
         panel = panel
             .child(
-                div()
-                    .id("artifact-query")
-                    .child(Input::new(&self.artifact_query))
-                    .test_support(),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("artifact-query")
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.artifact_query))
+                            .test_support(),
+                    )
+                    .child(self.artifact_author_button(&results, cx)),
             )
             .child(
                 TabBar::new("artifact-kind-tabs")

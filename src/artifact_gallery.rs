@@ -56,6 +56,7 @@ pub struct Artifact {
     pub preview: String,
     pub source_name: String,
     pub author: String,
+    author_id: Option<Id>,
     pub created_at_ms: u64,
 }
 #[derive(Debug, Default)]
@@ -682,6 +683,15 @@ fn artifact_parts(m: &Message) -> Vec<(Kind, String, String)> {
     kinds
 }
 pub fn collect(data: &Snapshot) -> Gallery {
+    // Display-only local author identities. Duplicate account UUIDs are
+    // ambiguous even if the old display lookup finds a first account.
+    let mut unique_authors = BTreeMap::new();
+    for account in &data.accounts {
+        unique_authors
+            .entry(account.id)
+            .and_modify(|unique| *unique = false)
+            .or_insert(!account.id.is_nil());
+    }
     let mut top: BTreeMap<(u64, Source, Id, Kind), Artifact> = BTreeMap::new();
     let mut partial = false;
     let mut bytes = 0usize;
@@ -696,6 +706,14 @@ pub fn collect(data: &Snapshot) -> Gallery {
     {
         let Some((source_name, messages, route_sha)) = route(data, source) else {
             continue;
+        };
+        let provenance = match source {
+            Source::Group(id) => data
+                .rooms
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| &r.projection_provenance),
+            Source::Direct(_) => None,
         };
         for m in messages.iter().rev() {
             bytes = bytes.saturating_add(m.text.len().saturating_add(64));
@@ -718,6 +736,22 @@ pub fn collect(data: &Snapshot) -> Gallery {
                 .member
                 .and_then(|id| data.account(id).ok())
                 .map_or(source_name, |a| a.name.as_str());
+            // Match the recorded identity behind the existing displayed
+            // author. A direct transcript's owner is the fallback only
+            // when no explicit member was recorded. A group title is not
+            // an author, and a malformed stamp cannot guess one.
+            let author_id = m
+                .member
+                .or(match source {
+                    Source::Direct(id) => Some(id),
+                    Source::Group(_) => None,
+                })
+                .filter(|id| {
+                    unique_authors.get(id) == Some(&true)
+                        && provenance
+                            .and_then(|rows| rows.get(&m.id))
+                            .is_none_or(|stamp| Some(stamp.member) == m.member)
+                });
             for (kind, title, preview) in parts {
                 let key = Key {
                     source,
@@ -734,6 +768,7 @@ pub fn collect(data: &Snapshot) -> Gallery {
                         preview,
                         source_name: snippet(source_name, 80),
                         author: snippet(author, 80),
+                        author_id,
                         created_at_ms: m.created_at_ms,
                     },
                 );
@@ -749,7 +784,45 @@ pub fn collect(data: &Snapshot) -> Gallery {
         partial,
     }
 }
+impl Gallery {
+    /// Author choices from the already bounded, unfiltered visible gallery.
+    /// Distinct local IDs never collapse even when display names match.
+    pub fn authors(&self) -> Vec<(Id, String)> {
+        let mut by_id = BTreeMap::new();
+        for item in &self.items {
+            if let Some(id) = item.author_id {
+                by_id.entry(id).or_insert_with(|| item.author.clone());
+            }
+        }
+        let mut names: BTreeMap<String, usize> = BTreeMap::new();
+        for name in by_id.values() {
+            *names.entry(name.to_lowercase()).or_default() += 1;
+        }
+        let mut authors: Vec<_> = by_id.into_iter().collect();
+        authors.sort_by(|(left_id, left), (right_id, right)| {
+            left.to_lowercase()
+                .cmp(&right.to_lowercase())
+                .then_with(|| left.cmp(right))
+                .then_with(|| left_id.cmp(right_id))
+        });
+        for (id, name) in &mut authors {
+            if name.is_empty() {
+                *name = format!("Author · local ID {id}");
+            } else if names.get(&name.to_lowercase()).copied().unwrap_or(0) > 1 {
+                *name = format!("{name} · local ID {id}");
+            }
+        }
+        authors
+    }
+}
 impl Artifact {
+    /// Exact local author identity for display filtering only.
+    pub fn author_id(&self) -> Option<Id> {
+        self.author_id
+    }
+    pub fn matches_author(&self, selected: Option<Id>) -> bool {
+        selected.is_none_or(|id| self.author_id == Some(id))
+    }
     /// Bounded gallery summaries, not full archived content. All search
     /// tokens must match the title/preview/author/owner text.
     pub fn matches(&self, kind: Option<Kind>, query: &str) -> bool {
